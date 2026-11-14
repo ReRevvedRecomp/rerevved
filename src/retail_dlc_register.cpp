@@ -38,6 +38,9 @@ struct FileCloser
 
 using OpenFile = std::unique_ptr<rfs::File, FileCloser>;
 
+// Written once before the guest main thread starts, then only read.
+std::vector<std::string> registeredEntryNames;
+
 OpenFile openEntry(rfs::Entry* entry)
 {
     rfs::File* file = nullptr;
@@ -122,8 +125,14 @@ std::string readPackage(const std::filesystem::path& path, retail_dlc::Candidate
 
 } // namespace
 
+const std::vector<std::string>& rerevved::retail_dlc::RegisteredEntryNames()
+{
+    return registeredEntryNames;
+}
+
 void rerevved::retail_dlc::RegisterFolder(const std::filesystem::path& folder)
 {
+    registeredEntryNames.clear();
     std::error_code ec;
     if (!std::filesystem::is_directory(folder, ec))
     {
@@ -188,6 +197,7 @@ void rerevved::retail_dlc::RegisterFolder(const std::filesystem::path& folder)
             REXLOG_ERROR("Retail DLC '{}' refused: content registration failed ({:08X})", decision.file, result);
             continue;
         }
+        registeredEntryNames.insert(registeredEntryNames.end(), candidates[index].contents.entryNames.begin(), candidates[index].contents.entryNames.end());
         REXLOG_INFO("Retail DLC '{}' registered as '{}' with {} scenario(s)", decision.file, candidates[index].token, candidates[index].contents.scenarios.size());
     }
 }

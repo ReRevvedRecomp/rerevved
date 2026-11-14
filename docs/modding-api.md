@@ -415,10 +415,13 @@ A missing entry shows the option without an icon and logs one warning per key.
 Entry names are global across packages, so start every key with the package's
 own short name.
 
-The title registers an enabled mod's `content/dlc.fpk` at startup only, so a
-mod enabled during a session shows its package icons after a restart. The
-archive may not hold scenario files, and it is refused when it repeats an entry
-of an earlier package.
+The title registers a mod's `content/dlc.fpk` at startup only, and only for a
+mod whose script was accepted, so a mod enabled during a session shows its
+package icons after a restart. A mod whose script is rejected contributes no
+archive. The archive may not hold scenario files. It is refused, and the log
+names the first entry, when it repeats an entry of an earlier package or a
+retail file name, whether from the base game or from retail downloadable
+content. File names compare without case, and an entry whose archive lookup hash (a CRC-32 of the lowercased name) equals a retail file's is refused too. The retail file stays in use.
 
 ### Effects
 

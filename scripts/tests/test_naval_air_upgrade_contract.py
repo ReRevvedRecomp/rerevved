@@ -482,6 +482,12 @@ def calls_in(lines: list[str]) -> list[str]:
     return [match.group(1) for line in lines if (match := CALL_LINE.match(line))]
 
 
+def function_body(source: str, signature: str) -> str:
+    """The text of a top-level function from its signature to its closing brace."""
+    start = source.index(signature)
+    return source[start : source.index("\n}\n", start)]
+
+
 class NavalAirUpgradeContractTests(unittest.TestCase):
     def test_hook_entries_and_registration(self) -> None:
         config = tomllib.loads(
@@ -548,6 +554,39 @@ class NavalAirUpgradeContractTests(unittest.TestCase):
             with self.subTest(source=name):
                 self.assertNotIn("map_packs", source)
                 self.assertNotIn("<rex/", source)
+
+    def test_mod_archives_register_after_script_dispatch(self) -> None:
+        app = (ROOT / "src/app.cpp").read_text(encoding="utf-8")
+        self.assertEqual(app.count("RegisterModArchives("), 1)
+        setup = function_body(app, "void App::OnPostSetup()")
+        self.assertNotIn("RegisterModArchives(", setup)
+        self.assertNotIn("ModContent", setup)
+        launch = function_body(app, "void App::OnPostLaunchModule(")
+        self.assertIn("RegisterModArchives(", launch)
+        self.assertLess(
+            launch.index("rex::ReXApp::OnPostLaunchModule(thread);"),
+            launch.index("RegisterModArchives("),
+        )
+        # A mod is taken as active only from the catalog the script dispatch updated.
+        self.assertIn("mod_catalog().Find(mod.id)", launch)
+        self.assertIn("entry->active", launch)
+        self.assertIn("before the guest main thread starts", launch)
+
+    def test_mod_archive_is_added_only_after_the_active_and_retail_checks(
+        self,
+    ) -> None:
+        hooks = (ROOT / "src/map_packs_hooks.cpp").read_text(encoding="utf-8")
+        body = function_body(hooks, "void rerevved::map_packs::RegisterModArchives(")
+        add = body.index("AddTitlePackage(")
+        self.assertEqual(body.count("AddTitlePackage("), 1)
+        for gate in ("SelectActiveMods(", "readBaseNames(", "SelectModArchives("):
+            with self.subTest(gate=gate):
+                self.assertEqual(body.count(gate), 1)
+                self.assertLess(body.index(gate), add)
+        self.assertIn("is not active", body)
+        header = (ROOT / "src/map_packs.h").read_text(encoding="utf-8")
+        declaration = header.split("void RegisterModArchives(", 1)[0]
+        self.assertIn("before the guest main thread starts", declaration[-900:])
 
     def test_generated_icon_route_reaches_the_registered_sources(self) -> None:
         chunks, (bodies, definitions) = scan_once(

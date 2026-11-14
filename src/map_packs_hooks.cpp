@@ -3,14 +3,23 @@
 #include "game_content.h"
 #include "map_packs.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <set>
+#include <span>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
+
+#include <rex/filesystem.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
@@ -89,6 +98,98 @@ namespace
 
 std::vector<std::string>                        startupOrder;
 std::vector<rerevved::map_packs::ScenarioOwner> scenarioOwners;
+// Packs that registered, so a later mod archive cannot repeat one of their entries.
+std::vector<rerevved::map_packs::Candidate> registeredPacks;
+// Written once before the guest main thread starts, then only read.
+std::set<std::string> modContentEntries;
+
+std::string lowerName(std::string_view name)
+{
+    std::string result(name);
+    std::ranges::transform(result, result.begin(), [](unsigned char ch)
+                           {
+                               return static_cast<char>(std::tolower(ch));
+                           });
+    return result;
+}
+
+std::string displayName(const std::filesystem::path& path)
+{
+    try
+    {
+        return rex::path_to_utf8(path.filename());
+    }
+    catch (const std::exception&)
+    {
+        return "an archive with a name that is not valid Unicode";
+    }
+}
+
+bool isFpk(const std::filesystem::path& path)
+{
+    constexpr std::string_view kExtension = ".fpk";
+    return std::ranges::equal(path.extension().native(), kExtension, [](auto actual, char expected)
+                              {
+                                  return actual < 0x80 && std::tolower(static_cast<unsigned char>(actual)) == expected;
+                              });
+}
+
+// Entry names of every base archive, read from the tables only, so a mod archive cannot shadow one.
+map_packs::RetailNames readBaseNames(const std::filesystem::path& gameDataRoot)
+{
+    map_packs::RetailNames             retail;
+    const auto                         folder = gameDataRoot / "Resource" / "Common";
+    std::vector<std::filesystem::path> archives;
+    std::error_code                    ec;
+    for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+    {
+        std::error_code statusError;
+        const bool      regular = it->is_regular_file(statusError);
+        if (statusError && isFpk(it->path()))
+        {
+            retail.unreadable = fmt::format("{} cannot be inspected", displayName(it->path()));
+            return retail;
+        }
+        if (regular && isFpk(it->path()))
+        {
+            archives.push_back(it->path());
+        }
+    }
+    if (ec)
+    {
+        retail.unreadable = fmt::format("Resource/Common is unreadable: {}", ec.message());
+        return retail;
+    }
+    if (archives.empty())
+    {
+        retail.unreadable = "Resource/Common holds no .FPK archive";
+        return retail;
+    }
+    for (const auto& archive : archives)
+    {
+        const auto    size = std::filesystem::file_size(archive, ec);
+        std::ifstream in(archive, std::ios::binary);
+        if (ec || !in)
+        {
+            retail.unreadable = fmt::format("{} cannot be opened", displayName(archive));
+            return retail;
+        }
+        const map_packs::ReadAt read = [&in](uint64_t offset, std::span<uint8_t> out)
+        {
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(offset));
+            return in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size())).good();
+        };
+        std::vector<std::string> names;
+        if (auto error = map_packs::ReadEntryNames(displayName(archive), size, read, names); !error.empty())
+        {
+            retail.unreadable = std::move(error);
+            return retail;
+        }
+        map_packs::AddRetailNames(retail, names);
+    }
+    return retail;
+}
 
 } // namespace
 
@@ -109,15 +210,21 @@ const std::vector<std::string>& rerevved::map_packs::StartupOrder()
     return startupOrder;
 }
 
-void rerevved::map_packs::RegisterSelected(
-    std::span<const rex::system::AssetOverlayPackage> packages)
+bool rerevved::map_packs::IsModContentEntry(std::string_view name)
+{
+    return modContentEntries.contains(lowerName(name));
+}
+
+void rerevved::map_packs::RegisterSelected(std::span<const rex::system::AssetOverlayPackage> packages)
 {
     startupOrder.clear();
     scenarioOwners.clear();
+    registeredPacks.clear();
     for (const auto& package : packages)
         startupOrder.push_back(package.id);
     std::vector<Candidate>             candidates;
     std::vector<std::filesystem::path> roots;
+    std::vector<std::string>           names;
     for (const auto& package : packages)
     {
         const auto root    = package.assets_root / kPackDirectory;
@@ -154,6 +261,7 @@ void rerevved::map_packs::RegisterSelected(
         }
         candidates.push_back(std::move(candidate));
         roots.push_back(root);
+        names.push_back(ContentName(package.id));
     }
     if (candidates.empty())
     {
@@ -170,8 +278,7 @@ void rerevved::map_packs::RegisterSelected(
             REXLOG_ERROR("Map pack '{}' refused: {}", decision.id, decision.reason);
             continue;
         }
-        const auto result =
-            content->AddTitlePackage(rerevved::kTitleId, ContentName(decision.id), roots[index]);
+        const auto result = content->AddTitlePackage(rerevved::kTitleId, names[index], roots[index]);
         if (result != X_ERROR_SUCCESS)
         {
             REXLOG_ERROR("Map pack '{}' refused: content registration failed ({:08X})",
@@ -185,6 +292,86 @@ void rerevved::map_packs::RegisterSelected(
             scenarioOwners.push_back({ scenario.id, decision.id, scenario.map });
         }
         REXLOG_INFO("Map pack '{}' registered with {} scenario(s)", decision.id, candidates[index].contents.scenarios.size());
+        registeredPacks.push_back(std::move(candidates[index]));
+    }
+}
+
+void rerevved::map_packs::RegisterModArchives(
+    std::span<const ModContent>  mods,
+    const std::filesystem::path& gameDataRoot,
+    std::span<const std::string> retailDlcNames)
+{
+    modContentEntries.clear();
+    const auto selected = SelectActiveMods(mods);
+    for (const auto& id : selected.skipped)
+    {
+        REXLOG_WARN("Mod archive '{}' skipped: the mod is not active", id);
+    }
+    if (selected.active.empty())
+    {
+        return;
+    }
+
+    auto retail = readBaseNames(gameDataRoot);
+    AddRetailNames(retail, retailDlcNames);
+    std::vector<Candidate>             candidates;
+    std::vector<std::filesystem::path> roots;
+    std::vector<std::string>           names;
+    for (const auto& mod : selected.active)
+    {
+        std::vector<uint8_t> bytes;
+        if (!readArchive(mod.root / kArchiveName, bytes))
+        {
+            REXLOG_ERROR("Mod '{}' archive refused: content/dlc.fpk is unreadable or larger than {} bytes",
+                         mod.id,
+                         kMaxArchiveBytes);
+            continue;
+        }
+        if (ModContentName(mod.id).empty())
+        {
+            REXLOG_ERROR("Mod '{}' archive refused: package ID cannot name content", mod.id);
+            continue;
+        }
+        Candidate candidate{ mod.id, {} };
+        if (auto error = ParseModArchive(bytes, candidate.contents); !error.empty())
+        {
+            REXLOG_ERROR("Mod '{}' archive refused: {}", mod.id, error);
+            continue;
+        }
+        candidates.push_back(std::move(candidate));
+        roots.push_back(mod.root);
+        names.push_back(ModContentName(mod.id));
+    }
+    if (candidates.empty())
+    {
+        return;
+    }
+
+    auto*      content   = REX_KERNEL_STATE()->content_manager();
+    const auto decisions = SelectModArchives(registeredPacks, candidates, retail);
+    for (size_t index = 0; index < decisions.size(); ++index)
+    {
+        const auto& decision = decisions[index];
+        if (!decision.accepted)
+        {
+            REXLOG_ERROR("Mod archive '{}' refused: {}", decision.id, decision.reason);
+            continue;
+        }
+        const auto result = content->AddTitlePackage(rerevved::kTitleId, names[index], roots[index]);
+        if (result != X_ERROR_SUCCESS)
+        {
+            REXLOG_ERROR("Mod archive '{}' refused: content registration failed ({:08X})",
+                         decision.id,
+                         result);
+            continue;
+        }
+        // A mod archive takes the map pack scan too: that is the route observed to mount an archive.
+        mapPacksRegistered.store(true);
+        for (const auto& name : candidates[index].contents.entryNames)
+        {
+            modContentEntries.insert(lowerName(name));
+        }
+        REXLOG_INFO("Mod archive '{}' registered with {} file(s)", decision.id, candidates[index].contents.entryNames.size());
     }
 }
 

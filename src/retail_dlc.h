@@ -45,4 +45,7 @@ std::vector<Decision> SelectPackages(std::span<const Candidate> candidates);
 // Must run before the guest main thread starts.
 void RegisterFolder(const std::filesystem::path& folder);
 
+// Entry names of the archives the last RegisterFolder call registered.
+const std::vector<std::string>& RegisteredEntryNames();
+
 } // namespace rerevved::retail_dlc
