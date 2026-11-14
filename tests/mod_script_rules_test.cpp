@@ -297,9 +297,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade", "unit_body"
     };
-    UNSCOPED_INFO("exactly fourteen bound kinds");
+    UNSCOPED_INFO("exactly fifteen bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {
@@ -748,6 +748,32 @@ void TestWonderEffectPublication()
     REQUIRE(false);
 }
 
+void TestUnitBody()
+{
+    reset();
+    const std::vector<std::string> declared{ "unit_body" };
+    const auto                     publish = [&](const std::string& body)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode("return { provider_id='test.body', rules={ { id='body', kind='unit_body', identity='chu_ko_nu', body='" + body + "' } } }") });
+    };
+    UNSCOPED_INFO("no rule keeps the game's body");
+    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_ARCHER).empty());
+    UNSCOPED_INFO("Lua names the Chu-Ko-Nu body");
+    REQUIRE(publish("chu_ko_nu.xml").published);
+    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_ARCHER) == "chu_ko_nu.xml");
+    UNSCOPED_INFO("replay is idempotent, and a changed body under the same rule ID fails");
+    REQUIRE(publish("chu_ko_nu.xml").published);
+    REQUIRE_FALSE(publish("other_body.xml").published);
+    UNSCOPED_INFO("a name that is not a plain manifest file is refused and the published body stays");
+    for (const std::string refused : { "chu_ko_nu", "..\\\\a.xml", "a/b.xml", "a b.xml" })
+    {
+        const auto result = publish(refused);
+        REQUIRE_FALSE(result.published);
+        REQUIRE(result.message.find("field body") != std::string::npos);
+    }
+    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_ARCHER) == "chu_ko_nu.xml");
+}
+
 void TestCityFoundingUnit()
 {
     reset();
@@ -1085,6 +1111,7 @@ TEST_CASE("mod_script_rules", "[ctest][mod-script-rules]")
     TestNavalCityAttack();
     TestNavalAirRank();
     TestNavalAirUpgrade();
+    TestUnitBody();
     TestHostAllocation();
     TestAtomicity();
 }

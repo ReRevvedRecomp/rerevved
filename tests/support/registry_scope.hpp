@@ -14,6 +14,7 @@
 #include "terrain_yield_rules_registry.h"
 #include "unique_era_abilities_registry.h"
 #include "unique_unit_rules_registry.h"
+#include "unit_body_names.h"
 #include "unit_combat_rules_registry.h"
 #include "unit_effect_rules_registry.h"
 #include "unit_movement_rules_registry.h"
@@ -39,6 +40,7 @@ inline void ResetAllRegistries()
     naval_city_attack::ResetForTests();
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
+    unit_body_names::ResetForTests();
     main_menu_logo::ResetForTests();
 }
 

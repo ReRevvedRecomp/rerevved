@@ -138,6 +138,7 @@ add_executable(rerevved_tests
     src/unique_era_abilities.cpp
     src/unique_era_abilities_hooks.cpp
     src/unique_unit_rules.cpp
+    src/unit_body_names.cpp
     src/unit_catalog_api.cpp
     src/unit_combat_rules.cpp
     src/unit_effect_rules.cpp
@@ -236,6 +237,7 @@ add_executable(rerevved_tests
     tests/terrain_yield_rules_test.cpp
     tests/unique_era_abilities_test.cpp
     tests/unique_unit_rules_test.cpp
+    tests/unit_body_names_test.cpp
     tests/unit_catalog_api_test.cpp
     tests/unit_combat_rules_test.cpp
     tests/unit_effect_rules_test.cpp

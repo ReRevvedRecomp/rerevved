@@ -42,6 +42,7 @@ LOCAL_FAST_CASES = frozenset(
         "online_host_status",
         "building_wonder_effect_rules_contract",
         "building_wonder_effect_rules_c_header",
+        "unit_body_names_selection",
         "unit_catalog_api_contract",
         "unit_catalog_api_c_header",
         "nation_select_text_contract",

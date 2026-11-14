@@ -150,6 +150,14 @@ written beside them or under `B`. Refusals are logged by file name; see
 [`retail_dlc.h`](../src/retail_dlc.h). Release archives ship `dlc/` holding
 only `README.txt`.
 
+A mod may carry game files in one archive, `mods/<id>/content/dlc.fpk`. After
+the mods' scripts are checked and before the guest starts, the title registers
+the archive of every mod whose script was accepted, as title-owned content
+named `rr_mod_<id>`, and the game then finds its entries by name. The archive
+is read once: enabling, disabling or changing such a mod takes effect on the
+next launch, although its Lua rules apply at once.
+[Package icons](modding-api.md#package-icons) lists when an archive is refused.
+
 F2 discovers packages installed under `mods/` beside the executable. Release
 archives include the first-party mods there. With no profile `mod_order.txt`,
 they start disabled. [Mods](mods.md#enable-or-change-mods) describes Apply
@@ -1266,6 +1274,35 @@ The unit is the 84-byte record at `[r1+112] + r24`; its type is byte 1. Types 24
 stay native. Instant moves the displayed position to the target on the first update;
 it does not skip skeletal animation or change when the command returns. The first
 update that takes effect logs `UnitMovement:` once.
+
+## Unit body name
+
+A Lua rule of kind [`unit_body`](modding-api.md#unit-bodies-and-mod-archives)
+names the body manifest of one unit identity. With no rule every unit keeps
+the game's own body. A name must be ASCII letters, digits and underscores
+followed by `.xml`, at most 63 characters. The hook applies a name only when a
+mod archive registered at startup holds that manifest; otherwise the unit
+keeps its body and the log says so once.
+
+| Address | Hook | Effect |
+|---|---|---|
+| `0x82D801F4` | `ApplyUnitBodyName` | In the unit creation function `0x82D7FE40`, after the body manifest name is complete in `r31` and before the copy to `r4` for the unit group's load call: replace `r31` with a guest copy of the rule's name when the unit record in `r30` has an identity a rule names. |
+
+The unit record holds the player in signed byte 0 and the unit type in byte 1.
+The player's civilization is the word at `0x830ECD28 + player * 4`, and the
+[unit catalog](../api/unit_catalog.h) resolves the identity. The guest copy is
+one allocation per distinct name that lives for the session, with its length in the word
+below its text.
+
+The hook site and the record layout come from the generated code of
+`0x82D7FE40`. With an earlier debug setting in place of the rule, a Chinese
+Archer was observed as a Rifleman from `Rifleman.xml`, and as a Rifleman from
+a renamed manifest and a renamed model served by a registered map pack
+archive. The attachment table follows the body name, so the renamed bodies
+carried no rifle. With a `unit_body` rule and a mod archive holding a renamed
+manifest and model, and no map pack enabled, a Chinese Archer was again
+observed as a Rifleman without a rifle. The game loads `Legion.xml` when a
+named manifest is absent.
 
 ## Gameplay Resources
 

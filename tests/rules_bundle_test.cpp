@@ -609,6 +609,21 @@ void TestBuilders()
     REQUIRE(BuildUnitCombatRule({ "p", "r" }, { "roman", "warrior", "jaguar_warrior" }, "forest", "attack", 25, combat) != 0);
     UNSCOPED_INFO("wrong property domain");
     REQUIRE(BuildUnitCombatRule({ "p", "r" }, { "aztec", "warrior", "jaguar_warrior" }, "forest", "base_defense", 25, combat) != 0);
+    UnitMovementRule movement{};
+    UNSCOPED_INFO("Chinese Chu-Ko-Nu selectors");
+    REQUIRE((BuildUnitMovementRule({ "p", "r" }, { "chinese", "archer", "chu_ko_nu" }, 1, movement) == 0 &&
+             movement.civilization == CIVILIZATION_CHINESE && movement.baseUnitType == UNIT_TYPE_ARCHER && movement.identity == UNIT_IDENTITY_CHU_KO_NU));
+    for (const UnitSelectors& mismatch : { UnitSelectors{ "greek", "archer", "chu_ko_nu" }, UnitSelectors{ "chinese", "phalanx", "chu_ko_nu" }, UnitSelectors{ "chinese", "archer", "hoplite" }, UnitSelectors{ "chinese", "archer", "crossbow_archer" }, UnitSelectors{ "6", "9", "6" } })
+    {
+        UNSCOPED_INFO("Chu-Ko-Nu outside its Chinese Archer tuple");
+        REQUIRE(BuildUnitMovementRule({ "p", "r" }, mismatch, 1, movement) != 0);
+    }
+    UniqueUnitScalarRule scalar{};
+    UNSCOPED_INFO("base attack scalar");
+    REQUIRE((BuildUniqueUnitScalarRule({ "p", "r" }, { "chinese", "archer", "chu_ko_nu" }, "base_attack", "add", 1, scalar) == 0 &&
+             scalar.property == UNIQUE_UNIT_SCALAR_BASE_ATTACK && scalar.operation == UNIQUE_UNIT_SCALAR_ADD && scalar.value == 1));
+    UNSCOPED_INFO("combat property in the scalar domain");
+    REQUIRE(BuildUniqueUnitScalarRule({ "p", "r" }, { "chinese", "archer", "chu_ko_nu" }, "attack", "add", 1, scalar) != 0);
     NationSelectTextRule text{};
     const TextSelectors  unit{ "unique_unit", "greek", {}, {}, "phalanx", "hoplite", "unit" };
     UNSCOPED_INFO("maximum text");

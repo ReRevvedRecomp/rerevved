@@ -108,7 +108,9 @@ enum
     UNIT_IDENTITY_TRIREME          = 24,
     UNIT_IDENTITY_CATAPHRACT       = 25,
     UNIT_IDENTITY_KESHIK           = 26,
-    UNIT_IDENTITY_COUNT            = 27,
+    // The Chinese Archer. The game shows the Spanish Archer's name for it: Crossbow Archer.
+    UNIT_IDENTITY_CHU_KO_NU = 27,
+    UNIT_IDENTITY_COUNT     = 28,
 };
 
 enum

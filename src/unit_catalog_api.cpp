@@ -87,7 +87,7 @@ constexpr std::array<UnitIdentityEntry, 27> kUnitIdentities = {
           UNIT_IDENTITY_CROSSBOW_ARCHER },
         { CIVILIZATION_CHINESE,
           UNIT_TYPE_ARCHER,
-          UNIT_IDENTITY_CROSSBOW_ARCHER },
+          UNIT_IDENTITY_CHU_KO_NU },
         { CIVILIZATION_FRENCH,
           UNIT_TYPE_CATAPULT,
           UNIT_IDENTITY_TREBUCHET },

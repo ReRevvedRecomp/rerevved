@@ -194,6 +194,17 @@ struct Registry<naval_air_upgrade::Rule>
     static constexpr auto    commit        = naval_air_upgrade::CommitCandidate;
 };
 
+template <>
+struct Registry<unit_body_names::Rule>
+{
+    static constexpr Domain  domain        = Domain::UnitBodyRule;
+    static constexpr int32_t internalError = unit_body_names::kInternalError;
+    static constexpr auto    normalize     = unit_body_names::NormalizeRequest;
+    static constexpr auto    lock          = unit_body_names::AcquirePublicationLock;
+    static constexpr auto    build         = unit_body_names::BuildCandidate;
+    static constexpr auto    commit        = unit_body_names::CommitCandidate;
+};
+
 template <typename T>
 struct Stage
 {
@@ -293,13 +304,13 @@ bool mapToken(std::string_view name, const Token (&table)[N], int32_t& out) noex
 // Contract tokens use public constants; native consumer fixtures verify every mapping.
 constexpr Token terrains[]      = { { "hill", TERRAIN_HILL }, { "forest", TERRAIN_FOREST } };
 constexpr Token civilizations[] = {
-    { "aztec", CIVILIZATION_AZTEC }, { "roman", CIVILIZATION_ROMAN }, { "greek", CIVILIZATION_GREEK }, { "mongolian", CIVILIZATION_MONGOLIAN }
+    { "aztec", CIVILIZATION_AZTEC }, { "roman", CIVILIZATION_ROMAN }, { "greek", CIVILIZATION_GREEK }, { "mongolian", CIVILIZATION_MONGOLIAN }, { "chinese", CIVILIZATION_CHINESE }
 };
 constexpr Token unitTypes[] = {
-    { "warrior", UNIT_TYPE_WARRIOR }, { "knights", UNIT_TYPE_KNIGHTS }, { "horsemen", UNIT_TYPE_HORSEMEN }, { "phalanx", UNIT_TYPE_PHALANX }
+    { "warrior", UNIT_TYPE_WARRIOR }, { "knights", UNIT_TYPE_KNIGHTS }, { "horsemen", UNIT_TYPE_HORSEMEN }, { "phalanx", UNIT_TYPE_PHALANX }, { "archer", UNIT_TYPE_ARCHER }
 };
 constexpr Token identities[] = {
-    { "jaguar_warrior", UNIT_IDENTITY_JAGUAR_WARRIOR }, { "cataphract", UNIT_IDENTITY_CATAPHRACT }, { "keshik", UNIT_IDENTITY_KESHIK }, { "hoplite", UNIT_IDENTITY_HOPLITE }
+    { "jaguar_warrior", UNIT_IDENTITY_JAGUAR_WARRIOR }, { "cataphract", UNIT_IDENTITY_CATAPHRACT }, { "keshik", UNIT_IDENTITY_KESHIK }, { "hoplite", UNIT_IDENTITY_HOPLITE }, { "chu_ko_nu", UNIT_IDENTITY_CHU_KO_NU }
 };
 constexpr Token eras[]              = { { "ancient", UNLOCK_ERA_ANCIENT } };
 constexpr Token abilities[]         = { { "knowledge_of_horseback_riding", ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING } };
@@ -307,7 +318,7 @@ constexpr Token components[]        = { { "production", TERRAIN_YIELD_PRODUCTION
 constexpr Token terrainOperations[] = { { "add", TERRAIN_YIELD_ADD } };
 constexpr Token scalarOperations[]  = { { "add", UNIQUE_UNIT_SCALAR_ADD } };
 constexpr Token combatProperties[]  = { { "attack", UNIT_COMBAT_ATTACK }, { "defense", UNIT_COMBAT_DEFENSE } };
-constexpr Token scalarProperties[]  = { { "base_defense", UNIQUE_UNIT_SCALAR_BASE_DEFENSE } };
+constexpr Token scalarProperties[]  = { { "base_attack", UNIQUE_UNIT_SCALAR_BASE_ATTACK }, { "base_defense", UNIQUE_UNIT_SCALAR_BASE_DEFENSE } };
 constexpr Token effects[]           = { { "creation_loyalty", UNIT_EFFECT_CREATION_LOYALTY } };
 constexpr Token surfaces[]          = {
     { "unique_unit", NATION_SELECT_TEXT_SURFACE_UNIQUE_UNIT },
@@ -407,8 +418,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank, then naval and air upgrades.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank, then naval and air upgrades, then unit bodies.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>> stages;
 
     bool committed = false;
 
@@ -591,6 +602,17 @@ int32_t BuildNavalAirUpgradeRule(RuleIdentity ids, const UpgradeFields& fields, 
     if (const char* invalid = naval_air_upgrade::InvalidReason(rule))
         return fail(invalid);
     return naval_air_upgrade::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildUnitBodyRule(RuleIdentity ids, std::string_view identity, std::string_view body, unit_body_names::Rule& out) noexcept
+{
+    unit_body_names::Rule rule{};
+    if (!initialize(ids, rule) || !mapToken(identity, identities, rule.identity) ||
+        !copyString(body, rule.body))
+    {
+        return unit_body_names::kInvalidArgument;
+    }
+    return unit_body_names::NormalizeRequest(&rule, out);
 }
 
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept

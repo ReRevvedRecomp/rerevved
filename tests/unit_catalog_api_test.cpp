@@ -89,7 +89,7 @@ constexpr std::array<IdentityFixture, 27> kIdentities = {
           UNIT_IDENTITY_CROSSBOW_ARCHER },
         { CIVILIZATION_CHINESE,
           UNIT_TYPE_ARCHER,
-          UNIT_IDENTITY_CROSSBOW_ARCHER },
+          UNIT_IDENTITY_CHU_KO_NU },
         { CIVILIZATION_FRENCH,
           UNIT_TYPE_CATAPULT,
           UNIT_IDENTITY_TREBUCHET },
@@ -235,6 +235,7 @@ constexpr std::array<int32_t, UNIT_IDENTITY_COUNT> kIdentityIds = {
     UNIT_IDENTITY_TRIREME,
     UNIT_IDENTITY_CATAPHRACT,
     UNIT_IDENTITY_KESHIK,
+    UNIT_IDENTITY_CHU_KO_NU,
 };
 
 constexpr int32_t expectedIdentity(int32_t civilization, int32_t unitType)

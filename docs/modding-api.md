@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all fourteen kinds below.
+allowed. The title advertises all fifteen kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -98,6 +98,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `naval_city_attack` | none |
 | `naval_air_rank` | none |
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
+| `unit_body` | `identity`, `body` |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -111,14 +112,14 @@ combinations:
 
 | Field | Tokens |
 |---|---|
-| `civilization` | `china` for `building_yield`; `aztec`, `roman`, `greek`, `mongolian` for other kinds |
-| `base_unit_type` | `warrior`, `knights`, `horsemen`, `phalanx` |
-| `identity` | `jaguar_warrior`, `cataphract`, `keshik`, `hoplite` |
+| `civilization` | `china` for `building_yield`; `aztec`, `roman`, `greek`, `mongolian`, `chinese` for other kinds |
+| `base_unit_type` | `warrior`, `knights`, `horsemen`, `phalanx`, `archer` |
+| `identity` | `jaguar_warrior`, `cataphract`, `keshik`, `hoplite`, `chu_ko_nu` |
 | `terrain` | `hill`, `forest`; combat accepts only `forest` |
 | `component` | `production` |
 | `operation` | `add` |
 | Combat `property` | `attack`, `defense` |
-| Scalar `property` | `base_defense` |
+| Scalar `property` | `base_attack`, `base_defense` |
 | Unit `effect` | `creation_loyalty` |
 | `building`, `yield` | `library`, `gold` respectively |
 | `wonder` | `stonehenge` |
@@ -150,6 +151,24 @@ surface `era_ability` and `ability = "knowledge_of_horseback_riding"`.
 `city_founding_unit` requires exactly `upgrades = {"loyalty"}` and grants one
 Militia on an admitted founding. These parameter values are the complete
 supported set; unsupported values report the field and its supported values.
+
+### Unit bodies and mod archives
+
+`unit_body` names the body manifest the game loads for one unit identity, such
+as `identity = "chu_ko_nu"` with `body = "chu_ko_nu.xml"`. `body` is ASCII
+letters, digits and underscores followed by `.xml`, at most 63 characters.
+Two rules naming different bodies for one identity conflict.
+
+The manifest and the files it names travel in the mod's own archive,
+`mods/<id>/content/dlc.fpk`, a version 6 FPK. The game finds archive entries
+by bare name, so each entry needs a name no game file and no other package
+uses. The title registers the archive at startup, and applies a `unit_body`
+rule only when a registered mod archive holds the named manifest. A mod
+whose archive was not registered at startup therefore changes the body on
+the next launch.
+[Package icons](#package-icons) lists when an archive is refused.
+The [runtime notes](rexglue-runtime.md#unit-body-name) record the hook and
+what was observed.
 
 Provider and rule IDs are 1 to 63 ASCII bytes, start with a lowercase letter
 or digit, and then contain only lowercase letters, digits, `.`, `_`, or `-`.

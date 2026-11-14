@@ -82,6 +82,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
                 "naval_city_attack",
                 "naval_air_rank",
                 "naval_air_upgrade",
+                "unit_body",
             ],
         )
         self.assertIn('{ "city_founding_unit", { "unit", "upgrades" } }', schema)
@@ -90,7 +91,11 @@ class CityFoundingUnitContractTests(unittest.TestCase):
         stages = bundle.split("std::tuple<Stage<TerrainYieldRule>", 1)[1].split(
             " stages;", 1
         )[0]
-        self.assertTrue(stages.endswith("Stage<naval_air_upgrade::Rule>>"))
+        self.assertTrue(
+            stages.endswith(
+                "Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>>"
+            )
+        )
 
     def test_generated_displaced_instruction_remains_once(self) -> None:
         chunks, windows = scan_once("city_founding_unit", scan_generated)

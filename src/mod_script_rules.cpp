@@ -45,6 +45,7 @@ const Schema schemas[] = {
     { "naval_city_attack", {} },
     { "naval_air_rank", {} },
     { "naval_air_upgrade", { "class", "slot", "name", "moniker", "description", "icon", "effect", "amount" } },
+    { "unit_body", { "identity", "body" } },
 };
 
 struct EffectRequest
@@ -519,7 +520,7 @@ private:
                 else
                 {
                     const auto value    = name == "upgrades" ? upgradeField(record, locator) : stringField(record, name, locator);
-                    const bool freeText = name == "text" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
+                    const bool freeText = name == "text" || name == "body" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
                     if (!freeText && !IsContractToken(kind, name, value))
                     {
                         const auto supported = SupportedRuleParameterValues(kind, name);
@@ -644,6 +645,13 @@ private:
                     }
                     break;
                 }
+                case 14:
+                    if (!unit_body_names::IsBodyNameValid(s("body")))
+                    {
+                        fail(locator, "field body: expected letters, digits and underscores followed by .xml, at most 63 characters");
+                    }
+                    status = BuildUnitBodyRule(ids, s("identity"), s("body"), mapped.emplace<unit_body_names::Rule>());
+                    break;
             }
             if (status != 0)
             {
