@@ -697,3 +697,68 @@ REX_HOOK_RAW(sub_82CF0CB0)
         ctx.r3.u64 = 0;
     }
 }
+
+namespace
+{
+
+constexpr uint32_t kUnitTable      = 0x830F2BF0;
+constexpr uint32_t kUnitStride     = 84;
+constexpr uint32_t kActivePlayer   = 0x8312B8E8;
+constexpr uint32_t kSelectedSlot   = 0x8312B8EC;
+constexpr uint32_t kMapAPressEvent = 1034;
+constexpr uint16_t kPadButtonA     = 0x1000;
+
+// Both hooks run on the guest main thread.
+uint32_t mapAPressEdges     = 0;
+uint32_t deliveredMapAPress = 0;
+
+bool readGuestU16(uint32_t address, uint16_t& value)
+{
+    uint8_t high = 0;
+    uint8_t low  = 0;
+    if (!readGuestU8(address, high) || !readGuestU8(address + 1, low))
+    {
+        return false;
+    }
+    value = static_cast<uint16_t>(high << 8 | low);
+    return true;
+}
+
+bool selectedUnitHasRoute()
+{
+    uint32_t player = 0;
+    uint32_t slot   = 0;
+    uint16_t destX  = 0;
+    if (!readGuestU32(kActivePlayer, player) || !readGuestU32(kSelectedSlot, slot) || player >= 8 || slot >= 256)
+    {
+        return false;
+    }
+    return readGuestU16(kUnitTable + kUnitStride * (player * 256 + slot) + 0x22, destX) && destX != 0xFFFF;
+}
+
+} // namespace
+
+void CountMapAPress(PPCRegister& pad)
+{
+    uint16_t buttons = 0;
+    if (readGuestU16(pad.u32 + 84, buttons) && (buttons & kPadButtonA))
+    {
+        ++mapAPressEdges;
+    }
+}
+
+void DropRepeatedMapAPress(PPCRegister& event)
+{
+    if (event.u32 != kMapAPressEvent)
+    {
+        return;
+    }
+    if (!rerevved::gameplay_fixes::AdmitsMapAPress(mapAPressEdges, deliveredMapAPress, selectedUnitHasRoute()))
+    {
+        REXLOG_DEBUG("MapInput: dropped a repeated A press during a route");
+        // The native no-event value.
+        event.u64 = 0;
+        return;
+    }
+    deliveredMapAPress = mapAPressEdges;
+}

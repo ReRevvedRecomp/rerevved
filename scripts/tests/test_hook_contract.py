@@ -847,6 +847,16 @@ EXPECTED_HOOKS = [
         "jump_address_on_true": 0x82D619C0,
     },
     {
+        "address": 0x82C14D68,
+        "name": "CountMapAPress",
+        "registers": ["r27"],
+    },
+    {
+        "address": 0x82D27ED0,
+        "name": "DropRepeatedMapAPress",
+        "registers": ["r30"],
+    },
+    {
         "address": 0x82D17A9C,
         "name": "FixRushCostApply",
         "registers": [
@@ -2431,6 +2441,25 @@ class HookContractTests(unittest.TestCase):
             "\t// stwx r20,r23,r22\n"
         )
         for expected in (scale, snap):
+            self.assertEqual(count_per_chunk(expected), 1, expected)
+
+    def test_generated_map_a_press_hooks_when_available(self) -> None:
+        if not chunk_paths():
+            self.skipTest("generated sources are not available")
+
+        count = (
+            "\tif (ctx.cr6.eq) goto loc_82C14D80;\n"
+            "\t// mr r7,r28\n"
+            "\tCountMapAPress(ctx.r27);\n"
+            "\tctx.r7.u64 = ctx.r28.u64;\n"
+        )
+        drop = (
+            "\tctx.r30.u64 = ctx.r3.u64;\n"
+            "\t// stw r30,112(r1)\n"
+            "\tDropRepeatedMapAPress(ctx.r30);\n"
+            "\tREX_STORE_U32(ctx.r1.u32 + 112, ctx.r30.u32);\n"
+        )
+        for expected in (count, drop):
             self.assertEqual(count_per_chunk(expected), 1, expected)
 
     def test_generated_spy_kidnapping_failure_guard_when_available(self) -> None:

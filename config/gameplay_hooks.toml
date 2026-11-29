@@ -422,3 +422,15 @@ address = 0x82D619BC
 name = "SnapUnitMovement"
 registers = ["r1", "r24"]
 jump_address_on_true = 0x82D619C0
+
+# The Move presentation's nested ticks can requeue a held A press for the map
+# handler. r27 is the pad record (+84 new buttons); r30 the pulled map event.
+[[midasm_hook]]
+address = 0x82C14D68
+name = "CountMapAPress"
+registers = ["r27"]
+
+[[midasm_hook]]
+address = 0x82D27ED0
+name = "DropRepeatedMapAPress"
+registers = ["r30"]
