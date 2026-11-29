@@ -54,6 +54,8 @@ from when the host opened it, and the host can still change them until the game 
 The Apollo Discovery Bonuses fix is always on and applies in network games
 too (Game of the Week excepted). Each player's game grants the bonus on its own
 timing, without waiting for the others.
+The Backfilled Government Offers fix is also always on in network games, except
+Game of the Week. Only the player who received the technology sees the offer.
 
 While Raging Barbarians is on, Barbarians cannot capture a civilization's
 capital before 3000 BC. Every player's game must support this rule, so older
