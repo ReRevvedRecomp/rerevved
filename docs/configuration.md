@@ -92,6 +92,14 @@ are unreachable. A bonus any civilization already claimed is never repeated. It
 applies in single player and multiplayer and skips Game of the Week. A save made
 after Apollo completes but before the bonuses arrive can lose them.
 
+**Backfilled Government Offers** is an always-on fix, not a setting. When you
+finish a technology, the game also grants every cheaper technology another
+civilization already knows. If one of those is a government technology, such as
+Code of Laws or Monarchy, its discovery screen and the offer to switch government
+without Anarchy appear at the start of your next turn. It applies to human players in single player and
+multiplayer and skips Game of the Week. A save made between finishing the research
+and that turn start loses the offer.
+
 **AI Difficulty (Multiplayer)** sets the difficulty of every AI in a multiplayer
 game you host: King (the default and the original game's multiplayer value),
 Emperor or Deity. Every player in that game plays the host's value. A later

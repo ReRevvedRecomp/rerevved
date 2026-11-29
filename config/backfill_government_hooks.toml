@@ -1,0 +1,13 @@
+# Always on in single player and multiplayer; inert in Game of the Week.
+
+# Backfill loop 0x82CED640 before its source 6, phase 1 grant: r30 is the player, r31 the technology.
+[[midasm_hook]]
+address = 0x82CED6CC
+name = "RecordBackfillGovernment"
+registers = ["r30", "r31"]
+
+# Turn start sub_82D1D1C0 after the researched and turn-one free technology presentations.
+[[midasm_hook]]
+address = 0x82D1D504
+name = "OfferBackfillGovernments"
+registers = ["r22"]

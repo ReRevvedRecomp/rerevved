@@ -403,6 +403,9 @@ set(REREVVED_SOURCES
     src/apollo_discovery.h
     src/apollo_discovery_hooks.cpp
     src/apollo_discovery_hooks.h
+    src/backfill_government.h
+    src/backfill_government_hooks.cpp
+    src/backfill_government_hooks.h
     src/silent_player.h
     src/silent_player_hooks.cpp
     src/ai_civilization_setup.h
