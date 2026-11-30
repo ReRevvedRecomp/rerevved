@@ -215,8 +215,8 @@ controller input.
 
 [Configuration](configuration.md) owns the player display and audio controls,
 including their restart requirements. Fullscreen applies while the game runs;
-Monitor, Window Size, Aspect Ratio, Upscaling and Anti-Aliasing require
-a restart.
+Monitor, Window Size, Aspect Ratio, Render Resolution, Upscaling and
+Anti-Aliasing require a restart.
 
 Civilization Revolution renders a fixed 1280x720 guest image. The
 `resolution_scale` setting scales that image. It defaults to 1. A value of 0

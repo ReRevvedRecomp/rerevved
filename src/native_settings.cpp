@@ -128,6 +128,7 @@ constexpr auto kSpecs = std::to_array<Spec>({
     { "monitor", Kind::kMonitor, Applies::kLive, {}, {} },
     { "window_size", Kind::kEnum, Applies::kLive, {}, {} },
     { "display_aspect", Kind::kEnum, Applies::kLive, {}, {} },
+    { "resolution_scale", Kind::kLabeledInt, Applies::kLive, {}, {} },
     { "vsync", Kind::kBool, Applies::kLive, {}, {} },
     { "present_effect", Kind::kEnum, Applies::kLive, {}, {} },
     { "swap_post_effect", Kind::kEnum, Applies::kLive, {}, {} },
