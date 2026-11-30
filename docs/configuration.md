@@ -159,11 +159,12 @@ Multiplayer loads use the original game's behavior, whatever the save recorded.
 
 ## Display and audio
 
-ReRevved renders with Xenos at 1280x720 and scales the image to your window or
-monitor. To render more detail, set `resolution_scale` in `rerevved.toml` to 2
-for 2560x1440 or 3 for 3840x2160, or to 0 to pick at startup the largest
-multiple of 1280x720 that fits; higher values cost frame rate. **Window Size**
-sets the window dimensions and is locked while **Fullscreen** is on.
+ReRevved renders with Xenos. **Render Resolution** defaults to 1280x720, the
+fastest choice. **Auto** chooses at startup the largest multiple of 1280x720
+that fits your window or fullscreen monitor, for example 1280x720 on a 1080p
+display or 2560x1440 on a 1440p display. You can also choose 2560x1440 or
+3840x2160; higher resolutions can decrease performance. **Window Size** sets
+the window dimensions and is locked while **Fullscreen** is on.
 **Monitor** selects a display. **Fullscreen** fills that monitor
 and applies immediately.
 
@@ -194,14 +195,15 @@ begins can keep subsequent frames at 16:9 until Aspect Ratio or the custom
 value changes.
 
 **4:3** uses the game's own 4:3 layout for displays of that shape. The game
-then renders from a 640x480 base, `resolution_scale` multiplies 640x480, and
-wider windows show bars at the sides. Changing to
+then renders from a 640x480 base, **Render Resolution** offers 640x480,
+1280x960 and 1920x1440, and wider windows show bars at the sides. Changing to
 or from **4:3** takes effect after a restart, and the Ultrawide choices do
 not widen the view until then. Explicit `video_mode_width` and
 `video_mode_height` values override the 640x480 base.
 
-Monitor, Window Size, Aspect Ratio, Upscaling, and Anti-Aliasing require
-a restart. Select **Save**, exit, and launch again after changing them.
+Monitor, Window Size, Aspect Ratio, Render Resolution, Upscaling, and
+Anti-Aliasing require a restart. Select **Save**, exit, and launch again
+after changing them.
 Explicit `window_width` and `window_height` values in the config or command
 line override Window Size.
 
