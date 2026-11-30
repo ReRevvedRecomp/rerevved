@@ -1,6 +1,7 @@
 """Build a ReRevved release archive from an explicit file allowlist."""
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -85,6 +86,16 @@ MAP_FILES = (MAP_MANIFEST, MAP_ARCHIVE)
 
 DLC_README = "dlc/README.txt"
 
+RELEASE_MANIFEST = "rerevved-release.json"
+LAUNCHER_MANIFEST = "recomplauncher.json"
+LAUNCHER_PROFILE = {
+    "format": 1,
+    "name": "ReRevved",
+    "repo": "ReRevvedRecomp/rerevved",
+    "start": {"program": ["rerevved.exe", "rerevved"]},
+}
+RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}"
+
 
 def expected_entries(platform):
     """Return the (directories, files) an archive holds, relative to its root."""
@@ -110,6 +121,7 @@ def expected_entries(platform):
     for map_id in BUNDLED_MAPS:
         files |= {f"maps/{map_id}/{name}" for name in MAP_FILES}
     files.add(DLC_README)
+    files |= {RELEASE_MANIFEST, LAUNCHER_MANIFEST}
     directories = {"game"}
     for name in files:
         directories |= {str(parent) for parent in pathlib.PurePosixPath(name).parents}
@@ -406,6 +418,39 @@ def prepare_macos_runtime(stage):
     check_macos_linkage(stage)
 
 
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_json(path, data):
+    # Bytes, not text mode, so Windows writes the same LF bytes that are hashed.
+    path.write_bytes((json.dumps(data, indent=2) + "\n").encode("ascii"))
+
+
+def release_files(stage):
+    """List the staged regular files; tar would store a symlink as a link."""
+    entries = []
+    for path in sorted(stage.rglob("*")):
+        if path.is_symlink():
+            raise SystemExit(f"error: staged symlink: {path}")
+        if not path.is_file():
+            continue
+        relative = path.relative_to(stage).as_posix()
+        if relative != RELEASE_MANIFEST:
+            entries.append(
+                {
+                    "path": relative,
+                    "size": path.stat().st_size,
+                    "sha256": sha256_of(path),
+                }
+            )
+    return sorted(entries, key=lambda entry: entry["path"])
+
+
 def main():
     args = parse_args()
     version = read_version()
@@ -515,6 +560,15 @@ def main():
         if staged.suffix.lower() in FORBIDDEN_SUFFIXES:
             raise SystemExit(f"error: forbidden file staged: {staged}")
 
+    write_json(stage / LAUNCHER_MANIFEST, LAUNCHER_PROFILE)
+    manifest = {
+        "schema": 1,
+        "version": version,
+        "platform": f"{args.platform}-{args.arch}",
+        "files": release_files(stage),
+    }
+    write_json(stage / RELEASE_MANIFEST, manifest)
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.platform == "windows":
         archive_path = args.out_dir / f"{name}.zip"
@@ -531,7 +585,20 @@ def main():
         with tarfile.open(archive_path, "w:gz") as archive:
             archive.add(stage, arcname=name)
 
+    asset = {key: value for key, value in manifest.items() if key != "files"}
+    asset["archive"] = {
+        "name": archive_path.name,
+        "size": archive_path.stat().st_size,
+        "sha256": sha256_of(archive_path),
+    }
+    asset["root"] = name
+    asset["notes_url"] = RELEASE_TAG_URL.format(version=version)
+    asset["files"] = manifest["files"]
+    asset_path = args.out_dir / f"rerevved-release-{args.platform}-{args.arch}.json"
+    write_json(asset_path, asset)
+
     print(f"packaged: {archive_path}")
+    print(f"asset manifest: {asset_path}")
 
 
 if __name__ == "__main__":

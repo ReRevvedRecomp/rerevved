@@ -37,7 +37,8 @@ class MacOSContractTests(unittest.TestCase):
             "ctest --test-dir out/build/mac-arm64-release -C Release -j 2 --output-on-failure",
             "--platform macos --arch arm64",
             '--macos-root "$extract_root/$archive_name"',
-            "path: out/rerevved-v*-macos-arm64.tar.gz",
+            "out/rerevved-v*-macos-arm64.tar.gz\n",
+            "out/rerevved-release-macos-arm64.json\n",
             "inputs.publish_mode == 'release' && 1 || 14",
         ):
             with self.subTest(text=text):
@@ -48,6 +49,13 @@ class MacOSContractTests(unittest.TestCase):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="ascii")
         self.assertIn("pattern: rerevved-*", release)
         self.assertIn("artifacts/*.tar.gz", release)
+        self.assertIn("artifacts/rerevved-release-*.json", release)
+        self.assertLess(
+            release.index("name: Check release assets"),
+            release.index("name: Create release tag"),
+        )
+        for platform in ("windows-x64", "linux-x64", "macos-arm64"):
+            self.assertIn(f"{platform}:", release)
 
     def test_presets_pin_arm64_and_the_deployment_floor(self):
         presets = json.loads((ROOT / "CMakePresets.json").read_text(encoding="ascii"))

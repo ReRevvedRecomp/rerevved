@@ -80,6 +80,19 @@ build the title. It needs the packaged `rexruntime.dll` beside it.
 
 The package includes `LICENSE.txt` and `licenses/REXGLUE-LICENSE.txt`.
 
+Packaging also writes three JSON files, all ASCII:
+
+- `rerevved-release.json` sits at the archive root, inside the top-level
+  folder. It lists the version, the platform and, for every other regular
+  file, its path, size and SHA-256 hash.
+- `recomplauncher.json` sits beside it and is the third-party RecompLauncher
+  profile: the project name, its GitHub repository and the program to start.
+  It is listed in `rerevved-release.json`.
+- `out/rerevved-release-<platform>-<arch>.json` is not in the archive. It repeats
+  the contents of `rerevved-release.json` and adds the archive name, size and
+  hash, the top-level folder name and the release notes URL. CI uploads it
+  with the archive, and the release workflow publishes it beside the archives.
+
 ## Accept the standalone archive
 
 Use a new extraction directory and isolated test user data. These are manual

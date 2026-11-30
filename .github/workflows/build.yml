@@ -272,7 +272,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rerevved-windows-x64
-          path: out/rerevved-v*-windows-x64.zip
+          path: |
+            out/rerevved-v*-windows-x64.zip
+            out/rerevved-release-windows-x64.json
           if-no-files-found: error
           retention-days: ${{ inputs.publish_mode == 'release' && 1 || 14 }}
 
@@ -559,7 +561,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rerevved-linux-x64
-          path: out/rerevved-v*-linux-x64.tar.gz
+          path: |
+            out/rerevved-v*-linux-x64.tar.gz
+            out/rerevved-release-linux-x64.json
           if-no-files-found: error
           retention-days: ${{ inputs.publish_mode == 'release' && 1 || 14 }}
 
@@ -820,6 +824,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rerevved-macos-arm64
-          path: out/rerevved-v*-macos-arm64.tar.gz
+          path: |
+            out/rerevved-v*-macos-arm64.tar.gz
+            out/rerevved-release-macos-arm64.json
           if-no-files-found: error
           retention-days: ${{ inputs.publish_mode == 'release' && 1 || 14 }}

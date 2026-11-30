@@ -107,6 +107,27 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Check release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=()
+          for target in windows-x64:zip linux-x64:tar.gz macos-arm64:tar.gz; do
+            platform="${target%%:*}"
+            archives=(artifacts/rerevved-v*-"$platform"."${target#*:}")
+            if [[ ${#archives[@]} -ne 1 || ! -f "${archives[0]}" ]]; then
+              echo "Expected exactly one $platform archive" >&2
+              exit 1
+            fi
+            expected+=("${archives[0]}" "artifacts/rerevved-release-$platform.json")
+          done
+          found="$(find artifacts -type f | sort)"
+          wanted="$(printf '%s\n' "${expected[@]}" | sort)"
+          if [[ "$found" != "$wanted" ]]; then
+            echo "Unexpected release assets: $found" >&2
+            exit 1
+          fi
+
       # The API refuses an existing tag, so a concurrent publisher cannot move it.
       - name: Create release tag
         shell: bash
@@ -127,6 +148,7 @@ jobs:
           files: |
             artifacts/*.zip
             artifacts/*.tar.gz
+            artifacts/rerevved-release-*.json
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

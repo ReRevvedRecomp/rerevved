@@ -1,7 +1,9 @@
 """Release archive inventory checks."""
 
+import hashlib
 import json
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -55,6 +57,8 @@ NORMAL_FILES = (
         "gamecontrollerdb.txt",
         "licenses/sdl-gamecontrollerdb-LICENSE",
         "dlc/README.txt",
+        "rerevved-release.json",
+        "recomplauncher.json",
     }
     | MOD_NAMES
     | MAP_NAMES
@@ -88,6 +92,87 @@ def write_maps(root):
         )
         (archive / "dlc.fpk").write_bytes(b"fpk")
     return root
+
+
+def read_archive(test, archive_path, root):
+    """Return the regular members of an archive, rejecting stray or repeated names."""
+    if archive_path.suffix == ".zip":
+        with zipfile.ZipFile(archive_path) as archive:
+            infos = archive.infolist()
+            names = [info.filename for info in infos]
+            for info in infos:
+                kind = stat.S_IFMT(info.external_attr >> 16)
+                expected = stat.S_IFDIR if info.is_dir() else stat.S_IFREG
+                test.assertIn(kind, (0, expected), info.filename)
+            members = {
+                info.filename: archive.read(info) for info in infos if not info.is_dir()
+            }
+    else:
+        with tarfile.open(archive_path) as archive:
+            infos = archive.getmembers()
+            names = [info.name for info in infos]
+            for info in infos:
+                test.assertTrue(info.isfile() or info.isdir(), info.name)
+            members = {
+                info.name: archive.extractfile(info).read()
+                for info in infos
+                if info.isfile()
+            }
+    names = [name.removesuffix("/") for name in names]
+    test.assertEqual(len(names), len(set(names)), "duplicate archive member")
+    for name in names:
+        parts = name.split("/")
+        test.assertEqual(parts[0], root, name)
+        for part in parts:
+            test.assertNotIn(part, ("", ".", ".."), name)
+            test.assertNotIn("\\", part, name)
+    return {name.removeprefix(root + "/"): data for name, data in members.items()}
+
+
+def check_release_manifests(test, archive_path, asset_path, platform):
+    """Check the embedded and asset manifests against the written archive."""
+    for suffix in (".zip", ".tar.gz"):
+        if archive_path.name.endswith(suffix):
+            root = archive_path.name.removesuffix(suffix)
+    version = package.read_version()
+    members = read_archive(test, archive_path, root)
+    text = members["rerevved-release.json"].decode("ascii")
+    test.assertTrue(text.endswith("}\n"))
+    manifest = json.loads(text)
+    test.assertEqual(list(manifest), ["schema", "version", "platform", "files"])
+    test.assertEqual(manifest["schema"], 1)
+    test.assertEqual(manifest["version"], version)
+    test.assertEqual(manifest["platform"], platform)
+    test.assertEqual(root, f"rerevved-v{version}-{platform}")
+    listed = {entry["path"]: entry for entry in manifest["files"]}
+    test.assertEqual(set(listed), set(members) - {"rerevved-release.json"})
+    test.assertEqual([e["path"] for e in manifest["files"]], sorted(listed))
+    for path, entry in listed.items():
+        test.assertEqual(entry["size"], len(members[path]), path)
+        test.assertEqual(entry["sha256"], hashlib.sha256(members[path]).hexdigest())
+
+    asset = json.loads(asset_path.read_text(encoding="ascii"))
+    test.assertEqual(
+        list(asset),
+        ["schema", "version", "platform", "archive", "root", "notes_url", "files"],
+    )
+    for key in ("schema", "version", "platform", "files"):
+        test.assertEqual(asset[key], manifest[key])
+    archive_bytes = archive_path.read_bytes()
+    test.assertEqual(
+        asset["archive"],
+        {
+            "name": archive_path.name,
+            "size": len(archive_bytes),
+            "sha256": hashlib.sha256(archive_bytes).hexdigest(),
+        },
+    )
+    test.assertEqual(asset["root"], root)
+    test.assertEqual(
+        asset["notes_url"],
+        f"https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}",
+    )
+    return members
 
 
 class PackageTests(unittest.TestCase):
@@ -350,6 +435,48 @@ class PackageTests(unittest.TestCase):
                     self.assertIn(prefix + name, names)
                 self.assertFalse(any(name.endswith("mod_order.txt") for name in names))
 
+    def test_release_manifests_describe_the_archive(self):
+        for platform, pattern in (
+            ("windows", "rerevved-v*-windows-x64.zip"),
+            ("linux", "rerevved-v*-linux-x64.tar.gz"),
+        ):
+            with (
+                self.subTest(platform=platform),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                build = self.make_build(root, platform)
+                output = root / "output"
+                result = self.run_package(build, output, platform=platform)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                archive_path = next(output.glob(pattern))
+                asset_path = output / f"rerevved-release-{platform}-x64.json"
+                self.assertIn(str(asset_path), result.stdout)
+                members = check_release_manifests(
+                    self, archive_path, asset_path, f"{platform}-x64"
+                )
+                self.assertEqual(
+                    json.loads(members["recomplauncher.json"]),
+                    {
+                        "format": 1,
+                        "name": "ReRevved",
+                        "repo": "ReRevvedRecomp/rerevved",
+                        "start": {"program": ["rerevved.exe", "rerevved"]},
+                    },
+                )
+
+    def test_staged_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory) / "stage"
+            stage.mkdir()
+            (stage / "real.txt").write_bytes(b"data")
+            try:
+                (stage / "link.txt").symlink_to("real.txt")
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            with self.assertRaisesRegex(SystemExit, "error: staged symlink"):
+                package.release_files(stage)
+
     def test_bundled_mods_are_validated(self):
         first = BUNDLED_MODS[0]
         exact = "must contain exactly the bundled mods"
@@ -466,22 +593,18 @@ class MacOSPackageTests(unittest.TestCase):
             archive_path = next(output.glob("rerevved-v*-macos-arm64.tar.gz"))
             stage = output / "pkg" / archive_path.name.removesuffix(".tar.gz")
             prepare.assert_called_once_with(stage)
-            with tarfile.open(archive_path) as archive:
-                prefix = archive_path.name.removesuffix(".tar.gz") + "/"
-                files = {
-                    member.name.removeprefix(prefix)
-                    for member in archive.getmembers()
-                    if member.isfile()
-                }
-                self.assertEqual(files, package.expected_entries("macos")[1])
-                self.assertIn(
-                    b"not notarized", archive.extractfile(prefix + "README.txt").read()
+            members = check_release_manifests(
+                self,
+                archive_path,
+                output / "rerevved-release-macos-arm64.json",
+                "macos-arm64",
+            )
+            self.assertEqual(set(members), package.expected_entries("macos")[1])
+            self.assertIn(b"not notarized", members["README.txt"])
+            for filename in package.MACOS_LICENSES:
+                self.assertEqual(
+                    members["licenses/" + filename], filename.encode("ascii")
                 )
-                for filename in package.MACOS_LICENSES:
-                    self.assertEqual(
-                        archive.extractfile(prefix + "licenses/" + filename).read(),
-                        filename.encode("ascii"),
-                    )
 
     def test_relocation_precedes_signing_and_executable_is_signed_last(self):
         with tempfile.TemporaryDirectory() as directory:
