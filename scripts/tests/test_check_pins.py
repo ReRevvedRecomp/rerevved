@@ -13,6 +13,30 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 import check_pins  # noqa: E402
 
+ACCEPTED_VERSIONS = (
+    "10.20.30",
+    "1.2.3-rc.1",
+    "1.2.3-0",
+    "1.2.3-0a",
+    "1.2.3-x-y.7",
+)
+# Build metadata is rejected on purpose: the version becomes a tag and URL.
+REJECTED_VERSIONS = (
+    "01.2.3",
+    "1.02.3",
+    "1.2.3-01",
+    "1.2.3-rc.01",
+    "1.2.3-",
+    "1.2.3-rc..1",
+    "1.2.3+build.1",
+    "1.2.3-rc.1+build.1",
+    "v1.2.3",
+    "1.2",
+    "1.2.3 ",
+    "1.2.3" + chr(10),
+    "1.2." + chr(0x663),
+)
+
 SDK_COMMIT = "2b5efb732e44ef6f1cd790751da0574e9a0f72f8"
 
 
@@ -74,6 +98,80 @@ class LockFormatTests(unittest.TestCase):
         self.assertEqual(check_pins.validate_mods_lock(good), [])
         self.assertTrue(check_pins.validate_mods_lock({**good, "commit": "main"}))
         self.assertTrue(check_pins.validate_mods_lock({**good, "repository": "x"}))
+
+
+class LauncherLockTests(unittest.TestCase):
+    GOOD = {
+        "repository": check_pins.LAUNCHER_REPOSITORY,
+        "version": "0.1.0",
+        "sha256": "ab" * 32,
+    }
+
+    def test_valid_launcher_lock(self) -> None:
+        self.assertEqual(check_pins.validate_launcher_lock(self.GOOD), [])
+        for version in ACCEPTED_VERSIONS:
+            lock = {**self.GOOD, "version": version}
+            self.assertEqual(check_pins.validate_launcher_lock(lock), [], version)
+
+    def test_launcher_lock_problems(self) -> None:
+        for change in (
+            {"repository": "https://github.com/someone/rerevved-launcher"},
+            {"repository": check_pins.LAUNCHER_REPOSITORY + "/"},
+            {"version": "v0.1.0"},
+            {"version": "0.1"},
+            *({"version": version} for version in REJECTED_VERSIONS),
+            {"version": "0.1.0\n"},
+            {"version": "0.1.0+build"},
+            {"version": 1},
+            {"sha256": "AB" * 32},
+            {"sha256": "ab" * 31},
+            {"sha256": "ab" * 32 + "\n"},
+            {"sha256": None},
+            {"commit": "a" * 40},
+        ):
+            with self.subTest(change=change):
+                lock = {**self.GOOD, **change}
+                self.assertTrue(check_pins.validate_launcher_lock(lock))
+        for name in ("repository", "version", "sha256"):
+            lock = {k: v for k, v in self.GOOD.items() if k != name}
+            self.assertTrue(check_pins.validate_launcher_lock(lock), name)
+        self.assertTrue(check_pins.validate_launcher_lock([self.GOOD]))
+        for field, value in (
+            ("repository", 5),
+            ("repository", [check_pins.LAUNCHER_REPOSITORY]),
+            ("version", ["1.2.3"]),
+            ("version", 1.5),
+            ("sha256", 123),
+            ("sha256", ["ab" * 32]),
+        ):
+            with self.subTest(field=field, value=value):
+                lock = {**self.GOOD, field: value}
+                self.assertTrue(check_pins.validate_launcher_lock(lock))
+
+    def test_reader_treats_a_missing_file_as_no_pin_and_a_bad_file_as_an_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rerevved-launcher.lock.json"
+            self.assertEqual(check_pins.read_launcher_lock(path), (None, []))
+            path.write_text(json.dumps(self.GOOD))
+            self.assertEqual(check_pins.read_launcher_lock(path), (self.GOOD, []))
+            path.write_text(json.dumps({**self.GOOD, "version": "v1.0.0"}))
+            self.assertTrue(check_pins.read_launcher_lock(path)[1])
+            path.write_text("{")
+            self.assertTrue(check_pins.read_launcher_lock(path)[1])
+
+    def test_main_enforces_a_present_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            title = Path(directory) / "title"
+            write_title(title, sdk_lock())
+            self.assertEqual(check_pins.main(["--title", str(title)]), 0)
+            lock = title / "rerevved-launcher.lock.json"
+            lock.write_text(json.dumps(self.GOOD))
+            self.assertEqual(check_pins.main(["--title", str(title)]), 0)
+            lock.write_text(json.dumps({**self.GOOD, "sha256": "short"}))
+            self.assertEqual(check_pins.main(["--title", str(title)]), 1)
+            self.assertEqual(check_pins.main(["--title", str(title), "--warn-only"]), 1)
 
 
 class AncestryTests(unittest.TestCase):

@@ -254,10 +254,45 @@ jobs:
         shell: pwsh
         run: ctest --test-dir out/build/win-amd64-release -C Release -j 2 --output-on-failure
 
-      - name: Package archive
+      - name: Read launcher lock
+        id: launcher-lock
         shell: pwsh
         run: |
-          python scripts/package.py --platform windows --arch x64 --mods-dir out/bundled-mods --maps-dir out/bundled-maps
+          if (-not (Test-Path -LiteralPath rerevved-launcher.lock.json)) {
+            'present=false' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $lock = Get-Content -LiteralPath rerevved-launcher.lock.json -Raw | ConvertFrom-Json
+          if (($lock.repository -isnot [string]) -or ($lock.repository -cne 'https://github.com/ReRevvedRecomp/rerevved-launcher')) { throw 'Invalid rerevved-launcher lock repository' }
+          # SemVer 2.0 without build metadata (+...): the version becomes a tag and URL.
+          if (($lock.version -isnot [string]) -or ($lock.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?\z')) { throw 'Invalid rerevved-launcher lock version' }
+          if (($lock.sha256 -isnot [string]) -or ($lock.sha256 -cnotmatch '^[0-9a-f]{64}\z')) { throw 'Invalid rerevved-launcher lock sha256' }
+          'present=true' >> $env:GITHUB_OUTPUT
+          "version=$($lock.version)" >> $env:GITHUB_OUTPUT
+
+      # package.py checks the downloaded file against the locked SHA-256.
+      - name: Download launcher
+        id: launcher
+        if: steps.launcher-lock.outputs.present == 'true'
+        shell: pwsh
+        env:
+          LAUNCHER_VERSION: ${{ steps.launcher-lock.outputs.version }}
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'launcher'
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $path = Join-Path $directory 'rerevved-launcher.exe'
+          $uri = "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/v$env:LAUNCHER_VERSION/rerevved-launcher.exe"
+          Invoke-WebRequest -Uri $uri -OutFile $path -ErrorAction Stop
+          "path=$path" >> $env:GITHUB_OUTPUT
+
+      - name: Package archive
+        shell: pwsh
+        env:
+          LAUNCHER_EXE: ${{ steps.launcher.outputs.path }}
+        run: |
+          $packageArgs = @('--platform', 'windows', '--arch', 'x64', '--mods-dir', 'out/bundled-mods', '--maps-dir', 'out/bundled-maps')
+          if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE) }
+          python scripts/package.py @packageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate archive allowlist

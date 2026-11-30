@@ -7,10 +7,12 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
-from check_package_inventory import check  # noqa: E402
+import package  # noqa: E402
+from check_package_inventory import check, main  # noqa: E402
 from package import expected_entries  # noqa: E402
 
 
@@ -45,8 +47,31 @@ def write_tar(path, files, extra, directories, mode=0o755):
 
 
 class InventoryTests(unittest.TestCase):
-    def run_case(self, platform, drop=(), extra=(), without_directories=(), mode=0o755):
-        directories, files = expected_entries(platform)
+    pinned = False
+
+    def setUp(self):
+        # Keep every case independent of a launcher lock in the checkout.
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.lock = Path(scratch.name) / "rerevved-launcher.lock.json"
+        patch = mock.patch.object(package, "LAUNCHER_LOCK", self.lock)
+        patch.start()
+        self.addCleanup(patch.stop)
+        if self.pinned:
+            self.lock.write_text("{}", encoding="ascii")
+
+    def run_case(
+        self,
+        platform,
+        drop=(),
+        extra=(),
+        without_directories=(),
+        mode=0o755,
+        launcher=None,
+    ):
+        if launcher is None:
+            launcher = self.pinned
+        directories, files = expected_entries(platform, launcher)
         directories = directories - set(without_directories)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / archive_name(platform)
@@ -54,12 +79,52 @@ class InventoryTests(unittest.TestCase):
                 write_zip(path, files - set(drop), extra, directories)
             else:
                 write_tar(path, files - set(drop), extra, directories, mode)
-            return check(path, platform)
+            return check(path, platform, launcher)
 
     def test_exact_inventory_passes(self) -> None:
         self.assertEqual(self.run_case("windows"), [])
+        self.assertEqual(self.run_case("windows", launcher=True), [])
         self.assertEqual(self.run_case("linux"), [])
         self.assertEqual(self.run_case("macos"), [])
+
+    def test_pinned_launcher_is_expected_exactly_on_windows(self) -> None:
+        directories, files = expected_entries("windows", launcher=True)
+        self.assertEqual(
+            files - expected_entries("windows")[1], {"rerevved-launcher.exe"}
+        )
+        for platform in ("linux", "macos"):
+            self.assertEqual(
+                expected_entries(platform, launcher=True),
+                expected_entries(platform),
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / archive_name("windows")
+            write_zip(path, files, (), directories)
+            self.assertEqual(check(path, "windows", launcher=True), [])
+            self.assertEqual(
+                check(path, "windows", launcher=False),
+                ["unexpected file: rerevved-launcher.exe"],
+            )
+            write_zip(path, files - {"rerevved-launcher.exe"}, (), directories)
+            self.assertEqual(
+                check(path, "windows", launcher=True),
+                ["missing file: rerevved-launcher.exe"],
+            )
+
+    def test_default_follows_the_launcher_lock(self) -> None:
+        self.lock.unlink(missing_ok=True)
+        directories, files = expected_entries("windows", launcher=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / archive_name("windows")
+            write_zip(path, files, (), directories)
+            self.assertEqual(
+                check(path, "windows"), ["unexpected file: rerevved-launcher.exe"]
+            )
+            self.lock.write_text("{}", encoding="ascii")
+            self.assertEqual(check(path, "windows"), [])
+            self.assertEqual(main(["--platform", "windows", str(path)]), 0)
+            write_zip(path, files - {"rerevved-launcher.exe"}, (), directories)
+            self.assertEqual(main(["--platform", "windows", str(path)]), 1)
 
     def test_windows_only_files_are_not_expected_on_linux(self) -> None:
         self.assertEqual(
@@ -229,6 +294,12 @@ class InventoryTests(unittest.TestCase):
                     check(path, "windows"),
                     [f"archive must have the single root {path.stem}, found {names}"],
                 )
+
+
+class PinnedInventoryTests(InventoryTests):
+    """Run every case again with a launcher lock present."""
+
+    pinned = True
 
 
 if __name__ == "__main__":
