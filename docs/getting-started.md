@@ -44,6 +44,32 @@ Vulkan-capable GPU and macOS 13.3 or newer.
    title update, as described above. ISOs are extracted into `game/` beside
    `rerevved`; selected folders are used directly.
 
+## Optional launcher
+
+Releases that include `rerevved-launcher.exe` ship it in the Windows zip, beside
+`rerevved.exe`. It is optional: `rerevved.exe` still works alone, and the F1
+settings, F2 mod manager and **Host Game** button stay available. The launcher
+is Windows only. It is not code-signed yet, so Windows SmartScreen may warn the
+first time you run it; choose **More info** and **Run anyway** if you trust the
+download.
+
+The launcher can:
+
+- update ReRevved in one step from the newest release, and revert to the
+  previous version with one click. Your saves, settings and `game/` folder are
+  never touched;
+- start the game with a profile, including a new profile that starts as a copy
+  of Default;
+- edit a short list of display and language settings. These apply on the next
+  start, so the game must be closed;
+- host a game (**Host**) or join one with an invite code (**Join**);
+- check whether your router can open the online port, and start the
+  [host scripts](online-play.md#if-automatic-hosting-fails) when it cannot;
+- zip your newest logs for a bug report, without settings, saves or screenshots.
+
+Run `rerevved-launcher.exe` from the folder that holds `rerevved.exe`. It reads
+`rerevved-release.json` there to show your version.
+
 ## Find the controls
 
 - F1 opens Settings.
