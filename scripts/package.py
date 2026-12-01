@@ -104,6 +104,8 @@ LAUNCHER_PROFILE = {
     "start": {"program": ["rerevved.exe", "rerevved"]},
 }
 RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}"
+# <version>.md holds the player notes the release page and the launcher show.
+RELEASE_NOTES = REPO / "release-notes"
 
 
 def launcher_locked():
@@ -514,6 +516,14 @@ def check_launcher_entry(files, lock):
             )
 
 
+def read_notes(version):
+    path = RELEASE_NOTES / f"{version}.md"
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n").strip()
+    return text or None
+
+
 def write_json(path, data):
     # Bytes, not text mode, so Windows writes the same LF bytes that are hashed.
     path.write_bytes((json.dumps(data, indent=2) + "\n").encode("ascii"))
@@ -698,6 +708,9 @@ def main():
     }
     asset["root"] = name
     asset["notes_url"] = RELEASE_TAG_URL.format(version=version)
+    notes = read_notes(version)
+    if notes is not None:
+        asset["notes"] = notes
     asset["files"] = manifest["files"]
     asset_path = args.out_dir / f"rerevved-release-{args.platform}-{args.arch}.json"
     write_json(asset_path, asset)

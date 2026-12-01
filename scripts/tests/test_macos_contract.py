@@ -63,6 +63,25 @@ class MacOSContractTests(unittest.TestCase):
         for platform in ("windows-x64", "linux-x64", "macos-arm64"):
             self.assertIn(f"{platform}:", release)
 
+    def test_release_publishes_the_version_notes(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text(encoding="ascii")
+        for text in (
+            'if [[ ! -s "release-notes/$version.md" ]]; then',
+            "jq -e '.notes | type == \"string\" and length > 0'",
+            'gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes"',
+            "**Version %s Notes**",
+            "jq -r .notes artifacts/rerevved-release-windows-x64.json",
+            "body_path: release-body.md",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, release)
+        self.assertNotIn("generate_release_notes", release)
+        for step in ("no notes", "name: Write release notes"):
+            with self.subTest(step=step):
+                self.assertLess(
+                    release.index(step), release.index("name: Create release tag")
+                )
+
     def test_windows_job_fetches_and_verifies_only_the_pinned_launcher(self):
         workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="ascii")
         self.assertIn("\npermissions:\n  contents: read\n", workflow)

@@ -49,6 +49,10 @@ jobs:
             echo "::notice::$tag already exists; nothing to publish."
             echo 'publish=false' >> "$GITHUB_OUTPUT"
           else
+            if [[ ! -s "release-notes/$version.md" ]]; then
+              echo "release-notes/$version.md is missing or empty" >&2
+              exit 1
+            fi
             echo "::notice::$tag has no release; publishing it."
             echo 'publish=true' >> "$GITHUB_OUTPUT"
           fi
@@ -127,6 +131,22 @@ jobs:
             echo "Unexpected release assets: $found" >&2
             exit 1
           fi
+          if ! jq -e '.notes | type == "string" and length > 0' artifacts/rerevved-release-windows-x64.json > /dev/null; then
+            echo 'The Windows release manifest has no notes' >&2
+            exit 1
+          fi
+
+      # GitHub's generated change list, then the player notes the launcher shows.
+      - name: Write release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$TAG" -f "target_commitish=$GITHUB_SHA" --jq .body > release-body.md
+          printf '\n\n---\n\n**Version %s Notes**\n\n' "${TAG#v}" >> release-body.md
+          jq -r .notes artifacts/rerevved-release-windows-x64.json >> release-body.md
 
       # The API refuses an existing tag, so a concurrent publisher cannot move it.
       - name: Create release tag
@@ -143,7 +163,7 @@ jobs:
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
           name: ReRevved ${{ needs.plan.outputs.tag }}
-          generate_release_notes: true
+          body_path: release-body.md
           prerelease: false
           files: |
             artifacts/*.zip

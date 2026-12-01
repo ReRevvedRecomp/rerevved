@@ -265,6 +265,7 @@ class PackageTests(unittest.TestCase):
         maps=None,
         platform="windows",
         lock=None,
+        notes=None,
     ):
         """Run package.main in process; lock is the launcher lock content or None."""
         if mods is None:
@@ -293,9 +294,14 @@ class PackageTests(unittest.TestCase):
             str(maps),
             *extra,
         ]
+        notes_dir = output.parent / "release-notes"
+        if notes is not None:
+            notes_dir.mkdir(exist_ok=True)
+            (notes_dir / f"{package.read_version()}.md").write_bytes(notes)
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(package, "LAUNCHER_LOCK", lock_path),
+            mock.patch.object(package, "RELEASE_NOTES", notes_dir),
             mock.patch.object(sys, "argv", argv),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
@@ -505,6 +511,27 @@ class PackageTests(unittest.TestCase):
                         "start": {"program": ["rerevved.exe", "rerevved"]},
                     },
                 )
+
+    def test_asset_manifest_carries_the_version_notes(self):
+        for notes, expected in (
+            (
+                b"- One\r\n\r\n**Bug Fixes**\r\n- Two\r\n",
+                "- One\n\n**Bug Fixes**\n- Two",
+            ),
+            (b" \n", None),
+            (None, None),
+        ):
+            with (
+                self.subTest(notes=notes),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                self.make_build(root, "windows")
+                result = self.run_package(root / "build", root / "output", notes=notes)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                asset_path = root / "output/rerevved-release-windows-x64.json"
+                asset = json.loads(asset_path.read_text(encoding="ascii"))
+                self.assertEqual(asset.get("notes"), expected)
 
     def package_with_lock(self, root, lock, *extra, platform="windows"):
         if not (root / "build").exists():
@@ -868,6 +895,7 @@ class MacOSPackageTests(unittest.TestCase):
         ]
         with (
             mock.patch.object(package, "LAUNCHER_LOCK", lock_path),
+            mock.patch.object(package, "RELEASE_NOTES", root / "release-notes"),
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(package, "prepare_macos_runtime") as prepare,
         ):
