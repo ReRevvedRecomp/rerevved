@@ -1,4 +1,5 @@
-"""Check the SDK and Mods lock files and, given checkouts, ancestry and SDK version."""
+"""Check the SDK, Mods and optional Launcher lock files and, given checkouts,
+ancestry and SDK version."""
 
 import argparse
 import json
@@ -14,7 +15,17 @@ SDK_VERSION_SCRIPT = REPO / "scripts" / "sdk_version.cmake"
 
 SDK_REPOSITORY = "https://github.com/ReRevvedRecomp/rerevved-sdk"
 MODS_REPOSITORY = "https://github.com/ReRevvedRecomp/rerevved-mods"
+LAUNCHER_REPOSITORY = "https://github.com/ReRevvedRecomp/rerevved-launcher"
+LAUNCHER_LOCK = "rerevved-launcher.lock.json"
 COMMIT = re.compile(r"[0-9a-f]{40}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+# SemVer 2.0 MAJOR.MINOR.PATCH[-pre-release] without a leading v. Build metadata
+# (+...) is rejected on purpose: the version becomes a release tag and URL.
+_PRE_ID = r"(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER = re.compile(
+    rf"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-{_PRE_ID}(?:\.{_PRE_ID})*)?",
+    re.ASCII,
+)
 # A tagged SDK release is a plain version; untagged builds name their commit.
 VERSION = re.compile(r"\d+\.\d+\.\d+(\.\d+)?(?:-dev\.g([0-9a-f]{7,40}))?")
 # The SDK floor is the project() version in its top-level CMakeLists.txt.
@@ -45,6 +56,34 @@ def validate_mods_lock(lock):
     if not COMMIT.fullmatch(lock.get("commit", "")):
         errors.append("Mods lock commit is not 40 lowercase hex digits")
     return errors
+
+
+def validate_launcher_lock(lock):
+    if not isinstance(lock, dict):
+        return ["Launcher lock is not a JSON object"]
+    errors = []
+    if set(lock) != {"repository", "version", "sha256"}:
+        errors.append("Launcher lock keys are not repository, version and sha256")
+    if lock.get("repository") != LAUNCHER_REPOSITORY:
+        errors.append(f"Launcher lock repository is not {LAUNCHER_REPOSITORY}")
+    version = lock.get("version")
+    if not isinstance(version, str) or not SEMVER.fullmatch(version):
+        errors.append("Launcher lock version is not a semantic version without a v")
+    digest = lock.get("sha256")
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        errors.append("Launcher lock sha256 is not 64 lowercase hex digits")
+    return errors
+
+
+def read_launcher_lock(path):
+    """Return (lock, errors); lock is None when no launcher lock file exists."""
+    if not path.is_file():
+        return None, []
+    try:
+        lock = json.loads(path.read_text(encoding="ascii"))
+    except (OSError, ValueError) as problem:
+        return None, [f"Launcher lock cannot be read: {problem}"]
+    return lock, validate_launcher_lock(lock)
 
 
 def git(repo, *args):
@@ -164,6 +203,7 @@ def main(argv=None):
     mods_lock = json.loads((args.title / "rerevved-mods.lock.json").read_text())
 
     errors = validate_sdk_lock(sdk_lock) + validate_mods_lock(mods_lock)
+    errors += read_launcher_lock(args.title / LAUNCHER_LOCK)[1]
     soft = []
     if args.sdk is not None:
         soft += check_ancestor(args.sdk, "SDK lock", sdk_lock["commit"], args.branch)

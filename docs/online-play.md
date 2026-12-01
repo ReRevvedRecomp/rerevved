@@ -38,6 +38,25 @@ forwarded port, such as one Internet address shared by many customers, and
 does not start the game or set up Discord's advertised address; use its invite
 codes and start ReRevved yourself.
 
+## Host or join with the launcher
+
+Windows downloads that include the optional
+[launcher](getting-started.md#optional-launcher) can do the same from its
+window, with the game closed:
+
+- **Host** starts the game as the host, like **F1 > Online > Host Game**.
+- **Join** takes the host's invite code. A Discord code is used for that launch
+  only; a Friends' Code is saved as your invite code, as **F1 > Online >
+  Invite Code** does.
+- **Check Network** tests whether your router can open the online port and
+  explains the result. It needs a game version whose `rexglue.exe` supports the
+  network check; otherwise the launcher says so.
+- When the router cannot open the port, **Host with Script** starts
+  `host-online.cmd` in its own window, and **Forwarded Port or VPN** starts
+  `host-manual.cmd`. Both are the scripts described above.
+- **Export Logs** zips the newest game logs for a bug report. Review the zip
+  before sharing it.
+
 ## Gameplay settings and mods
 
 For each new multiplayer game, the host supplies AI civilization count, Resources,

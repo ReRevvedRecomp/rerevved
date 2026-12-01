@@ -14,6 +14,7 @@ from package import (  # noqa: E402
     FORBIDDEN_SUFFIXES,
     check_macos_linkage,
     expected_entries,
+    launcher_locked,
 )
 
 NAME = re.compile(
@@ -49,8 +50,13 @@ def archive_entries(path):
     return entries
 
 
-def check(path, platform):
-    """Return a list of problems with the archive at path."""
+def check(path, platform, launcher=None):
+    """Return a list of problems with the archive at path.
+
+    launcher says whether a Windows archive must carry the pinned launcher;
+    by default it follows the title's launcher lock."""
+    if launcher is None:
+        launcher = launcher_locked()
     problems = []
     match = NAME.fullmatch(path.name)
     if (
@@ -61,7 +67,7 @@ def check(path, platform):
         problems.append(f"unexpected archive name: {path.name}")
     entries = archive_entries(path)
     root = path.name.removesuffix(".zip").removesuffix(".tar.gz")
-    directories, files = expected_entries(platform)
+    directories, files = expected_entries(platform, launcher)
     seen = {}
     executables = set()
     for name, kind, executable in entries:
