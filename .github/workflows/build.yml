@@ -202,8 +202,15 @@ jobs:
               $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar)) {
             throw 'Refusing unsafe private asset cleanup'
           }
+          # Windows can report a folder as not empty while its deletes are pending.
+          foreach ($wait in 0, 2, 5, 10) {
+            if (-not (Test-Path -LiteralPath $assetsRoot)) { break }
+            Start-Sleep -Seconds $wait
+            Remove-Item -LiteralPath $assetsRoot -Recurse -Force `
+              -ErrorAction SilentlyContinue
+          }
           if (Test-Path -LiteralPath $assetsRoot) {
-            Remove-Item -LiteralPath $assetsRoot -Recurse -Force
+            throw 'Private asset cleanup failed'
           }
 
       - name: Validate codegen input
@@ -495,8 +502,15 @@ jobs:
               $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar)) {
             throw 'Refusing unsafe private asset cleanup'
           }
+          # Windows can report a folder as not empty while its deletes are pending.
+          foreach ($wait in 0, 2, 5, 10) {
+            if (-not (Test-Path -LiteralPath $assetsRoot)) { break }
+            Start-Sleep -Seconds $wait
+            Remove-Item -LiteralPath $assetsRoot -Recurse -Force `
+              -ErrorAction SilentlyContinue
+          }
           if (Test-Path -LiteralPath $assetsRoot) {
-            Remove-Item -LiteralPath $assetsRoot -Recurse -Force
+            throw 'Private asset cleanup failed'
           }
 
       - name: Validate codegen input
@@ -760,8 +774,15 @@ jobs:
               $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar)) {
             throw 'Refusing unsafe private asset cleanup'
           }
+          # Windows can report a folder as not empty while its deletes are pending.
+          foreach ($wait in 0, 2, 5, 10) {
+            if (-not (Test-Path -LiteralPath $assetsRoot)) { break }
+            Start-Sleep -Seconds $wait
+            Remove-Item -LiteralPath $assetsRoot -Recurse -Force `
+              -ErrorAction SilentlyContinue
+          }
           if (Test-Path -LiteralPath $assetsRoot) {
-            Remove-Item -LiteralPath $assetsRoot -Recurse -Force
+            throw 'Private asset cleanup failed'
           }
 
       - name: Validate codegen input
