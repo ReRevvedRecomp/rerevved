@@ -72,14 +72,20 @@ class MacOSContractTests(unittest.TestCase):
             "Test-Path -LiteralPath rerevved-launcher.lock.json",
             "-cne 'https://github.com/ReRevvedRecomp/rerevved-launcher'",
             "Invalid rerevved-launcher lock version",
+            "Invalid rerevved-launcher lock licenses_sha256",
             "-cnotmatch '^[0-9a-f]{64}\\z'",
             "if: steps.launcher-lock.outputs.present == 'true'",
             "LAUNCHER_VERSION: ${{ steps.launcher-lock.outputs.version }}",
             "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/"
             "v$env:LAUNCHER_VERSION/rerevved-launcher.exe",
             "Invoke-WebRequest -Uri $uri -OutFile $path -ErrorAction Stop",
+            "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/"
+            "v$env:LAUNCHER_VERSION/rerevved-launcher-licenses.txt",
+            "Invoke-WebRequest -Uri $uri -OutFile $licenses -ErrorAction Stop",
             "LAUNCHER_EXE: ${{ steps.launcher.outputs.path }}",
-            "if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE) }",
+            "LAUNCHER_LICENSES: ${{ steps.launcher.outputs.licenses }}",
+            "if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE, "
+            "'--launcher-licenses', $env:LAUNCHER_LICENSES) }",
             "python scripts/package.py @packageArgs",
         ):
             with self.subTest(text=text):
@@ -102,7 +108,7 @@ class MacOSContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(match)
         # Non-string JSON values must be refused before any pattern runs.
-        for field in ("repository", "version", "sha256"):
+        for field in ("repository", "version", "sha256", "licenses_sha256"):
             self.assertIn(f"($lock.{field} -isnot [string]) -or", workflow)
         # .NET and Python spell the end-of-text anchor differently.
         pattern = re.compile(match.group(1).replace("\\z", "\\Z"), re.ASCII)

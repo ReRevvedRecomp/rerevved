@@ -62,16 +62,19 @@ def validate_launcher_lock(lock):
     if not isinstance(lock, dict):
         return ["Launcher lock is not a JSON object"]
     errors = []
-    if set(lock) != {"repository", "version", "sha256"}:
-        errors.append("Launcher lock keys are not repository, version and sha256")
+    if set(lock) != {"repository", "version", "sha256", "licenses_sha256"}:
+        errors.append(
+            "Launcher lock keys are not repository, version, sha256 and licenses_sha256"
+        )
     if lock.get("repository") != LAUNCHER_REPOSITORY:
         errors.append(f"Launcher lock repository is not {LAUNCHER_REPOSITORY}")
     version = lock.get("version")
     if not isinstance(version, str) or not SEMVER.fullmatch(version):
         errors.append("Launcher lock version is not a semantic version without a v")
-    digest = lock.get("sha256")
-    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
-        errors.append("Launcher lock sha256 is not 64 lowercase hex digits")
+    for key in ("sha256", "licenses_sha256"):
+        digest = lock.get(key)
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            errors.append(f"Launcher lock {key} is not 64 lowercase hex digits")
     return errors
 
 

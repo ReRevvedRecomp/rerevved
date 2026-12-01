@@ -90,7 +90,8 @@ class InventoryTests(unittest.TestCase):
     def test_pinned_launcher_is_expected_exactly_on_windows(self) -> None:
         directories, files = expected_entries("windows", launcher=True)
         self.assertEqual(
-            files - expected_entries("windows")[1], {"rerevved-launcher.exe"}
+            files - expected_entries("windows")[1],
+            {"rerevved-launcher.exe", "licenses/rerevved-launcher-licenses.txt"},
         )
         for platform in ("linux", "macos"):
             self.assertEqual(
@@ -103,7 +104,10 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(check(path, "windows", launcher=True), [])
             self.assertEqual(
                 check(path, "windows", launcher=False),
-                ["unexpected file: rerevved-launcher.exe"],
+                [
+                    "unexpected file: licenses/rerevved-launcher-licenses.txt",
+                    "unexpected file: rerevved-launcher.exe",
+                ],
             )
             write_zip(path, files - {"rerevved-launcher.exe"}, (), directories)
             self.assertEqual(
@@ -118,7 +122,11 @@ class InventoryTests(unittest.TestCase):
             path = Path(directory) / archive_name("windows")
             write_zip(path, files, (), directories)
             self.assertEqual(
-                check(path, "windows"), ["unexpected file: rerevved-launcher.exe"]
+                check(path, "windows"),
+                [
+                    "unexpected file: licenses/rerevved-launcher-licenses.txt",
+                    "unexpected file: rerevved-launcher.exe",
+                ],
             )
             self.lock.write_text("{}", encoding="ascii")
             self.assertEqual(check(path, "windows"), [])
