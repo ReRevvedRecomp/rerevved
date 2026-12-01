@@ -202,8 +202,15 @@ jobs:
               $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar)) {
             throw 'Refusing unsafe private asset cleanup'
           }
+          # Windows can report a folder as not empty while its deletes are pending.
+          foreach ($wait in 0, 2, 5, 10) {
+            if (-not (Test-Path -LiteralPath $assetsRoot)) { break }
+            Start-Sleep -Seconds $wait
+            Remove-Item -LiteralPath $assetsRoot -Recurse -Force `
+              -ErrorAction SilentlyContinue
+          }
           if (Test-Path -LiteralPath $assetsRoot) {
-            Remove-Item -LiteralPath $assetsRoot -Recurse -Force
+            throw 'Private asset cleanup failed'
           }
 
       - name: Validate codegen input
@@ -267,10 +274,11 @@ jobs:
           # SemVer 2.0 without build metadata (+...): the version becomes a tag and URL.
           if (($lock.version -isnot [string]) -or ($lock.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?\z')) { throw 'Invalid rerevved-launcher lock version' }
           if (($lock.sha256 -isnot [string]) -or ($lock.sha256 -cnotmatch '^[0-9a-f]{64}\z')) { throw 'Invalid rerevved-launcher lock sha256' }
+          if (($lock.licenses_sha256 -isnot [string]) -or ($lock.licenses_sha256 -cnotmatch '^[0-9a-f]{64}\z')) { throw 'Invalid rerevved-launcher lock licenses_sha256' }
           'present=true' >> $env:GITHUB_OUTPUT
           "version=$($lock.version)" >> $env:GITHUB_OUTPUT
 
-      # package.py checks the downloaded file against the locked SHA-256.
+      # package.py checks both downloaded files against the locked SHA-256 values.
       - name: Download launcher
         id: launcher
         if: steps.launcher-lock.outputs.present == 'true'
@@ -284,14 +292,19 @@ jobs:
           $uri = "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/v$env:LAUNCHER_VERSION/rerevved-launcher.exe"
           Invoke-WebRequest -Uri $uri -OutFile $path -ErrorAction Stop
           "path=$path" >> $env:GITHUB_OUTPUT
+          $licenses = Join-Path $directory 'rerevved-launcher-licenses.txt'
+          $uri = "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/v$env:LAUNCHER_VERSION/rerevved-launcher-licenses.txt"
+          Invoke-WebRequest -Uri $uri -OutFile $licenses -ErrorAction Stop
+          "licenses=$licenses" >> $env:GITHUB_OUTPUT
 
       - name: Package archive
         shell: pwsh
         env:
           LAUNCHER_EXE: ${{ steps.launcher.outputs.path }}
+          LAUNCHER_LICENSES: ${{ steps.launcher.outputs.licenses }}
         run: |
           $packageArgs = @('--platform', 'windows', '--arch', 'x64', '--mods-dir', 'out/bundled-mods', '--maps-dir', 'out/bundled-maps')
-          if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE) }
+          if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE, '--launcher-licenses', $env:LAUNCHER_LICENSES) }
           python scripts/package.py @packageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -489,8 +502,15 @@ jobs:
               $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar)) {
             throw 'Refusing unsafe private asset cleanup'
           }
+          # Windows can report a folder as not empty while its deletes are pending.
+          foreach ($wait in 0, 2, 5, 10) {
+            if (-not (Test-Path -LiteralPath $assetsRoot)) { break }
+            Start-Sleep -Seconds $wait
+            Remove-Item -LiteralPath $assetsRoot -Recurse -Force `
+              -ErrorAction SilentlyContinue
+          }
           if (Test-Path -LiteralPath $assetsRoot) {
-            Remove-Item -LiteralPath $assetsRoot -Recurse -Force
+            throw 'Private asset cleanup failed'
           }
 
       - name: Validate codegen input
@@ -754,8 +774,15 @@ jobs:
               $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar)) {
             throw 'Refusing unsafe private asset cleanup'
           }
+          # Windows can report a folder as not empty while its deletes are pending.
+          foreach ($wait in 0, 2, 5, 10) {
+            if (-not (Test-Path -LiteralPath $assetsRoot)) { break }
+            Start-Sleep -Seconds $wait
+            Remove-Item -LiteralPath $assetsRoot -Recurse -Force `
+              -ErrorAction SilentlyContinue
+          }
           if (Test-Path -LiteralPath $assetsRoot) {
-            Remove-Item -LiteralPath $assetsRoot -Recurse -Force
+            throw 'Private asset cleanup failed'
           }
 
       - name: Validate codegen input

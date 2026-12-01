@@ -91,6 +91,9 @@ DLC_README = "dlc/README.txt"
 # pins a release in this lock file.
 LAUNCHER_LOCK = REPO / "rerevved-launcher.lock.json"
 LAUNCHER_EXE = "rerevved-launcher.exe"
+LAUNCHER_LICENSES = "licenses/rerevved-launcher-licenses.txt"
+# Each shipped launcher file and the lock key that holds its SHA-256.
+LAUNCHER_FILES = ((LAUNCHER_EXE, "sha256"), (LAUNCHER_LICENSES, "licenses_sha256"))
 
 RELEASE_MANIFEST = "rerevved-release.json"
 LAUNCHER_MANIFEST = "recomplauncher.json"
@@ -101,6 +104,8 @@ LAUNCHER_PROFILE = {
     "start": {"program": ["rerevved.exe", "rerevved"]},
 }
 RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}"
+# <version>.md holds the player notes the release page and the launcher show.
+RELEASE_NOTES = REPO / "release-notes"
 
 
 def launcher_locked():
@@ -123,7 +128,7 @@ def expected_entries(platform, launcher=False):
             "host-manual.cmd",
         }
         if launcher:
-            files.add(LAUNCHER_EXE)
+            files |= {LAUNCHER_EXE, LAUNCHER_LICENSES}
     if platform == "macos":
         files |= {MACOS_ICD, *(f"licenses/{name}" for name in MACOS_LICENSES)}
     files |= {f"asset-overrides/{name}" for name in BUNDLED_ASSET_FILES}
@@ -181,6 +186,11 @@ def parse_args():
         help="rerevved-launcher.exe of the release pinned in rerevved-launcher.lock.json",
     )
     parser.add_argument(
+        "--launcher-licenses",
+        type=pathlib.Path,
+        help="rerevved-launcher-licenses.txt of the same launcher release",
+    )
+    parser.add_argument(
         "--mods-dir",
         type=pathlib.Path,
         required=True,
@@ -203,15 +213,21 @@ def parse_args():
     args.launcher_lock, problems = read_launcher_lock(LAUNCHER_LOCK)
     if problems:
         parser.error("; ".join(problems))
-    if args.launcher_exe is not None:
+    given = (args.launcher_exe, args.launcher_licenses)
+    if any(path is not None for path in given):
         if args.platform != "windows":
-            parser.error("--launcher-exe applies to Windows packages only")
+            parser.error("the launcher options apply to Windows packages only")
         if args.launcher_lock is None:
             parser.error(
-                "--launcher-exe needs a launcher pinned in rerevved-launcher.lock.json"
+                "the launcher options need a launcher pinned in rerevved-launcher.lock.json"
             )
+        if None in given:
+            parser.error("--launcher-exe and --launcher-licenses go together")
     elif args.platform == "windows" and args.launcher_lock is not None:
-        parser.error("Windows packages require --launcher-exe: a launcher is pinned")
+        parser.error(
+            "Windows packages require --launcher-exe and --launcher-licenses: "
+            "a launcher is pinned"
+        )
     return args
 
 
@@ -465,34 +481,47 @@ def check_launcher(args):
     if args.launcher_lock is None:
         print(f"no {LAUNCHER_LOCK.name}: packaging without {LAUNCHER_EXE}")
         return
-    if not args.launcher_exe.is_file():
-        raise SystemExit(f"error: --launcher-exe is not a file: {args.launcher_exe}")
-    require_locked_hash(args.launcher_exe, args.launcher_lock)
+    for option, path, (name, key) in zip(
+        ("--launcher-exe", "--launcher-licenses"),
+        (args.launcher_exe, args.launcher_licenses),
+        LAUNCHER_FILES,
+    ):
+        if not path.is_file():
+            raise SystemExit(f"error: {option} is not a file: {path}")
+        require_locked_hash(path, args.launcher_lock, name, key)
 
 
-def require_locked_hash(path, lock):
+def require_locked_hash(path, lock, name, key):
     actual = sha256_of(path)
-    if actual != lock["sha256"]:
+    if actual != lock[key]:
         raise SystemExit(
-            f"error: {LAUNCHER_EXE} sha256 {actual} does not match "
-            f"{LAUNCHER_LOCK.name} sha256 {lock['sha256']}"
+            f"error: {name} sha256 {actual} does not match "
+            f"{LAUNCHER_LOCK.name} {key} {lock[key]}"
         )
 
 
 def check_launcher_entry(files, lock):
-    """The manifest lists the launcher exactly when pinned, with the locked hash."""
-    entries = [entry for entry in files if entry["path"] == LAUNCHER_EXE]
-    if lock is None:
-        if entries:
-            raise SystemExit(f"error: unpinned {LAUNCHER_EXE} is staged")
-        return
-    if len(entries) != 1:
-        raise SystemExit(f"error: {LAUNCHER_EXE} is not in the release manifest")
-    if entries[0]["sha256"] != lock["sha256"]:
-        raise SystemExit(
-            f"error: manifest sha256 of {LAUNCHER_EXE} does not match "
-            f"{LAUNCHER_LOCK.name}"
-        )
+    """The manifest lists the launcher files exactly when pinned, with the locked hashes."""
+    for name, key in LAUNCHER_FILES:
+        entries = [entry for entry in files if entry["path"] == name]
+        if lock is None:
+            if entries:
+                raise SystemExit(f"error: unpinned {name} is staged")
+            continue
+        if len(entries) != 1:
+            raise SystemExit(f"error: {name} is not in the release manifest")
+        if entries[0]["sha256"] != lock[key]:
+            raise SystemExit(
+                f"error: manifest sha256 of {name} does not match {LAUNCHER_LOCK.name}"
+            )
+
+
+def read_notes(version):
+    path = RELEASE_NOTES / f"{version}.md"
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n").strip()
+    return text or None
 
 
 def write_json(path, data):
@@ -564,12 +593,22 @@ def main():
         if args.launcher_exe is not None:
             shutil.copy2(args.launcher_exe, stage / LAUNCHER_EXE)
             # The manifest must describe the bytes that ship, not the source file.
-            require_locked_hash(stage / LAUNCHER_EXE, args.launcher_lock)
+            require_locked_hash(
+                stage / LAUNCHER_EXE, args.launcher_lock, LAUNCHER_EXE, "sha256"
+            )
     shutil.copy2(REPO / "LICENSE", stage / "LICENSE.txt")
 
     licenses = stage / "licenses"
     licenses.mkdir()
     shutil.copy2(REPO / "REXGLUE-LICENSE.txt", licenses / "REXGLUE-LICENSE.txt")
+    if args.launcher_licenses is not None:
+        shutil.copy2(args.launcher_licenses, stage / LAUNCHER_LICENSES)
+        require_locked_hash(
+            stage / LAUNCHER_LICENSES,
+            args.launcher_lock,
+            LAUNCHER_LICENSES,
+            "licenses_sha256",
+        )
 
     if args.platform == "macos":
         for filename in MACOS_LICENSES:
@@ -669,6 +708,9 @@ def main():
     }
     asset["root"] = name
     asset["notes_url"] = RELEASE_TAG_URL.format(version=version)
+    notes = read_notes(version)
+    if notes is not None:
+        asset["notes"] = notes
     asset["files"] = manifest["files"]
     asset_path = args.out_dir / f"rerevved-release-{args.platform}-{args.arch}.json"
     write_json(asset_path, asset)

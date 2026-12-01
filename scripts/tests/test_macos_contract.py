@@ -63,6 +63,25 @@ class MacOSContractTests(unittest.TestCase):
         for platform in ("windows-x64", "linux-x64", "macos-arm64"):
             self.assertIn(f"{platform}:", release)
 
+    def test_release_publishes_the_version_notes(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text(encoding="ascii")
+        for text in (
+            'if [[ ! -s "release-notes/$version.md" ]]; then',
+            "jq -e '.notes | type == \"string\" and length > 0'",
+            'gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes"',
+            "**Version %s Notes**",
+            "jq -r .notes artifacts/rerevved-release-windows-x64.json",
+            "body_path: release-body.md",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, release)
+        self.assertNotIn("generate_release_notes", release)
+        for step in ("no notes", "name: Write release notes"):
+            with self.subTest(step=step):
+                self.assertLess(
+                    release.index(step), release.index("name: Create release tag")
+                )
+
     def test_windows_job_fetches_and_verifies_only_the_pinned_launcher(self):
         workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="ascii")
         self.assertIn("\npermissions:\n  contents: read\n", workflow)
@@ -72,14 +91,20 @@ class MacOSContractTests(unittest.TestCase):
             "Test-Path -LiteralPath rerevved-launcher.lock.json",
             "-cne 'https://github.com/ReRevvedRecomp/rerevved-launcher'",
             "Invalid rerevved-launcher lock version",
+            "Invalid rerevved-launcher lock licenses_sha256",
             "-cnotmatch '^[0-9a-f]{64}\\z'",
             "if: steps.launcher-lock.outputs.present == 'true'",
             "LAUNCHER_VERSION: ${{ steps.launcher-lock.outputs.version }}",
             "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/"
             "v$env:LAUNCHER_VERSION/rerevved-launcher.exe",
             "Invoke-WebRequest -Uri $uri -OutFile $path -ErrorAction Stop",
+            "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/"
+            "v$env:LAUNCHER_VERSION/rerevved-launcher-licenses.txt",
+            "Invoke-WebRequest -Uri $uri -OutFile $licenses -ErrorAction Stop",
             "LAUNCHER_EXE: ${{ steps.launcher.outputs.path }}",
-            "if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE) }",
+            "LAUNCHER_LICENSES: ${{ steps.launcher.outputs.licenses }}",
+            "if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE, "
+            "'--launcher-licenses', $env:LAUNCHER_LICENSES) }",
             "python scripts/package.py @packageArgs",
         ):
             with self.subTest(text=text):
@@ -102,7 +127,7 @@ class MacOSContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(match)
         # Non-string JSON values must be refused before any pattern runs.
-        for field in ("repository", "version", "sha256"):
+        for field in ("repository", "version", "sha256", "licenses_sha256"):
             self.assertIn(f"($lock.{field} -isnot [string]) -or", workflow)
         # .NET and Python spell the end-of-text anchor differently.
         pattern = re.compile(match.group(1).replace("\\z", "\\Z"), re.ASCII)

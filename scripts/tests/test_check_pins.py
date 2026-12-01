@@ -105,6 +105,7 @@ class LauncherLockTests(unittest.TestCase):
         "repository": check_pins.LAUNCHER_REPOSITORY,
         "version": "0.1.0",
         "sha256": "ab" * 32,
+        "licenses_sha256": "cd" * 32,
     }
 
     def test_valid_launcher_lock(self) -> None:
@@ -127,12 +128,15 @@ class LauncherLockTests(unittest.TestCase):
             {"sha256": "ab" * 31},
             {"sha256": "ab" * 32 + "\n"},
             {"sha256": None},
+            {"licenses_sha256": "CD" * 32},
+            {"licenses_sha256": "cd" * 31},
+            {"licenses_sha256": None},
             {"commit": "a" * 40},
         ):
             with self.subTest(change=change):
                 lock = {**self.GOOD, **change}
                 self.assertTrue(check_pins.validate_launcher_lock(lock))
-        for name in ("repository", "version", "sha256"):
+        for name in ("repository", "version", "sha256", "licenses_sha256"):
             lock = {k: v for k, v in self.GOOD.items() if k != name}
             self.assertTrue(check_pins.validate_launcher_lock(lock), name)
         self.assertTrue(check_pins.validate_launcher_lock([self.GOOD]))
@@ -143,6 +147,7 @@ class LauncherLockTests(unittest.TestCase):
             ("version", 1.5),
             ("sha256", 123),
             ("sha256", ["ab" * 32]),
+            ("licenses_sha256", 123),
         ):
             with self.subTest(field=field, value=value):
                 lock = {**self.GOOD, field: value}

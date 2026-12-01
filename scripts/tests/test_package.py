@@ -252,8 +252,9 @@ class PackageTests(unittest.TestCase):
         """Return the lock, extra arguments and shipped files for a launcher state."""
         if not pinned:
             return None, [], set()
-        exe, lock = self.launcher_lock(root)
-        return lock, ["--launcher-exe", str(exe)], {"rerevved-launcher.exe"}
+        _, lock = self.launcher_lock(root)
+        shipped = {name for name, _ in package.LAUNCHER_FILES}
+        return lock, self.launcher_options(root), shipped
 
     def run_package(
         self,
@@ -264,6 +265,7 @@ class PackageTests(unittest.TestCase):
         maps=None,
         platform="windows",
         lock=None,
+        notes=None,
     ):
         """Run package.main in process; lock is the launcher lock content or None."""
         if mods is None:
@@ -292,9 +294,14 @@ class PackageTests(unittest.TestCase):
             str(maps),
             *extra,
         ]
+        notes_dir = output.parent / "release-notes"
+        if notes is not None:
+            notes_dir.mkdir(exist_ok=True)
+            (notes_dir / f"{package.read_version()}.md").write_bytes(notes)
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(package, "LAUNCHER_LOCK", lock_path),
+            mock.patch.object(package, "RELEASE_NOTES", notes_dir),
             mock.patch.object(sys, "argv", argv),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
@@ -505,6 +512,27 @@ class PackageTests(unittest.TestCase):
                     },
                 )
 
+    def test_asset_manifest_carries_the_version_notes(self):
+        for notes, expected in (
+            (
+                b"- One\r\n\r\n**Bug Fixes**\r\n- Two\r\n",
+                "- One\n\n**Bug Fixes**\n- Two",
+            ),
+            (b" \n", None),
+            (None, None),
+        ):
+            with (
+                self.subTest(notes=notes),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                self.make_build(root, "windows")
+                result = self.run_package(root / "build", root / "output", notes=notes)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                asset_path = root / "output/rerevved-release-windows-x64.json"
+                asset = json.loads(asset_path.read_text(encoding="ascii"))
+                self.assertEqual(asset.get("notes"), expected)
+
     def package_with_lock(self, root, lock, *extra, platform="windows"):
         if not (root / "build").exists():
             self.make_build(root, platform)
@@ -516,12 +544,23 @@ class PackageTests(unittest.TestCase):
     def launcher_lock(self, root, payload=b"launcher bytes", **changes):
         exe = root / "rerevved-launcher.exe"
         exe.write_bytes(payload)
+        licenses = root / "rerevved-launcher-licenses.txt"
+        licenses.write_bytes(b"launcher licenses")
         lock = {
             "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
             "version": "1.2.3",
             "sha256": hashlib.sha256(payload).hexdigest(),
+            "licenses_sha256": hashlib.sha256(b"launcher licenses").hexdigest(),
         }
         return exe, {**lock, **changes}
+
+    def launcher_options(self, root):
+        return [
+            "--launcher-exe",
+            str(root / "rerevved-launcher.exe"),
+            "--launcher-licenses",
+            str(root / "rerevved-launcher-licenses.txt"),
+        ]
 
     def test_no_launcher_lock_ships_no_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -549,15 +588,15 @@ class PackageTests(unittest.TestCase):
                 root, None, "--launcher-exe", str(exe)
             )
             self.assertEqual(code, 2)
-            self.assertIn("needs a launcher pinned", err)
+            self.assertIn("need a launcher pinned", err)
             self.assertFalse((root / "output").exists())
 
     def test_pinned_launcher_is_shipped_and_listed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            exe, lock = self.launcher_lock(root)
+            _, lock = self.launcher_lock(root)
             code, out, err = self.package_with_lock(
-                root, lock, "--launcher-exe", str(exe)
+                root, lock, *self.launcher_options(root)
             )
             self.assertEqual(code, 0, err)
             self.assertNotIn("packaging without", out)
@@ -566,14 +605,20 @@ class PackageTests(unittest.TestCase):
             members = check_release_manifests(
                 self, archive_path, asset_path, "windows-x64"
             )
+            licenses = "licenses/rerevved-launcher-licenses.txt"
             self.assertEqual(members["rerevved-launcher.exe"], b"launcher bytes")
+            self.assertEqual(members[licenses], b"launcher licenses")
             manifest = json.loads(members["rerevved-release.json"])
             listed = {entry["path"]: entry for entry in manifest["files"]}
             self.assertEqual(listed["rerevved-launcher.exe"]["sha256"], lock["sha256"])
+            self.assertEqual(listed[licenses]["sha256"], lock["licenses_sha256"])
             self.assertEqual(check(archive_path, "windows", launcher=True), [])
             self.assertEqual(
                 check(archive_path, "windows", launcher=False),
-                ["unexpected file: rerevved-launcher.exe"],
+                [
+                    f"unexpected file: {licenses}",
+                    "unexpected file: rerevved-launcher.exe",
+                ],
             )
 
     def test_pinned_launcher_requires_the_option_and_the_hash(self):
@@ -584,37 +629,60 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("require --launcher-exe", err)
             self.assertFalse((root / "output").exists())
-            exe.write_bytes(b"another build")
             code, _, err = self.package_with_lock(
                 root, lock, "--launcher-exe", str(exe)
             )
-            self.assertEqual(code, 1)
-            self.assertIn("does not match rerevved-launcher.lock.json", err)
-            self.assertFalse((root / "output").exists())
+            self.assertEqual(code, 2)
+            self.assertIn("go together", err)
+            exe.write_bytes(b"another build")
             code, _, err = self.package_with_lock(
-                root, lock, "--launcher-exe", str(root / "missing.exe")
+                root, lock, *self.launcher_options(root)
             )
             self.assertEqual(code, 1)
-            self.assertIn("is not a file", err)
+            self.assertIn("does not match rerevved-launcher.lock.json sha256", err)
+            self.assertFalse((root / "output").exists())
+            exe.write_bytes(b"launcher bytes")
+            (root / "rerevved-launcher-licenses.txt").write_bytes(b"other notices")
+            code, _, err = self.package_with_lock(
+                root, lock, *self.launcher_options(root)
+            )
+            self.assertEqual(code, 1)
+            self.assertIn(
+                "does not match rerevved-launcher.lock.json licenses_sha256", err
+            )
+            self.assertFalse((root / "output").exists())
+            options = self.launcher_options(root)
+            options[1] = str(root / "missing.exe")
+            code, _, err = self.package_with_lock(root, lock, *options)
+            self.assertEqual(code, 1)
+            self.assertIn("--launcher-exe is not a file", err)
 
     def test_manifest_launcher_entry_must_match_the_lock(self):
-        lock = {"sha256": "ab" * 32}
+        lock = {"sha256": "ab" * 32, "licenses_sha256": "ef" * 32}
         entry = {"path": "rerevved-launcher.exe", "size": 1, "sha256": "ab" * 32}
+        notices = {
+            "path": "licenses/rerevved-launcher-licenses.txt",
+            "size": 1,
+            "sha256": "ef" * 32,
+        }
         other = {"path": "README.txt", "size": 1, "sha256": "cd" * 32}
-        package.check_launcher_entry([other, entry], lock)
+        package.check_launcher_entry([other, entry, notices], lock)
         package.check_launcher_entry([other], None)
         for files, pinned, message in (
-            ([other], lock, "is not in the release manifest"),
-            ([entry, entry], lock, "is not in the release manifest"),
-            ([{**entry, "sha256": "cd" * 32}], lock, "does not match"),
+            ([other, notices], lock, "launcher.exe is not in the release"),
+            ([other, entry], lock, "licenses.txt is not in the release"),
+            ([entry, entry, notices], lock, "is not in the release manifest"),
+            ([{**entry, "sha256": "cd" * 32}, notices], lock, "does not match"),
+            ([entry, {**notices, "sha256": "cd" * 32}], lock, "does not match"),
             ([other, entry], None, "unpinned rerevved-launcher.exe is staged"),
+            ([other, notices], None, "unpinned licenses/rerevved-launcher"),
         ):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(SystemExit, message):
                     package.check_launcher_entry(files, pinned)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            exe, lock = self.launcher_lock(root)
+            _, lock = self.launcher_lock(root)
             real = package.release_files
 
             def wrong_hash(stage):
@@ -627,7 +695,7 @@ class PackageTests(unittest.TestCase):
 
             with mock.patch.object(package, "release_files", wrong_hash):
                 code, _, err = self.package_with_lock(
-                    root, lock, "--launcher-exe", str(exe)
+                    root, lock, *self.launcher_options(root)
                 )
             self.assertEqual(code, 1)
             self.assertIn("manifest sha256", err)
@@ -635,31 +703,35 @@ class PackageTests(unittest.TestCase):
 
     def test_staged_launcher_must_match_the_lock(self):
         real_copy = shutil.copy2
+        for name in ("rerevved-launcher.exe", "rerevved-launcher-licenses.txt"):
 
-        def corrupting_copy(source, destination, **kwargs):
-            result = real_copy(source, destination, **kwargs)
-            if Path(destination).name == "rerevved-launcher.exe":
-                Path(destination).write_bytes(b"changed after the check")
-            return result
+            def corrupting_copy(source, destination, name=name, **kwargs):
+                result = real_copy(source, destination, **kwargs)
+                if Path(destination).name == name:
+                    Path(destination).write_bytes(b"changed after the check")
+                return result
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            exe, lock = self.launcher_lock(root)
-            with mock.patch.object(package.shutil, "copy2", corrupting_copy):
-                code, _, err = self.package_with_lock(
-                    root, lock, "--launcher-exe", str(exe)
-                )
-            self.assertEqual(code, 1)
-            self.assertIn("does not match rerevved-launcher.lock.json", err)
-            self.assertEqual(list((root / "output").glob("*.zip")), [])
-            self.assertEqual(list((root / "output").glob("*.json")), [])
+            with (
+                self.subTest(name=name),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                _, lock = self.launcher_lock(root)
+                with mock.patch.object(package.shutil, "copy2", corrupting_copy):
+                    code, _, err = self.package_with_lock(
+                        root, lock, *self.launcher_options(root)
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn("does not match rerevved-launcher.lock.json", err)
+                self.assertEqual(list((root / "output").glob("*.zip")), [])
+                self.assertEqual(list((root / "output").glob("*.json")), [])
 
     def test_launcher_is_refused_off_windows_and_for_a_bad_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            exe, lock = self.launcher_lock(root)
+            _, lock = self.launcher_lock(root)
             code, _, err = self.package_with_lock(
-                root, lock, "--launcher-exe", str(exe), platform="linux"
+                root, lock, *self.launcher_options(root), platform="linux"
             )
             self.assertEqual(code, 2)
             self.assertIn("Windows packages only", err)
@@ -803,6 +875,7 @@ class MacOSPackageTests(unittest.TestCase):
                 "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
                 "version": "1.2.3",
                 "sha256": "0" * 64,
+                "licenses_sha256": "0" * 64,
             }
             lock_path.write_text(json.dumps(lock), encoding="ascii")
         argv = [
@@ -822,6 +895,7 @@ class MacOSPackageTests(unittest.TestCase):
         ]
         with (
             mock.patch.object(package, "LAUNCHER_LOCK", lock_path),
+            mock.patch.object(package, "RELEASE_NOTES", root / "release-notes"),
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(package, "prepare_macos_runtime") as prepare,
         ):
