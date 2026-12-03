@@ -49,8 +49,8 @@ jobs:
             echo "::notice::$tag already exists; nothing to publish."
             echo 'publish=false' >> "$GITHUB_OUTPUT"
           else
-            if [[ ! -s "release-notes/$version.md" ]]; then
-              echo "release-notes/$version.md is missing or empty" >&2
+            if [[ ! -s "docs/release-notes/$version.md" ]]; then
+              echo "docs/release-notes/$version.md is missing or empty" >&2
               exit 1
             fi
             echo "::notice::$tag has no release; publishing it."

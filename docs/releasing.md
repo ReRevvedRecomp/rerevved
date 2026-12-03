@@ -18,7 +18,7 @@ renderer work uses `native-rendering` with pull requests into `develop`.
 1. Update the version in the root `project(rerevved VERSION ...)` declaration
    in [`CMakeLists.txt`](../CMakeLists.txt). Landing that change on `main`
    releases it as `v<version>`.
-2. Write the player notes for that version in `release-notes/<version>.md`:
+2. Write the player notes for that version in `docs/release-notes/<version>.md`:
    feature bullets, then a `**Bug Fixes**` line and its bullets. Use `-`
    bullets and backticks for file and setting names. The launcher's
    **What's New** shows these lines, and the release page shows them under
@@ -112,7 +112,7 @@ Packaging also writes three JSON files, all ASCII:
 - `out/rerevved-release-<platform>-<arch>.json` is not in the archive. It repeats
   the contents of `rerevved-release.json` and adds the archive name, size and
   hash, the top-level folder name, the release notes URL and, when
-  `release-notes/<version>.md` exists, its text as `notes`. CI uploads it
+  `docs/release-notes/<version>.md` exists, its text as `notes`. CI uploads it
   with the archive, and the release workflow publishes it beside the archives.
 
 ## Pin the launcher

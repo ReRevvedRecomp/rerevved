@@ -105,7 +105,7 @@ LAUNCHER_PROFILE = {
 }
 RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}"
 # <version>.md holds the player notes the release page and the launcher show.
-RELEASE_NOTES = REPO / "release-notes"
+RELEASE_NOTES = REPO / "docs" / "release-notes"
 
 
 def launcher_locked():
