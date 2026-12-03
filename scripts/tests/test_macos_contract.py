@@ -66,7 +66,7 @@ class MacOSContractTests(unittest.TestCase):
     def test_release_publishes_the_version_notes(self):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="ascii")
         for text in (
-            'if [[ ! -s "release-notes/$version.md" ]]; then',
+            'if [[ ! -s "docs/release-notes/$version.md" ]]; then',
             "jq -e '.notes | type == \"string\" and length > 0'",
             'gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes"',
             "**Version %s Notes**",
