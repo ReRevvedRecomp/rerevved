@@ -20,6 +20,7 @@ driver never modifies that checkout.
   [Starting Era](#gameplay-starting-era), [Technology Cost](#technology-cost),
   [Always At War](#gameplay-always-at-war),
   [Apollo Discovery Bonuses](#gameplay-apollo-discovery-bonuses),
+  [Backfilled Government Offers](#gameplay-backfilled-government-offers),
   [Multiplayer AI Difficulty](#gameplay-multiplayer-ai-difficulty),
   [Spaceship Scenes](#gameplay-spaceship-scenes) and
   [Game of the Week](#gameplay-game-of-the-week): gameplay integration limits.
@@ -214,8 +215,8 @@ controller input.
 
 [Configuration](configuration.md) owns the player display and audio controls,
 including their restart requirements. Fullscreen applies while the game runs;
-Monitor, Window Size, Aspect Ratio, Upscaling and Anti-Aliasing require
-a restart.
+Monitor, Window Size, Aspect Ratio, Render Resolution, Upscaling and
+Anti-Aliasing require a restart.
 
 Civilization Revolution renders a fixed 1280x720 guest image. The
 `resolution_scale` setting scales that image. It defaults to 1. A value of 0
@@ -2277,6 +2278,38 @@ the save sidecar, multiplayer peer barriers and a per-reward ledger. A grant dro
 because the Apollo city changed hands before it drained can return on a later load if
 the native claim then names the new owner. Static evidence is in
 rerevved-research `apollo-technology-discovery-bonuses.json`.
+
+## Gameplay Backfilled Government Offers
+
+After research completion in `CalendarTurnAdvance` (`0x82D20C34`, source 0 phase 1),
+`sub_82CED640` grants every eligible technology that another player owns and that
+costs less than the player's threshold, through `0x82D09208(p, t, c, 6, 1)`. Only
+the researched technology is kept for the phase-2 presentation at turn start
+(`sub_82D1D1C0`, `0x82D1D47C`). Phase 2 calls the discovery presentation
+`0x82CEA5A0`, whose government block matches the technology against
+`S16[0x82F7731C + 2 * g]` and offers the free switch. Natively, a backfilled
+government technology never offers it, so a later change goes through Anarchy.
+
+This always-on fix presents those technologies the way the native
+turn-one free technologies at `0x82D1D4D0` and `0x82D1D500` are presented:
+`0x82D09208(p, t, U32[0x830ECCE8 + 4 * p], 6, 2)`. It applies only to players in
+the human mask `0x8312E608`, in single player and network games, and skips Game
+of the Week (`gotw::CurrentSetupIsNotGameOfTheWeek`). The pure decisions are in
+`src/backfill_government.h`. The hooks in `src/backfill_government_hooks.cpp` and
+[backfill_government_hooks.toml](../config/backfill_government_hooks.toml) are thin.
+
+| Address | Hook | Effect |
+|---|---|---|
+| `0x82CED6CC` | `RecordBackfillGovernment` | Before the backfill grant, after every native gate: when player `r30` is human and technology `r31` appears in the government table, set its bit in that player's pending mask. Logs `Backfill government offer: queued`. |
+| `0x82D1D504` | `OfferBackfillGovernments` | Turn start, after the native phase-2 presentations for player `r22`: take the pending mask and, for each technology the player still owns in ascending order, call the phase-2 presentation through `ExecuteTrap`. Logs `Backfill government offer: presented`. |
+
+The presentation shows the technology's discovery screen, then the native
+government offer with its own checks: a government already in use is not offered,
+and declining keeps the current government. Two backfilled government technologies
+give two offers. A new game or a load empties the pending masks, so a save between
+the research completion and the next turn start loses the offer. Each peer records
+and presents on its own. Only the receiving player's peer shows the screens. The
+switch itself is the native path that a researched government technology uses.
 
 ## Gameplay Multiplayer AI Difficulty
 

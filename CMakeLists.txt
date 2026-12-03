@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(rerevved VERSION 0.8.1 LANGUAGES C CXX)
+project(rerevved VERSION 0.8.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -403,6 +403,9 @@ set(REREVVED_SOURCES
     src/apollo_discovery.h
     src/apollo_discovery_hooks.cpp
     src/apollo_discovery_hooks.h
+    src/backfill_government.h
+    src/backfill_government_hooks.cpp
+    src/backfill_government_hooks.h
     src/silent_player.h
     src/silent_player_hooks.cpp
     src/ai_civilization_setup.h

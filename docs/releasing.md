@@ -18,7 +18,13 @@ renderer work uses `native-rendering` with pull requests into `develop`.
 1. Update the version in the root `project(rerevved VERSION ...)` declaration
    in [`CMakeLists.txt`](../CMakeLists.txt). Landing that change on `main`
    releases it as `v<version>`.
-2. After building and packaging, confirm that the archive name uses the project
+2. Write the player notes for that version in `docs/release-notes/<version>.md`:
+   feature bullets, then a `**Bug Fixes**` line and its bullets. Use `-`
+   bullets and backticks for file and setting names. The launcher's
+   **What's New** shows these lines, and the release page shows them under
+   **Version <version> Notes** after GitHub's generated change list. The
+   release workflow stops before tagging when the file is missing or empty.
+3. After building and packaging, confirm that the archive name uses the project
    version. The window title and Windows executable tooltip intentionally omit it.
 
 ## Build the release candidate
@@ -36,6 +42,19 @@ renderer work uses `native-rendering` with pull requests into `develop`.
    python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps
    ```
 
+   When [Pin the launcher](#pin-the-launcher) applies, that is, when
+   `rerevved-launcher.lock.json` exists, `package.py` also requires
+   `--launcher-exe` and `--launcher-licenses`. Download
+   `rerevved-launcher.exe` and `rerevved-launcher-licenses.txt` from the
+   launcher release named by the lock (`.../releases/download/v<version>/` in
+   its repository) and add them to the command:
+
+   ```powershell
+   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --launcher-exe <download>\rerevved-launcher.exe --launcher-licenses <download>\rerevved-launcher-licenses.txt
+   ```
+
+   Without a lock, omit both options. They are refused.
+
    Assembly rejects a checkout at another commit or with local changes, and a
    mods title lock that is not an ancestor of the release commit. The assembly
    output directories must not exist; choose new `--out` and
@@ -49,7 +68,9 @@ renderer work uses `native-rendering` with pull requests into `develop`.
    directory, with no retail content, user files, or `mod_order.txt`. The
    Windows archive also contains the online server CLI `rexglue.exe`, `host-online.cmd`,
    `host-online.ps1`, `host-manual.cmd` and `ONLINE.txt` for online
-   play.
+   play. When `rerevved-launcher.lock.json`
+   exists, it also contains `rerevved-launcher.exe` at the archive root and
+   `licenses/rerevved-launcher-licenses.txt`.
 
 Linux packaging produces a `.tar.gz` archive from a Linux Release binary. The
 release workflow publishes it beside the Windows `.zip`. Record the build
@@ -79,6 +100,68 @@ recorded by `rexglue_DIR` in its `CMakeCache.txt`. Use
 build the title. It needs the packaged `rexruntime.dll` beside it.
 
 The package includes `LICENSE.txt` and `licenses/REXGLUE-LICENSE.txt`.
+
+Packaging also writes three JSON files, all ASCII:
+
+- `rerevved-release.json` sits at the archive root, inside the top-level
+  folder. It lists the version, the platform and, for every other regular
+  file, its path, size and SHA-256 hash.
+- `recomplauncher.json` sits beside it and is the third-party RecompLauncher
+  profile: the project name, its GitHub repository and the program to start.
+  It is listed in `rerevved-release.json`.
+- `out/rerevved-release-<platform>-<arch>.json` is not in the archive. It repeats
+  the contents of `rerevved-release.json` and adds the archive name, size and
+  hash, the top-level folder name, the release notes URL and, when
+  `docs/release-notes/<version>.md` exists, its text as `notes`. CI uploads it
+  with the archive, and the release workflow publishes it beside the archives.
+
+## Pin the launcher
+
+The optional Windows launcher is built and released from its own repository.
+The title ships a launcher only when `rerevved-launcher.lock.json` is present:
+
+```json
+{
+  "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+  "version": "<MAJOR.MINOR.PATCH, optionally -prerelease>",
+  "sha256": "<64 lowercase hex digits of rerevved-launcher.exe>",
+  "licenses_sha256": "<64 lowercase hex digits of rerevved-launcher-licenses.txt>"
+}
+```
+
+The version is SemVer 2.0 `MAJOR.MINOR.PATCH` with an optional pre-release, such
+as `1.2.3` or `1.2.3-rc.1`, and no leading `v`. Build metadata (`+...`) is
+rejected on purpose, because the version becomes a release tag and download URL.
+
+Release in this order:
+
+1. Release the launcher. Its release workflow publishes
+   `rerevved-launcher.exe`, `rerevved-launcher.exe.sha256` and
+   `rerevved-launcher-licenses.txt` at the tag `v<version>`.
+2. Update `rerevved-launcher.lock.json` to that version and the SHA-256 values
+   of that `rerevved-launcher.exe` and `rerevved-launcher-licenses.txt`, and
+   land it.
+3. Release the title.
+
+`scripts/check_pins.py` validates the lock when it exists. The Windows CI job
+downloads both files from `v<version>` and passes them to `scripts/package.py`
+as `--launcher-exe` and `--launcher-licenses`. Packaging fails unless each
+file's SHA-256 equals the lock, and then stages them as `rerevved-launcher.exe`
+and `licenses/rerevved-launcher-licenses.txt`, which `rerevved-release.json`
+lists like any other file. `scripts/check_package_inventory.py` expects both
+files exactly when the lock exists. Without a lock, packaging ships no launcher
+and prints one line saying so, and both options are refused. Linux and macOS
+packages never include it.
+
+For a local Windows package with a lock, pass the matching launcher files:
+
+```powershell
+python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --launcher-exe <path>\rerevved-launcher.exe --launcher-licenses <path>\rerevved-launcher-licenses.txt
+```
+
+The launcher's **Check Network** runs `rexglue.exe online-probe`, so the SDK
+lock must name an SDK commit that provides that command before a title that
+ships the launcher is released.
 
 ## Accept the standalone archive
 

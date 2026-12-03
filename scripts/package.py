@@ -1,6 +1,7 @@
 """Build a ReRevved release archive from an explicit file allowlist."""
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -13,6 +14,7 @@ import tomllib
 import zipfile
 
 from build_keyboard_icons import KEYS as KEYBOARD_ICON_KEYS
+from check_pins import read_launcher_lock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -85,9 +87,36 @@ MAP_FILES = (MAP_MANIFEST, MAP_ARCHIVE)
 
 DLC_README = "dlc/README.txt"
 
+# The optional launcher ships in Windows packages only, and only when the title
+# pins a release in this lock file.
+LAUNCHER_LOCK = REPO / "rerevved-launcher.lock.json"
+LAUNCHER_EXE = "rerevved-launcher.exe"
+LAUNCHER_LICENSES = "licenses/rerevved-launcher-licenses.txt"
+# Each shipped launcher file and the lock key that holds its SHA-256.
+LAUNCHER_FILES = ((LAUNCHER_EXE, "sha256"), (LAUNCHER_LICENSES, "licenses_sha256"))
 
-def expected_entries(platform):
-    """Return the (directories, files) an archive holds, relative to its root."""
+RELEASE_MANIFEST = "rerevved-release.json"
+LAUNCHER_MANIFEST = "recomplauncher.json"
+LAUNCHER_PROFILE = {
+    "format": 1,
+    "name": "ReRevved",
+    "repo": "ReRevvedRecomp/rerevved",
+    "start": {"program": ["rerevved.exe", "rerevved"]},
+}
+RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}"
+# <version>.md holds the player notes the release page and the launcher show.
+RELEASE_NOTES = REPO / "docs" / "release-notes"
+
+
+def launcher_locked():
+    """Return whether the title pins a launcher release."""
+    return LAUNCHER_LOCK.is_file()
+
+
+def expected_entries(platform, launcher=False):
+    """Return the (directories, files) an archive holds, relative to its root.
+
+    launcher says whether a Windows archive carries the pinned launcher."""
     files = set(BINARIES[platform])
     files |= {"README.txt", "LICENSE.txt", "licenses/REXGLUE-LICENSE.txt"}
     if platform == "windows":
@@ -98,6 +127,8 @@ def expected_entries(platform):
             "host-online.ps1",
             "host-manual.cmd",
         }
+        if launcher:
+            files |= {LAUNCHER_EXE, LAUNCHER_LICENSES}
     if platform == "macos":
         files |= {MACOS_ICD, *(f"licenses/{name}" for name in MACOS_LICENSES)}
     files |= {f"asset-overrides/{name}" for name in BUNDLED_ASSET_FILES}
@@ -110,6 +141,7 @@ def expected_entries(platform):
     for map_id in BUNDLED_MAPS:
         files |= {f"maps/{map_id}/{name}" for name in MAP_FILES}
     files.add(DLC_README)
+    files |= {RELEASE_MANIFEST, LAUNCHER_MANIFEST}
     directories = {"game"}
     for name in files:
         directories |= {str(parent) for parent in pathlib.PurePosixPath(name).parents}
@@ -149,6 +181,16 @@ def parse_args():
         "--sdk-bin", type=pathlib.Path, help="SDK bin directory containing rexglue.exe"
     )
     parser.add_argument(
+        "--launcher-exe",
+        type=pathlib.Path,
+        help="rerevved-launcher.exe of the release pinned in rerevved-launcher.lock.json",
+    )
+    parser.add_argument(
+        "--launcher-licenses",
+        type=pathlib.Path,
+        help="rerevved-launcher-licenses.txt of the same launcher release",
+    )
+    parser.add_argument(
         "--mods-dir",
         type=pathlib.Path,
         required=True,
@@ -168,6 +210,24 @@ def parse_args():
         parser.error("macOS packages require --macos-licenses")
     if args.build_dir is None:
         args.build_dir = REPO / default_build[args.platform]
+    args.launcher_lock, problems = read_launcher_lock(LAUNCHER_LOCK)
+    if problems:
+        parser.error("; ".join(problems))
+    given = (args.launcher_exe, args.launcher_licenses)
+    if any(path is not None for path in given):
+        if args.platform != "windows":
+            parser.error("the launcher options apply to Windows packages only")
+        if args.launcher_lock is None:
+            parser.error(
+                "the launcher options need a launcher pinned in rerevved-launcher.lock.json"
+            )
+        if None in given:
+            parser.error("--launcher-exe and --launcher-licenses go together")
+    elif args.platform == "windows" and args.launcher_lock is not None:
+        parser.error(
+            "Windows packages require --launcher-exe and --launcher-licenses: "
+            "a launcher is pinned"
+        )
     return args
 
 
@@ -406,6 +466,89 @@ def prepare_macos_runtime(stage):
     check_macos_linkage(stage)
 
 
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def check_launcher(args):
+    """Require the launcher to match the lock, or say that none ships."""
+    if args.platform != "windows":
+        return
+    if args.launcher_lock is None:
+        print(f"no {LAUNCHER_LOCK.name}: packaging without {LAUNCHER_EXE}")
+        return
+    for option, path, (name, key) in zip(
+        ("--launcher-exe", "--launcher-licenses"),
+        (args.launcher_exe, args.launcher_licenses),
+        LAUNCHER_FILES,
+    ):
+        if not path.is_file():
+            raise SystemExit(f"error: {option} is not a file: {path}")
+        require_locked_hash(path, args.launcher_lock, name, key)
+
+
+def require_locked_hash(path, lock, name, key):
+    actual = sha256_of(path)
+    if actual != lock[key]:
+        raise SystemExit(
+            f"error: {name} sha256 {actual} does not match "
+            f"{LAUNCHER_LOCK.name} {key} {lock[key]}"
+        )
+
+
+def check_launcher_entry(files, lock):
+    """The manifest lists the launcher files exactly when pinned, with the locked hashes."""
+    for name, key in LAUNCHER_FILES:
+        entries = [entry for entry in files if entry["path"] == name]
+        if lock is None:
+            if entries:
+                raise SystemExit(f"error: unpinned {name} is staged")
+            continue
+        if len(entries) != 1:
+            raise SystemExit(f"error: {name} is not in the release manifest")
+        if entries[0]["sha256"] != lock[key]:
+            raise SystemExit(
+                f"error: manifest sha256 of {name} does not match {LAUNCHER_LOCK.name}"
+            )
+
+
+def read_notes(version):
+    path = RELEASE_NOTES / f"{version}.md"
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n").strip()
+    return text or None
+
+
+def write_json(path, data):
+    # Bytes, not text mode, so Windows writes the same LF bytes that are hashed.
+    path.write_bytes((json.dumps(data, indent=2) + "\n").encode("ascii"))
+
+
+def release_files(stage):
+    """List the staged regular files; tar would store a symlink as a link."""
+    entries = []
+    for path in sorted(stage.rglob("*")):
+        if path.is_symlink():
+            raise SystemExit(f"error: staged symlink: {path}")
+        if not path.is_file():
+            continue
+        relative = path.relative_to(stage).as_posix()
+        if relative != RELEASE_MANIFEST:
+            entries.append(
+                {
+                    "path": relative,
+                    "size": path.stat().st_size,
+                    "sha256": sha256_of(path),
+                }
+            )
+    return sorted(entries, key=lambda entry: entry["path"])
+
+
 def main():
     args = parse_args()
     version = read_version()
@@ -415,6 +558,7 @@ def main():
     online = args.platform == "windows"
     if online:
         rexglue = find_rexglue(args.build_dir, args.sdk_bin)
+    check_launcher(args)
     check_mods(args.mods_dir)
     check_maps(args.maps_dir)
 
@@ -446,11 +590,25 @@ def main():
             "host-manual.cmd",
         ):
             shutil.copy2(REPO / "scripts" / "packaging" / filename, stage / filename)
+        if args.launcher_exe is not None:
+            shutil.copy2(args.launcher_exe, stage / LAUNCHER_EXE)
+            # The manifest must describe the bytes that ship, not the source file.
+            require_locked_hash(
+                stage / LAUNCHER_EXE, args.launcher_lock, LAUNCHER_EXE, "sha256"
+            )
     shutil.copy2(REPO / "LICENSE", stage / "LICENSE.txt")
 
     licenses = stage / "licenses"
     licenses.mkdir()
     shutil.copy2(REPO / "REXGLUE-LICENSE.txt", licenses / "REXGLUE-LICENSE.txt")
+    if args.launcher_licenses is not None:
+        shutil.copy2(args.launcher_licenses, stage / LAUNCHER_LICENSES)
+        require_locked_hash(
+            stage / LAUNCHER_LICENSES,
+            args.launcher_lock,
+            LAUNCHER_LICENSES,
+            "licenses_sha256",
+        )
 
     if args.platform == "macos":
         for filename in MACOS_LICENSES:
@@ -515,6 +673,17 @@ def main():
         if staged.suffix.lower() in FORBIDDEN_SUFFIXES:
             raise SystemExit(f"error: forbidden file staged: {staged}")
 
+    write_json(stage / LAUNCHER_MANIFEST, LAUNCHER_PROFILE)
+    files = release_files(stage)
+    check_launcher_entry(files, args.launcher_lock if online else None)
+    manifest = {
+        "schema": 1,
+        "version": version,
+        "platform": f"{args.platform}-{args.arch}",
+        "files": files,
+    }
+    write_json(stage / RELEASE_MANIFEST, manifest)
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.platform == "windows":
         archive_path = args.out_dir / f"{name}.zip"
@@ -531,7 +700,23 @@ def main():
         with tarfile.open(archive_path, "w:gz") as archive:
             archive.add(stage, arcname=name)
 
+    asset = {key: value for key, value in manifest.items() if key != "files"}
+    asset["archive"] = {
+        "name": archive_path.name,
+        "size": archive_path.stat().st_size,
+        "sha256": sha256_of(archive_path),
+    }
+    asset["root"] = name
+    asset["notes_url"] = RELEASE_TAG_URL.format(version=version)
+    notes = read_notes(version)
+    if notes is not None:
+        asset["notes"] = notes
+    asset["files"] = manifest["files"]
+    asset_path = args.out_dir / f"rerevved-release-{args.platform}-{args.arch}.json"
+    write_json(asset_path, asset)
+
     print(f"packaged: {archive_path}")
+    print(f"asset manifest: {asset_path}")
 
 
 if __name__ == "__main__":

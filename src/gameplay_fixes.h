@@ -356,6 +356,12 @@ constexpr bool AcceleratesMovingUnit(int32_t unitType) noexcept
     return unitType != 24 && unitType != 27;
 }
 
+// A repeat with no new press edge would cancel the route or select the unit on the cursor tile.
+constexpr bool AdmitsMapAPress(uint32_t pressEdges, uint32_t deliveredEdges, bool routeQueued) noexcept
+{
+    return !routeQueued || pressEdges != deliveredEdges;
+}
+
 // Retail uses slot 5 + ordinal; expanded games share the five among ordinals 0..6.
 constexpr int32_t kLeaderSlotBase  = 5;
 constexpr int32_t kLeaderSlotCount = 5;

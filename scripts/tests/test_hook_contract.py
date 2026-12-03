@@ -847,6 +847,16 @@ EXPECTED_HOOKS = [
         "jump_address_on_true": 0x82D619C0,
     },
     {
+        "address": 0x82C14D68,
+        "name": "CountMapAPress",
+        "registers": ["r27"],
+    },
+    {
+        "address": 0x82D27ED0,
+        "name": "DropRepeatedMapAPress",
+        "registers": ["r30"],
+    },
+    {
         "address": 0x82D17A9C,
         "name": "FixRushCostApply",
         "registers": [
@@ -2431,6 +2441,25 @@ class HookContractTests(unittest.TestCase):
             "\t// stwx r20,r23,r22\n"
         )
         for expected in (scale, snap):
+            self.assertEqual(count_per_chunk(expected), 1, expected)
+
+    def test_generated_map_a_press_hooks_when_available(self) -> None:
+        if not chunk_paths():
+            self.skipTest("generated sources are not available")
+
+        count = (
+            "\tif (ctx.cr6.eq) goto loc_82C14D80;\n"
+            "\t// mr r7,r28\n"
+            "\tCountMapAPress(ctx.r27);\n"
+            "\tctx.r7.u64 = ctx.r28.u64;\n"
+        )
+        drop = (
+            "\tctx.r30.u64 = ctx.r3.u64;\n"
+            "\t// stw r30,112(r1)\n"
+            "\tDropRepeatedMapAPress(ctx.r30);\n"
+            "\tREX_STORE_U32(ctx.r1.u32 + 112, ctx.r30.u32);\n"
+        )
+        for expected in (count, drop):
             self.assertEqual(count_per_chunk(expected), 1, expected)
 
     def test_generated_spy_kidnapping_failure_guard_when_available(self) -> None:
@@ -5801,6 +5830,86 @@ class ApolloDiscoveryHookContractTests(unittest.TestCase):
             "\tRebuildApolloDiscoveryAfterLoad();\n"
         )
         self.assertEqual(generated.count(rebuild), 1)
+
+
+BACKFILL_GOVERNMENT_CONFIG = ROOT / "config" / "backfill_government_hooks.toml"
+BACKFILL_GOVERNMENT_SOURCE = ROOT / "src" / "backfill_government_hooks.cpp"
+
+
+class BackfillGovernmentHookContractTests(unittest.TestCase):
+    def hooks(self) -> list[dict]:
+        return read_hooks(BACKFILL_GOVERNMENT_CONFIG)
+
+    def test_hook_table(self) -> None:
+        self.assertEqual(
+            self.hooks(),
+            [
+                {
+                    "address": 0x82CED6CC,
+                    "name": "RecordBackfillGovernment",
+                    "registers": ["r30", "r31"],
+                },
+                {
+                    "address": 0x82D1D504,
+                    "name": "OfferBackfillGovernments",
+                    "registers": ["r22"],
+                },
+            ],
+        )
+        addresses = [hook["address"] for hook in all_configured_hooks()]
+        self.assertEqual(len(set(addresses)), len(addresses))
+
+    def test_registration(self) -> None:
+        self.assertEqual(
+            MANIFEST.read_text(encoding="ascii").count(
+                '"config/backfill_government_hooks.toml"'
+            ),
+            1,
+        )
+        cmake = CMAKE_LISTS.read_text(encoding="utf-8")
+        self.assertEqual(cmake.count("src/backfill_government_hooks.cpp"), 1)
+        resets = AI_CIV_SOURCE.read_text(encoding="utf-8")
+        self.assertEqual(resets.count("ResetBackfillGovernmentOffers();"), 2)
+
+    def test_record_then_present_through_native_acquisition(self) -> None:
+        source = BACKFILL_GOVERNMENT_SOURCE.read_text(encoding="utf-8")
+        for name in {hook["name"] for hook in self.hooks()}:
+            self.assertEqual(len(re.findall(rf"^void {name}\(", source, re.M)), 1)
+        record = source.split("void RecordBackfillGovernment", 1)[1].split(
+            "void OfferBackfillGovernments", 1
+        )[0]
+        self.assertNotIn("ExecuteTrap", record)
+        self.assertIn("CurrentSetupIsNotGameOfTheWeek()", record)
+        offer = source.split("void OfferBackfillGovernments", 1)[1]
+        self.assertIn("&thread->context()->r22 != &player", offer)
+        self.assertIn(
+            "constexpr uint32_t kAcquire                = 0x82D09208;", source
+        )
+        # Source 6 phase 2 is the native turn-one free-technology presentation.
+        self.assertIn("bg::kBackfillSource, bg::kPresentPhase };", offer)
+        # The queue is taken before any nested guest call can re-enter.
+        self.assertLess(
+            offer.index(".exchange(0"), offer.index("dispatcher->ExecuteTrap(")
+        )
+
+    def test_generated_hooks_when_available(self) -> None:
+        paths, generated = generated_text()
+        if not paths:
+            self.skipTest("generated sources are not available")
+        record = (
+            "\tif (ctx.cr6.eq) goto loc_82CED6E4;\n"
+            "\t// li r7,1\n"
+            "\tRecordBackfillGovernment(ctx.r30, ctx.r31);\n"
+            "\tctx.r7.s64 = 1;\n"
+            "\t// li r6,6\n"
+        )
+        self.assertEqual(generated.count(record), 1)
+        offer = (
+            "loc_82D1D504:\n\t// lis r11,-31981\n\tOfferBackfillGovernments(ctx.r22);\n"
+        )
+        self.assertEqual(generated.count(offer), 1)
+        for name in ("RecordBackfillGovernment", "OfferBackfillGovernments"):
+            self.assertEqual(len(re.findall(rf"\t{name}\(ctx\.", generated)), 1)
 
 
 if __name__ == "__main__":

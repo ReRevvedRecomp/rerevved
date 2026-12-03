@@ -523,6 +523,14 @@ TEST_CASE("unit_movement_scales_a_positive_quantum_within_the_threshold", "[ctes
     CHECK(!gf::AcceleratesMovingUnit(27));
 }
 
+TEST_CASE("map_a_press_repeats_are_dropped_only_during_a_route", "[ctest][gameplay-fixes]")
+{
+    CHECK(gf::AdmitsMapAPress(1, 0, true));
+    CHECK(!gf::AdmitsMapAPress(1, 1, true));
+    CHECK(gf::AdmitsMapAPress(1, 1, false));
+    CHECK(gf::AdmitsMapAPress(2, 1, true));
+}
+
 TEST_CASE("starting_era_choices_map_to_native_values", "[ctest][gameplay-fixes]")
 {
     for (const auto& [text, index] : std::array<std::pair<const char*, int32_t>, 5>{ { { "ancient", 0 }, { "medieval", 1 }, { "industrial", 2 }, { "modern", 3 }, { "future", 4 } } })

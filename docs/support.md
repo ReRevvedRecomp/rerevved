@@ -1,8 +1,9 @@
 # Support
 
-Report title runtime, game compatibility, graphics, input, or save problems on
-[Discord](https://discord.gg/j6VttvdnMD). Include clear reproduction steps and
-the build, operating system, CPU, and GPU details.
+Report title runtime, game compatibility, graphics, input, or save problems in
+[GitHub issues](https://github.com/ReRevvedRecomp/rerevved/issues/new/choose),
+and ask for help on [Discord](https://discord.gg/j6VttvdnMD). Include clear
+reproduction steps and the build, operating system, CPU, and GPU details.
 
 For an issue with a storage profile, include the profile ID and say whether you
 requested a copy from the default profile. The
