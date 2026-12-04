@@ -31,6 +31,7 @@ LOCAL_FAST_CASES = frozenset(
         "gotw_settings",
         "city_founding_unit_rules",
         "naval_city_attack_rules",
+        "naval_air_rank_rules",
         "host_settings",
         "host_settings network game rejects stale and unverified settings",
         "host_settings normalizes local selections before encoding",
@@ -101,6 +102,7 @@ PYTHON_CONTRACTS = (
     "gotw_contract",
     "city_founding_unit_contract",
     "naval_city_attack_contract",
+    "naval_air_rank_contract",
     "resync_record_contract",
     "network_admission_contract",
 )

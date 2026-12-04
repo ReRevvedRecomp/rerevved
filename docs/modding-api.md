@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all twelve kinds below.
+allowed. The title advertises all thirteen kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -96,6 +96,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `wonder_completion_technology` | `wonder`, `technology` |
 | `city_founding_unit` | `unit`, `upgrades` (array) |
 | `naval_city_attack` | none |
+| `naval_air_rank` | none |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -297,6 +298,58 @@ decisions are pure functions in
 [naval_city_attack_rules.cpp](../src/naval_city_attack_rules.cpp). A ship
 attacking an enemy city, with the cursor no longer blocked over it, was observed
 in the running title. Use by the AI and the Galley refusal are unverified.
+
+## Naval and air rank rule
+
+The `naval_air_rank` kind in `rerevved.rules` version 1 lets ships, Bomber and
+Fighter earn Veteran rank from combat. It has no fields beyond `id` and `kind`.
+Declare `requires = ["naval_air_rank"]` in the Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.naval-air-rank",
+    rules = {
+        { id = "naval-air-rank", kind = "naval_air_rank" },
+    },
+}
+```
+
+While at least one such rule is published, the behavior is on. Several
+provider and rule identities may coexist; identical normalized replay is
+idempotent. With no rule, or while Standard Rules suspend mod rules, the game
+is exactly native.
+
+Natively the combat result function computes a rank-gain flag that is 0 for any
+unit whose definition flag word (`0x82F700D8 + 148 * type + 0x50`) has bit `0x2`
+or `0x4`, so those units never gain rank. Two hooks clear that test, one for
+the attacker (`0x82CD8408`, before the displaced `cmpwi cr6,r5,0`) and one for
+the defender (`0x82CD8A78`, before the displaced `cmpwi cr6,r6,0`). The test
+passes only for unit types 19 to 23 (ships), 25 (Bomber) and 26 (Fighter). ICBM
+(type 27) also has bit `0x4` and stays native, as does every other type. The
+other conditions of the gate stay in force: the Militia exclusion, a nonzero
+attack value and the win-count conditions.
+
+These units stop at Veteran. When a unit already at Veteran passes the gate
+again, native code raises the rank, calls the special-upgrade eligibility
+function `0x82CEFF98`, which fails for flagged types, and writes the previous
+rank back and clears the result word. The later presentation code reads only
+that cleared word, so no Elite message, upgrade choice or other Elite effect
+starts. No hook covers this step.
+
+The Veteran arm of each side stores unit action 2, which starts the Veteran
+animation. The action updater `0x82D5FFC8` selects clip 69 without a unit type
+test and has no timeout when the unit's model lacks that clip. Two hooks skip
+that single store for the eligible types: the attacker (`0x82CD9274`, resuming
+at `0x82CD9278`) and the defender (`0x82CD95CC`, resuming at `0x82CD95D0`).
+The rank, the advisor message and the other effects of the arm stay native.
+
+The hooks are in [naval_air_rank_hooks.toml](../config/naval_air_rank_hooks.toml)
+and [naval_air_rank_hooks.cpp](../src/naval_air_rank_hooks.cpp); the decisions
+are pure functions in
+[naval_air_rank_rules.cpp](../src/naval_air_rank_rules.cpp). The evidence is
+static: the behavior has not been observed in the running title. Whether air
+attacks reach the combat result function, and whether ship and plane models
+carry the Veteran clip, are unverified.
 
 ## Building and Wonder effects
 

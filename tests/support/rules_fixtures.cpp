@@ -145,6 +145,7 @@ void reset()
     wonder_effect_rules::ResetForTests();
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
+    naval_air_rank::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -192,6 +193,10 @@ std::string snapshot()
     const bool navalEnabled = naval_city_attack::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&navalCount), sizeof(navalCount));
     bytes.append(reinterpret_cast<const char*>(&navalEnabled), sizeof(navalEnabled));
+    const auto rankCount   = naval_air_rank::RuleCount();
+    const bool rankEnabled = naval_air_rank::IsEnabled();
+    bytes.append(reinterpret_cast<const char*>(&rankCount), sizeof(rankCount));
+    bytes.append(reinterpret_cast<const char*>(&rankEnabled), sizeof(rankEnabled));
     return bytes;
 }
 

@@ -907,6 +907,84 @@ void TestNavalCityAttack()
     REQUIRE((snapshot() == owned && naval_city_attack::IsEnabled()));
 }
 
+void TestNavalAirRank()
+{
+    reset();
+    naval_air_rank::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    UNSCOPED_INFO("rank builder initializes request");
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, built) == 0 && built.structSize == sizeof(built)));
+    for (const int32_t reserved : built.reserved)
+    {
+        UNSCOPED_INFO("rank builder clears reserved fields");
+        REQUIRE(reserved == 0);
+    }
+    naval_air_rank::Rule unchanged = built;
+    UNSCOPED_INFO("rank builder rejects an empty rule ID and leaves the output unchanged");
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "" }, unchanged) == naval_air_rank::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
+    UNSCOPED_INFO("rank builder rejects an uppercase provider ID");
+    REQUIRE(BuildNavalAirRankRule({ "Test.rank", "rank-gain" }, unchanged) == naval_air_rank::kInvalidArgument);
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before naval and air rank");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "rank.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 200; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("rank preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !naval_air_rank::IsEnabled()));
+    }
+    UNSCOPED_INFO("mixed rank bundle eventually publishes");
+    REQUIRE((succeeded && naval_air_rank::IsEnabled() && naval_air_rank::RuleCount() == 1));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    dirtyTails(replay.rules.back());
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("normalized reversed rank replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    auto second = built;
+    std::strcpy(second.ruleId, "rank-gain-2");
+    UNSCOPED_INFO("a second rank rule identity coexists");
+    REQUIRE((PublishRulesBundle({ { { 1, second } } }).published && naval_air_rank::RuleCount() == 2 && naval_air_rank::IsEnabled()));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, second } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned rank records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both rank records cleared and the other kinds kept");
+    REQUIRE((!naval_air_rank::IsEnabled() && naval_air_rank::RuleCount() == 0 && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::NavalAirRankRule && result.nativeResult == naval_air_rank::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && naval_air_rank::IsEnabled()));
+}
+
 } // namespace
 
 TEST_CASE("rules_bundle_parity", "[ctest][rules-bundle]")
@@ -967,6 +1045,12 @@ TEST_CASE("rules_bundle_naval_city_attack", "[ctest][rules-bundle]")
 {
     const rerevved::tests::ScopedRegistryReset registryScope;
     TestNavalCityAttack();
+}
+
+TEST_CASE("rules_bundle_naval_air_rank", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestNavalAirRank();
 }
 
 TEST_CASE("rules_bundle_replacement_rejects_late_native_collision", "[ctest][rules-bundle]")

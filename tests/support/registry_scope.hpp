@@ -8,6 +8,7 @@
 #include "city_founding_unit_rules.h"
 #include "main_menu_logo_asset.h"
 #include "nation_select_text_registry.h"
+#include "naval_air_rank_rules.h"
 #include "naval_city_attack_rules.h"
 #include "terrain_yield_rules_registry.h"
 #include "unique_era_abilities_registry.h"
@@ -35,6 +36,7 @@ inline void ResetAllRegistries()
     wonder_effect_rules::ResetForTests();
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
+    naval_air_rank::ResetForTests();
     main_menu_logo::ResetForTests();
 }
 

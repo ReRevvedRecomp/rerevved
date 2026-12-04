@@ -43,6 +43,7 @@ const Schema schemas[] = {
     { "wonder_completion_technology", { "wonder", "technology" } },
     { "city_founding_unit", { "unit", "upgrades" } },
     { "naval_city_attack", {} },
+    { "naval_air_rank", {} },
 };
 
 struct EffectRequest
@@ -618,6 +619,9 @@ private:
                 }
                 case 11:
                     status = BuildNavalCityAttackRule(ids, mapped.emplace<naval_city_attack::Rule>());
+                    break;
+                case 12:
+                    status = BuildNavalAirRankRule(ids, mapped.emplace<naval_air_rank::Rule>());
                     break;
             }
             if (status != 0)

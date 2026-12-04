@@ -141,7 +141,9 @@ class NavalCityAttackContractTests(unittest.TestCase):
             (ROOT / "rerevved_manifest.toml").read_text(encoding="utf-8")
         )
         self.assertEqual(
-            manifest["entrypoint"]["includes"].count("config/naval_city_attack_hooks.toml"),
+            manifest["entrypoint"]["includes"].count(
+                "config/naval_city_attack_hooks.toml"
+            ),
             1,
         )
 
@@ -157,12 +159,12 @@ class NavalCityAttackContractTests(unittest.TestCase):
         self.assertEqual(source.count("NoteGateForced("), 1)
         self.assertEqual(source.count("ClearGateForced()"), 1)
 
-    def test_kind_is_bound_and_staged_last(self) -> None:
+    def test_kind_is_bound_in_schema_order(self) -> None:
         host = (ROOT / "src/mod_script_rules.cpp").read_text(encoding="utf-8")
         schema = host.split("const Schema schemas[] = {", 1)[1].split("};", 1)[0]
         self.assertIn('{ "naval_city_attack", {} }', schema)
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-1],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-2],
             "naval_city_attack",
         )
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")

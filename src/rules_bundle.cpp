@@ -172,6 +172,17 @@ struct Registry<naval_city_attack::Rule>
     static constexpr auto    commit        = naval_city_attack::CommitCandidate;
 };
 
+template <>
+struct Registry<naval_air_rank::Rule>
+{
+    static constexpr Domain  domain        = Domain::NavalAirRankRule;
+    static constexpr int32_t internalError = naval_air_rank::kInternalError;
+    static constexpr auto    normalize     = naval_air_rank::NormalizeRequest;
+    static constexpr auto    lock          = naval_air_rank::AcquirePublicationLock;
+    static constexpr auto    build         = naval_air_rank::BuildCandidate;
+    static constexpr auto    commit        = naval_air_rank::CommitCandidate;
+};
+
 template <typename T>
 struct Stage
 {
@@ -348,8 +359,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, then naval attacks.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>> stages;
 
     bool committed = false;
 
@@ -487,6 +498,16 @@ int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out)
         return naval_city_attack::kInvalidArgument;
     }
     return naval_city_attack::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept
+{
+    naval_air_rank::Rule rule{};
+    if (!initialize(ids, rule))
+    {
+        return naval_air_rank::kInvalidArgument;
+    }
+    return naval_air_rank::NormalizeRequest(&rule, out);
 }
 
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept
