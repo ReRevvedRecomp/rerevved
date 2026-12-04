@@ -516,6 +516,9 @@ list(APPEND REREVVED_SOURCES
     src/city_founding_unit_rules.h
     src/city_founding_unit_hooks.cpp
     src/city_founding_unit_hooks.h
+    src/naval_city_attack_rules.cpp
+    src/naval_city_attack_rules.h
+    src/naval_city_attack_hooks.cpp
     src/game_language.cpp
     src/game_language.h
     src/gotw_practice.cpp

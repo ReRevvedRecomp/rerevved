@@ -1,6 +1,7 @@
 #pragma once
 
 #include "city_founding_unit_rules.h"
+#include "naval_city_attack_rules.h"
 
 #include <building_effect_rules.h>
 #include <cstddef>
@@ -24,7 +25,7 @@
 namespace rerevved::rules_bundle
 {
 
-using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule>;
+using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule, naval_city_attack::Rule>;
 
 struct IndexedRequest
 {
@@ -48,7 +49,8 @@ enum class Domain
     NationSelectTextRule,
     BuildingEffectRule,
     WonderEffectRule,
-    CityFoundingUnitRule
+    CityFoundingUnitRule,
+    NavalCityAttackRule
 };
 
 struct PublishResult
@@ -124,5 +126,6 @@ int32_t BuildUnitProductionCostRule(RuleIdentity ids, UnitSelectors unit, int32_
 int32_t BuildEraTechnologyAbility(RuleIdentity ids, std::string_view civilization, std::string_view unlockEra, std::string_view technology, EraAbilityReplacement& out) noexcept;
 int32_t BuildNationSelectTextRule(RuleIdentity ids, TextSelectors selectors, std::string_view text, NationSelectTextRule& out) noexcept;
 int32_t BuildCityFoundingUnitRule(RuleIdentity ids, bool enable, city_founding_unit::Rule& out) noexcept;
+int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out) noexcept;
 
 } // namespace rerevved::rules_bundle

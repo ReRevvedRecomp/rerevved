@@ -161,6 +161,17 @@ struct Registry<city_founding_unit::Rule>
     static constexpr auto    commit        = city_founding_unit::CommitCandidate;
 };
 
+template <>
+struct Registry<naval_city_attack::Rule>
+{
+    static constexpr Domain  domain        = Domain::NavalCityAttackRule;
+    static constexpr int32_t internalError = naval_city_attack::kInternalError;
+    static constexpr auto    normalize     = naval_city_attack::NormalizeRequest;
+    static constexpr auto    lock          = naval_city_attack::AcquirePublicationLock;
+    static constexpr auto    build         = naval_city_attack::BuildCandidate;
+    static constexpr auto    commit        = naval_city_attack::CommitCandidate;
+};
+
 template <typename T>
 struct Stage
 {
@@ -337,8 +348,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, then founding units.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, then naval attacks.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>> stages;
 
     bool committed = false;
 
@@ -466,6 +477,16 @@ int32_t BuildCityFoundingUnitRule(RuleIdentity ids, bool enable, city_founding_u
     }
     rule.enable = enable ? 1 : 0;
     return city_founding_unit::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out) noexcept
+{
+    naval_city_attack::Rule rule{};
+    if (!initialize(ids, rule))
+    {
+        return naval_city_attack::kInvalidArgument;
+    }
+    return naval_city_attack::NormalizeRequest(&rule, out);
 }
 
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept

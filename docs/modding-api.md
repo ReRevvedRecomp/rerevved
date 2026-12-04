@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all eleven kinds below.
+allowed. The title advertises all twelve kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -95,6 +95,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `building_yield` | `civilization`, `building`, `yield`, `amount` |
 | `wonder_completion_technology` | `wonder`, `technology` |
 | `city_founding_unit` | `unit`, `upgrades` (array) |
+| `naval_city_attack` | none |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -228,6 +229,74 @@ each founding route and that capture, setup, and load paths are excluded. They
 must also verify Loyalty defense and retention across save/load, and
 presentation after the grant. Multiplayer authority and synchronization require
 separate validation.
+
+## Naval city attack rule
+
+The `naval_city_attack` kind in `rerevved.rules` version 1 lets ships attack
+enemy cities. It has no fields beyond `id` and `kind`. Declare
+`requires = ["naval_city_attack"]` in the Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.naval-city-attack",
+    rules = {
+        { id = "naval-city-attack", kind = "naval_city_attack" },
+    },
+}
+```
+
+While at least one such rule is published, the behavior is on. Several
+provider and rule identities may coexist; identical normalized replay is
+idempotent. With no rule, or while Standard Rules suspend mod rules, the game
+is exactly native.
+
+Native `sub_82CF0268` returns 0 for a ship aimed at any land tile. Two hooks
+override that result to 1 at its callers: the selected-unit command path
+(`0x82D2C480`, before the displaced `mr r25,r3`) and the AI direction filter in
+`sub_82CBF570` (`0x82CC0000`, before the displaced `cmpwi cr6,r3,0`). The
+override applies only when the native result is 0 and all of these hold:
+
+- the actor's definition flag word has bit `0x2` (ships, types 19 to 23) and
+  the actor is not a Galley (type 20);
+- the target tile has the city flag `0x1` and not `0x8000`;
+- the tile owner differs from the acting player, and both are below the native
+  active player count (word `0x82F700AC`) that the occupant lookup scans;
+- at least one live unit owned by the tile owner stands on the tile, and no live
+  unit of another player does. Every record the native lookup scans in every active
+  player block is read; an unreadable record keeps the native result.
+
+A non-city land tile is never admitted. The native war, treaty and allied-city
+tests after the helper stay in force.
+
+The cursor classifier `sub_82CF5D30` calls the same helper and selects the
+blocked cursor on 0. A hook there (`0x82CF6620`, before the displaced
+`cmpwi cr6,r3,0`) applies the same test, so the cursor over an admitted city is
+not the blocked one. It marks no unit.
+
+As a safeguard, another hook before the displaced `lwz r7,-21248(r11)` at
+`0x82D2CDFC` refuses the selected-unit Move 17 submit of a ship the gate hook
+admitted on the same pass. It releases the busy bit, the budget, the pending
+command and any selection that names the unit, as a refused command must, and
+resumes at the handler's consumed-command return `0x82D2D2E0`. The gate is forced
+only when every word that release writes is writable, and a marked unit is refused
+even if the rule has been withdrawn since; a write that still fails is skipped. A ship is never
+moved onto the city tile by this rule.
+
+For an attacking ship against a unit on a city tile, two strength changes apply
+inside the combat resolver, so the AI evaluation modes see the same values as
+the battle. The attacker core is not halved, and the attacker side receives no
+naval support. The defender side stays native.
+
+Native code gives a winning ship no landfall: `sub_82CD7A60` returns 0 for it,
+and `0x82D2CBD0` refuses a ship entering an empty foreign city, so no hook
+covers either and a city cannot be captured by a ship.
+
+The hooks are in [naval_city_attack_hooks.toml](../config/naval_city_attack_hooks.toml)
+and [naval_city_attack_hooks.cpp](../src/naval_city_attack_hooks.cpp); the
+decisions are pure functions in
+[naval_city_attack_rules.cpp](../src/naval_city_attack_rules.cpp). A ship
+attacking an enemy city, with the cursor no longer blocked over it, was observed
+in the running title. Use by the AI and the Galley refusal are unverified.
 
 ## Building and Wonder effects
 

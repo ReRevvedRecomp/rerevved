@@ -42,6 +42,7 @@ const Schema schemas[] = {
     { "building_yield", { "civilization", "building", "yield", "amount" } },
     { "wonder_completion_technology", { "wonder", "technology" } },
     { "city_founding_unit", { "unit", "upgrades" } },
+    { "naval_city_attack", {} },
 };
 
 struct EffectRequest
@@ -615,6 +616,9 @@ private:
                     status = BuildCityFoundingUnitRule(ids, true, mapped.emplace<city_founding_unit::Rule>());
                     break;
                 }
+                case 11:
+                    status = BuildNavalCityAttackRule(ids, mapped.emplace<naval_city_attack::Rule>());
+                    break;
             }
             if (status != 0)
             {
