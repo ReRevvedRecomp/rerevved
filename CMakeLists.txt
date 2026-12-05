@@ -522,6 +522,9 @@ list(APPEND REREVVED_SOURCES
     src/naval_air_rank_rules.cpp
     src/naval_air_rank_rules.h
     src/naval_air_rank_hooks.cpp
+    src/naval_air_upgrade_rules.cpp
+    src/naval_air_upgrade_rules.h
+    src/naval_air_upgrade_hooks.cpp
     src/game_language.cpp
     src/game_language.h
     src/gotw_practice.cpp

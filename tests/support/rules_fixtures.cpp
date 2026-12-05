@@ -146,6 +146,7 @@ void reset()
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
     naval_air_rank::ResetForTests();
+    naval_air_upgrade::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -197,6 +198,10 @@ std::string snapshot()
     const bool rankEnabled = naval_air_rank::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&rankCount), sizeof(rankCount));
     bytes.append(reinterpret_cast<const char*>(&rankEnabled), sizeof(rankEnabled));
+    const auto upgradeCount   = naval_air_upgrade::RuleCount();
+    const bool upgradeEnabled = naval_air_upgrade::IsEnabled();
+    bytes.append(reinterpret_cast<const char*>(&upgradeCount), sizeof(upgradeCount));
+    bytes.append(reinterpret_cast<const char*>(&upgradeEnabled), sizeof(upgradeEnabled));
     return bytes;
 }
 

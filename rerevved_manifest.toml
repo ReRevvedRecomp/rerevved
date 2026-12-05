@@ -16,6 +16,7 @@ includes = [
     "config/unit_rules_hooks.toml",
     "config/naval_city_attack_hooks.toml",
     "config/naval_air_rank_hooks.toml",
+    "config/naval_air_upgrade_hooks.toml",
     "config/civilization_rules_hooks.toml",
     "config/nation_select_text_hooks.toml",
     "config/city_effect_hooks.toml",

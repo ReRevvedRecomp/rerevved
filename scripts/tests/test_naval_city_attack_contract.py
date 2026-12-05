@@ -164,7 +164,7 @@ class NavalCityAttackContractTests(unittest.TestCase):
         schema = host.split("const Schema schemas[] = {", 1)[1].split("};", 1)[0]
         self.assertIn('{ "naval_city_attack", {} }', schema)
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-2],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-3],
             "naval_city_attack",
         )
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")

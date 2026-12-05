@@ -131,12 +131,12 @@ class NavalAirRankContractTests(unittest.TestCase):
         self.assertEqual(source.count("REXCVAR_DEFINE_"), 0)
         self.assertEqual(source.count("IsEnabled()"), 3)
 
-    def test_kind_is_bound_and_staged_last(self) -> None:
+    def test_kind_is_bound_in_schema_order(self) -> None:
         host = (ROOT / "src/mod_script_rules.cpp").read_text(encoding="utf-8")
         schema = host.split("const Schema schemas[] = {", 1)[1].split("};", 1)[0]
         self.assertIn('{ "naval_air_rank", {} }', schema)
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-1],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-2],
             "naval_air_rank",
         )
         self.assertIn("case 12:", host)

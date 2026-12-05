@@ -1,0 +1,151 @@
+# Naval and air upgrade rules for ships, Bomber and Fighter.
+
+# In sub_82CEFF98, before displaced addi r10,r7,1. r6 unit record offset.
+[[midasm_hook]]
+address = 0x82CF0034
+name = "ExhaustNavalAirUpgradeEligibility"
+registers = ["r6"]
+jump_address_on_true = 0x82CF0064
+
+# Before displaced cmpwi cr6,r3,0. r3 definition flags & 0x6, r6 sign-extended unit type.
+[[midasm_hook]]
+address = 0x82CF0058
+name = "ApplyNavalAirUpgradeEligibilityGate"
+registers = ["r3", "r6"]
+
+# Before displaced cmpwi cr6,r10,0. r10 definition flags & 0x6, r31 attacker unit record offset.
+[[midasm_hook]]
+address = 0x82CD9134
+name = "ApplyNavalAirUpgradeAttackerArmText"
+registers = ["r10", "r31"]
+
+# Before displaced cmpwi cr6,r7,0. r22 defender unit record offset.
+[[midasm_hook]]
+address = 0x82CD949C
+name = "ApplyNavalAirUpgradeDefenderArmText"
+registers = ["r7", "r22"]
+
+# Before displaced cmpwi cr6,r4,0. r31 attacker unit record offset.
+[[midasm_hook]]
+address = 0x82CD91F4
+name = "ApplyNavalAirUpgradeAttackerPopupGate"
+registers = ["r4", "r31"]
+
+# Before displaced cmpwi cr6,r5,0. r22 defender unit record offset.
+[[midasm_hook]]
+address = 0x82CD957C
+name = "ApplyNavalAirUpgradeDefenderPopupGate"
+registers = ["r5", "r22"]
+
+# In sub_82CF45D8, before displaced cmpwi cr6,r31,6. r31 candidate index, r18 player, r17 slot,
+# r25 tries so far, r27 held bits including the rows already offered.
+[[midasm_hook]]
+address = 0x82CF479C
+name = "PickNavalAirUpgradeCandidate"
+registers = ["r31", "r18", "r17", "r25", "r27"]
+
+# Before displaced cmpwi cr6,r29,9. r29 next bit, r27 its mask.
+[[midasm_hook]]
+address = 0x82CF4730
+name = "ExtendNavalAirUpgradeList"
+registers = ["r29", "r27", "r18", "r17"]
+jump_address_on_true = 0x82CF46C8
+
+# Before displaced addi r1,r1,304.
+[[midasm_hook]]
+address = 0x82CF4950
+name = "ClearNavalAirUpgradePrompt"
+registers = ["r1"]
+
+# Before displaced lwz r3,0(r21), after native lwz r5,0(r3). r10 token descriptor (name pointer
+# at +8), r24 argument cursor (the index is the int before it), r5 string appended.
+[[midasm_hook]]
+address = 0x82E69324
+name = "ApplyNavalAirUpgradeText"
+registers = ["r5", "r10", "r24"]
+
+# Before displaced cmplwi cr6,r30,8. r30 upgrade index, r4 key string.
+[[midasm_hook]]
+address = 0x821BCBB4
+name = "ApplyNavalAirUpgradeIcon"
+registers = ["r30", "r4"]
+jump_address_on_true = 0x821BCC60
+
+# Before displaced cmplwi cr6,r31,9. r31 next bit, r30 unit record offset.
+[[midasm_hook]]
+address = 0x82DECA1C
+name = "ExtendNavalAirUpgradePanel"
+registers = ["r31", "r30"]
+jump_address_on_true = 0x82DEC940
+
+# Before displaced bgt cr6,0x82DECA04. r31 bit, r30 unit record offset, r4 label string, r26 unit
+# ordinal on the card, r1 frame holding the label list at r1 + 180.
+[[midasm_hook]]
+address = 0x82DEC978
+name = "LabelNavalAirUpgradePanel"
+registers = ["r31", "r30", "r4", "r26", "r1"]
+jump_address_on_true = 0x82DEC9FC
+
+# Upgrade grant (command 22), before displaced sthx r10,r30,r11, which stores unit action
+# 2 for a unit the viewer sees. r30 is the unit record offset. True resumes after the store.
+[[midasm_hook]]
+address = 0x82CE07A4
+name = "SkipNavalAirUpgradeGrantAction"
+registers = ["r30"]
+jump_address_on_true = 0x82CE07A8
+
+# Combat resolver attacker modifier sum, before displaced add r31,r3,r16 (the instruction
+# after bl 0x82CFC0A8, which unit_rules_hooks.toml hooks at 0x82CDABBC). r3 is the native
+# upgrade percent, r26 and r29 the attacker player and slot, r25 and r30 the defender. The
+# attack text list is at r1 + 336.
+[[midasm_hook]]
+address = 0x82CDABC4
+name = "ApplyNavalAirUpgradeAttackPercent"
+registers = ["r3", "r26", "r29", "r25", "r30", "r1"]
+
+# Before displaced add r29,r3,r17 after bl 0x82CFBED0. r25 and r30 defender, r26 and r29 attacker,
+# defense text list at r1 + 592.
+[[midasm_hook]]
+address = 0x82CDAC18
+name = "ApplyNavalAirUpgradeDefensePercent"
+registers = ["r3", "r25", "r30", "r26", "r29", "r1"]
+
+# Before displaced divw r11,r14,r6. r14 candidate ship strength numerator, r30 player, r29 slot.
+# The city rule at 0x82CDA200 zeroes the scaled result afterwards.
+[[midasm_hook]]
+address = 0x82CDA0D4
+name = "ApplyNavalAirUpgradeAttackerSupport"
+registers = ["r14", "r30", "r29"]
+
+# Before displaced divw r11,r14,r5. r14 candidate ship strength numerator, r30 player, r29 slot.
+[[midasm_hook]]
+address = 0x82CDA190
+name = "ApplyNavalAirUpgradeDefenderSupport"
+registers = ["r14", "r30", "r29"]
+
+# Upgrade grant (command 22), before displaced addi r11,r28,12. r30 unit record offset, r29 upgrade
+# index just stored.
+[[midasm_hook]]
+address = 0x82CE0764
+name = "ApplyNavalAirUpgradeGrantMovement"
+registers = ["r30", "r29"]
+
+# Before displaced lwzx r10,r31,r22. r31 unit record offset.
+[[midasm_hook]]
+address = 0x82D208C4
+name = "ApplyNavalAirUpgradeRefillMovement"
+registers = ["r31"]
+
+# In sub_82D06AA0, before displaced addi r11,r31,28 after bl 0x82CFBED0 with no attacker. r3 native
+# defense percent, r25 and r22 candidate defender player and slot, r20 attacker unit type or -1.
+[[midasm_hook]]
+address = 0x82D06DCC
+name = "ApplyNavalAirUpgradeDefenderChoice"
+registers = ["r3", "r25", "r22", "r20"]
+
+# In sub_82CF4990, before displaced cmpwi cr6,r30,9. r30 next bit, r29 unit record offset.
+[[midasm_hook]]
+address = 0x82CF4AB8
+name = "NameNavalAirUpgradeUnit"
+registers = ["r30", "r29"]
+jump_address_on_true = 0x82CF4AC4

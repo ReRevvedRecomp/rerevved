@@ -183,6 +183,17 @@ struct Registry<naval_air_rank::Rule>
     static constexpr auto    commit        = naval_air_rank::CommitCandidate;
 };
 
+template <>
+struct Registry<naval_air_upgrade::Rule>
+{
+    static constexpr Domain  domain        = Domain::NavalAirUpgradeRule;
+    static constexpr int32_t internalError = naval_air_upgrade::kInternalError;
+    static constexpr auto    normalize     = naval_air_upgrade::NormalizeRequest;
+    static constexpr auto    lock          = naval_air_upgrade::AcquirePublicationLock;
+    static constexpr auto    build         = naval_air_upgrade::BuildCandidate;
+    static constexpr auto    commit        = naval_air_upgrade::CommitCandidate;
+};
+
 template <typename T>
 struct Stage
 {
@@ -304,6 +315,28 @@ constexpr Token surfaces[]          = {
 };
 constexpr Token displayForms[] = { { "unit", UNIT_DISPLAY_FORM_UNIT } };
 
+constexpr Token upgradeClasses[] = { { "ship", naval_air_upgrade::kClassShip }, { "plane", naval_air_upgrade::kClassPlane } };
+// The nine native upgrade icon keys, in native index order. Any other valid key is a package key.
+constexpr Token upgradeIcons[] = {
+    { "blitz", 0 }, { "infiltration", 1 }, { "guerilla", 2 }, { "loyalty", 3 }, { "engineer", 4 }, { "leadership", 5 }, { "march", 6 }, { "medic", 7 }, { "scout", 8 }
+};
+constexpr Token upgradeEffects[] = {
+    { "attack_percent", naval_air_upgrade::kEffectAttackPercent },
+    { "defense_percent", naval_air_upgrade::kEffectDefensePercent },
+    { "movement", naval_air_upgrade::kEffectMovement },
+    { "naval_support_percent", naval_air_upgrade::kEffectNavalSupportPercent }
+};
+constexpr Token upgradeTargets[] = {
+    { "city", naval_air_upgrade::kAgainstCity }, { "ship", naval_air_upgrade::kAgainstShip }, { "air", naval_air_upgrade::kAgainstAir }, { "land", naval_air_upgrade::kAgainstLand }, { "any", naval_air_upgrade::kAgainstAny }
+};
+
+template <size_t N>
+bool containsToken(const Token (&table)[N], std::string_view value) noexcept
+{
+    int32_t mapped = 0;
+    return mapToken(value, table, mapped);
+}
+
 struct ParameterMapping
 {
     std::string_view                     kind;
@@ -326,6 +359,21 @@ bool copyString(std::string_view input, char (&out)[N]) noexcept
         return false;
     }
     std::memcpy(out, input.data(), input.size());
+    return true;
+}
+
+// A native token maps to its position; any other valid package key selects kIconPackage.
+bool mapUpgradeIcon(std::string_view value, naval_air_upgrade::Rule& rule) noexcept
+{
+    if (mapToken(value, upgradeIcons, rule.icon))
+    {
+        return true;
+    }
+    if (!naval_air_upgrade::IsValidIconKey(value) || !copyString(value, rule.iconKey))
+    {
+        return false;
+    }
+    rule.icon = naval_air_upgrade::kIconPackage;
     return true;
 }
 
@@ -359,8 +407,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank, then naval and air upgrades.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>> stages;
 
     bool committed = false;
 
@@ -510,8 +558,53 @@ int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexc
     return naval_air_rank::NormalizeRequest(&rule, out);
 }
 
+int32_t BuildNavalAirUpgradeRule(RuleIdentity ids, const UpgradeFields& fields, naval_air_upgrade::Rule& out, const char** reason) noexcept
+{
+    naval_air_upgrade::Rule rule{};
+    const auto              fail = [&](const char* field)
+    {
+        if (reason)
+            *reason = field;
+        return naval_air_upgrade::kInvalidArgument;
+    };
+    if (!initialize(ids, rule))
+    {
+        return fail("id: invalid");
+    }
+    rule.slot   = fields.slot;
+    rule.amount = fields.amount;
+    // Absent `against` stays kAgainstNone; every other field must name a token.
+    if (!mapToken(fields.unitClass, upgradeClasses, rule.unitClass))
+        return fail("class: invalid token");
+    if (!mapUpgradeIcon(fields.icon, rule))
+        return fail("icon: invalid token");
+    if (!mapToken(fields.effect, upgradeEffects, rule.effect))
+        return fail("effect: invalid token");
+    if (!fields.against.empty() && !mapToken(fields.against, upgradeTargets, rule.against))
+        return fail("against: invalid token");
+    if (!copyString(fields.name, rule.name))
+        return fail(naval_air_upgrade::kNameReason);
+    if (!copyString(fields.moniker, rule.moniker))
+        return fail(naval_air_upgrade::kMonikerReason);
+    if (!copyString(fields.description, rule.description))
+        return fail(naval_air_upgrade::kDescriptionReason);
+    if (const char* invalid = naval_air_upgrade::InvalidReason(rule))
+        return fail(invalid);
+    return naval_air_upgrade::NormalizeRequest(&rule, out);
+}
+
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept
 {
+    if (kind == "naval_air_upgrade")
+    {
+        if (field == "class")
+            return containsToken(upgradeClasses, value);
+        if (field == "icon")
+            return containsToken(upgradeIcons, value) || naval_air_upgrade::IsValidIconKey(value);
+        if (field == "effect")
+            return containsToken(upgradeEffects, value);
+        return field == "against" && containsToken(upgradeTargets, value);
+    }
     bool parameterField = false;
     for (const auto& mapping : parameterMappings)
     {
@@ -585,6 +678,23 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             values += ", ";
         values += value;
     };
+    if (kind == "naval_air_upgrade")
+    {
+        const auto list = [&](const auto& table)
+        {
+            for (const auto& token : table)
+                append(token.name);
+        };
+        if (field == "class")
+            list(upgradeClasses);
+        else if (field == "icon")
+            list(upgradeIcons);
+        else if (field == "effect")
+            list(upgradeEffects);
+        else if (field == "against")
+            list(upgradeTargets);
+        return values;
+    }
     for (const auto& mapping : parameterMappings)
     {
         if (mapping.kind == kind)
