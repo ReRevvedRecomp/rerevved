@@ -53,6 +53,13 @@ name = "SuppressStaleFirstDiscoveryCaption"
 registers = ["r15", "r16", "r29"]
 jump_address_on_true = 0x82D0A280
 
+# A battle between two air units stores a playback rate of 2.0, 3.0 or 4.0 in
+# the pace global. Fast combat multiplies that rate by four, which leaves a
+# value the later divisor override does not match.
+[[midasm_hook]]
+address = 0x82D670DC
+name = "ApplyAirCombatPaceOverride"
+
 # Fast combat selects the guest's native 0.5 presentation divisor only after
 # setup selected a native 2.0, 1.5 or 1.0 divisor.
 [[midasm_hook]]

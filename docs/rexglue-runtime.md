@@ -1215,7 +1215,9 @@ Otherwise the retail callback runs.
 
 The `combat_speed` setting accepts `normal` or `fast` and defaults to `normal`.
 `fast` uses the guest's native faster combat presentation pace while preserving
-resolution and completion. Network games always use the normal pace.
+resolution and completion. A battle between two air units has no native faster
+pace. There `fast` plays the native sequence at four times its rate. Network
+games always use the normal pace.
 
 ## Unit movement setting
 
