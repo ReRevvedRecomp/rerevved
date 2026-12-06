@@ -19,7 +19,6 @@
 #include <rex/system/xmemory.h>
 
 REXCVAR_DECLARE(bool, one_city_challenge);
-REXCVAR_DECLARE(bool, occ_trace);
 
 namespace
 {
@@ -204,7 +203,6 @@ TEST_CASE("occ_village_settlers_hook", "[ctest][occ-settings]")
 TEST_CASE("occ_ai_expansion_hook", "[ctest][occ-settings]")
 {
     REREVVED_RESTORE_CVAR(one_city_challenge);
-    REREVVED_RESTORE_CVAR(occ_trace);
     World world;
     auto& context = *world.thread->context();
     world.Word(kStack + 0x1C4, 3);
@@ -226,11 +224,6 @@ TEST_CASE("occ_ai_expansion_hook", "[ctest][occ-settings]")
 
     occ::RestoreForGame({ true, occ::kMinimumPopulation });
     UNSCOPED_INFO("enabled OCC skips the AI expansion arm without changing registers or memory");
-    CHECK(GuardOccAiExpansion(context.r1, context.r24, context.r29));
-    expectUnchanged();
-
-    REXCVAR_SET(occ_trace, true);
-    UNSCOPED_INFO("tracing the refusal does not change the result");
     CHECK(GuardOccAiExpansion(context.r1, context.r24, context.r29));
     expectUnchanged();
 

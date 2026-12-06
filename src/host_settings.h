@@ -136,10 +136,6 @@ void             PublishLocalModSnapshot(LocalModSnapshot snapshot);
 void             InvalidateLocalModSnapshot() noexcept;
 LocalModSnapshot LocalModSnapshotForSettings();
 
-// Publishing identities alone clears content verification.
-void                PublishLocalMods(std::vector<ModRef> mods);
-std::vector<ModRef> LocalMods();
-
 // This machine's gameplay preferences and accepted mod metadata.
 HostSettings LocalSettings();
 
@@ -167,12 +163,5 @@ struct MatchPlan
 
 // localNativeActive: a non-Lua mod runs here, which only a restart can turn off.
 MatchPlan PlanHostMatch(const HostSettings& host, const std::vector<InstalledMod>& installed, bool localNativeActive);
-
-// Returns -1 with source "unavailable" when a network game has no valid prepared
-// snapshot. Use ResolveForGame to validate all gameplay settings.
-int32_t ResolveAiLimit(bool                             networkGame,
-                       const rex::session_data::Status& status,
-                       int32_t                          local,
-                       std::string*                     source);
 
 } // namespace rerevved::host_settings

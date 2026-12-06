@@ -462,11 +462,6 @@ NativeDrawFamily MakeSceneMenuDrawFamilyFor(ReadMemory read, NativeDrawFamilySha
                                                          });
 }
 
-NativeDrawFamily MakeSceneMenuDrawFamily(ReadMemory read, NativeDrawFamilyShader shader)
-{
-    return MakeSceneMenuDrawFamilyFor(std::move(read), std::move(shader), kSceneMenuIdentity);
-}
-
 NativeDrawFamily MakeSceneMenuCatalogFamily(ReadMemory read, SceneMenuDrawCatalog catalog, SceneMeshIdentity identity)
 {
     auto backdrop = MakeSceneMenuDrawFamilyFor(read, std::move(catalog.backdrop), identity);

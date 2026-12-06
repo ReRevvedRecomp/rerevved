@@ -119,8 +119,6 @@ def compat_hooks() -> list[dict]:
                 "SkipBalancedIndiaStartingResource",
             }:
                 continue
-            if path == "terrain_hooks.toml" and hook["name"].startswith("Trace"):
-                continue
             hooks.append(hook)
     return hooks
 
@@ -5545,12 +5543,6 @@ class DeveloperBoundaryTests(unittest.TestCase):
             self.assertEqual(developer["inherits"], f"{platform}-release")
             self.assertEqual(developer["cacheVariables"]["REREVVED_DEVELOPER"], "ON")
             self.assertEqual(developer["cacheVariables"]["BUILD_TESTING"], "ON")
-        self.assertEqual(
-            configure["win-amd64-developer"]["cacheVariables"][
-                "REREVVED_PREPARED_TESTS"
-            ],
-            "ON",
-        )
         builds = {p["name"] for p in presets["buildPresets"]}
         tests = {p["name"] for p in presets["testPresets"]}
         for name in (

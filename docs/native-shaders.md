@@ -177,9 +177,4 @@ declares it as `bool` in its SPIR-V variant; the edit requires the one exact
 translated declaration. Other pixel shaders and all DXIL sources keep the
 translated declaration.
 
-This tool generates shader artifacts. The optional Windows
-[offscreen draw comparison](../tools/README.md#offline-vulkan-draw-comparison)
-consumes one exact validated specialization and compares native Vulkan and
-D3D12 color samples. It rejects changed module identities, unsupported state,
-and pixel mismatches. Runtime Vulkan rendering, FPS evidence, coverage of the full game,
-and replacement of Xenos are not established by that comparison.
+This tool generates shader artifacts.

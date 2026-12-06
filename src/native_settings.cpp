@@ -516,34 +516,6 @@ std::optional<std::string> NormalizeWeek(std::string_view text)
     return std::to_string(value);
 }
 
-std::string_view TimingNote(Timing timing)
-{
-    switch (timing)
-    {
-        case Timing::kRestart:
-            return kNoteRestart;
-        case Timing::kNextGame:
-            return kNoteNextGame;
-        case Timing::kLive:
-            break;
-    }
-    return {};
-}
-
-std::string_view OutcomeNote(ApplyStatus status)
-{
-    switch (status)
-    {
-        case ApplyStatus::kRejected:
-            return kNoteRejected;
-        case ApplyStatus::kUnsaved:
-            return kNoteUnsaved;
-        case ApplyStatus::kSaved:
-            break;
-    }
-    return {};
-}
-
 std::string_view ActionCaptionKey(std::string_view key)
 {
     if (key == "online_host_start")

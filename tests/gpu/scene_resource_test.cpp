@@ -1992,7 +1992,7 @@ TEST_CASE("scene_resource", "[ctest][scene-resource]")
     }
     UNSCOPED_INFO("empty creations leave capacity for textures");
     REQUIRE(storage.Set(8194, { { 0x1000, 0x1000 } }));
-    // tests/gpu/native_prepared_bc1_64_fixture.h:26, selected captured bytes.
+    // Selected captured bytes.
     const SceneFetch captured{ 0x01000002, 0x1BC73052, 0x0007E03F, 0x00A80D10, 0x00000183, 0x1BC6FA18 };
     const auto       bc1 = DecodeSceneFetch(captured);
     UNSCOPED_INFO("captured BC1 packed-mip descriptor fixture");

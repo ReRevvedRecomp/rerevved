@@ -10,14 +10,11 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xmemory.h>
-
-REXCVAR_DECLARE(bool, raging_barbarians_trace);
 
 namespace
 {
@@ -78,7 +75,6 @@ constexpr NativeWord kProfile[] = {
 
 std::atomic<bool>     unavailableWarning{ false };
 std::atomic<uint64_t> malformed{ 0 };
-std::atomic<uint64_t> refusals{ 0 };
 
 struct ThreadTokens
 {
@@ -255,36 +251,7 @@ bool protectedCity(int32_t ordinal, int32_t barbarian, std::optional<grace::Poin
     return grace::ProtectedCity(city, barbarian, target);
 }
 
-void trace(const grace::Words& words, int32_t slot, grace::Point target, int32_t city, int32_t year, bool busy, bool token, bool special) noexcept
-{
-    const auto count = ++refusals;
-    try
-    {
-        if (REXCVAR_GET(raging_barbarians_trace))
-        {
-            REXLOG_INFO("Capital grace: refused={} command={} P={} K={} target=({}, {}) city={} year={} fresh={} busy={} token_refused={} token_imbalances={} token_capacity_failures={} special={}",
-                        count,
-                        words[0],
-                        words[1],
-                        slot,
-                        target.x,
-                        target.y,
-                        city,
-                        year,
-                        slot >= 0 && !busy,
-                        busy,
-                        token,
-                        tokens().Imbalances(),
-                        tokens().CapacityFailures(),
-                        special);
-        }
-    }
-    catch (...)
-    {
-    }
-}
-
-bool refuseActor(const grace::Words& words, uint32_t record, uint32_t address, const grace::Actor& actor, int32_t slot, grace::Point target, int32_t city, int32_t year, bool special)
+bool refuseActor(const grace::Words& words, uint32_t record, uint32_t address, const grace::Actor& actor, int32_t slot, [[maybe_unused]] grace::Point target, [[maybe_unused]] int32_t city, [[maybe_unused]] int32_t year, [[maybe_unused]] bool special)
 {
     const auto        player = static_cast<int32_t>(words[1]);
     grace::Retirement plan{};
@@ -324,8 +291,7 @@ bool refuseActor(const grace::Words& words, uint32_t record, uint32_t address, c
             writeMinusOne(cache);
         }
     }
-    const bool matched = tokens().Refuse(record, words);
-    trace(words, slot, target, city, year, (actor.flags & 1) != 0, matched, special);
+    tokens().Refuse(record, words);
     return true;
 }
 
@@ -369,8 +335,7 @@ bool GuardCapitalGraceAdmission(PPCRegister& record, PPCRegister& command, PPCRe
             {
                 return false;
             }
-            const bool matched = tokens().Refuse(record.u32, words);
-            trace(words, -1, { -1, -1 }, argument.s32, year, false, matched, false);
+            tokens().Refuse(record.u32, words);
             return true;
         }
         const auto slot    = grace::ActorSlot(words);
@@ -454,7 +419,6 @@ bool GuardCapitalGraceCapture(PPCRegister& city, PPCRegister& newOwner)
         {
             return false;
         }
-        trace({ 27, newOwner.u32, city.u32, 0, 0 }, -1, { -1, -1 }, city.s32, year, false, false, false);
         return true;
     }
     catch (...)

@@ -336,12 +336,6 @@ constexpr UnitMovement ParseUnitMovement(std::string_view text) noexcept
                                                                    : UnitMovement::Normal;
 }
 
-constexpr std::string_view UnitMovementName(UnitMovement movement) noexcept
-{
-    return movement == UnitMovement::Fast ? "fast" : movement == UnitMovement::Instant ? "instant"
-                                                                                       : "normal";
-}
-
 constexpr int32_t kFastMovementFactor = 3;
 // Largest quantum with quantum + quantum / 2 fitting a signed 32-bit word.
 constexpr int32_t kMaxMovementQuantum = 1431655765;

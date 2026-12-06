@@ -25,17 +25,6 @@ struct NativeFrameReplayRecipe
     bool returnResolvedOutput = false;
 };
 
-struct NativeDrawFramesRecipe
-{
-    // Consecutive full-width frames start with native black/far clears and
-    // the first draw's captured clear alpha.
-    // The executor retains its device across frames and color/depth between draws.
-    std::vector<std::vector<NativeDrawReplayRecipe>> frames;
-    std::filesystem::path                            outputDirectory;
-};
-
-bool ValidateNativeDrawFramesRecipe(const NativeDrawFramesRecipe& recipe, std::string& error);
-
 // Validates one owned full-width frame without copying its draw inputs.
 bool ValidateNativeDrawFrame(std::span<const NativeDrawReplayRecipe> draws, std::string& error);
 

@@ -323,8 +323,8 @@ void checkRawResolve()
     std::cout << "Native raw resolve encodes to the swapped, tiled guest image\n";
 }
 
-// Alias and bytes paths agree through the shared SRV swizzle.
-void checkAliasBytes()
+// The surface view rule and the bytes path agree through the shared SRV swizzle.
+void checkSurfaceFormBytes()
 {
     constexpr std::uint32_t                                                       size = 1024, base = 0x1E3B0000;
     const std::array<std::pair<NativeDrawReplayScissor, std::array<float, 4>>, 4> patches{ {
@@ -363,7 +363,7 @@ void checkAliasBytes()
 
     NativeRendererD3D12 renderer;
     std::string         error;
-    UNSCOPED_INFO("alias bytes stream: " + error);
+    UNSCOPED_INFO("surface bytes stream: " + error);
     REQUIRE(renderer.StartDrawStream(error));
     std::size_t checked = 0;
     for (const auto& form : forms)
@@ -423,24 +423,11 @@ void checkAliasBytes()
                     UNSCOPED_INFO("the bytes path decodes: " + error);
                     REQUIRE(DecodeNativeTexture(fetch, bytes, {}, decoded, error));
 
-                    NativePendingResolve pending;
-                    pending.mark      = 1;
-                    pending.textureId = 7;
-                    pending.chain     = 1;
-                    pending.epoch     = 1;
-                    pending.destFetch = copy.destFetch;
-                    pending.destInfo  = copy.destInfo;
-                    pending.destBase  = copy.destBase;
-                    pending.destEnd   = std::uint64_t(base) + image.bytes.size();
-                    pending.width = pending.height = size;
-                    pending.packing                = form.words;
-                    NativeResolveAliasTable table;
-                    table.Register(pending);
-                    const auto lookup = table.Find(fetch, 0, 1, 1, true);
-                    UNSCOPED_INFO("the table aliases the fetch");
-                    REQUIRE((lookup && std::holds_alternative<NativeResolvedAlias>(*lookup)));
-                    const auto& alias = std::get<NativeResolvedAlias>(*lookup).texture;
-                    UNSCOPED_INFO("the alias layout is the decoded texture's");
+                    NativeResolvedTexture alias;
+                    const auto            refusal = ResolveSurfaceForm(fetch, copy, form.words, alias);
+                    UNSCOPED_INFO(std::format("the surface view rule takes the fetch, refused as condition {}", refusal));
+                    REQUIRE(refusal == kResolveSurfaceFormConditions);
+                    UNSCOPED_INFO("the view layout is the decoded texture's");
                     REQUIRE((alias.layout == NativeDrawReplayTextureLayout{ decoded.width, decoded.height, decoded.format, decoded.mipLevels, decoded.dimension } &&
                              decoded.bytes.size() == raw.rawOutput.size()));
 
@@ -456,7 +443,7 @@ void checkAliasBytes()
                 }
     }
     renderer.Shutdown();
-    std::cout << "An aliased graph resolve samples the bytes path's texels in " << checked << " guest forms\n";
+    std::cout << "The surface view rule samples the bytes path's texels in " << checked << " guest forms\n";
 }
 
 // Flushes through `mark` as the ledger polls: a flush that submitted part of
@@ -1125,22 +1112,13 @@ GuestWordReader targetWords(std::uint32_t width, std::uint32_t height, bool msaa
     };
 }
 
-// With REREVVED_TEST_SURFACE_REGISTRY=1 the alias runs bind through the
-// resolve surface registry, as native_surface_registry binds in the title.
-bool surfaceRegistrySwitch()
-{
-    char value[8]{};
-    return GetEnvironmentVariableA("REREVVED_TEST_SURFACE_REGISTRY", value, sizeof(value)) != 0 && std::string(value) == "1";
-}
-
 struct AliasResetRun
 {
     std::vector<std::uint8_t> shown;
-    NativeResolveGraphStats   stats;
 };
 
-// Alias mode binds the graph texture; without it, the draw samples the
-// bytes-path resolve image.
+// `alias` binds the resolve surface; otherwise the draw samples the bytes-path
+// resolve image.
 AliasResetRun aliasResetRun(bool alias)
 {
     const auto clear = [](const GuestTarget& target, NativeDrawReplayScissor rectangle, std::array<float, 4> value)
@@ -1223,9 +1201,8 @@ AliasResetRun aliasResetRun(bool alias)
         config.readback           = true;
         config.resolveGraph       = true;
         config.eagerGraphSegments = true;
-        config.resolveAlias       = alias;
         config.timing             = true;
-        if (alias && surfaceRegistrySwitch())
+        if (alias)
             config.surfaces = std::make_shared<ResolveSurfaceRegistry>();
         bool onScreen     = false;
         config.readTarget = [&onScreen, presented = targetWords(1280, 720, true, 0), offScreen = targetWords(1024, 1024, false, 0x300)](std::uint32_t address, std::uint32_t& out)
@@ -1327,7 +1304,6 @@ AliasResetRun aliasResetRun(bool alias)
         UNSCOPED_INFO("the presented output: " + output.error);
         REQUIRE((output.success && output.resolvedOutput.size() == kPlaneBytes));
         run.shown = output.resolvedOutput;
-        run.stats = assembler.ResolveGraphStats();
         UNSCOPED_INFO("the epoch leaves no failure");
         REQUIRE((!assembler.Failure() && !source.Failure()));
         source.Close();
@@ -1341,11 +1317,6 @@ void checkAliasAcrossReset()
 {
     const auto bytes = aliasResetRun(false);
     const auto alias = aliasResetRun(true);
-    // Bound through the registry, the draw imports the stored surface and
-    // nothing re-records.
-    const bool registry = surfaceRegistrySwitch();
-    UNSCOPED_INFO(std::format("the aliased draw binds once and its producer re-records once ({} hits, {} reproduced)", alias.stats.aliasHits, alias.stats.aliasReproduced));
-    REQUIRE((!bytes.stats.aliasHits && alias.stats.aliasHits == (registry ? 0 : 1) && alias.stats.aliasReproduced == (registry ? 0 : 1)));
     UNSCOPED_INFO("the sampled image is not uniform");
     REQUIRE((!bytes.shown.empty() && std::ranges::any_of(std::span(bytes.shown).subspan(4), [&](std::uint8_t value)
                                                          {
@@ -1854,7 +1825,6 @@ void checkOrderedSurfaceVersions(bool graph = false, bool staged = false)
         config.completion                   = &source;
         config.resolveGraph                 = graph;
         config.eagerGraphSegments           = graph;
-        config.resolveAlias                 = graph;
         config.timing                       = graph;
         config.castableGuestWords           = stream.CastableGuestWordTextures();
         config.surfaces                     = surfaces;
@@ -2775,11 +2745,11 @@ void checkOrderedGraphTiling()
         std::size_t                                         consumers = 0;
         NativeFrameAssemblerConfig                          config;
         config.completion   = &source;
-        config.resolveGraph = config.resolveAlias = config.eagerGraphSegments = config.timing = true;
-        config.castableGuestWords                                                             = castable;
-        config.surfaces                                                                       = surfaces;
-        GuestWordReader deferredTarget                                                        = read;
-        config.readTarget                                                                     = [&](std::uint32_t address, std::uint32_t& value)
+        config.resolveGraph = config.eagerGraphSegments = config.timing = true;
+        config.castableGuestWords                                       = castable;
+        config.surfaces                                                 = surfaces;
+        GuestWordReader deferredTarget                                  = read;
+        config.readTarget                                               = [&](std::uint32_t address, std::uint32_t& value)
         {
             return deferredTarget(address, value);
         };
@@ -3914,7 +3884,7 @@ TEST_CASE("native_frame_assembler_d3d12", "[ctest][release-smoke][native-frame-a
         checkTiledMrtResolves(true, true);
         checkPresentedBaseResolves();
         checkSegmentWhileTerminalInFlight();
-        checkAliasBytes();
+        checkSurfaceFormBytes();
         checkAliasAcrossReset();
         checkSurfaceRegistry();
         checkHeldSurfaceImage();

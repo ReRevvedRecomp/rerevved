@@ -217,7 +217,6 @@ add_executable(rerevved_tests
     tests/capital_grace_type24_test.cpp
     tests/research_prompt_test.cpp
     tests/resource_identity_overrides_test.cpp
-    tests/resource_identity_trace_test.cpp
     tests/resource_settings_test.cpp
     tests/retail_ui_art_test.cpp
     tests/rules_bundle_test.cpp

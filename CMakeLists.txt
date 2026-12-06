@@ -176,10 +176,6 @@ set(REREVVED_SOURCES
     src/gpu/d3d12/native_menu_panel.h
     src/gpu/d3d12/native_menu_draw.cpp
     src/gpu/d3d12/native_menu_draw.h
-    src/gpu/d3d12/native_guest_menu_draw.cpp
-    src/gpu/d3d12/native_guest_menu_draw.h
-    src/gpu/d3d12/native_menu_frame.cpp
-    src/gpu/d3d12/native_menu_frame.h
     src/gpu/d3d12/native_texture_upload.cpp
     src/gpu/d3d12/native_texture_upload.h
     src/gpu/guest_d3d/developer_hooks.h
@@ -245,8 +241,6 @@ set(REREVVED_SOURCES
     src/gpu/guest_d3d/ring_words.h
     src/gpu/guest_d3d/solid_draw_adapter.cpp
     src/gpu/guest_d3d/solid_draw_adapter.h
-    src/gpu/guest_d3d/solid_draw_reference.cpp
-    src/gpu/guest_d3d/solid_draw_reference.h
     src/gpu/diagnostics/native_renderer_guest_state.cpp
     src/gpu/diagnostics/native_renderer_guest_state.h
     src/nation_select_text.cpp
@@ -551,8 +545,6 @@ list(APPEND REREVVED_SOURCES
     src/start_resources_runtime.h
     src/resource_identity_overrides.h
     src/resource_identity_overrides.cpp
-    src/resource_identity_trace.h
-    src/resource_identity_trace.cpp
     src/resource_identity_hooks.cpp
     src/start_resources_runtime.cpp
 )
@@ -630,8 +622,6 @@ if(WIN32)
     # compile with one command, built once as objects. Targets that need other
     # include directories or options list these sources themselves.
     set(REREVVED_NATIVE_FIXTURE_SOURCES
-        tools/gameplay_input.cpp
-        tools/gameplay_input.h
         src/gpu/d3d12/native_gameplay_frame.cpp
         src/gpu/d3d12/native_gameplay_draw.cpp
         src/gpu/d3d12/native_gameplay_shaders.cpp
@@ -639,11 +629,8 @@ if(WIN32)
         src/gpu/d3d12/native_gameplay_clear.cpp
         src/gpu/d3d12/native_menu_draw.cpp
         src/gpu/guest_d3d/solid_draw_adapter.cpp
-        src/gpu/guest_d3d/solid_draw_reference.cpp
         src/gpu/d3d12/native_menu_panel.cpp
         src/gpu/guest_d3d/solid_draw_samples.cpp
-        tools/solid_adapter.cpp
-        tools/solid_adapter.h
         src/gpu/d3d12/native_renderer_d3d12.cpp
         src/gpu/d3d12/native_render_frame.cpp
         src/gpu/d3d12/native_render_frame.h
@@ -683,8 +670,6 @@ if(WIN32)
     if(REREVVED_DEVELOPER)
         add_executable(native_draw_replay
             tools/main.cpp
-            tools/sequence.cpp
-            tools/sequence.h
         )
         target_include_directories(native_draw_replay PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
@@ -704,30 +689,6 @@ if(WIN32)
             COMMAND_EXPAND_LISTS
             VERBATIM
         )
-        set(REREVVED_VULKAN_INCLUDE_DIR "$ENV{REREVVED_VULKAN_INCLUDE_DIR}" CACHE PATH "Vulkan header include directory for the offline draw comparison")
-        if(REREVVED_VULKAN_INCLUDE_DIR)
-            if(NOT EXISTS "${REREVVED_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
-                message(FATAL_ERROR "REREVVED_VULKAN_INCLUDE_DIR must contain vulkan/vulkan.h")
-            endif()
-            add_executable(native_vulkan_draw_compare
-                ${REREVVED_NATIVE_FIXTURE_SOURCES}
-                tools/vulkan_compare.cpp
-                tools/vulkan_draw.cpp
-                tools/vulkan_draw.h
-            )
-            target_include_directories(native_vulkan_draw_compare PRIVATE
-                ${CMAKE_CURRENT_SOURCE_DIR}
-                ${CMAKE_CURRENT_SOURCE_DIR}/src
-                ${REREVVED_VULKAN_INCLUDE_DIR}
-            )
-            target_link_libraries(native_vulkan_draw_compare PRIVATE rex::runtime d3d12 dxgi dxguid d3dcompiler)
-            rexglue_apply_target_settings(native_vulkan_draw_compare)
-            add_custom_command(TARGET native_vulkan_draw_compare POST_BUILD
-                COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:native_vulkan_draw_compare>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:native_vulkan_draw_compare>;$<TARGET_FILE_DIR:native_vulkan_draw_compare>>"
-                COMMAND_EXPAND_LISTS
-                VERBATIM
-            )
-        endif()
     endif()
 endif()
 

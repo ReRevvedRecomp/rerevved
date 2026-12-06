@@ -216,9 +216,7 @@ Creation calls native `0x82D11750(owner, 7, x, y)` once. Result `-1` fails;
 slot zero is valid. The returned record must retain its owner, type, slot,
 coordinates and object back-pointer. Only that unit's big-endian upgrade word
 at `+0x10` receives Loyalty bit `0x8`; rank and movement are unchanged.
-Failures log and are never retried. Optional `--city_founding_unit_trace=true`
-logs each hook's gate decision, creator result and Loyalty write; it defaults
-off.
+Failures log and are never retried.
 
 The public implementation is in [city_founding_unit_hooks.cpp](../src/city_founding_unit_hooks.cpp)
 and [city_founding_unit_rules.cpp](../src/city_founding_unit_rules.cpp), with hook

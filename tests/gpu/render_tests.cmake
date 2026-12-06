@@ -5,8 +5,6 @@
 # CTest registration and keeps its name, and the [native_gpu], [run_serial] and
 # [timeout-N] tags in the sources replace the lock and timeout properties.
 # Fixture emitters and renderer proofs run as `rerevved_tests --helper <name>`.
-# The Prepared format matrices and their Original-versus-native proofs belong to
-# the optional rerevved_prepared_tests executable, which this file includes.
 
 if(BUILD_TESTING)
     # Sources that compile on every platform. The Windows fixture core object
@@ -23,8 +21,6 @@ if(BUILD_TESTING)
         src/gpu/guest_d3d/guest_resolve_encoder.cpp
         src/gpu/guest_d3d/native_draw_dispatch.cpp
         src/gpu/guest_d3d/native_frame_assembler.cpp
-        src/gpu/d3d12/native_guest_menu_draw.cpp
-        src/gpu/d3d12/native_menu_frame.cpp
 
         tests/gpu/label_draw_inputs_test.cpp
         tests/gpu/native_app_route_test.cpp
@@ -33,11 +29,9 @@ if(BUILD_TESTING)
         tests/gpu/native_frame_replay_test.cpp
         tests/gpu/native_gameplay_draw_test.cpp
         tests/gpu/native_gameplay_frame_test.cpp
-        tests/gpu/native_gameplay_input_test.cpp
         tests/gpu/native_gameplay_fixture_inputs_test.cpp
         tests/gpu/native_gameplay_render_frame_test.cpp
         tests/gpu/native_gameplay_shaders_test.cpp
-        tests/gpu/native_guest_menu_draw_test.cpp
         tests/gpu/native_menu_draw_test.cpp
         tests/gpu/native_menu_panel_test.cpp
         tests/gpu/native_presentation_test.cpp
@@ -45,7 +39,6 @@ if(BUILD_TESTING)
         tests/gpu/renderer_backend_test.cpp
         tests/gpu/shader_resource_literals_test.cpp
         tests/gpu/solid_draw_adapter_test.cpp
-        tests/gpu/solid_draw_reference_test.cpp
         tests/gpu/solid_draw_samples_test.cpp
     )
     if(REREVVED_DEVELOPER)
@@ -74,9 +67,7 @@ if(BUILD_TESTING)
             src/gpu/d3d12/native_render_frame.cpp
             src/gpu/d3d12/native_texture_upload.cpp
             src/gpu/guest_d3d/solid_draw_adapter.cpp
-            src/gpu/guest_d3d/solid_draw_reference.cpp
             src/gpu/guest_d3d/solid_draw_samples.cpp
-            tools/gameplay_input.cpp
         )
     endif()
 
@@ -85,8 +76,7 @@ if(BUILD_TESTING)
     )
     target_link_libraries(rerevved_tests PRIVATE rerevved_guest_d3d_adapters)
 
-    # Fixture builders of the Prepared families. The smoke cases below and the
-    # optional research executable (tests/gpu/prepared_tests.cmake) compile them.
+    # Fixture builders of the Prepared families, compiled for the smoke cases below.
     set(REREVVED_PREPARED_FIXTURE_SOURCES
         tests/gpu/native_pixel_lod_fixture.cpp
         tests/gpu/native_prepared_bc1_fixture.cpp
@@ -142,13 +132,12 @@ if(BUILD_TESTING)
     endif()
 
     include(tests/gpu/native_app_smoke.cmake)
-    include(tests/gpu/prepared_tests.cmake)
 
     # Targets that copy the same DLLs into this directory wait for staging,
     # so no two copies of one file run at once.
     if(TARGET rerevved_tests_runtime)
-        foreach(_copier IN ITEMS rerevved rerevved_native_app_smoke rerevved_prepared_tests
-                                 native_draw_replay native_vulkan_draw_compare)
+        foreach(_copier IN ITEMS rerevved rerevved_native_app_smoke
+                                 native_draw_replay)
             if(TARGET ${_copier})
                 add_dependencies(${_copier} rerevved_tests_runtime)
             endif()

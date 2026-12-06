@@ -159,18 +159,6 @@ LocalModSnapshot LocalModSnapshotForSettings()
     return result;
 }
 
-void PublishLocalMods(std::vector<ModRef> mods)
-{
-    LocalModSnapshot snapshot;
-    snapshot.mods = std::move(mods);
-    PublishLocalModSnapshot(std::move(snapshot));
-}
-
-std::vector<ModRef> LocalMods()
-{
-    return LocalModSnapshotForSettings().mods;
-}
-
 std::vector<uint8_t> Encode(const HostSettings& settings)
 {
     const auto          normalized = Normalize(settings);
@@ -539,36 +527,6 @@ MatchPlan PlanHostMatch(const HostSettings& host, const std::vector<InstalledMod
         plan.ids.clear();
     }
     return plan;
-}
-
-int32_t ResolveAiLimit(bool                             networkGame,
-                       const rex::session_data::Status& status,
-                       int32_t                          local,
-                       std::string*                     source)
-{
-    const auto choose = [&](int32_t value, const char* from)
-    {
-        if (source != nullptr)
-        {
-            *source = from;
-        }
-        return value;
-    };
-
-    if (!networkGame)
-    {
-        return choose(std::clamp(local, int32_t{ 0 }, kMaxAiCivilizations), "local");
-    }
-
-    using State = rex::session_data::State;
-    if (status.game_ready && (status.state == State::kHost || status.state == State::kReceived))
-    {
-        if (const auto settings = Decode(status.bytes))
-        {
-            return choose(settings->aiCivilizations, status.state == State::kHost ? "host" : "received");
-        }
-    }
-    return choose(-1, "unavailable");
 }
 
 } // namespace rerevved::host_settings

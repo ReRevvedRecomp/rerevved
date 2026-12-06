@@ -1369,57 +1369,6 @@ final identities. It defaults to `false`; skipped resources always log.
 Legendary records include player, tile, terrain, ordinal, override use, skip
 reason and final identity.
 
-`resource_identity_trace=true` enables a read-only identity and yield observer, default
-off. At `0x82CF15C4`, it records calls with a nonempty override snapshot only
-when the physical index exactly matches a record. Each decision includes the
-reader's caller LR, input coordinates/player, full r11, r8 before/after, r7 terrain base,
-terrain byte and flag indicating a successful read, snapshot address/count and
-override decision.
-A terrain mismatch is reported separately from an applied override.
-
-A wrapper around reader `0x82CF1558` records returned ordinals for matching
-indices, including early native absence returns. Food caller LR is `0x82CF1F10`;
-production caller LR is `0x82CF1CB0`. A return's `decision_seq` links a newly
-logged decision from the same call; zero means that decision was suppressed or
-the call did not reach the override site. Returns also include the decision,
-or `native return` for early exits. After a clear, the last nonempty tile
-list remains a trace filter: `retained_watch=true` with `count=0` identifies
-native reads while the snapshot is empty. Tiles chosen only by a future
-publication cannot be identified before that first publication. For each
-caller LR, tile index and player key, decisions and returns are independently
-logged only when r8 after or the returned ordinal, respectively, or the decision
-changes. A bounded map retains up to 4096 keys and resets on every publish or
-clear, so the first decision and return for each key are logged again.
-
-Wrappers around food `0x82CF1CE8`, production `0x82CF1AF0` and trade
-`0x82CF17C8` log caller LR, raw coordinates, city input r5, player input r6
-and returned yield. They include exact override indices, indices normalized
-with the live map bounds, and all out-of-bounds inputs. Raw and wrapped indices
-remain separate; observation never normalizes the guest registers. Food steps
-record native/effective terrain food, city terrain bonuses, terrain ability
-arguments/results, the tile bitmask/count and bonus gates, identity/class,
-`0x82CF1F30 -> 0x82CF0630` ordinal and contribution, and the final player
-modifier before/after division. Each step includes its total and resolved player.
-City `0x82D13978` owner calls retain the same per-tile inputs; when any worked
-tile matches an override, `0x82D13F2C` logs the city's summed work-tile food,
-production and trade before later city modifiers. Settlers `0x82D931B8` logs
-coordinates and food; `0x82D931D0` logs the icon, incoming food and cached food
-at icon `+0x74`, with a flag indicating a successful read. Yield results
-are deduplicated by
-owner, caller, raw coordinates, both context inputs and result; intermediate,
-city and overlay samples also include their observed values in bounded keys.
-All sample histories reset on publish/clear and use the retained tile watch.
-
-Publish and clear records include previous/current tile-index:ordinal lists,
-counts, source function/line and reasons such as setup publish, load reset clear
-and sidecar restore. Snapshot addresses identify the retained objects in flight;
-sequence numbers order log emission, and a concurrent publication can become
-visible before its notification is logged. All sites share one process-wide
-sequence capped at 4096 events, followed by one truncation marker. Publish and
-clear events are never deduplicated and share that cap. Restart for
-each comparison if the cap is reached. A truncated trace cannot establish
-complete ordering. The observer performs no guest stores or extra guest calls.
-
 Snapshot schema 1 encodes a version byte, big-endian U16 record count and packed
 U16 index/U8 ordinal triples. With [Save sidecar](#save-sidecar) enabled, a matching
 sidecar restores the frozen Resources value and Balanced or Legendary snapshot on load.
@@ -1624,22 +1573,10 @@ fallback selection and command delivery remain native. These instruction
 boundaries do not establish a fixed spawn multiplier, departure rate, forced
 attacks or complete Beta Centauri parity.
 
-The diagnostic `--raging_barbarians_trace=true` is off by default. It logs
-cumulative override hits, verified barbarian unit creations and native
-allocation failures. It also logs the frozen selection, native/effective input, weighted
-presence, mode, production credit, city coordinates and creator result. It
-logs aggression overrides with city ordinal, native/effective `a` and `R`.
-The read-only departure observer at `0x82CC1308` logs weighted defenders,
-`R`, the unit weight byte and whether the local hold clears or retains the
-selected target. The production observers run at `0x82D1544C` and
-`0x82D15AB4`. A creation is counted only when
-a valid returned slot has the requested owner/type and matches the city's
-coordinates; slot `0` is valid and `-1` is failure. `production_at_return`
-precedes the native cost subtraction. Counters cover events while tracing is
-enabled in the current process. Actual session child/result identity, a
-completed presence rebuild and an ordered join with readers of the same cell remain
-conditional. Runtime spawn cadence, save/load acceptance and delivered or
-executed departures and attacks require gameplay validation.
+Actual session child/result identity, a completed presence rebuild and an
+ordered join with readers of the same cell remain conditional. Runtime spawn
+cadence, save/load acceptance and delivered or executed departures and attacks
+require gameplay validation.
 
 ## Gameplay One City Challenge
 
@@ -1694,15 +1631,10 @@ Civilization selection precedes the freeze. Its Mongolian Ancient ability
 text reads **Start with Horseback Riding** while the live OCC checkbox is
 checked. Otherwise it uses native text or text published by mods.
 
-The diagnostic `--occ_trace=true` is off by default. It logs blocked Settlers
-comparisons, the shared policy identity and `R`, AI no-choice exits, village
-Settlers replacements, reward applications, owned city indices, population
-before/after, cap skips, helper entry/return mask samples and marker
-retention. An application completes only after all owned cities have been
-visited. Helper calls must return while retaining city owner/population, saved
-frames, and marker memory. Actual mask
-production/order and session-child dispatch/lifetime remain runtime acceptance
-conditions; entry/return mask samples alone do not prove intermediate reads.
+An application completes only after all owned cities have been visited. Helper
+calls must return while retaining city owner/population, saved frames, and
+marker memory. Actual mask production/order and session-child dispatch/lifetime
+remain runtime acceptance conditions.
 Village Gold instead of Settlers on Chieftain and Warlord, human and AI
 rejection, continuation of turns with no candidates, one reward per
 milestone, cap behavior, later tiers, and checkbox changes across new games
@@ -3108,8 +3040,8 @@ The renderer selection and a successful build do not certify graphics coverage.
 The settled guest behavior belongs in [`scaleform-gfx.md`](scaleform-gfx.md).
 
 The scene capture, route trace, shader harvest, Xenos frame reference, label
-adapter capture and guest API call counts, and the `native_draw_replay` and
-`native_vulkan_draw_compare` tools, exist only in a developer build
+adapter capture and guest API call counts, and the `native_draw_replay`
+tool, exist only in a developer build
 (`REREVVED_DEVELOPER=ON`, see [Development](development.md#developer-build)).
 The player build does not define their console variables, and its draw, clear
 and resolve consumes have no recorder reason to run Original; the consume
@@ -7031,43 +6963,9 @@ only with `--native_resolve_graph` and sends recorded graph passes as segments
 during the epoch. With false, the swap submits the open resolves as one
 segment.
 
-`--native_resolve_alias` is read only at startup and is true by default. It is
-effective only with `--native_resolve_graph` and keeps a table of off-screen
-resolves by
-destination. A resolve enters it when recorded, which arms the guest write
-notice over the destination, and a graph segment admits it with its texture.
-The swap that closes its epoch, a later resolve over its destination, an image
-the ledger never writes, a guest write reported after it was recorded, or a
-host write over the destination ends it. Before a family reads a texture
-fetch's bytes it asks the table. A fetch matches when its base page lies in an
-admitted resolve's destination, in the open epoch and chain, and it reads
-k_8_8_8_8 (6) or k_2_10_10_10_AS_16_16_16_16 (54) with the destination's exact
-layout, covering the whole copy; its texture samples with the fetch's swizzle,
-red and blue exchanged for a swapped copy. Packed guest words match only on a
-renderer with castable storage: the app session reports its producer's device
-when the session starts (Direct3D 12 enhanced barriers and relaxed format
-casting); on a device without it they are refused as `packing`.
-
-Only a draw into the presented target binds a matched texture, in place of the
-fetch's bytes; an off-screen draw is refused as `offscreen` and reads them.
-When a fallback frame ends the chain, the producer's source pass and resolve
-are recorded again, without a readback, in front of the frame that next
-replays the bound draws: the fallback frame at a swap, a frame without a
-chain, or the next chain's first segment. A bound match is never evicted from
-the table. While no chain is open, a match from an ended chain still binds;
-once a later chain opens, a match it did not adopt, being unbound when it
-began, is refused as `reset`. A presented draw before the epoch's first
-presented work, or after its tiled clear and before its tiled scanout, may
-still join a tiled texture pass's off-screen content and is refused as
-`offscreen` too; a tiled texture pass whose draws sample a matched texture
-fails as `tiled_texture_pass_alias`. A draw binds matches of the epoch its
-build began in: one of a later epoch is refused as `retired`, and an admitted
-draw that bound a resolve and is recorded after a swap closed the resolve's
-epoch fails the next epoch as `alias_epoch_crossed`.
-
 `--native_surface_registry=true` is read only at startup. It binds texture fetches of
-resolve destinations through a registry of the resolves' host textures in
-place of the alias table; it is on by default, and off restores the alias table. Each
+resolve destinations through a registry of the resolves' host textures; it is
+on by default, and with it off every texture fetch reads its bytes. Each
 off-screen resolve enters it by its destination's physical range when
 recorded, and takes effect at once. The tile resolves of a predicated-tiling
 bracket write one pending version instead: a host texture of the destination
@@ -7388,10 +7286,8 @@ attachments and those that replayed it whole, resolves that fell back to a
 frame of their own by reason (segment not ready, a k_16_16 target slot, no
 source content, or another resolve at the same swap falling back), guest peeks
 that waited on a pending graph resolve with
-their total wait, and with `--native_resolve_alias` whether packed words
-can alias (`castable`, 1 for castable storage), the fetches bound to a
-resolve's texture (`alias_hits`), producers recorded again after a chain ended
-(`alias_reproduced`) and the table's refusals of texture fetches as
+their total wait, whether packed words can bind (`castable`, 1 for castable
+storage) and the registry's refusals of texture fetches as
 `alias_miss_<reason>`: `form`, `coverage`, `written`, `superseded`, `retired`,
 `packing`, `reset` and `offscreen`. Each form miss also counts as
 `alias_form_<condition>`, the first fetch condition it failed: `format`
@@ -7707,33 +7603,6 @@ Native command passes contain at most 4,096 commands. Fenced draw groups reuse
 descriptor storage after their actual fences. Shared uploads, attachments and
 texture versions survive their last native use.
 Only a completed frame produces output.
-
-To replay a completed recording, place this recipe alongside its recording and
-validated directories of shader catalogs:
-
-```toml
-gameplay_sequence_schema_version = 1
-recording = "gameplay-recording/session.toml"
-shaders = "gameplay-shaders"
-```
-
-```powershell
-cd <repo>; .\scripts\rexglue.ps1 -Stage Replay -ReplayRecipe out/gameplay-sequence.toml -ReplayOutput out/gameplay-sequence-result.toml
-```
-
-Replay verifies the ledger and payloads, submits any prior native producer, then
-renders successive frames on one native renderer. It writes an RGB10 output per
-frame and a result manifest with hashes, conversion/rendering times and
-submission counts. `capture_us` retains the original recording's capture cost;
-`conversion_us` measures native frame assembly after loading the saved input.
-`render_us` measures submission through completed output, including file writing.
-Counters in nanoseconds break down the renderer's CPU work into draw recording,
-fence waits and uploads; uploads are included in draw recording and must not be
-added to it.
-These are CPU measurements, not GPU timestamps or live presentation timings.
-Unsupported shader, state or resource dependencies stop replay explicitly.
-A completed recording establishes input continuity; image comparison requires
-separate validation.
 
 ## Build and validation
 

@@ -2,7 +2,6 @@
 
 // CPU-only checks of one representative fixture per Prepared format family.
 // Each throws std::runtime_error naming the first expectation that failed.
-// The research executable keeps the exhaustive per-form guards.
 namespace rerevved::tests::format_smoke
 {
 

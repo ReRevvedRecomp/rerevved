@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <source_location>
 #include <span>
 #include <vector>
 
@@ -27,13 +26,9 @@ using Snapshot = std::vector<Record>;
 
 // Publication validates canonical stride-40 indices and rejects duplicate tiles.
 // Readers retain an immutable snapshot across a concurrent publication or clear.
-bool                            Publish(std::span<const Record> records, std::source_location caller = std::source_location::current());
+bool                            Publish(std::span<const Record> records);
 std::shared_ptr<const Snapshot> Current();
-void                            Clear(std::source_location caller = std::source_location::current());
-
-// Optional host observer; notification follows publication and never owns state.
-using Observer = void (*)(bool published, const Snapshot& previous, const Snapshot& next, std::source_location caller) noexcept;
-void SetObserver(Observer observer);
+void                            Clear();
 
 // Schema 1: version U8, count U16, then (index U16, ordinal U8), big endian.
 // Decode validates the whole payload without publishing or performing file I/O.

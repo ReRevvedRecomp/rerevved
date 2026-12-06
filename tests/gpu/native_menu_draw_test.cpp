@@ -1,5 +1,4 @@
 #include "gpu/d3d12/native_menu_draw.h"
-#include "gpu/d3d12/native_menu_frame.h"
 #include "manual_cases.hpp"
 
 #include <algorithm>
@@ -204,38 +203,20 @@ void fixture(const std::filesystem::path& root, const NativeMenuShaders& shaders
     }
 }
 
-void frameFixture(const std::filesystem::path& root, const NativeMenuShaders& shaders)
+// The captured initial clear event is the only input that satisfies the
+// validator's pinned shader and geometry digests, so its register rules are
+// checked against the saved event set under `root`.
+void initialClear(const std::filesystem::path& root)
 {
     const auto  table   = toml::parse_file((root / "events.toml").string());
     const auto* records = table["events"].as_array();
     UNSCOPED_INFO("frame event metadata");
     REQUIRE((records && !records->empty() && records->size() <= 1024));
-
-    struct Owned
+    for (const auto& record : *records)
     {
-        std::vector<std::uint32_t> registers, vs, ps;
-        std::vector<std::uint8_t>  vertex, indices;
-        NativeDrawReplayRecipe     expected;
-    };
-
-    std::vector<Owned>                    owned(records->size());
-    std::vector<NativeMenuFrameEventView> events(records->size());
-    for (std::size_t i = 0; i < records->size(); ++i)
-    {
-        const auto path     = root / (*records)[i].value_or(std::string{});
+        const auto path     = root / record.value_or(std::string{});
         const auto metadata = toml::parse_file((path / "event.toml").string());
-        auto&      storage  = owned[i];
-        auto&      event    = events[i];
-        const auto optional = [&](const char* name)
-        {
-            return std::filesystem::exists(path / name) ? read(path / name) : std::vector<std::uint8_t>{};
-        };
-        storage.registers  = words(read(path / "registers.bin"));
-        storage.vs         = words(optional("vertex.ucode.bin"));
-        storage.ps         = words(optional("pixel.ucode.bin"));
-        storage.vertex     = optional("vertex-fetch.bin");
-        storage.indices    = optional("guest-indices.bin");
-        const auto integer = [&](const char* key)
+        const auto integer  = [&](const char* key)
         {
             return metadata[key].value_or(std::int64_t{});
         };
@@ -243,115 +224,49 @@ void frameFixture(const std::filesystem::path& root, const NativeMenuShaders& sh
         {
             return std::stoull(metadata[key].value_or(std::string{ "0" }), nullptr, 16);
         };
-        event.id                    = integer("id");
-        event.kind                  = static_cast<NativeMenuFrameEventView::Kind>(integer("kind"));
-        event.success               = metadata["success"].value_or(false);
-        event.hostIssued            = metadata["host_issued"].value_or(false);
-        event.resolve               = metadata["resolve"].value_or(false);
-        event.primitiveType         = static_cast<std::uint32_t>(integer("primitive_type"));
-        event.draw.primitive        = event.primitiveType;
-        event.hostPixelShaderHash   = hash("host_pixel_hash");
-        event.frontbuffer           = hash("frontbuffer");
-        event.frontbufferWidth      = static_cast<std::uint32_t>(integer("frontbuffer_width"));
-        event.frontbufferHeight     = static_cast<std::uint32_t>(integer("frontbuffer_height"));
-        event.draw.registers        = storage.registers;
-        event.draw.vertexMicrocode  = storage.vs;
-        event.draw.pixelMicrocode   = storage.ps;
-        event.draw.vertexShaderHash = hash("vertex_hash");
-        event.draw.pixelShaderHash  = hash("pixel_hash");
-        event.draw.vertexBytes      = storage.vertex;
-        event.draw.indexBytes       = storage.indices;
-        event.draw.vertexGuestBase  = static_cast<std::uint32_t>(integer("vertex_base"));
-        event.draw.indexCount       = static_cast<std::uint32_t>(integer("index_count"));
-        event.draw.indexed          = metadata["indexed"].value_or(false);
-        event.draw.indexFormat      = static_cast<std::uint32_t>(integer("index_format"));
-        event.draw.indexEndian      = static_cast<std::uint32_t>(integer("index_endian"));
-        if (event.primitiveType == 4 || event.primitiveType == 6)
+        const auto optional = [&](const char* name)
         {
-            std::string error;
-            const auto  expectedPath = root.parent_path() / metadata["prepared"].value_or(std::string{}) / "frame.toml";
-            UNSCOPED_INFO(error);
-            REQUIRE(LoadNativeDrawReplayRecipe(expectedPath, storage.expected, error));
-            for (std::size_t slot = 0; slot < event.draw.textures.size(); ++slot)
-                event.draw.textures[slot] = &storage.expected.textures[slot];
-            event.draw.sampler = &storage.expected.sampler;
-        }
+            return std::filesystem::exists(path / name) ? read(path / name) : std::vector<std::uint8_t>{};
+        };
+        if (integer("kind") != 0 || !metadata["host_issued"].value_or(false) || integer("primitive_type") != 8)
+            continue;
+        const auto vertexBytes = optional("vertex-fetch.bin");
+        if (vertexBytes.size() != 84)
+            continue;
+        auto               clearRegisters = words(read(path / "registers.bin"));
+        const auto         vertexUcode    = words(optional("vertex.ucode.bin"));
+        const auto         pixelUcode     = words(optional("pixel.ucode.bin"));
+        const auto         indexBytes     = optional("guest-indices.bin");
+        NativeMenuDrawView clearView;
+        clearView.registers        = clearRegisters;
+        clearView.vertexMicrocode  = vertexUcode;
+        clearView.pixelMicrocode   = pixelUcode;
+        clearView.vertexShaderHash = hash("vertex_hash");
+        clearView.pixelShaderHash  = hash("pixel_hash");
+        clearView.vertexBytes      = vertexBytes;
+        clearView.indexBytes       = indexBytes;
+        clearView.vertexGuestBase  = static_cast<std::uint32_t>(integer("vertex_base"));
+        clearView.indexCount       = static_cast<std::uint32_t>(integer("index_count"));
+        clearView.indexed          = metadata["indexed"].value_or(false);
+        clearView.indexFormat      = static_cast<std::uint32_t>(integer("index_format"));
+        clearView.indexEndian      = static_cast<std::uint32_t>(integer("index_endian"));
+        const auto   expectedAlpha = table["clear_alpha"].value_or(0U);
+        std::uint8_t clearAlpha    = 0;
+        std::string  error;
+        clearRegisters[0x2203] = 0x05;
+        UNSCOPED_INFO("gameplay hierarchical-depth clear retains black/far clear alpha: " + error);
+        REQUIRE((ValidateNativeMenuInitialClear(clearView, clearAlpha, error) && clearAlpha == expectedAlpha));
+        clearRegisters[0x2203] = 0x25;
+        UNSCOPED_INFO("unknown hierarchical-depth clear rejected");
+        REQUIRE(!ValidateNativeMenuInitialClear(clearView, clearAlpha, error));
+        clearRegisters[0x2203] = 0x05;
+        clearRegisters[0x2200] &= ~4U;
+        UNSCOPED_INFO("gameplay clear without depth writes rejected");
+        REQUIRE(!ValidateNativeMenuInitialClear(clearView, clearAlpha, error));
+        std::cout << "verified the initial clear register rules\n";
+        return;
     }
-    const auto              gamma = words(read(root.parent_path() / "gamma.bin"));
-    NativeFrameReplayRecipe frame;
-    std::string             error;
-    UNSCOPED_INFO(error);
-    REQUIRE(BuildNativeMenuFrameRecipe(events, shaders, gamma, frame, error));
-    const auto expectedDraws = table["draws_per_half"].value_or(77U);
-    UNSCOPED_INFO("captured full frame draw order");
-    REQUIRE((frame.halves[0].size() == expectedDraws && frame.halves[1].size() == expectedDraws));
-    const auto expectedAlpha = table["clear_alpha"].value_or(0U);
-    UNSCOPED_INFO("captured clear alpha retained in each native half");
-    REQUIRE((frame.halves[0].front().clearColor[3] == expectedAlpha &&
-             frame.halves[1].front().clearColor[3] == expectedAlpha));
-    if (events.front().kind != NativeMenuFrameEventView::Kind::Swap)
-    {
-        auto withStart = events;
-        auto start     = events.back();
-        start.id       = 1;
-        for (auto& event : withStart)
-            ++event.id;
-        withStart.insert(withStart.begin(), start);
-        UNSCOPED_INFO("completed start swap boundary: " + error);
-        REQUIRE(BuildNativeMenuFrameRecipe(withStart, shaders, gamma, frame, error));
-    }
-    auto       damaged      = events;
-    const auto initialClear = std::find_if(damaged.begin(), damaged.end(), [](const auto& event)
-                                           {
-                                               return event.kind == NativeMenuFrameEventView::Kind::Draw &&
-                                                      event.hostIssued && event.primitiveType == 8 &&
-                                                      event.draw.vertexBytes.size() == 84;
-                                           });
-    UNSCOPED_INFO("frame fixture initial clear metadata");
-    REQUIRE(initialClear != damaged.end());
-    auto                       clearView = initialClear->draw;
-    std::vector<std::uint32_t> clearRegisters(clearView.registers.begin(), clearView.registers.end());
-    clearView.registers     = clearRegisters;
-    std::uint8_t clearAlpha = 0;
-    clearRegisters[0x2203]  = 0x05;
-    UNSCOPED_INFO("gameplay hierarchical-depth clear retains black/far clear alpha");
-    REQUIRE((ValidateNativeMenuInitialClear(clearView, clearAlpha, error) && clearAlpha == expectedAlpha));
-    clearRegisters[0x2203] = 0x25;
-    UNSCOPED_INFO("unknown hierarchical-depth clear rejected");
-    REQUIRE(!ValidateNativeMenuInitialClear(clearView, clearAlpha, error));
-    clearRegisters[0x2203] = 0x05;
-    clearRegisters[0x2200] &= ~4U;
-    UNSCOPED_INFO("gameplay clear without depth writes rejected");
-    REQUIRE(!ValidateNativeMenuInitialClear(clearView, clearAlpha, error));
-    damaged.erase(initialClear);
-    UNSCOPED_INFO("missing initial clear rejected");
-    REQUIRE(!BuildNativeMenuFrameRecipe(damaged, shaders, gamma, frame, error));
-    damaged              = events;
-    const auto firstDraw = std::find_if(damaged.begin(), damaged.end(), [](const auto& event)
-                                        {
-                                            return event.kind == NativeMenuFrameEventView::Kind::Draw &&
-                                                   event.primitiveType == 1;
-                                        });
-    UNSCOPED_INFO("frame fixture image-producing metadata");
-    REQUIRE(firstDraw != damaged.end());
-    firstDraw->hostPixelShaderHash = 1;
-    UNSCOPED_INFO("image-producing point rejected");
-    REQUIRE(!BuildNativeMenuFrameRecipe(damaged, shaders, gamma, frame, error));
-    damaged              = events;
-    const auto firstCopy = std::find_if(damaged.begin(), damaged.end(), [](const auto& event)
-                                        {
-                                            return event.kind == NativeMenuFrameEventView::Kind::Copy;
-                                        });
-    UNSCOPED_INFO("frame fixture resolve metadata");
-    REQUIRE(firstCopy != damaged.end());
-    firstCopy->resolve = false;
-    UNSCOPED_INFO("foreign resolve rejected");
-    REQUIRE(!BuildNativeMenuFrameRecipe(damaged, shaders, gamma, frame, error));
-    damaged = events;
-    damaged.back().frontbuffer += 4096;
-    UNSCOPED_INFO("unrelated presentation buffer rejected");
-    REQUIRE(!BuildNativeMenuFrameRecipe(damaged, shaders, gamma, frame, error));
-    std::cout << "verified ordered frame and four admission failures\n";
+    FAIL("the event set has no host-issued rectangle-list draw with 84 vertex bytes");
 }
 
 } // namespace
@@ -384,7 +299,7 @@ TEST_CASE("native_menu_draw_fixtures", "[.][manual][native-menu-draw]")
         }
     UNSCOPED_INFO("fixture set must be nonempty");
     REQUIRE(count != 0);
-    frameFixture(std::filesystem::path(args.argv()[1]) / "events", shaders);
+    initialClear(std::filesystem::path(args.argv()[1]) / "events");
     std::cout << "verified " << count << " draw fixtures\n";
 }
 

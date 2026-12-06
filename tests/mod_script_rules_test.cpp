@@ -1372,7 +1372,7 @@ TEST_CASE("mod_script_suspension_withdraws_and_restores_lua_rules", "[ctest][mod
         REQUIRE(snapshot() == nativeSnapshot);
         // Network setup must not match a digest for rules that were discarded.
         REQUIRE_FALSE(host_settings::LocalModSnapshotForSettings().complete);
-        host_settings::PublishLocalMods({});
+        host_settings::PublishLocalModSnapshot({});
         SuspendModRulesForGame(false);
         REQUIRE(snapshot() == nativeSnapshot);
         // The suspension ended, so the next apply publishes at once.

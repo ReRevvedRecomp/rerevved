@@ -1,7 +1,6 @@
 #include "capital_grace.h"
 #include "capital_grace_hooks.h"
 #include "capital_grace_special.h"
-#include "cvar_scope.hpp"
 #include "logging_scope.hpp"
 #include "raging_barbarians_settings.h"
 
@@ -22,8 +21,6 @@
 #include <rex/system/thread_state.h>
 #include <rex/system/xmemory.h>
 #include <spdlog/sinks/ostream_sink.h>
-
-REXCVAR_DECLARE(bool, raging_barbarians_trace);
 
 namespace
 {
@@ -492,10 +489,8 @@ TEST_CASE("capital_grace_special_capability_warns_without_trace", "[ctest][capit
 {
     World                                world;
     const rerevved::tests::ScopedLogging logging(false);
-    REREVVED_RESTORE_CVAR(raging_barbarians_trace);
-    REXCVAR_SET(raging_barbarians_trace, false);
-    std::ostringstream output;
-    auto               sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(output);
+    std::ostringstream                   output;
+    auto                                 sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(output);
     sink->set_pattern("%l %v");
     rex::AddSink(sink);
 
@@ -553,10 +548,7 @@ TEST_CASE("capital_grace_special_capability_warns_without_trace", "[ctest][capit
     rex::FlushLogging();
     const auto quiet = output.str();
     CHECK(quiet == beforeProtected);
-    REXCVAR_SET(raging_barbarians_trace, true);
     CHECK(grace::AdmitSpecial(input) == grace::SpecialDecision::RefuseProtected);
-    rex::FlushLogging();
-    CHECK(output.str().substr(quiet.size()).find("info Capital grace: protected footprint:") != std::string::npos);
     CHECK(grace::SpecialRefusalCount(grace::SpecialReason::ProtectedFootprint) == protectedBefore + 2);
     CHECK(grace::SpecialRefusalCount(grace::SpecialReason::NuclearCapability) == nuclearBefore + 2);
 }
