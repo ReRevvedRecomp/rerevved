@@ -86,18 +86,8 @@ name = "LabelNavalAirUpgradePanel"
 registers = ["r31", "r30", "r4", "r26", "r1"]
 jump_address_on_true = 0x82DEC9FC
 
-# Upgrade grant (command 22), before displaced sthx r10,r30,r11, which stores unit action
-# 2 for a unit the viewer sees. r30 is the unit record offset. True resumes after the store.
-[[midasm_hook]]
-address = 0x82CE07A4
-name = "SkipNavalAirUpgradeGrantAction"
-registers = ["r30"]
-jump_address_on_true = 0x82CE07A8
-
-# Combat resolver attacker modifier sum, before displaced add r31,r3,r16 (the instruction
-# after bl 0x82CFC0A8, which unit_rules_hooks.toml hooks at 0x82CDABBC). r3 is the native
-# upgrade percent, r26 and r29 the attacker player and slot, r25 and r30 the defender. The
-# attack text list is at r1 + 336.
+# Before displaced add r31,r3,r16 after bl 0x82CFC0A8. r3 native upgrade percent, r26 and r29
+# attacker player and slot, r25 and r30 defender, attack text list at r1 + 336.
 [[midasm_hook]]
 address = 0x82CDABC4
 name = "ApplyNavalAirUpgradeAttackPercent"

@@ -1,7 +1,12 @@
 # Ships, Bomber and Fighter earn Veteran rank.
 
-# Attacker rank-gain test, before displaced cmpwi cr6,r5,0.
-# r5 is definition flags & 0x6, r11 the sign-extended unit type.
+# Before displaced lhzx r11,r24,r21. r29 clip, r24 unit record offset, r20 unit table.
+[[midasm_hook]]
+address = 0x82D6252C
+name = "ApplyNavalAirRankPromotionClip"
+registers = ["r29", "r24", "r20"]
+
+# Before displaced cmpwi cr6,r5,0. r5 definition flags & 0x6, r11 sign-extended unit type.
 [[midasm_hook]]
 address = 0x82CD8408
 name = "ApplyNavalAirRankAttackerGate"
@@ -12,20 +17,3 @@ registers = ["r5", "r11"]
 address = 0x82CD8A78
 name = "ApplyNavalAirRankDefenderGate"
 registers = ["r6", "r11"]
-
-# Attacker Veteran arm, before displaced sthx r5,r31,r6 (unit action = 2). The
-# updater has no timeout for a clip its model lacks, so eligible types skip the
-# store. True resumes at the following bl. r31 is the unit record offset.
-[[midasm_hook]]
-address = 0x82CD9274
-name = "SkipNavalAirRankAttackerVeteranAction"
-registers = ["r31"]
-jump_address_on_true = 0x82CD9278
-
-# Defender Veteran arm, before displaced sthx r6,r22,r7. True resumes at the
-# following stwx. r22 is the unit record offset.
-[[midasm_hook]]
-address = 0x82CD95CC
-name = "SkipNavalAirRankDefenderVeteranAction"
-registers = ["r22"]
-jump_address_on_true = 0x82CD95D0

@@ -473,7 +473,6 @@ TEST_CASE("naval_air_upgrade_decisions", "[ctest][naval-air-upgrade-rules]")
         REQUIRE(UpgradeGateFlags(Active(), 25, 0x4) == 0x4);
         memory.unit(1, 3, 25);
         REQUIRE(UnitGateFlags(memory, Active(), Memory::offsetOf(1, 3), 0x4) == 0x4);
-        REQUIRE_FALSE(SkipsGrantAction(memory, Active(), Memory::offsetOf(1, 3)));
         REQUIRE(UnitClassOf(memory, Active(), 1, 3) == -1);
     }
 
@@ -574,20 +573,6 @@ TEST_CASE("naval_air_upgrade_decisions", "[ctest][naval-air-upgrade-rules]")
         REQUIRE(HeldRule(memory, snapshot, offset, 8) == nullptr);
         REQUIRE(HeldRule(memory, snapshot, offset, 15) == nullptr);
         REQUIRE(HeldRule(memory, snapshot, Memory::offsetOf(1, 2), 10) != nullptr);
-    }
-
-    SECTION("only eligible classes skip the grant action")
-    {
-        memory.unit(4, 1, 21);
-        memory.unit(4, 2, 26);
-        memory.unit(4, 3, 4);
-        memory.unit(4, 4, 27);
-        REQUIRE(SkipsGrantAction(memory, snapshot, Memory::offsetOf(4, 1)));
-        REQUIRE(SkipsGrantAction(memory, snapshot, Memory::offsetOf(4, 2)));
-        REQUIRE_FALSE(SkipsGrantAction(memory, snapshot, Memory::offsetOf(4, 3)));
-        REQUIRE_FALSE(SkipsGrantAction(memory, snapshot, Memory::offsetOf(4, 4)));
-        REQUIRE_FALSE(SkipsGrantAction(memory, snapshot, Memory::offsetOf(4, 5)));
-        REQUIRE_FALSE(SkipsGrantAction(memory, nullptr, Memory::offsetOf(4, 1)));
     }
 
     SECTION("the class state is per thread and cleared after the pass")

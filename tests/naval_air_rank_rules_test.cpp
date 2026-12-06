@@ -4,7 +4,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <new>
 #include <vector>
 
@@ -51,50 +50,6 @@ int32_t replace(std::span<const Rule> requests, std::span<const Rule> removed, b
         CommitCandidate(candidate);
     }
     return result;
-}
-
-class Memory final : public World
-{
-public:
-    std::map<uint32_t, uint8_t> bytes;
-    int                         reads = 0;
-
-    static uint32_t unitAddress(uint32_t player, uint32_t slot)
-    {
-        return 0x830F2BF0 + 0x54 * (256 * player + slot);
-    }
-
-    void unit(uint32_t player, uint32_t slot, uint8_t owner, uint8_t type)
-    {
-        const uint32_t address = unitAddress(player, slot);
-        for (uint32_t i = 0; i < 0x54; ++i)
-        {
-            bytes[address + i] = 0;
-        }
-        bytes[address]     = owner;
-        bytes[address + 1] = type;
-    }
-
-    bool Read(uint32_t address, void* out, uint32_t size) override
-    {
-        ++reads;
-        auto* destination = static_cast<uint8_t*>(out);
-        for (uint32_t i = 0; i < size; ++i)
-        {
-            const auto found = bytes.find(address + i);
-            if (found == bytes.end())
-            {
-                return false;
-            }
-            destination[i] = found->second;
-        }
-        return true;
-    }
-};
-
-constexpr uint32_t offsetOf(uint32_t player, uint32_t slot)
-{
-    return 0x54 * (256 * player + slot);
 }
 
 } // namespace
@@ -259,37 +214,29 @@ TEST_CASE("naval_air_rank_gate_decision", "[ctest][naval-air-rank-rules]")
     }
 }
 
-TEST_CASE("naval_air_rank_veteran_action", "[ctest][naval-air-rank-rules]")
+TEST_CASE("naval_air_rank_promotion_clip", "[ctest][naval-air-rank-rules]")
 {
-    // Player 1 slot 3 holds a Galleon (type 21) and slot 4 a Warrior (type 6).
-    Memory memory;
-    memory.unit(1, 3, 1, 21);
-    memory.unit(1, 4, 1, 6);
-    memory.unit(1, 5, 1, 27);
-    memory.unit(1, 6, 1, 26);
-    memory.unit(7, 255, 7, 25);
-
-    SECTION("eligible types skip the action store")
+    SECTION("Submarine and Galley play the dance clip for the Veteran action")
     {
-        REQUIRE(SkipsVeteranAction(memory, offsetOf(1, 3)));
-        REQUIRE(SkipsVeteranAction(memory, offsetOf(1, 6)));
-        REQUIRE(SkipsVeteranAction(memory, offsetOf(7, 255)));
+        REQUIRE(PromotionClip(true, 2, 19, 69) == 61);
+        REQUIRE(PromotionClip(true, 2, 20, 69) == 61);
     }
 
-    SECTION("a land unit and an ICBM keep the native action")
+    SECTION("Bomber and Fighter play the fidget clip for the Veteran action")
     {
-        REQUIRE_FALSE(SkipsVeteranAction(memory, offsetOf(1, 4)));
-        REQUIRE_FALSE(SkipsVeteranAction(memory, offsetOf(1, 5)));
+        REQUIRE(PromotionClip(true, 2, 25, 69) == 2);
+        REQUIRE(PromotionClip(true, 2, 26, 69) == 2);
     }
 
-    SECTION("an unusable record keeps the native action")
+    SECTION("every other case keeps the native clip")
     {
-        REQUIRE_FALSE(SkipsVeteranAction(memory, offsetOf(1, 3) + 1));
-        REQUIRE_FALSE(SkipsVeteranAction(memory, offsetOf(8, 0)));
-        REQUIRE_FALSE(SkipsVeteranAction(memory, offsetOf(1, 9)));
-        memory.unit(1, 3, 2, 21);
-        REQUIRE_FALSE(SkipsVeteranAction(memory, offsetOf(1, 3)));
-        memory.unit(1, 3, 0xFF, 0xFF);
-        REQUIRE_FALSE(SkipsVeteranAction(memory, offsetOf(1, 3)));
+        REQUIRE(PromotionClip(true, 2, 21, 69) == 69);
+        REQUIRE(PromotionClip(true, 2, 6, 69) == 69);
+        REQUIRE(PromotionClip(true, 2, 27, 69) == 69);
+        REQUIRE(PromotionClip(true, 1, 20, 10) == 10);
+        REQUIRE(PromotionClip(true, 9, 20, 61) == 61);
+        REQUIRE(PromotionClip(true, 2, 26, 1069) == 1069);
+        REQUIRE(PromotionClip(false, 2, 20, 69) == 69);
+        REQUIRE(PromotionClip(false, 2, 26, 69) == 69);
     }
 }

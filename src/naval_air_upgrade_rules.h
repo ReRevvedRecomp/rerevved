@@ -145,11 +145,6 @@ bool NothingLeftToOffer(World& world, const Snapshot* snapshot, int32_t player, 
 // Searches [from, 15).
 int32_t NextHeldIndex(World& world, const Snapshot* snapshot, uint32_t unitOffset, int32_t from);
 
-// The native grant starts the Veteran clip for a unit the viewer sees. The ship and
-// aircraft models carry no clip for it, so the store is skipped for those units.
-bool SkipsGrantAction(World& world, const Snapshot* snapshot, uint32_t unitOffset);
-
-// The rule behind an index of the unit at `unitOffset`, or nullptr.
 const Rule* HeldRule(World& world, const Snapshot* snapshot, uint32_t unitOffset, int32_t index);
 
 // The resolver sets 0x8000 on both tiles while a battle runs, so the city test ignores it.

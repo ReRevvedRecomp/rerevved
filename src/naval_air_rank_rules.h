@@ -35,15 +35,7 @@ bool RankEligibleType(int32_t type) noexcept;
 
 uint32_t RankGateFlags(bool enabled, int32_t type, uint32_t nativeFlags) noexcept;
 
-class World
-{
-public:
-    virtual ~World()                                              = default;
-    virtual bool Read(uint32_t address, void* out, uint32_t size) = 0;
-};
-
-// True when the unit record at `unitOffset` from the unit table is an eligible
-// type, so the Veteran action is not started for its model.
-bool SkipsVeteranAction(World& world, uint32_t unitOffset);
+// The updater never ends an action whose clip the model lacks.
+int32_t PromotionClip(bool enabled, int32_t action, int32_t type, int32_t clip) noexcept;
 
 } // namespace rerevved::naval_air_rank

@@ -10,10 +10,10 @@
 namespace
 {
 
-class GuestWorld final : public rerevved::naval_air_rank::World
+class GuestWorld final
 {
 public:
-    bool Read(uint32_t address, void* out, uint32_t size) override
+    bool Read(uint32_t address, void* out, uint32_t size)
     {
         if (!size || address < 0x10000 || uint64_t{ address } + size > 0xFFFFF000ull)
         {
@@ -35,16 +35,6 @@ public:
     }
 };
 
-bool skipVeteranAction(PPCRegister& unitOffset)
-{
-    if (!rerevved::naval_air_rank::IsEnabled())
-    {
-        return false;
-    }
-    GuestWorld world;
-    return rerevved::naval_air_rank::SkipsVeteranAction(world, unitOffset.u32);
-}
-
 } // namespace
 
 void ApplyNavalAirRankAttackerGate(PPCRegister& flags, PPCRegister& type)
@@ -57,16 +47,19 @@ void ApplyNavalAirRankDefenderGate(PPCRegister& flags, PPCRegister& type)
     flags.u64 = rerevved::naval_air_rank::RankGateFlags(rerevved::naval_air_rank::IsEnabled(), type.s32, flags.u32);
 }
 
-// Attacker Veteran arm, before the displaced sthx that stores action 2.
-// r31 is the attacker unit record offset. True resumes after the store.
-bool SkipNavalAirRankAttackerVeteranAction(PPCRegister& unitOffset)
+void ApplyNavalAirRankPromotionClip(PPCRegister& clip, PPCRegister& unitOffset, PPCRegister& unitTable)
 {
-    return skipVeteranAction(unitOffset);
-}
-
-// Defender Veteran arm, before the displaced sthx that stores action 2.
-// r22 is the defender unit record offset. True resumes after the store.
-bool SkipNavalAirRankDefenderVeteranAction(PPCRegister& unitOffset)
-{
-    return skipVeteranAction(unitOffset);
+    if (!rerevved::naval_air_rank::IsEnabled())
+    {
+        return;
+    }
+    GuestWorld     world;
+    const uint64_t record = uint64_t{ unitTable.u32 } + unitOffset.u32;
+    uint8_t        type   = 0;
+    uint8_t        action[2]{};
+    if (record > UINT32_MAX - 42 || !world.Read(static_cast<uint32_t>(record) + 1, &type, 1) || !world.Read(static_cast<uint32_t>(record) + 40, action, sizeof(action)))
+    {
+        return;
+    }
+    clip.s64 = rerevved::naval_air_rank::PromotionClip(true, static_cast<int16_t>((action[0] << 8) | action[1]), static_cast<int8_t>(type), clip.s32);
 }

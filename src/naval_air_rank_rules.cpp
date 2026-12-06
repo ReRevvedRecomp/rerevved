@@ -13,11 +13,7 @@ std::shared_mutex registryMutex;
 std::vector<Rule> registry;
 std::atomic<bool> published{ false };
 
-constexpr uint32_t kUnitTable      = 0x830F2BF0;
-constexpr uint32_t kUnitStride     = 0x54;
-constexpr uint32_t kUnitsPerPlayer = 256;
-constexpr uint32_t kPlayerCount    = 8;
-constexpr uint32_t kBlockingFlags  = 0x6;
+constexpr uint32_t kBlockingFlags = 0x6;
 
 bool validId(const char (&id)[64])
 {
@@ -156,20 +152,21 @@ uint32_t RankGateFlags(bool enabled, int32_t type, uint32_t nativeFlags) noexcep
     return enabled && RankEligibleType(type) ? 0 : nativeFlags & kBlockingFlags;
 }
 
-bool SkipsVeteranAction(World& world, uint32_t unitOffset)
+int32_t PromotionClip(bool enabled, int32_t action, int32_t type, int32_t clip) noexcept
 {
-    constexpr uint32_t playerStride = kUnitStride * kUnitsPerPlayer;
-    if (unitOffset % kUnitStride != 0 || unitOffset >= playerStride * kPlayerCount)
+    constexpr int32_t kVeteranAction = 2;
+    constexpr int32_t kPromotionClip = 69;
+    constexpr int32_t kDanceClip     = 61;
+    constexpr int32_t kFidgetClip    = 2;
+    if (!enabled || action != kVeteranAction || clip != kPromotionClip)
     {
-        return false;
+        return clip;
     }
-    uint8_t record[2]{};
-    if (!world.Read(kUnitTable + unitOffset, record, sizeof(record)))
+    if (type == 19 || type == 20)
     {
-        return false;
+        return kDanceClip;
     }
-    // Byte 0 is the record owner and byte 1 its type; a record owned by another player is not this slot's unit.
-    return record[0] == unitOffset / playerStride && RankEligibleType(static_cast<int8_t>(record[1]));
+    return type == 25 || type == 26 ? kFidgetClip : clip;
 }
 
 } // namespace rerevved::naval_air_rank

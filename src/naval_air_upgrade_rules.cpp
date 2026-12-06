@@ -548,12 +548,6 @@ bool NothingLeftToOffer(World& world, const Snapshot* snapshot, int32_t player, 
     return mask && ((heldMask >> kFirstIndex) & mask) == mask;
 }
 
-bool SkipsGrantAction(World& world, const Snapshot* snapshot, uint32_t unitOffset)
-{
-    UnitView unit{};
-    return snapshot && ReadUnit(world, unitOffset, unit) && snapshot->SlotMask(unit.unitClass) != 0;
-}
-
 const Rule* HeldRule(World& world, const Snapshot* snapshot, uint32_t unitOffset, int32_t index)
 {
     UnitView unit{};

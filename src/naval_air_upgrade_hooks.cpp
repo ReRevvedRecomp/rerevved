@@ -552,22 +552,6 @@ bool LabelNavalAirUpgradePanel(PPCRegister& index, PPCRegister& unitOffset, PPCR
     return true;
 }
 
-// Upgrade grant, before the displaced sthx that stores unit action 2 for a unit the
-// viewer sees. r30 is the unit record offset. True resumes after the store.
-bool SkipNavalAirUpgradeGrantAction(PPCRegister& unitOffset)
-{
-    const auto* snapshot = Active();
-    if (!snapshot)
-    {
-        return false;
-    }
-    GuestWorld world;
-    return SkipsGrantAction(world, snapshot, unitOffset.u32);
-}
-
-// Attacker modifier sum in the combat resolver, before the displaced add r31,r3,r16 that
-// follows bl 0x82CFC0A8. r3 is the native upgrade percent, r26 and r29 the attacker player
-// and slot, r25 and r30 the defender, r1 the frame holding the attack text list.
 void ApplyNavalAirUpgradeAttackPercent(PPCRegister& result, PPCRegister& attackerPlayer, PPCRegister& attackerSlot, PPCRegister& defenderPlayer, PPCRegister& defenderSlot, PPCRegister& stack)
 {
     addCombatPercent(result, kEffectAttackPercent, attackerPlayer, attackerSlot, defenderPlayer, defenderSlot, uint64_t{ stack.u32 } + kAttackTextOffset);

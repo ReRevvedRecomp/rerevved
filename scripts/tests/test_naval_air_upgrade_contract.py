@@ -82,12 +82,6 @@ HOOKS = [
         "jump_address_on_true": 0x82DEC9FC,
     },
     {
-        "address": 0x82CE07A4,
-        "name": "SkipNavalAirUpgradeGrantAction",
-        "registers": ["r30"],
-        "jump_address_on_true": 0x82CE07A8,
-    },
-    {
         "address": 0x82CDABC4,
         "name": "ApplyNavalAirUpgradeAttackPercent",
         "registers": ["r3", "r26", "r29", "r25", "r30", "r1"],
@@ -237,15 +231,6 @@ EXPECTED_WINDOWS = {
         "\t}\n"
         "\tif (ctx.cr6.gt) goto loc_82DECA04;\n"
     ),
-    "SkipNavalAirUpgradeGrantAction": (
-        "\t// sthx r10,r30,r11\n"
-        "\tif (SkipNavalAirUpgradeGrantAction(ctx.r30)) {\n"
-        "\t\tgoto loc_82CE07A8;\n"
-        "\t}\n"
-        "\telse {\n"
-        "\t}\n"
-        "\tREX_STORE_U16(ctx.r30.u32 + ctx.r11.u32, ctx.r10.u16);\n"
-    ),
     # The hooks sit after the native modifier call returns, so the hooks at the call
     # itself (unit_rules_hooks.toml) stay in force.
     "ApplyNavalAirUpgradeAttackPercent": (
@@ -331,7 +316,6 @@ WINDOW_LINES_BEFORE = {
     "ApplyNavalAirUpgradeIcon": 1,
     "ExtendNavalAirUpgradePanel": 1,
     "LabelNavalAirUpgradePanel": 1,
-    "SkipNavalAirUpgradeGrantAction": 1,
     "ApplyNavalAirUpgradeAttackPercent": 5,
     "ApplyNavalAirUpgradeDefensePercent": 5,
     "ApplyNavalAirUpgradeAttackerSupport": 3,
@@ -355,7 +339,6 @@ WINDOW_LINES_AFTER = {
     "ApplyNavalAirUpgradeIcon": 5,
     "ExtendNavalAirUpgradePanel": 5,
     "LabelNavalAirUpgradePanel": 5,
-    "SkipNavalAirUpgradeGrantAction": 5,
     "ApplyNavalAirUpgradeAttackPercent": 1,
     "ApplyNavalAirUpgradeDefensePercent": 1,
     "ApplyNavalAirUpgradeAttackerSupport": 2,

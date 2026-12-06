@@ -339,18 +339,20 @@ starts. No hook covers this step.
 
 The Veteran arm of each side stores unit action 2, which starts the Veteran
 animation. The action updater `0x82D5FFC8` selects clip 69 without a unit type
-test and has no timeout when the unit's model lacks that clip. Two hooks skip
-that single store for the eligible types: the attacker (`0x82CD9274`, resuming
-at `0x82CD9278`) and the defender (`0x82CD95CC`, resuming at `0x82CD95D0`).
-The rank, the advisor message and the other effects of the arm stay native.
+test and has no timeout when the unit's model lacks that clip. Galleon, Cruiser
+and Battleship carry it and play it natively. Submarine and Galley do not, so a
+hook at the clip choice (`0x82D6252C`, r29 the clip) plays their dance clip 61
+instead. Bomber and Fighter carry neither clip, and the same hook plays their
+fidget clip 2. The rank, the advisor message and the other effects of the arm
+stay native.
 
 The hooks are in [naval_air_rank_hooks.toml](../config/naval_air_rank_hooks.toml)
 and [naval_air_rank_hooks.cpp](../src/naval_air_rank_hooks.cpp); the decisions
 are pure functions in
 [naval_air_rank_rules.cpp](../src/naval_air_rank_rules.cpp). The evidence is
 static: the behavior has not been observed in the running title. Whether air
-attacks reach the combat result function, and whether ship and plane models
-carry the Veteran clip, are unverified.
+attacks reach the combat result function is unverified, and the clips each
+model carries are read from the unit manifests, not observed playing.
 
 ## Naval and air upgrade rule
 
@@ -500,8 +502,7 @@ command 22 and granted in `0x82CDDF08`. The hooks are:
 | `0x82E69324` | `lwz r3,0(r21)` | r5 text, r10 token descriptor, r24 argument cursor | none | `@POWERUP`, `@POWERUPMONIKER` and `@POWERUPEFFECT` for index 9 to 14 |
 | `0x821BCBB4` | `cmplwi cr6,r30,8` | r30 index, r4 key | `0x821BCC60` | Icon key for index 9 to 14 |
 | `0x82DECA1C` | `cmplwi cr6,r31,9` | r31 bit, r30 unit offset | `0x82DEC940` | Unit panel loop covers held bits 9 to 14 |
-| `0x82DEC978` | `bgt cr6,0x82deca04` | r31 bit, r30 unit offset, r4 label | `0x82DEC9FC` | Unit panel label |
-| `0x82CE07A4` | `sthx r10,r30,r11` | r30 unit offset | `0x82CE07A8` | Grant skips the Veteran animation store |
+| `0x82DEC978` | `bgt cr6,0x82deca04` | r31 bit, r30 unit offset, r4 label, r26 card ordinal, r1 frame | `0x82DEC9FC` | Unit panel label; records a package icon for the card |
 | `0x82CDABC4` | `add r31,r3,r16` | r3 native attack percent, r26 and r29 attacker, r25 and r30 defender | none | `attack_percent` |
 | `0x82CDAC18` | `add r29,r3,r17` | r3 native defense percent, r25 and r30 defender, r26 and r29 attacker | none | `defense_percent` |
 | `0x82CDA0D4` | `divw r11,r14,r6` | r14 numerator, r30 player, r29 slot | none | `naval_support_percent`, attacker side |
@@ -539,7 +540,7 @@ icon fills.
 
 The Elite arm itself stores no unit action. The grant in `0x82CDDF08` stores
 action 2 at `0x82CE07A4` for a unit the viewer sees; that is the same Veteran
-animation request the rank rule skips, so the same skip applies. The attacker
+animation request the rank rule handles, so the same clip choice applies. The attacker
 and defender Elite arms run only for units of the viewer's player
 (`0x82CD8FD0` and `0x82CD9374`), and the prompt is the only submitter of
 command 22 found in the generated code. An AI unit that reaches rank 3 therefore gets no upgrade choice, as for
@@ -559,7 +560,7 @@ is static: the behavior has not been observed in the running title. The names
 of the three text tokens, the bytes of the native icon keys, the load of a
 package icon from its archive entry, the unit panel's
 capacity for six labels, the assumption that the prompt is built and returns on
-one thread, and the ship and aircraft models' behavior without the Veteran clip
+one thread, and the play of the ship clips
 are unverified. So are the effects in play: the movement byte's sign convention
 (the clamp to 127 assumes it may be read as signed), and whether a unit created already
 holding a bit gets its movement before the first refill.

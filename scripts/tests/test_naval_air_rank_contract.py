@@ -12,6 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 HOOKS = [
     {
+        "address": 0x82D6252C,
+        "name": "ApplyNavalAirRankPromotionClip",
+        "registers": ["r29", "r24", "r20"],
+    },
+    {
         "address": 0x82CD8408,
         "name": "ApplyNavalAirRankAttackerGate",
         "registers": ["r5", "r11"],
@@ -21,21 +26,16 @@ HOOKS = [
         "name": "ApplyNavalAirRankDefenderGate",
         "registers": ["r6", "r11"],
     },
-    {
-        "address": 0x82CD9274,
-        "name": "SkipNavalAirRankAttackerVeteranAction",
-        "registers": ["r31"],
-        "jump_address_on_true": 0x82CD9278,
-    },
-    {
-        "address": 0x82CD95CC,
-        "name": "SkipNavalAirRankDefenderVeteranAction",
-        "registers": ["r22"],
-        "jump_address_on_true": 0x82CD95D0,
-    },
 ]
 
 EXPECTED_WINDOWS = {
+    "ApplyNavalAirRankPromotionClip": (
+        "\t// lhzx r11,r24,r21\n"
+        "\tApplyNavalAirRankPromotionClip(ctx.r29, ctx.r24, ctx.r20);\n"
+        "\tctx.r11.u64 = REX_LOAD_U16(ctx.r24.u32 + ctx.r21.u32);\n"
+        "\t// cmplwi cr6,r11,9\n"
+        "\tctx.cr6.compare<uint32_t>(ctx.r11.u32, 9, ctx.xer);\n"
+    ),
     "ApplyNavalAirRankAttackerGate": (
         "\t// rlwinm r5,r6,0,29,30\n"
         "\tctx.r5.u64 = __builtin_rotateleft64(ctx.r6.u32 | (ctx.r6.u64 << 32), 0) & 0x6;\n"
@@ -54,39 +54,19 @@ EXPECTED_WINDOWS = {
         "\t// bne cr6,0x82cd8aac\n"
         "\tif (!ctx.cr6.eq) goto loc_82CD8AAC;\n"
     ),
-    "SkipNavalAirRankAttackerVeteranAction": (
-        "\t// sthx r5,r31,r6\n"
-        "\tif (SkipNavalAirRankAttackerVeteranAction(ctx.r31)) {\n"
-        "\t\tgoto loc_82CD9278;\n"
-        "\t}\n"
-        "\telse {\n"
-        "\t}\n"
-        "\tREX_STORE_U16(ctx.r31.u32 + ctx.r6.u32, ctx.r5.u16);\n"
-    ),
-    "SkipNavalAirRankDefenderVeteranAction": (
-        "\t// sthx r6,r22,r7\n"
-        "\tif (SkipNavalAirRankDefenderVeteranAction(ctx.r22)) {\n"
-        "\t\tgoto loc_82CD95D0;\n"
-        "\t}\n"
-        "\telse {\n"
-        "\t}\n"
-        "\tREX_STORE_U16(ctx.r22.u32 + ctx.r7.u32, ctx.r6.u16);\n"
-    ),
 }
 
 HOOK_NAMES = tuple(EXPECTED_WINDOWS)
 HOOK_CALL = re.compile(r"^\s*(?:if \()?(" + "|".join(HOOK_NAMES) + r")\(ctx\.")
 WINDOW_LINES_BEFORE = {
+    "ApplyNavalAirRankPromotionClip": 1,
     "ApplyNavalAirRankAttackerGate": 3,
     "ApplyNavalAirRankDefenderGate": 3,
-    "SkipNavalAirRankAttackerVeteranAction": 1,
-    "SkipNavalAirRankDefenderVeteranAction": 1,
 }
 WINDOW_LINES_AFTER = {
+    "ApplyNavalAirRankPromotionClip": 3,
     "ApplyNavalAirRankAttackerGate": 3,
     "ApplyNavalAirRankDefenderGate": 3,
-    "SkipNavalAirRankAttackerVeteranAction": 5,
-    "SkipNavalAirRankDefenderVeteranAction": 5,
 }
 
 
