@@ -349,10 +349,11 @@ stay native.
 The hooks are in [naval_air_rank_hooks.toml](../config/naval_air_rank_hooks.toml)
 and [naval_air_rank_hooks.cpp](../src/naval_air_rank_hooks.cpp); the decisions
 are pure functions in
-[naval_air_rank_rules.cpp](../src/naval_air_rank_rules.cpp). The evidence is
-static: the behavior has not been observed in the running title. Whether air
-attacks reach the combat result function is unverified, and the clips each
-model carries are read from the unit manifests, not observed playing.
+[naval_air_rank_rules.cpp](../src/naval_air_rank_rules.cpp). A Battleship was
+observed gaining rank and playing its clip in the running title. The rest is
+static evidence: whether air attacks reach the combat result function is
+unverified, and the clips the other models carry are read from the unit
+manifests, not observed playing.
 
 ## Naval and air upgrade rule
 
@@ -423,7 +424,9 @@ package icons after a restart. A mod whose script is rejected contributes no
 archive. The archive may not hold scenario files. It is refused, and the log
 names the first entry, when it repeats an entry of an earlier package or a
 retail file name, whether from the base game or from retail downloadable
-content. File names compare without case, and an entry whose archive lookup hash (a CRC-32 of the lowercased name) equals a retail file's is refused too. The retail file stays in use.
+content. File names compare without case, and an entry whose archive lookup
+hash (a CRC-32 of the lowercased name) equals a retail file's is refused too.
+The retail file stays in use.
 
 ### Effects
 
@@ -555,15 +558,16 @@ The hooks are in
 [naval_air_upgrade_hooks.toml](../config/naval_air_upgrade_hooks.toml) and
 [naval_air_upgrade_hooks.cpp](../src/naval_air_upgrade_hooks.cpp); the
 decisions are pure functions in
-[naval_air_upgrade_rules.cpp](../src/naval_air_upgrade_rules.cpp). The evidence
-is static: the behavior has not been observed in the running title. The names
-of the three text tokens, the bytes of the native icon keys, the load of a
-package icon from its archive entry, the unit panel's
-capacity for six labels, the assumption that the prompt is built and returns on
-one thread, and the play of the ship clips
-are unverified. So are the effects in play: the movement byte's sign convention
-(the clamp to 127 assumes it may be read as signed), and whether a unit created already
-holding a bit gets its movement before the first refill.
+[naval_air_upgrade_rules.cpp](../src/naval_air_upgrade_rules.cpp). Observed in
+the running title on a Battleship: the prompt with package icons, the grant, an
+attack percent with its combat text line, the package icon on the unit card and
+the unit name with its moniker. The rest is static evidence. The bytes of the
+native icon keys, the unit panel's capacity for six labels, the assumption that
+the prompt is built and returns on one thread, and the plane, Submarine and
+Galley clips are unverified. So are the
+movement byte's sign convention (the clamp to 127 assumes it may be read as
+signed), and whether a unit created already holding a bit gets its movement
+before the first refill.
 
 ## Building and Wonder effects
 
