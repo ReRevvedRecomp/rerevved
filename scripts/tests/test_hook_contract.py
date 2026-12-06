@@ -478,6 +478,10 @@ EXPECTED_HOOKS = [
         "registers": ["r3", "r31"],
     },
     {
+        "address": 0x82D670DC,
+        "name": "ApplyAirCombatPaceOverride",
+    },
+    {
         "address": 0x82D7F934,
         "name": "ApplyCombatPaceOverride",
     },
@@ -2675,6 +2679,40 @@ class HookContractTests(unittest.TestCase):
             "\tsub_82D66B20(ctx, base);\n"
             "\t// lwz r11,-3448(r20)\n"
             "\tApplyCombatPaceOverride();"
+        )
+        self.assertEqual(generated.count(expected), 1)
+
+    def test_air_combat_speed_contract(self) -> None:
+        source = HOOK_SOURCES[0].read_text(encoding="utf-8")
+        override = source.split("void ApplyAirCombatPaceOverride", 1)[1].split(
+            "void ApplyCombatPaceOverride", 1
+        )[0]
+
+        self.assertIn("NetworkGameActive()", override)
+        self.assertIn('REXCVAR_GET(combat_speed) != "fast"', override)
+        self.assertRegex(override, r"constexpr\s+float\s+kNativeLow\s*=\s*2\.0f;")
+        self.assertRegex(override, r"constexpr\s+float\s+kNativeMiddle\s*=\s*3\.0f;")
+        self.assertRegex(override, r"constexpr\s+float\s+kNativeHigh\s*=\s*4\.0f;")
+        self.assertRegex(override, r"constexpr\s+float\s+kFastScale\s*=\s*4\.0f;")
+        self.assertRegex(
+            override,
+            r"selected != kNativeLow && selected != kNativeMiddle &&\s*"
+            r"selected != kNativeHigh\)",
+        )
+        self.assertEqual(override.count("writeGuestU32Safely("), 1)
+
+    def test_generated_air_combat_speed_hook_when_available(self) -> None:
+        paths, generated = generated_text()
+        if not paths:
+            self.skipTest("generated sources are not available")
+
+        # The scaled rate must be in place before the later divisor override
+        # reads the same global.
+        expected = (
+            "\tctx.lr = 0x82D670DC;\n"
+            "\tsub_82D66178(ctx, base);\n"
+            "\t// b 0x82d670fc\n"
+            "\tApplyAirCombatPaceOverride();"
         )
         self.assertEqual(generated.count(expected), 1)
 

@@ -190,6 +190,35 @@ void PublishGameplayState()
     rerevved::gameplay::PublishFrameSnapshot();
 }
 
+void ApplyAirCombatPaceOverride()
+{
+    // Network games keep the native pace, so every peer runs the same presentation.
+    if (rerevved::gameplay_session::NetworkGameActive() || REXCVAR_GET(combat_speed) != "fast")
+    {
+        return;
+    }
+
+    // A battle between two air units reuses the pace global as a playback
+    // rate, so a larger value is faster.
+    constexpr uint32_t kAirCombatRate = 0x82F79FBC;
+    constexpr float    kNativeLow     = 2.0f;
+    constexpr float    kNativeMiddle  = 3.0f;
+    constexpr float    kNativeHigh    = 4.0f;
+    constexpr float    kFastScale     = 4.0f; // the ordinary 2.0 to 0.5 divisor ratio
+    if (!isGuestReadableRange(kAirCombatRate, sizeof(uint32_t)))
+    {
+        return;
+    }
+
+    const float selected = std::bit_cast<float>(readGuestU32(kAirCombatRate));
+    if (selected != kNativeLow && selected != kNativeMiddle && selected != kNativeHigh)
+    {
+        return;
+    }
+
+    writeGuestU32Safely(kAirCombatRate, std::bit_cast<uint32_t>(selected * kFastScale));
+}
+
 void ApplyCombatPaceOverride()
 {
     // Network games keep the native pace, so every peer runs the same presentation.
