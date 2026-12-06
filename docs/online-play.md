@@ -80,13 +80,22 @@ While Raging Barbarians is on, Barbarians cannot capture a civilization's
 capital before 3000 BC. Every player's game must support this rule, so older
 builds cannot join such a game.
 
-Every player must apply the same Lua packages, versions, order, and rule content
-before joining. The game compares active package IDs and versions plus a
+Every player must run the same Lua packages, versions, order, and rule content
+before the game starts. The game compares active package IDs and versions plus a
 checksum of the Lua loadout's content. Native DLL loadouts cannot pass this
 content check.
-The host does not install or enable packages on other players' machines.
-A player whose loadout differs sees a warning on joining and can't ready up, so
-the host's countdown can't start until that player matches or leaves.
+A player who joins with a different loadout takes the host's for that game:
+ReRevved turns the host's Lua packages on in the host's order, turns the
+player's other packages off, and says so. The player's saved loadout is not
+changed and returns when they leave the host's game. While it is matched, F2
+locks mod changes.
+
+The host does not install packages on other players' machines. Matching needs
+every host package installed at the host's version; a missing package, a
+different version, a native DLL mod on either side, or package content that
+differs from the host's stops it, and a message names the cause. That player
+can't ready up, so the host's countdown can't start until they match or leave.
+The match uses the loadout the host had when the lobby opened.
 
 New-game setup waits up to 15 seconds for the host's verified settings for
 that game. Missing, old, invalid, incomplete, or incompatible settings block

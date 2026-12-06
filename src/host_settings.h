@@ -25,6 +25,8 @@ struct ModRef
     std::string version;
     // Shown in warnings only; never compared.
     std::string displayName;
+    // Lower loads first. Never compared: the rules digest covers order.
+    uint32_t order = 0;
 };
 
 struct LocalModSnapshot
@@ -69,8 +71,9 @@ struct HostSettings
     std::array<uint8_t, 32> rulesDigest{}; // SHA-256 of accepted normalized rule content.
 };
 
-// Format 9 has a fixed gameplay header and optional content digest, followed
-// by sorted mods with length-prefixed id, version and display name fields.
+// Format 10 has a fixed gameplay header and optional content digest, followed
+// by sorted mods with length-prefixed id, version and display name fields and
+// a load-order rank byte. Ranks number the sent mods from 0 in load order.
 // Normalize local selections before publication. Decode rejects noncanonical values.
 // The local-only Game of the Week civilization is never serialized.
 // Gameplay bit 0x20 must equal Raging bit 0x01: peers must support capital grace.
@@ -79,8 +82,8 @@ struct HostSettings
 std::vector<uint8_t> Encode(const HostSettings& settings);
 
 HostSettings Normalize(HostSettings settings, bool networkGame = true);
-// Empty for old/unknown versions, malformed fields, short/trailing bytes or
-// mods not in strictly ascending id order.
+// Empty for old/unknown versions, malformed fields, short/trailing bytes,
+// mods not in strictly ascending id order or ranks that are not 0 to count-1 once each.
 std::optional<HostSettings> Decode(std::span<const uint8_t> bytes);
 
 enum class SnapshotState
@@ -145,6 +148,25 @@ HostSettings LocalSettings();
 std::string DescribeModMismatch(const std::vector<ModRef>& host,
                                 const std::vector<ModRef>& local,
                                 bool                       hostTruncated = false);
+
+struct InstalledMod
+{
+    std::string id;
+    std::string version;
+    std::string displayName;
+    bool        lua    = false;
+    bool        usable = false; // Discovery accepted the package.
+};
+
+struct MatchPlan
+{
+    // In the host's load order. Valid only while problem is empty.
+    std::vector<std::string> ids;
+    std::string              problem;
+};
+
+// localNativeActive: a non-Lua mod runs here, which only a restart can turn off.
+MatchPlan PlanHostMatch(const HostSettings& host, const std::vector<InstalledMod>& installed, bool localNativeActive);
 
 // Returns -1 with source "unavailable" when a network game has no valid prepared
 // snapshot. Use ResolveForGame to validate all gameplay settings.

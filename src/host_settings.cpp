@@ -17,7 +17,7 @@ namespace
 {
 
 // Gate built-in gameplay semantics as well as the serialized field layout.
-constexpr uint8_t kFormatVersion    = 9;
+constexpr uint8_t kFormatVersion    = 10;
 constexpr uint8_t kTruncatedFlag    = 0x01;
 constexpr uint8_t kCapitalGraceFlag = 0x20;
 constexpr size_t  kHeaderSize       = 27;
@@ -36,7 +36,7 @@ int32_t clampAi(int32_t value)
 
 size_t encodedSize(const ModRef& mod)
 {
-    return 3 + mod.id.size() + mod.version.size() + mod.displayName.size();
+    return 4 + mod.id.size() + mod.version.size() + mod.displayName.size();
 }
 
 bool fitsFields(const ModRef& mod)
@@ -175,6 +175,12 @@ std::vector<uint8_t> Encode(const HostSettings& settings)
 {
     const auto          normalized = Normalize(settings);
     std::vector<ModRef> mods       = settings.mods;
+    // Equal orders keep their list position, so a list built in load order needs no explicit orders.
+    std::ranges::stable_sort(mods, {}, &ModRef::order);
+    for (size_t index = 0; index < mods.size(); ++index)
+    {
+        mods[index].order = static_cast<uint32_t>(index);
+    }
     std::ranges::stable_sort(mods, {}, &ModRef::id);
     const auto duplicates = std::ranges::unique(mods, {}, &ModRef::id);
     mods.erase(duplicates.begin(), duplicates.end());
@@ -192,6 +198,14 @@ std::vector<uint8_t> Encode(const HostSettings& settings)
         size += encodedSize(mod);
         ++kept;
     }
+
+    // Rank only the mods that are sent, so a receiver can check the ranks are complete.
+    std::vector<uint32_t> sentOrders;
+    for (size_t index = 0; index < kept; ++index)
+    {
+        sentOrders.push_back(mods[index].order);
+    }
+    std::ranges::sort(sentOrders);
 
     std::vector<uint8_t> out;
     out.reserve(size);
@@ -235,6 +249,7 @@ std::vector<uint8_t> Encode(const HostSettings& settings)
         appendField(out, mods[index].id);
         appendField(out, mods[index].version);
         appendField(out, mods[index].displayName);
+        out.push_back(static_cast<uint8_t>(std::ranges::lower_bound(sentOrders, mods[index].order) - sentOrders.begin()));
     }
     return out;
 }
@@ -305,7 +320,12 @@ std::optional<HostSettings> Decode(std::span<const uint8_t> bytes)
         {
             return std::nullopt;
         }
-        if (mod.id.empty() || (!settings.mods.empty() && settings.mods.back().id >= mod.id))
+        if (mod.id.empty() || (!settings.mods.empty() && settings.mods.back().id >= mod.id) || offset >= bytes.size())
+        {
+            return std::nullopt;
+        }
+        mod.order = bytes[offset++];
+        if (mod.order >= count || std::ranges::find(settings.mods, mod.order, &ModRef::order) != settings.mods.end())
         {
             return std::nullopt;
         }
@@ -445,6 +465,80 @@ std::string DescribeModMismatch(const std::vector<ModRef>& host, const std::vect
                              : ". The host's full mod list could not be checked";
     }
     return text;
+}
+
+MatchPlan PlanHostMatch(const HostSettings& host, const std::vector<InstalledMod>& installed, bool localNativeActive)
+{
+    if (host.modsTruncated)
+    {
+        return { {}, "The host's full mod list could not be checked" };
+    }
+    // Without the host's digest no loadout applied here can be confirmed, an empty one included.
+    if (!host.rulesDigestPresent)
+    {
+        return { {}, "The host's mods can't be matched automatically" };
+    }
+    if (localNativeActive)
+    {
+        return { {}, "One of your mods needs a restart to turn off" };
+    }
+
+    std::vector<const ModRef*> ordered;
+    for (const ModRef& mod : host.mods)
+    {
+        ordered.push_back(&mod);
+    }
+    std::ranges::stable_sort(ordered, {}, &ModRef::order);
+
+    MatchPlan                plan;
+    std::vector<std::string> issues;
+    for (const ModRef* mod : ordered)
+    {
+        // A rejected folder can declare the same id as a good package; the good one wins.
+        auto found = std::ranges::find_if(installed, [&](const InstalledMod& candidate)
+                                          {
+                                              return candidate.id == mod->id && candidate.usable;
+                                          });
+        if (found == installed.end())
+        {
+            found = std::ranges::find(installed, mod->id, &InstalledMod::id);
+        }
+        const std::string& name = !mod->displayName.empty() ? mod->displayName : mod->id;
+        if (found == installed.end())
+        {
+            issues.push_back(name + ": not installed");
+        }
+        else if (found->version != mod->version)
+        {
+            issues.push_back(name + ": host has version " + mod->version + ", you have " + found->version);
+        }
+        else if (!found->usable)
+        {
+            issues.push_back(name + ": your copy can't be used");
+        }
+        else if (!found->lua)
+        {
+            issues.push_back(name + ": needs a restart to turn on");
+        }
+        else
+        {
+            plan.ids.push_back(mod->id);
+        }
+    }
+    for (size_t index = 0; index < issues.size() && index < kMaxListedIssues; ++index)
+    {
+        plan.problem += index == 0 ? "" : ". ";
+        plan.problem += issues[index];
+    }
+    if (issues.size() > kMaxListedIssues)
+    {
+        plan.problem += ". " + std::to_string(issues.size() - kMaxListedIssues) + " more mods can't be matched";
+    }
+    if (!plan.problem.empty())
+    {
+        plan.ids.clear();
+    }
+    return plan;
 }
 
 int32_t ResolveAiLimit(bool                             networkGame,

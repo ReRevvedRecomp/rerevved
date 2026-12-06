@@ -390,6 +390,8 @@ set(REREVVED_SOURCES
     src/host_left_hooks.cpp
     src/lobby_content_watch.cpp
     src/lobby_content_watch.h
+    src/host_mod_match.cpp
+    src/host_mod_match.h
     src/research_prompt.h
     src/research_prompt_hooks.cpp
     src/advisor_popups.h

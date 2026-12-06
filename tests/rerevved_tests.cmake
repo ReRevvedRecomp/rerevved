@@ -127,6 +127,7 @@ add_executable(rerevved_tests
     src/network_admission.cpp
     src/join_refusal_hooks.cpp
     src/lobby_content_watch.cpp
+    src/host_mod_match.cpp
     src/terrain_yield_rules.cpp
     src/terrain_yield_rules_hooks.cpp
     src/unique_era_abilities.cpp
@@ -215,6 +216,7 @@ add_executable(rerevved_tests
     tests/support_log_test.cpp
     tests/network_admission_test.cpp
     tests/lobby_content_watch_test.cpp
+    tests/host_mod_match_test.cpp
     tests/rush_cost_test.cpp
     tests/unit_sale_value_test.cpp
     tests/save_sidecar_test.cpp
