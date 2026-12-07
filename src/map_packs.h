@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -61,6 +62,28 @@ std::string ParseArchive(uint64_t size, const ReadAt& read, const ArchiveRules& 
 
 std::string ParseArchive(std::span<const uint8_t> archive, Contents& contents);
 
+// Reads no entry data. Returns why the table is refused, or empty.
+std::string ReadEntryNames(std::string_view label, uint64_t size, const ReadAt& read, std::vector<std::string>& names);
+
+inline constexpr std::string_view kModContentDirectory = "content";
+
+std::string ParseModArchive(std::span<const uint8_t> archive, Contents& contents);
+
+struct ModContent
+{
+    std::string           id;
+    std::filesystem::path root;
+    bool                  active = false; // the mod's Lua was accepted
+};
+
+struct ActiveMods
+{
+    std::vector<ModContent>  active;
+    std::vector<std::string> skipped;
+};
+
+ActiveMods SelectActiveMods(std::span<const ModContent> mods);
+
 struct Candidate
 {
     std::string id;
@@ -77,10 +100,28 @@ struct Decision
 // A pack repeating an earlier accepted pack's archive entries, MAP names or scenario IDs is refused.
 std::vector<Decision> SelectPacks(std::span<const Candidate> candidates);
 
+struct RetailNames
+{
+    std::set<std::string> names;      // lowercase
+    std::set<uint32_t>    hashes;     // LookupHash of each name
+    std::string           unreadable; // why the base archive names are unknown; empty when complete
+};
+
+// The guest's archive lookup hash: ASCII-folded name, reflected CRC-32 seeded with 0xFFFFFFFF, no final XOR.
+uint32_t LookupHash(std::string_view name);
+
+void AddRetailNames(RetailNames& retail, std::span<const std::string> entryNames);
+
+// All are refused when the retail names are unreadable.
+std::vector<Decision> SelectModArchives(std::span<const Candidate> earlier, std::span<const Candidate> mods, const RetailNames& retail);
+
 // XContent file names hold at most 42 characters.
 inline constexpr size_t kMaxContentName = 42;
 
 std::string ContentName(std::string_view packId);
+
+// Empty when the mod ID cannot name content.
+std::string ModContentName(std::string_view modId);
 
 // Empty when the assets folder holds only map-pack/dlc.fpk, otherwise why it is refused.
 std::string CheckPackFiles(const std::filesystem::path& assetsRoot);
@@ -93,6 +134,12 @@ const std::vector<std::string>& StartupOrder();
 
 // Must run before the guest main thread starts; refused packs are logged by package ID.
 void RegisterSelected(std::span<const rex::system::AssetOverlayPackage> packages);
+
+// Must run before the guest main thread starts, after RegisterSelected and the mods' script dispatch.
+void RegisterModArchives(std::span<const ModContent> mods, const std::filesystem::path& gameDataRoot, std::span<const std::string> retailDlcNames);
+
+// Names compare without case.
+bool IsModContentEntry(std::string_view name);
 
 struct ScenarioOwner
 {

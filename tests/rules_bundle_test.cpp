@@ -652,7 +652,15 @@ void TestBuilders()
         auto invalid = bundle;
         std::visit([](auto& rule)
                    {
-                       rule.reserved[0] = 1;
+                       // The upgrade record has no reserved words; a key on a native icon is its malformed form.
+                       if constexpr (requires { rule.reserved; })
+                       {
+                           rule.reserved[0] = 1;
+                       }
+                       else
+                       {
+                           rule.iconKey[0] = 'x';
+                       }
                    },
                    invalid.rules[i].request);
         const auto before = snapshot();
@@ -829,6 +837,329 @@ void TestCityFoundingUnit()
     REQUIRE((PublishRulesBundle({ { { 1, other } } }).published && !city_founding_unit::IsEnabled()));
 }
 
+void TestNavalCityAttack()
+{
+    reset();
+    naval_city_attack::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    UNSCOPED_INFO("naval builder initializes request");
+    REQUIRE((BuildNavalCityAttackRule({ "test.naval", "naval-attack" }, built) == 0 && built.structSize == sizeof(built)));
+    for (const int32_t reserved : built.reserved)
+    {
+        UNSCOPED_INFO("naval builder clears reserved fields");
+        REQUIRE(reserved == 0);
+    }
+    naval_city_attack::Rule unchanged = built;
+    UNSCOPED_INFO("naval builder rejects an empty rule ID and leaves the output unchanged");
+    REQUIRE((BuildNavalCityAttackRule({ "test.naval", "" }, unchanged) == naval_city_attack::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
+    UNSCOPED_INFO("naval builder rejects an uppercase provider ID");
+    REQUIRE(BuildNavalCityAttackRule({ "Test.naval", "naval-attack" }, unchanged) == naval_city_attack::kInvalidArgument);
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before naval city attack");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "naval.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 200; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("naval preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !naval_city_attack::IsEnabled()));
+    }
+    UNSCOPED_INFO("mixed naval bundle eventually publishes");
+    REQUIRE((succeeded && naval_city_attack::IsEnabled() && naval_city_attack::RuleCount() == 1));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    dirtyTails(replay.rules.back());
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("normalized reversed naval replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    auto second = built;
+    std::strcpy(second.ruleId, "naval-attack-2");
+    UNSCOPED_INFO("a second naval rule identity coexists");
+    REQUIRE((PublishRulesBundle({ { { 1, second } } }).published && naval_city_attack::RuleCount() == 2 && naval_city_attack::IsEnabled()));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, second } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned naval records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both naval records cleared and the other kinds kept");
+    REQUIRE((!naval_city_attack::IsEnabled() && naval_city_attack::RuleCount() == 0 && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::NavalCityAttackRule && result.nativeResult == naval_city_attack::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && naval_city_attack::IsEnabled()));
+}
+
+void TestNavalAirRank()
+{
+    reset();
+    naval_air_rank::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    UNSCOPED_INFO("rank builder initializes request");
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, built) == 0 && built.structSize == sizeof(built)));
+    for (const int32_t reserved : built.reserved)
+    {
+        UNSCOPED_INFO("rank builder clears reserved fields");
+        REQUIRE(reserved == 0);
+    }
+    naval_air_rank::Rule unchanged = built;
+    UNSCOPED_INFO("rank builder rejects an empty rule ID and leaves the output unchanged");
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "" }, unchanged) == naval_air_rank::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
+    UNSCOPED_INFO("rank builder rejects an uppercase provider ID");
+    REQUIRE(BuildNavalAirRankRule({ "Test.rank", "rank-gain" }, unchanged) == naval_air_rank::kInvalidArgument);
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before naval and air rank");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "rank.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 200; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("rank preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !naval_air_rank::IsEnabled()));
+    }
+    UNSCOPED_INFO("mixed rank bundle eventually publishes");
+    REQUIRE((succeeded && naval_air_rank::IsEnabled() && naval_air_rank::RuleCount() == 1));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    dirtyTails(replay.rules.back());
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("normalized reversed rank replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    auto second = built;
+    std::strcpy(second.ruleId, "rank-gain-2");
+    UNSCOPED_INFO("a second rank rule identity coexists");
+    REQUIRE((PublishRulesBundle({ { { 1, second } } }).published && naval_air_rank::RuleCount() == 2 && naval_air_rank::IsEnabled()));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, second } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned rank records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both rank records cleared and the other kinds kept");
+    REQUIRE((!naval_air_rank::IsEnabled() && naval_air_rank::RuleCount() == 0 && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::NavalAirRankRule && result.nativeResult == naval_air_rank::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && naval_air_rank::IsEnabled()));
+}
+
+UpgradeFields upgradeFields()
+{
+    return { "ship", "infiltration", "attack_percent", "city", "Bombardment", "Siege", "+50% attack against cities", 2, 50 };
+}
+
+void TestNavalAirUpgrade()
+{
+    reset();
+    naval_air_upgrade::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    const char* reason = nullptr;
+    UNSCOPED_INFO("upgrade builder maps every field");
+    REQUIRE((BuildNavalAirUpgradeRule({ "test.upgrade", "bombardment" }, upgradeFields(), built, &reason) == 0 && built.structSize == sizeof(built)));
+    REQUIRE((built.unitClass == naval_air_upgrade::kClassShip && built.slot == 2 && built.icon == 1 && built.effect == naval_air_upgrade::kEffectAttackPercent));
+    REQUIRE((built.amount == 50 && built.against == naval_air_upgrade::kAgainstCity && std::strcmp(built.name, "Bombardment") == 0));
+    REQUIRE((std::strcmp(built.moniker, "Siege") == 0 && std::strcmp(built.description, "+50% attack against cities") == 0));
+    UNSCOPED_INFO("a native icon carries no package key");
+    REQUIRE((built.icon == 1 && built.iconKey[0] == '\0'));
+
+    naval_air_upgrade::Rule unchanged = built;
+    const auto              rejected  = [&](UpgradeFields fields, std::string_view expected, RuleIdentity ids = { "test.upgrade", "bombardment" })
+    {
+        reason = nullptr;
+        UNSCOPED_INFO("upgrade builder rejection: " << expected);
+        REQUIRE((BuildNavalAirUpgradeRule(ids, fields, unchanged, &reason) == naval_air_upgrade::kInvalidArgument && reason && expected == reason && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
+    };
+    rejected(upgradeFields(), "id: invalid", { "test.upgrade", "" });
+    const std::string longText(200, 'a');
+    auto              fields = upgradeFields();
+    fields.unitClass         = "boat";
+    rejected(fields, "class: invalid token");
+    for (const char* icon : { "Infiltration", "", "ship-armor", "ship armor", "123456789012345678901234" })
+    {
+        fields      = upgradeFields();
+        fields.icon = icon;
+        rejected(fields, "icon: invalid token");
+    }
+    fields        = upgradeFields();
+    fields.effect = "attack";
+    rejected(fields, "effect: invalid token");
+    fields         = upgradeFields();
+    fields.against = "sea";
+    rejected(fields, "against: invalid token");
+    fields         = upgradeFields();
+    fields.against = "";
+    rejected(fields, "against: required for a percent effect");
+    fields        = upgradeFields();
+    fields.effect = "defense_percent";
+    rejected(fields, "against: defense_percent cannot target a city");
+    fields        = upgradeFields();
+    fields.effect = "movement";
+    rejected(fields, "against: not allowed for this effect");
+    fields        = upgradeFields();
+    fields.effect = "naval_support_percent";
+    rejected(fields, "against: not allowed for this effect");
+    fields      = upgradeFields();
+    fields.slot = 6;
+    rejected(fields, "slot: expected 0..5");
+    fields        = upgradeFields();
+    fields.amount = 1001;
+    rejected(fields, "amount: expected -1000..1000");
+    fields      = upgradeFields();
+    fields.name = "";
+    rejected(fields, naval_air_upgrade::kNameReason);
+    const std::string name25(25, 'n');
+    fields.name = name25;
+    rejected(fields, naval_air_upgrade::kNameReason);
+    fields         = upgradeFields();
+    fields.moniker = "Siege\xC3";
+    rejected(fields, naval_air_upgrade::kMonikerReason);
+    fields             = upgradeFields();
+    fields.description = longText;
+    rejected(fields, naval_air_upgrade::kDescriptionReason);
+
+    fields         = upgradeFields();
+    fields.effect  = "movement";
+    fields.against = "";
+    naval_air_upgrade::Rule movement{};
+    UNSCOPED_INFO("movement builds without a target");
+    REQUIRE((BuildNavalAirUpgradeRule({ "test.upgrade", "march-ship" }, fields, movement) == 0 && movement.against == naval_air_upgrade::kAgainstNone));
+
+    // A key that is not a native token selects the package position and carries the key; a native token never does.
+    fields      = upgradeFields();
+    fields.icon = "nau_ship_armor";
+    naval_air_upgrade::Rule packaged{};
+    UNSCOPED_INFO("a package key builds a package icon");
+    REQUIRE((BuildNavalAirUpgradeRule({ "test.upgrade", "bombardment" }, fields, packaged) == 0 && packaged.icon == naval_air_upgrade::kIconPackage && std::strcmp(packaged.iconKey, "nau_ship_armor") == 0));
+    fields.icon = "12345678901234567890123";
+    UNSCOPED_INFO("the longest package key builds");
+    REQUIRE((BuildNavalAirUpgradeRule({ "test.upgrade", "bombardment" }, fields, packaged) == 0 && packaged.icon == naval_air_upgrade::kIconPackage && std::strlen(packaged.iconKey) == 23));
+    fields.icon = "scout";
+    UNSCOPED_INFO("a native token stays a native icon");
+    REQUIRE((BuildNavalAirUpgradeRule({ "test.upgrade", "bombardment" }, fields, packaged) == 0 && packaged.icon == 8 && packaged.iconKey[0] == '\0'));
+
+    UNSCOPED_INFO("the contract tokens are published per kind");
+    REQUIRE((IsContractToken("naval_air_upgrade", "class", "plane") && !IsContractToken("naval_air_upgrade", "class", "air") && IsContractToken("naval_air_upgrade", "icon", "scout")));
+    REQUIRE((IsContractToken("naval_air_upgrade", "icon", "nau_ship_armor") && !IsContractToken("naval_air_upgrade", "icon", "Scout") && !IsContractToken("naval_air_upgrade", "icon", "") && !IsContractToken("naval_air_upgrade", "icon", "123456789012345678901234")));
+    REQUIRE((IsContractToken("naval_air_upgrade", "effect", "naval_support_percent") && !IsContractToken("naval_air_upgrade", "effect", "creation_loyalty") && IsContractToken("naval_air_upgrade", "against", "any")));
+    REQUIRE((!IsContractToken("naval_air_upgrade", "slot", "1") && !IsContractToken("unit_effect", "effect", "movement")));
+    REQUIRE(SupportedRuleParameterValues("naval_air_upgrade", "class") == "ship, plane");
+    REQUIRE(SupportedRuleParameterValues("naval_air_upgrade", "against") == "city, ship, air, land, any");
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before naval and air upgrade");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "upgrade.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 240; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("upgrade preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !naval_air_upgrade::IsEnabled() && naval_air_upgrade::Current() == nullptr));
+    }
+    UNSCOPED_INFO("mixed upgrade bundle eventually publishes");
+    REQUIRE((succeeded && naval_air_upgrade::IsEnabled() && naval_air_upgrade::RuleCount() == 1 && naval_air_upgrade::Current() != nullptr));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("reversed upgrade replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    auto sameSlot = built;
+    std::strcpy(sameSlot.ruleId, "other-id");
+    UNSCOPED_INFO("a second identity for the same class and slot conflicts and changes nothing");
+    const auto conflict = PublishRulesBundle({ { { 1, sameSlot } } });
+    REQUIRE((!conflict.published && conflict.domain == Domain::NavalAirUpgradeRule && conflict.nativeResult == naval_air_upgrade::kConflict && snapshot() == accepted));
+    auto otherSlot = built;
+    std::strcpy(otherSlot.ruleId, "other-slot");
+    otherSlot.slot = 3;
+    UNSCOPED_INFO("another slot coexists");
+    REQUIRE((PublishRulesBundle({ { { 1, otherSlot } } }).published && naval_air_upgrade::RuleCount() == 2));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, otherSlot } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned upgrade records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both upgrade records cleared and the other kinds kept");
+    REQUIRE((!naval_air_upgrade::IsEnabled() && naval_air_upgrade::RuleCount() == 0 && naval_air_upgrade::Current() == nullptr && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::NavalAirUpgradeRule && result.nativeResult == naval_air_upgrade::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && naval_air_upgrade::IsEnabled()));
+}
+
 } // namespace
 
 TEST_CASE("rules_bundle_parity", "[ctest][rules-bundle]")
@@ -883,6 +1214,24 @@ TEST_CASE("rules_bundle_city_founding_unit", "[ctest][rules-bundle]")
 {
     const rerevved::tests::ScopedRegistryReset registryScope;
     TestCityFoundingUnit();
+}
+
+TEST_CASE("rules_bundle_naval_city_attack", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestNavalCityAttack();
+}
+
+TEST_CASE("rules_bundle_naval_air_rank", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestNavalAirRank();
+}
+
+TEST_CASE("rules_bundle_naval_air_upgrade", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestNavalAirUpgrade();
 }
 
 TEST_CASE("rules_bundle_replacement_rejects_late_native_collision", "[ctest][rules-bundle]")

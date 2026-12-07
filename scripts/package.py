@@ -62,16 +62,21 @@ CONTROLLER_DB_NOTICES = ("LICENSE",)
 BUNDLED_MODS = (
     "cataphracts-defense",
     "chinese-library-gold",
+    "coastal-assault",
     "founding-militia",
     "hills-production",
     "hoplite-loyalty",
     "jaguar-woodsman",
     "keshik-movement",
     "mongol-horseback",
+    "naval-air-upgrades",
     "stonehenge-religion",
 )
-# Bundled mods are declarations only; a mod that needs assets must extend this.
 MOD_FILES = ("mod.toml", "main.lua")
+# Bundled mods that also ship an icon archive.
+MODS_WITH_ASSETS = ("naval-air-upgrades",)
+MOD_ASSET_DIR = "content"
+MOD_ASSET_FILE = "dlc.fpk"
 
 BUNDLED_MAPS = (
     "rerevved-landmasses",
@@ -137,7 +142,7 @@ def expected_entries(platform, launcher=False):
     files.add(CONTROLLER_DB)
     files |= {f"licenses/sdl-gamecontrollerdb-{name}" for name in CONTROLLER_DB_NOTICES}
     for package_id in BUNDLED_MODS:
-        files |= {f"mods/{package_id}/{name}" for name in MOD_FILES}
+        files |= {f"mods/{package_id}/{name}" for name in mod_files(package_id)}
     for map_id in BUNDLED_MAPS:
         files |= {f"maps/{map_id}/{name}" for name in MAP_FILES}
     files.add(DLC_README)
@@ -288,14 +293,24 @@ def is_link(path):
     return path.is_symlink() or bool(attributes & 0x400)
 
 
+def mod_files(package_id):
+    if package_id in MODS_WITH_ASSETS:
+        return (*MOD_FILES, f"{MOD_ASSET_DIR}/{MOD_ASSET_FILE}")
+    return MOD_FILES
+
+
 def check_mod(source, package_id):
     """Reject anything but a Lua package with the expected identity."""
     if is_link(source) or not source.is_dir():
         raise SystemExit(f"error: bundled mod is not a plain directory: {source}")
-    for path in source.iterdir():
-        if is_link(path) or path.name not in MOD_FILES or not path.is_file():
+    expected = {pathlib.PurePosixPath(name) for name in mod_files(package_id)}
+    for path in source.rglob("*"):
+        relative = pathlib.PurePosixPath(path.relative_to(source).as_posix())
+        is_file = relative in expected and path.is_file()
+        is_parent = any(relative in name.parents for name in expected) and path.is_dir()
+        if is_link(path) or not (is_file or is_parent):
             raise SystemExit(f"error: unexpected entry in bundled mod: {path}")
-    for name in MOD_FILES:
+    for name in mod_files(package_id):
         if not (source / name).is_file():
             raise SystemExit(f"error: bundled mod {package_id} lacks {name}")
     # The SDK loads source text only; reject precompiled chunks and binaries.

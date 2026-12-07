@@ -26,13 +26,14 @@ from package import (  # noqa: E402
     BUNDLED_MODS,
     KEYBOARD_ICON_DIR,
     KEYBOARD_ICON_FILES,
+    MODS_WITH_ASSETS,
     reject_developer_build,
 )
 
 MOD_NAMES = {
     f"mods/{package_id}/{name}"
     for package_id in BUNDLED_MODS
-    for name in ("mod.toml", "main.lua")
+    for name in package.mod_files(package_id)
 }
 MAP_NAMES = {
     f"maps/{map_id}/{name}"
@@ -83,6 +84,9 @@ def write_mods(root, kind="lua"):
             encoding="ascii",
         )
         (package / "main.lua").write_text("return {}\n", encoding="ascii")
+        if package_id in MODS_WITH_ASSETS:
+            (package / "content").mkdir()
+            (package / "content" / "dlc.fpk").write_bytes(b"fpk")
     return root
 
 
@@ -771,6 +775,7 @@ class PackageTests(unittest.TestCase):
 
     def test_bundled_mods_are_validated(self):
         first = BUNDLED_MODS[0]
+        with_assets = MODS_WITH_ASSETS[0]
         exact = "must contain exactly the bundled mods"
         unexpected = "unexpected entry in bundled mod"
         cases = {
@@ -778,6 +783,17 @@ class PackageTests(unittest.TestCase):
             "unknown": (lambda mods: (mods / "unbundled-mod").mkdir(), exact),
             "code": (lambda mods: (mods / first / "code").mkdir(), unexpected),
             "assets": (lambda mods: (mods / first / "assets").mkdir(), unexpected),
+            "content": (lambda mods: (mods / first / "content").mkdir(), unexpected),
+            "loose-asset": (
+                lambda mods: (mods / with_assets / "content" / "icon.png").write_bytes(
+                    b"png"
+                ),
+                unexpected,
+            ),
+            "no-archive": (
+                lambda mods: (mods / with_assets / "content" / "dlc.fpk").unlink(),
+                "lacks content/dlc.fpk",
+            ),
             "binary": (
                 lambda mods: (mods / first / "mod.dll").write_bytes(b"MZ"),
                 unexpected,

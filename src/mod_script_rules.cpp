@@ -42,6 +42,9 @@ const Schema schemas[] = {
     { "building_yield", { "civilization", "building", "yield", "amount" } },
     { "wonder_completion_technology", { "wonder", "technology" } },
     { "city_founding_unit", { "unit", "upgrades" } },
+    { "naval_city_attack", {} },
+    { "naval_air_rank", {} },
+    { "naval_air_upgrade", { "class", "slot", "name", "moniker", "description", "icon", "effect", "amount" } },
 };
 
 struct EffectRequest
@@ -495,10 +498,12 @@ private:
                     fail(locator, "field surface: invalid token");
                 }
             }
+            // Only a percent effect names its target, so `against` is optional.
+            const bool upgradeKind = kind == "naval_air_upgrade";
             for (const auto& item : record.entries)
             {
                 const auto& name = item.key.string;
-                if (name != "id" && name != "kind" &&
+                if (name != "id" && name != "kind" && !(upgradeKind && name == "against") &&
                     std::find(schema->fields.begin(), schema->fields.end(), name) == schema->fields.end() &&
                     std::find(textFields.begin(), textFields.end(), name) == textFields.end())
                 {
@@ -507,14 +512,15 @@ private:
             }
             const auto validate = [&](std::string_view name)
             {
-                if (name == "value" || name == "percentage_delta" || name == "amount")
+                if (name == "value" || name == "percentage_delta" || name == "amount" || name == "slot")
                 {
                     integerField(record, name, locator);
                 }
                 else
                 {
-                    const auto value = name == "upgrades" ? upgradeField(record, locator) : stringField(record, name, locator);
-                    if (name != "text" && !IsContractToken(kind, name, value))
+                    const auto value    = name == "upgrades" ? upgradeField(record, locator) : stringField(record, name, locator);
+                    const bool freeText = name == "text" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
+                    if (!freeText && !IsContractToken(kind, name, value))
                     {
                         const auto supported = SupportedRuleParameterValues(kind, name);
                         fail(locator, "field " + std::string(name) + (supported.empty() ? ": invalid token" : ": unsupported value; supported values: " + supported));
@@ -525,6 +531,12 @@ private:
                 validate(name);
             for (const auto name : textFields)
                 validate(name);
+            const bool hasAgainst = upgradeKind && std::any_of(record.entries.begin(), record.entries.end(), [](const auto& item)
+                                                               {
+                                                                   return item.key.string == "against";
+                                                               });
+            if (hasAgainst)
+                validate("against");
             const auto s = [&](std::string_view name)
             {
                 return stringField(record, name, locator);
@@ -613,6 +625,23 @@ private:
                     if (enable == 0)
                         fail(locator, "unsupported unit and upgrades combination");
                     status = BuildCityFoundingUnitRule(ids, true, mapped.emplace<city_founding_unit::Rule>());
+                    break;
+                }
+                case 11:
+                    status = BuildNavalCityAttackRule(ids, mapped.emplace<naval_city_attack::Rule>());
+                    break;
+                case 12:
+                    status = BuildNavalAirRankRule(ids, mapped.emplace<naval_air_rank::Rule>());
+                    break;
+                case 13:
+                {
+                    const UpgradeFields fields{ s("class"), s("icon"), s("effect"), hasAgainst ? s("against") : std::string_view{}, s("name"), s("moniker"), s("description"), n("slot"), n("amount") };
+                    const char*         reason = nullptr;
+                    status                     = BuildNavalAirUpgradeRule(ids, fields, mapped.emplace<naval_air_upgrade::Rule>(), &reason);
+                    if (status != 0 && reason)
+                    {
+                        fail(locator, "field " + std::string(reason));
+                    }
                     break;
                 }
             }

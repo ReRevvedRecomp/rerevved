@@ -3,6 +3,9 @@
 #include "host_settings.h"
 #include "mod_script_rules.h"
 #include "nation_select_text_registry.h"
+#include "naval_air_rank_rules.h"
+#include "naval_air_upgrade_rules.h"
+#include "naval_city_attack_rules.h"
 #include "preparation_failure.hpp"
 #include "registry_scope.hpp"
 #include "rules_bundle.h"
@@ -294,9 +297,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade"
     };
-    UNSCOPED_INFO("exactly eleven bound kinds");
+    UNSCOPED_INFO("exactly fourteen bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {
@@ -782,6 +785,173 @@ void TestCityFoundingUnit()
     REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
 }
 
+void TestNavalCityAttack()
+{
+    reset();
+    UNSCOPED_INFO("Lua naval rule defaults off");
+    REQUIRE(!naval_city_attack::IsEnabled());
+    const std::vector<std::string> declared{ "terrain_yield", "naval_city_attack" };
+    const auto                     publishSource = [&](const std::string& source)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode(source) });
+    };
+    const std::string source = "return { provider_id='test.naval', rules = { { id='naval-attack', kind='naval_city_attack' } } }";
+    UNSCOPED_INFO("Lua enables naval city attack with no selector fields");
+    REQUIRE((publishSource(source).published && naval_city_attack::IsEnabled() && naval_city_attack::RuleCount() == 1));
+    const auto before = snapshot();
+    UNSCOPED_INFO("Lua naval replay is idempotent");
+    REQUIRE((publishSource(source).published && snapshot() == before && naval_city_attack::RuleCount() == 1));
+    const auto rejectEdit = [&](const std::string& edit, ModScriptStage stage, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + source + "\nend\nlocal bundle = declarations()\n" + edit + "\nreturn bundle");
+        UNSCOPED_INFO("invalid naval bundle left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == stage && result.message.find(diagnostic) != std::string::npos && snapshot() == before));
+    };
+    rejectEdit("bundle.rules[1].enable = true", ModScriptStage::kSchema, "field enable: unknown field");
+    rejectEdit("bundle.rules[1].unit = 'militia'", ModScriptStage::kSchema, "field unit: unknown field");
+    rejectEdit("bundle.rules[1].civilization = 'aztec'", ModScriptStage::kSchema, "field civilization: unknown field");
+    rejectEdit("bundle.rules[1].id = 'Naval'", ModScriptStage::kSchema, "field id: expected 1..63 ID bytes");
+    rejectEdit("bundle.rules[1].kind = 'naval_attack'", ModScriptStage::kSupport, "field kind: unsupported kind naval_attack");
+    rejectEdit("bundle.provider_id = 'Test.naval'", ModScriptStage::kSchema, "field provider_id: expected 1..63 ID bytes");
+    // A later invalid record keeps the valid naval rule of the same bundle unpublished.
+    rejectEdit("bundle.provider_id = 'other.naval'; bundle.rules[2] = { id='hill', kind='terrain_yield', terrain='plains', component='production', operation='add', value=1 }",
+               ModScriptStage::kSchema,
+               "field terrain");
+    const std::vector<std::string> undeclared{ "terrain_yield" };
+    const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
+    UNSCOPED_INFO("naval kind must be declared");
+    REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
+}
+
+void TestNavalAirRank()
+{
+    reset();
+    UNSCOPED_INFO("Lua rank rule defaults off");
+    REQUIRE(!naval_air_rank::IsEnabled());
+    const std::vector<std::string> declared{ "terrain_yield", "naval_air_rank" };
+    const auto                     publishSource = [&](const std::string& source)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode(source) });
+    };
+    const std::string source = "return { provider_id='test.rank', rules = { { id='rank-gain', kind='naval_air_rank' } } }";
+    UNSCOPED_INFO("Lua enables naval and air rank with no selector fields");
+    REQUIRE((publishSource(source).published && naval_air_rank::IsEnabled() && naval_air_rank::RuleCount() == 1));
+    const auto before = snapshot();
+    UNSCOPED_INFO("Lua rank replay is idempotent");
+    REQUIRE((publishSource(source).published && snapshot() == before && naval_air_rank::RuleCount() == 1));
+    const auto rejectEdit = [&](const std::string& edit, ModScriptStage stage, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + source + "\nend\nlocal bundle = declarations()\n" + edit + "\nreturn bundle");
+        UNSCOPED_INFO("invalid rank bundle left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == stage && result.message.find(diagnostic) != std::string::npos && snapshot() == before));
+    };
+    rejectEdit("bundle.rules[1].enable = true", ModScriptStage::kSchema, "field enable: unknown field");
+    rejectEdit("bundle.rules[1].unit = 'militia'", ModScriptStage::kSchema, "field unit: unknown field");
+    rejectEdit("bundle.rules[1].civilization = 'aztec'", ModScriptStage::kSchema, "field civilization: unknown field");
+    rejectEdit("bundle.rules[1].id = 'Rank'", ModScriptStage::kSchema, "field id: expected 1..63 ID bytes");
+    rejectEdit("bundle.rules[1].kind = 'rank_gain'", ModScriptStage::kSupport, "field kind: unsupported kind rank_gain");
+    rejectEdit("bundle.provider_id = 'Test.rank'", ModScriptStage::kSchema, "field provider_id: expected 1..63 ID bytes");
+    // A later invalid record keeps the valid rank rule of the same bundle unpublished.
+    rejectEdit("bundle.provider_id = 'other.rank'; bundle.rules[2] = { id='hill', kind='terrain_yield', terrain='plains', component='production', operation='add', value=1 }",
+               ModScriptStage::kSchema,
+               "field terrain");
+    const std::vector<std::string> undeclared{ "terrain_yield" };
+    const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
+    UNSCOPED_INFO("rank kind must be declared");
+    REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
+}
+
+void TestNavalAirUpgrade()
+{
+    reset();
+    UNSCOPED_INFO("Lua upgrade rules default to none");
+    REQUIRE(naval_air_upgrade::Current() == nullptr);
+    const std::vector<std::string> declared{ "terrain_yield", "naval_air_upgrade", "naval_air_rank" };
+    const auto                     publishSource = [&](const std::string& source)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode(source) });
+    };
+    const std::string source =
+        "return { provider_id='test.upgrade', rules = { { id='ship-attack', kind='naval_air_upgrade', class='ship', slot=0, name='Broadside', "
+        "moniker='Broadside', description='Stronger guns against cities.', icon='blitz', effect='attack_percent', amount=25, against='city' } } }";
+    UNSCOPED_INFO("Lua publishes one upgrade with every field");
+    REQUIRE(publishSource(source).published);
+    const auto* published = naval_air_upgrade::Current();
+    REQUIRE(published != nullptr);
+    const auto* rule = published->Find(naval_air_upgrade::kClassShip, 0);
+    REQUIRE(rule != nullptr);
+    REQUIRE((rule->effect == naval_air_upgrade::kEffectAttackPercent && rule->against == naval_air_upgrade::kAgainstCity && rule->amount == 25 && rule->icon == 0));
+    REQUIRE((std::string(rule->name) == "Broadside" && std::string(rule->moniker) == "Broadside" && std::string(rule->description) == "Stronger guns against cities."));
+    REQUIRE(published->Find(naval_air_upgrade::kClassPlane, 0) == nullptr);
+    UNSCOPED_INFO("the rules stay inert until a rank rule is published");
+    REQUIRE(naval_air_upgrade::Active() == nullptr);
+    const auto before = snapshot();
+    UNSCOPED_INFO("Lua upgrade replay is idempotent");
+    REQUIRE((publishSource(source).published && snapshot() == before && naval_air_upgrade::RuleCount() == 1));
+    const auto rejectEdit = [&](const std::string& edit, ModScriptStage stage, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + source + "\nend\nlocal bundle = declarations()\n" + edit + "\nreturn bundle");
+        UNSCOPED_INFO("invalid upgrade bundle left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == stage && result.message.find(diagnostic) != std::string::npos && snapshot() == before));
+    };
+    rejectEdit("bundle.rules[1].enable = true", ModScriptStage::kSchema, "field enable: unknown field");
+    rejectEdit("bundle.rules[1].class = 'tank'", ModScriptStage::kSchema, "field class: unsupported value");
+    // Only lowercase letters, digits and underscores up to 23 bytes are package keys.
+    for (const std::string& icon : std::vector<std::string>{ "Sword", "", "sas-ship-armor", "sas ship", std::string(24, 'a') })
+    {
+        rejectEdit("bundle.rules[1].icon = '" + icon + "'", ModScriptStage::kSchema, "field icon: unsupported value");
+    }
+    rejectEdit("bundle.rules[1].effect = 'speed'", ModScriptStage::kSchema, "field effect: unsupported value");
+    rejectEdit("bundle.rules[1].against = 'sea'", ModScriptStage::kSchema, "field against: unsupported value");
+    rejectEdit("bundle.rules[1].against = nil", ModScriptStage::kSchema, "field against: required for a percent effect");
+    rejectEdit("bundle.rules[1].against = 'any'; bundle.rules[1].effect = 'movement'", ModScriptStage::kSchema, "field against: not allowed for this effect");
+    rejectEdit("bundle.rules[1].effect = 'naval_support_percent'", ModScriptStage::kSchema, "field against: not allowed for this effect");
+    rejectEdit("bundle.rules[1].effect = 'defense_percent'", ModScriptStage::kSchema, "field against: defense_percent cannot target a city");
+    rejectEdit("bundle.rules[1].slot = 6", ModScriptStage::kSchema, "field slot: expected 0..5");
+    rejectEdit("bundle.rules[1].slot = -1", ModScriptStage::kSchema, "field slot: expected 0..5");
+    rejectEdit("bundle.rules[1].slot = 1.5", ModScriptStage::kSchema, "field slot: expected finite integral");
+    rejectEdit("bundle.rules[1].slot = '1'", ModScriptStage::kSchema, "field slot: expected integer");
+    rejectEdit("bundle.rules[1].amount = 1001", ModScriptStage::kSchema, "field amount: expected -1000..1000");
+    rejectEdit("bundle.rules[1].name = ''", ModScriptStage::kSchema, "field name: expected 1..24 printable ASCII bytes");
+    rejectEdit("bundle.rules[1].name = '" + std::string(25, 'n') + "'", ModScriptStage::kSchema, "field name: expected 1..24 printable ASCII bytes");
+    rejectEdit("bundle.rules[1].moniker = nil", ModScriptStage::kSchema, "field moniker: required");
+    rejectEdit("bundle.rules[1].moniker = 'caf\\195\\169'", ModScriptStage::kSchema, "field moniker: expected 1..24 printable ASCII bytes");
+    rejectEdit("bundle.rules[1].description = '" + std::string(101, 'd') + "'", ModScriptStage::kSchema, "field description: expected 1..100 printable ASCII bytes");
+    rejectEdit("bundle.rules[1].description = 'two\\nlines'", ModScriptStage::kSchema, "field description: expected 1..100 printable ASCII bytes");
+    rejectEdit("bundle.rules[1].class = nil", ModScriptStage::kSchema, "field class: required");
+    // One rule per class and slot, reported when the registries commit.
+    rejectEdit("bundle.rules[2] = { id='ship-again', kind='naval_air_upgrade', class='ship', slot=0, name='Again', moniker='Again', description='Duplicate.', icon='scout', effect='movement', amount=1 }",
+               ModScriptStage::kPublish,
+               "native result -12");
+    // A later invalid record keeps the valid upgrade of the same bundle unpublished.
+    rejectEdit("bundle.provider_id = 'other.upgrade'; bundle.rules[2] = { id='hill', kind='terrain_yield', terrain='plains', component='production', operation='add', value=1 }",
+               ModScriptStage::kSchema,
+               "field terrain");
+    const std::string movement =
+        "return { provider_id='test.move', rules = { { id='plane-move', kind='naval_air_upgrade', class='plane', slot=5, name='Afterburner', "
+        "moniker='Afterburner', description='One more tile.', icon='march', effect='movement', amount=1 } } }";
+    UNSCOPED_INFO("a movement upgrade needs no target and a plane slot is independent of a ship slot");
+    REQUIRE(publishSource(movement).published);
+    REQUIRE(naval_air_upgrade::RuleCount() == 2);
+    REQUIRE(naval_air_upgrade::Current()->Find(naval_air_upgrade::kClassShip, 0) != nullptr);
+    const auto* plane = naval_air_upgrade::Current()->Find(naval_air_upgrade::kClassPlane, 5);
+    REQUIRE((plane != nullptr && plane->against == naval_air_upgrade::kAgainstNone && plane->amount == 1));
+    const std::string packaged =
+        "return { provider_id='test.pack', rules = { { id='plane-armor', kind='naval_air_upgrade', class='plane', slot=4, name='Armor', "
+        "moniker='Armor', description='Heavier plating.', icon='nau_ship_armor', effect='movement', amount=1 }, "
+        "{ id='ship-scout', kind='naval_air_upgrade', class='ship', slot=3, name='Scout', moniker='Scout', description='Native icon.', icon='scout', effect='movement', amount=1 } } }";
+    UNSCOPED_INFO("a package key reaches the published rule and a native token keeps its position");
+    REQUIRE(publishSource(packaged).published);
+    const auto* armor = naval_air_upgrade::Current()->Find(naval_air_upgrade::kClassPlane, 4);
+    REQUIRE((armor != nullptr && armor->icon == naval_air_upgrade::kIconPackage && std::string(armor->iconKey) == "nau_ship_armor"));
+    const auto* scout = naval_air_upgrade::Current()->Find(naval_air_upgrade::kClassShip, 3);
+    REQUIRE((scout != nullptr && scout->icon == 8 && scout->iconKey[0] == '\0'));
+    const std::vector<std::string> undeclared{ "terrain_yield" };
+    const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
+    UNSCOPED_INFO("upgrade kind must be declared");
+    REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema));
+}
+
 void TestOwnedValues()
 {
     reset();
@@ -912,6 +1082,9 @@ TEST_CASE("mod_script_rules", "[ctest][mod-script-rules]")
     TestBuildingEffectPublication();
     TestWonderEffectPublication();
     TestCityFoundingUnit();
+    TestNavalCityAttack();
+    TestNavalAirRank();
+    TestNavalAirUpgrade();
     TestHostAllocation();
     TestAtomicity();
 }
@@ -963,6 +1136,101 @@ TEST_CASE("mod_script_loadout_replaces_all_owned_domains", "[ctest][mod-script-r
     REQUIRE(prepared);
     prepared->Commit();
     REQUIRE(snapshot() == nativeSnapshot);
+}
+
+TEST_CASE("mod_script_naval_city_attack_follows_loadout_and_suspension", "[ctest][mod-script-rules]")
+{
+    const tests::ScopedRegistryReset           registryScope;
+    auto                                       replacementHost = CreateModScriptRulesHost();
+    const auto                                 value           = decode("return { provider_id='test.naval', rules = { { id='naval-attack', kind='naval_city_attack' } } }");
+    const std::vector<std::string>             domain{ "naval_city_attack" };
+    const rex::system::ModScriptPublishRequest request{ "naval", "main.lua", "rerevved.rules", 1, domain, value };
+    ModScriptPublishResult                     result;
+    auto                                       prepared = replacementHost->PrepareReplacement(std::span(&request, 1), result);
+    REQUIRE(prepared);
+    REQUIRE_FALSE(naval_city_attack::IsEnabled());
+    prepared->Commit();
+    REQUIRE(naval_city_attack::IsEnabled());
+    // Standard Rules withdraws the rule, so the game is native, and the held rule returns afterward.
+    SuspendModRulesForGame(true);
+    REQUIRE_FALSE(naval_city_attack::IsEnabled());
+    REQUIRE(naval_city_attack::RuleCount() == 0);
+    SuspendModRulesForGame(false);
+    REQUIRE(naval_city_attack::IsEnabled());
+    REQUIRE(naval_city_attack::RuleCount() == 1);
+    prepared = replacementHost->PrepareReplacement({}, result);
+    REQUIRE(prepared);
+    prepared->Commit();
+    REQUIRE_FALSE(naval_city_attack::IsEnabled());
+    REQUIRE(naval_city_attack::RuleCount() == 0);
+}
+
+TEST_CASE("mod_script_naval_air_rank_follows_loadout_and_suspension", "[ctest][mod-script-rules]")
+{
+    const tests::ScopedRegistryReset           registryScope;
+    auto                                       replacementHost = CreateModScriptRulesHost();
+    const auto                                 value           = decode("return { provider_id='test.rank', rules = { { id='rank-gain', kind='naval_air_rank' } } }");
+    const std::vector<std::string>             domain{ "naval_air_rank" };
+    const rex::system::ModScriptPublishRequest request{ "naval", "main.lua", "rerevved.rules", 1, domain, value };
+    ModScriptPublishResult                     result;
+    auto                                       prepared = replacementHost->PrepareReplacement(std::span(&request, 1), result);
+    REQUIRE(prepared);
+    REQUIRE_FALSE(naval_air_rank::IsEnabled());
+    prepared->Commit();
+    REQUIRE(naval_air_rank::IsEnabled());
+    // Standard Rules withdraws the rule, so the game is native, and the held rule returns afterward.
+    SuspendModRulesForGame(true);
+    REQUIRE_FALSE(naval_air_rank::IsEnabled());
+    REQUIRE(naval_air_rank::RuleCount() == 0);
+    SuspendModRulesForGame(false);
+    REQUIRE(naval_air_rank::IsEnabled());
+    REQUIRE(naval_air_rank::RuleCount() == 1);
+    prepared = replacementHost->PrepareReplacement({}, result);
+    REQUIRE(prepared);
+    prepared->Commit();
+    REQUIRE_FALSE(naval_air_rank::IsEnabled());
+    REQUIRE(naval_air_rank::RuleCount() == 0);
+}
+
+TEST_CASE("mod_script_naval_air_upgrade_follows_loadout_and_suspension", "[ctest][mod-script-rules]")
+{
+    const tests::ScopedRegistryReset           registryScope;
+    auto                                       replacementHost = CreateModScriptRulesHost();
+    const auto                                 upgrade         = decode("return { provider_id='test.upgrade', rules = { { id='ship-move', kind='naval_air_upgrade', class='ship', slot=2, name='Tailwind', moniker='Tailwind', "
+                                                                        "description='One more tile.', icon='march', effect='movement', amount=1 } } }");
+    const auto                                 rank            = decode("return { provider_id='test.rank', rules = { { id='rank-gain', kind='naval_air_rank' } } }");
+    const std::vector<std::string>             upgradeDomain{ "naval_air_upgrade" };
+    const std::vector<std::string>             rankDomain{ "naval_air_rank" };
+    const rex::system::ModScriptPublishRequest requests[] = {
+        { "upgrade", "main.lua", "rerevved.rules", 1, upgradeDomain, upgrade },
+        { "rank", "main.lua", "rerevved.rules", 1, rankDomain, rank },
+    };
+    ModScriptPublishResult result;
+    auto                   prepared = replacementHost->PrepareReplacement(std::span(requests), result);
+    REQUIRE(prepared);
+    REQUIRE(naval_air_upgrade::Current() == nullptr);
+    prepared->Commit();
+    REQUIRE(naval_air_upgrade::RuleCount() == 1);
+    REQUIRE(naval_air_upgrade::Active() != nullptr);
+    // Standard Rules withdraws the rules, so the game is native, and the held rules return afterward.
+    SuspendModRulesForGame(true);
+    REQUIRE(naval_air_upgrade::Current() == nullptr);
+    REQUIRE(naval_air_upgrade::Active() == nullptr);
+    REQUIRE(naval_air_upgrade::RuleCount() == 0);
+    SuspendModRulesForGame(false);
+    REQUIRE(naval_air_upgrade::RuleCount() == 1);
+    REQUIRE(naval_air_upgrade::Active() != nullptr);
+    // Without the rank rule the upgrades are published but inert.
+    prepared = replacementHost->PrepareReplacement(std::span(requests, 1), result);
+    REQUIRE(prepared);
+    prepared->Commit();
+    REQUIRE(naval_air_upgrade::Current() != nullptr);
+    REQUIRE(naval_air_upgrade::Active() == nullptr);
+    prepared = replacementHost->PrepareReplacement({}, result);
+    REQUIRE(prepared);
+    prepared->Commit();
+    REQUIRE(naval_air_upgrade::Current() == nullptr);
+    REQUIRE(naval_air_upgrade::RuleCount() == 0);
 }
 
 TEST_CASE("mod_script_replacement_cancels_and_rejects_across_domains", "[ctest][mod-script-rules]")

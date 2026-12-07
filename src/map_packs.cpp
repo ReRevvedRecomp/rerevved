@@ -18,6 +18,7 @@ namespace
 constexpr uint32_t         kFpkVersion   = 6;
 constexpr size_t           kHeaderSize   = 14;
 constexpr size_t           kRecordTail   = 16;
+constexpr uint32_t         kMaxEntryName = 260;
 constexpr std::string_view kScenarioStem = "DLCScenarioData";
 constexpr std::string_view kScenarioExt  = ".xml";
 
@@ -196,14 +197,19 @@ private:
 
 } // namespace
 
-std::string ParseArchive(uint64_t archiveSize, const ReadAt& read, const ArchiveRules& rules, Contents& contents)
+namespace
 {
-    contents = {};
+
+using EntryVisitor = std::function<std::string(const std::string& name, uint32_t size, uint32_t dataOffset)>;
+
+// Walks the archive table in order. The visitor returns a refusal reason, or empty to go on.
+std::string walkTable(std::string_view label, uint64_t archiveSize, const ReadAt& read, const EntryVisitor& visit)
+{
     TableBytes table(archiveSize, read);
     if (!table.Ensure(kHeaderSize) || readU32(table.bytes(), 0) != kFpkVersion ||
         std::memcmp(table.bytes().data() + 4, "FPK_", 4) != 0)
     {
-        return "dlc.fpk is not a version 6 FPK archive";
+        return fmt::format("{} is not a version 6 FPK archive", label);
     }
 
     const uint32_t count  = readU32(table.bytes(), 10);
@@ -212,13 +218,17 @@ std::string ParseArchive(uint64_t archiveSize, const ReadAt& read, const Archive
     {
         if (!table.Ensure(offset + 4))
         {
-            return "dlc.fpk table is truncated";
+            return fmt::format("{} table is truncated", label);
         }
         const uint32_t nameLength = readU32(table.bytes(), static_cast<size_t>(offset));
         const uint64_t padded     = (uint64_t{ nameLength } + 3) & ~uint64_t{ 3 };
+        if (nameLength > kMaxEntryName)
+        {
+            return fmt::format("{} entry name is too long", label);
+        }
         if (nameLength == 0 || !table.Ensure(offset + 4 + padded + kRecordTail))
         {
-            return "dlc.fpk table is truncated";
+            return fmt::format("{} table is truncated", label);
         }
         const std::string name(
             reinterpret_cast<const char*>(table.bytes().data() + offset + 4), nameLength);
@@ -228,37 +238,53 @@ std::string ParseArchive(uint64_t archiveSize, const ReadAt& read, const Archive
         offset += kRecordTail;
         if (dataOffset > archiveSize || size > archiveSize - dataOffset)
         {
-            return fmt::format("dlc.fpk entry {} lies outside the archive", name);
+            return fmt::format("{} entry {} lies outside the archive", label, name);
         }
-        contents.entryNames.push_back(name);
-
-        uint32_t slot = 0;
-        if (!scenarioSlot(name, slot))
-        {
-            continue;
-        }
-        if (slot < rules.firstSlot || slot > rules.lastSlot)
-        {
-            return fmt::format("{} uses reserved scenario file slot {}", name, slot);
-        }
-        if (std::find(contents.slots.begin(), contents.slots.end(), slot) != contents.slots.end())
-        {
-            return fmt::format("{} repeats scenario file slot {}", name, slot);
-        }
-        if (size > kMaxScenarioFileBytes)
-        {
-            return fmt::format("{} is larger than {} bytes", name, kMaxScenarioFileBytes);
-        }
-        contents.slots.push_back(slot);
-        std::string xml(size, '\0');
-        if (!read(dataOffset, std::span(reinterpret_cast<uint8_t*>(xml.data()), xml.size())))
-        {
-            return fmt::format("dlc.fpk entry {} is unreadable", name);
-        }
-        if (auto error = parseScenarios(xml, name, rules, contents); !error.empty())
+        if (auto error = visit(name, size, dataOffset); !error.empty())
         {
             return error;
         }
+    }
+    return {};
+}
+
+} // namespace
+
+std::string ParseArchive(uint64_t archiveSize, const ReadAt& read, const ArchiveRules& rules, Contents& contents)
+{
+    contents   = {};
+    auto error = walkTable("dlc.fpk", archiveSize, read, [&](const std::string& name, uint32_t size, uint32_t dataOffset) -> std::string
+                           {
+                               contents.entryNames.push_back(name);
+
+                               uint32_t slot = 0;
+                               if (!scenarioSlot(name, slot))
+                               {
+                                   return {};
+                               }
+                               if (slot < rules.firstSlot || slot > rules.lastSlot)
+                               {
+                                   return fmt::format("{} uses reserved scenario file slot {}", name, slot);
+                               }
+                               if (std::find(contents.slots.begin(), contents.slots.end(), slot) != contents.slots.end())
+                               {
+                                   return fmt::format("{} repeats scenario file slot {}", name, slot);
+                               }
+                               if (size > kMaxScenarioFileBytes)
+                               {
+                                   return fmt::format("{} is larger than {} bytes", name, kMaxScenarioFileBytes);
+                               }
+                               contents.slots.push_back(slot);
+                               std::string xml(size, '\0');
+                               if (!read(dataOffset, std::span(reinterpret_cast<uint8_t*>(xml.data()), xml.size())))
+                               {
+                                   return fmt::format("dlc.fpk entry {} is unreadable", name);
+                               }
+                               return parseScenarios(xml, name, rules, contents);
+                           });
+    if (!error.empty())
+    {
+        return error;
     }
     if (rules.requiresScenarios && contents.slots.empty())
     {
@@ -267,9 +293,21 @@ std::string ParseArchive(uint64_t archiveSize, const ReadAt& read, const Archive
     return {};
 }
 
-std::string ParseArchive(std::span<const uint8_t> archive, Contents& contents)
+std::string ReadEntryNames(std::string_view label, uint64_t archiveSize, const ReadAt& read, std::vector<std::string>& names)
 {
-    const ReadAt read = [archive](uint64_t offset, std::span<uint8_t> out)
+    return walkTable(label, archiveSize, read, [&](const std::string& name, uint32_t, uint32_t) -> std::string
+                     {
+                         names.push_back(name);
+                         return {};
+                     });
+}
+
+namespace
+{
+
+ReadAt spanReader(std::span<const uint8_t> archive)
+{
+    return [archive](uint64_t offset, std::span<uint8_t> out)
     {
         if (offset > archive.size() || out.size() > archive.size() - offset)
         {
@@ -278,7 +316,28 @@ std::string ParseArchive(std::span<const uint8_t> archive, Contents& contents)
         std::memcpy(out.data(), archive.data() + offset, out.size());
         return true;
     };
-    return ParseArchive(archive.size(), read, ArchiveRules{}, contents);
+}
+
+} // namespace
+
+std::string ParseArchive(std::span<const uint8_t> archive, Contents& contents)
+{
+    return ParseArchive(archive.size(), spanReader(archive), ArchiveRules{}, contents);
+}
+
+std::string ParseModArchive(std::span<const uint8_t> archive, Contents& contents)
+{
+    ArchiveRules rules;
+    rules.requiresScenarios = false;
+    if (auto error = ParseArchive(archive.size(), spanReader(archive), rules, contents); !error.empty())
+    {
+        return error;
+    }
+    if (!contents.slots.empty())
+    {
+        return "dlc.fpk holds a scenario file, which belongs in a map pack";
+    }
+    return contents.entryNames.empty() ? "dlc.fpk is empty" : std::string{};
 }
 
 std::vector<Decision> SelectPacks(std::span<const Candidate> candidates)
@@ -331,6 +390,84 @@ std::vector<Decision> SelectPacks(std::span<const Candidate> candidates)
     return decisions;
 }
 
+ActiveMods SelectActiveMods(std::span<const ModContent> mods)
+{
+    ActiveMods result;
+    for (const auto& mod : mods)
+    {
+        if (mod.active)
+        {
+            result.active.push_back(mod);
+        }
+        else
+        {
+            result.skipped.push_back(mod.id);
+        }
+    }
+    return result;
+}
+
+uint32_t LookupHash(std::string_view name)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (const char c : lower(name))
+    {
+        crc ^= static_cast<uint8_t>(c);
+        for (int bit = 0; bit < 8; ++bit)
+        {
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+        }
+    }
+    return crc;
+}
+
+void AddRetailNames(RetailNames& retail, std::span<const std::string> entryNames)
+{
+    for (const auto& name : entryNames)
+    {
+        retail.names.insert(lower(name));
+        retail.hashes.insert(LookupHash(name));
+    }
+}
+
+std::vector<Decision> SelectModArchives(std::span<const Candidate> earlier, std::span<const Candidate> mods, const RetailNames& retail)
+{
+    std::vector<Decision>  decisions(mods.size());
+    std::vector<Candidate> pending(earlier.begin(), earlier.end());
+    std::vector<size_t>    pendingMods;
+    for (size_t index = 0; index < mods.size(); ++index)
+    {
+        auto& decision = decisions[index];
+        decision.id    = mods[index].id;
+        if (!retail.unreadable.empty())
+        {
+            decision.reason = fmt::format("retail file names are unreadable ({})", retail.unreadable);
+            continue;
+        }
+        const auto& names = mods[index].contents.entryNames;
+        const auto  clash = std::find_if(names.begin(), names.end(), [&](const std::string& name)
+                                         {
+                                            return retail.names.contains(lower(name)) || retail.hashes.contains(LookupHash(name));
+                                         });
+        if (clash != names.end())
+        {
+            decision.reason = retail.names.contains(lower(*clash))
+                                  ? fmt::format("entry {} repeats a retail file", *clash)
+                                  : fmt::format("entry {} shares a lookup hash with a retail file", *clash);
+            continue;
+        }
+        pending.push_back(mods[index]);
+        pendingMods.push_back(index);
+    }
+    // Only archives that cleared the retail check claim entries from later mods.
+    const auto selected = SelectPacks(pending);
+    for (size_t slot = 0; slot < pendingMods.size(); ++slot)
+    {
+        decisions[pendingMods[slot]] = selected[earlier.size() + slot];
+    }
+    return decisions;
+}
+
 std::string ContentName(std::string_view packId)
 {
     auto name = fmt::format("rr_{}", packId);
@@ -340,6 +477,11 @@ std::string ContentName(std::string_view packId)
         return {};
     }
     return name;
+}
+
+std::string ModContentName(std::string_view modId)
+{
+    return modId.empty() ? std::string{} : ContentName(fmt::format("mod_{}", modId));
 }
 
 std::optional<int32_t> SaveScenarioId(std::string_view header)

@@ -1,0 +1,19 @@
+# Ships, Bomber and Fighter earn Veteran rank.
+
+# Before displaced lhzx r11,r24,r21. r29 clip, r24 unit record offset, r20 unit table.
+[[midasm_hook]]
+address = 0x82D6252C
+name = "ApplyNavalAirRankPromotionClip"
+registers = ["r29", "r24", "r20"]
+
+# Before displaced cmpwi cr6,r5,0. r5 definition flags & 0x6, r11 sign-extended unit type.
+[[midasm_hook]]
+address = 0x82CD8408
+name = "ApplyNavalAirRankAttackerGate"
+registers = ["r5", "r11"]
+
+# Before displaced cmpwi cr6,r6,0. r6 definition flags & 0x6, r11 sign-extended unit type.
+[[midasm_hook]]
+address = 0x82CD8A78
+name = "ApplyNavalAirRankDefenderGate"
+registers = ["r6", "r11"]

@@ -1238,9 +1238,10 @@ void App::OnPostSetup()
         rerevved::display_aspect::NarrowLatched() ? rerevved::main_menu_logo::kNarrowScale : 1.0f);
     rerevved::retail_dlc::RegisterFolder(rex::filesystem::GetExecutableFolder() /
                                          rerevved::retail_dlc::kDlcDirectory);
-    rerevved::map_packs::RegisterSelected(rerevved::map_packs::SelectEnabled(
-        runtime()->user_data_root(),
-        rex::filesystem::GetExecutableFolder() / rerevved::map_packs::kMapsDirectory));
+    rerevved::map_packs::RegisterSelected(
+        rerevved::map_packs::SelectEnabled(
+            runtime()->user_data_root(),
+            rex::filesystem::GetExecutableFolder() / rerevved::map_packs::kMapsDirectory));
 
     // Latch after the SDK window is attached so "auto" sees the launch pad.
     if (rerevved::button_icons::ActiveFamily() == rerevved::button_icons::Family::kKeyboard)
@@ -1373,6 +1374,19 @@ void App::OnPostSetup()
 void App::OnPostLaunchModule(rex::system::XThread* thread)
 {
     rex::ReXApp::OnPostLaunchModule(thread);
+    // Script dispatch has decided which mods are active. This must run before the guest main thread starts.
+    std::vector<rerevved::map_packs::ModContent> modContent;
+    for (const auto& mod : runtime()->active_mods_info())
+    {
+        auto            root = mod.mod_root / rerevved::map_packs::kModContentDirectory;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(root / rerevved::map_packs::kArchiveName, ec))
+        {
+            const auto* entry = runtime()->mod_catalog().Find(mod.id);
+            modContent.push_back({ mod.id, std::move(root), entry && entry->active });
+        }
+    }
+    rerevved::map_packs::RegisterModArchives(modContent, game_data_root(), rerevved::retail_dlc::RegisteredEntryNames());
     PublishModSnapshot(*runtime());
     rerevved::support_log::LogLoadout(*runtime());
     rerevved::support_log::EnterPhase("guest launched");

@@ -2,6 +2,9 @@
 #include "city_founding_unit_rules.h"
 #include "mod_script_rules.h"
 #include "nation_select_text_registry.h"
+#include "naval_air_rank_rules.h"
+#include "naval_air_upgrade_rules.h"
+#include "naval_city_attack_rules.h"
 #include "registry_scope.hpp"
 #include "rules_fixtures.hpp"
 #include "terrain_yield_rules_registry.h"
@@ -45,15 +48,17 @@ struct ExpectedMod
 };
 
 // scripts/package.py BUNDLED_MODS in catalog order, sorted by folder name.
-const std::array<ExpectedMod, 9> expectedMods = { {
+const std::array<ExpectedMod, 11> expectedMods = { {
     { "cataphracts-defense", { "unique_unit_scalar", "nation_select_text" }, 2 },
     { "chinese-library-gold", { "building_yield" }, 1 },
+    { "coastal-assault", { "naval_city_attack" }, 1 },
     { "founding-militia", { "city_founding_unit" }, 1 },
     { "hills-production", { "terrain_yield" }, 1 },
     { "hoplite-loyalty", { "unit_effect", "unit_production_cost", "nation_select_text" }, 3 },
     { "jaguar-woodsman", { "unit_combat", "nation_select_text" }, 3 },
     { "keshik-movement", { "unit_movement", "nation_select_text" }, 2 },
     { "mongol-horseback", { "era_technology_ability", "nation_select_text" }, 2 },
+    { "naval-air-upgrades", { "naval_air_rank", "naval_air_upgrade" }, 13 },
     { "stonehenge-religion", { "wonder_completion_technology" }, 1 },
 } };
 
@@ -206,6 +211,8 @@ TEST_CASE("bundled_mods", "[ctest][bundled-mods]")
     REQUIRE((wonder_effect_rules::RuleCount() == 1 && wonder_effect_rules::IsStonehengeReligionActive()));
     UNSCOPED_INFO("Founding rule");
     REQUIRE((city_founding_unit::RuleCount() == 1 && city_founding_unit::IsEnabled()));
+    UNSCOPED_INFO("Naval rules");
+    REQUIRE((naval_city_attack::RuleCount() == 1 && naval_air_rank::RuleCount() == 1 && naval_air_upgrade::RuleCount() == 12));
     expectHillsBonus(1);
 
     // Preparing the same loadout again changes nothing.
@@ -238,6 +245,8 @@ TEST_CASE("bundled_mods", "[ctest][bundled-mods]")
     REQUIRE((wonder_effect_rules::RuleCount() == 0 && !wonder_effect_rules::IsStonehengeReligionActive()));
     UNSCOPED_INFO("Founding rule removed");
     REQUIRE((city_founding_unit::RuleCount() == 0 && !city_founding_unit::IsEnabled()));
+    UNSCOPED_INFO("Naval rules removed");
+    REQUIRE((naval_city_attack::RuleCount() == 0 && naval_air_rank::RuleCount() == 0 && naval_air_upgrade::RuleCount() == 0));
     UNSCOPED_INFO("unload restores the pre-load registry state");
     REQUIRE(snapshot() == baseline);
 }
