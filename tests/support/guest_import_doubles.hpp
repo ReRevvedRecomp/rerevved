@@ -29,6 +29,8 @@
 //   - the guest helper functions sub_8269B508, 8269B550, 8269B818, 8269C170
 //     and 8269C270, which the ring stub route test scripts.
 //   - __imp__sub_82CF0CB0 (the civilization bonus lookup).
+//   - __imp__sub_82E25EA8 and 82E25860 (the city view refresh and its wonder
+//     entry creator).
 namespace rerevved::tests::guest_imports
 {
 

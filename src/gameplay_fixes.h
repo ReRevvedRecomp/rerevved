@@ -425,6 +425,14 @@ constexpr int32_t AssignLeaderSlot(LeaderSlots& slots, int32_t ordinal, int32_t 
     return kLeaderSlotBase + chosen;
 }
 
+// Normalized wonder index.
+constexpr int32_t kGreatWallWonder = 1;
+
+constexpr bool NeedsGreatWallEntry(int32_t wonderOwner, int32_t wonderCity, int32_t viewCity, bool hasEntry) noexcept
+{
+    return wonderOwner != -1 && wonderCity == viewCity && !hasEntry;
+}
+
 constexpr int32_t kHistographSlots = 8;
 
 // Widened games put Barbarians last among 7 or 8 participants.
