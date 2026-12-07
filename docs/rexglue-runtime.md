@@ -868,7 +868,7 @@ problem, "Save changes to replace the invalid loadout." with the first problem
 of the saved file, "Unsaved changes", "Restart required for saved changes.", and
 the first non-blocking catalog warning.
 
-The Visuals section is F2's Asset Overrides tab through the same model
+The Visuals section is F2's Visuals section through the same model
 (`src/assets_list.*` maps the catalog; `src/mods_list.*` holds the edits), one
 `mods_list::Model` per section. It
 lists the packs of `Runtime::asset_overlay_catalog` the same way (enabled packs
