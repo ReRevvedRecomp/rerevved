@@ -38,6 +38,7 @@
 #include "gameplay_session_settings.h"
 #include "keybind_capture.h"
 #include "map_packs.h"
+#include "mods_sections.h"
 #include "options_glyphs.h"
 #include "options_skin.h"
 #include "overlay_palette.h"
@@ -77,6 +78,7 @@ constexpr float kAchIconEm          = 3.2f;
 constexpr float kAchRightEm         = 13.0f;
 constexpr int   kAchRefreshFrames   = 30;
 constexpr float kModRowEm           = 4.0f;
+constexpr float kModHeaderEm        = 2.2f;
 constexpr float kModBoxEm           = 1.6f;
 constexpr float kModIconEm          = 3.0f;
 constexpr float kModStateEm         = 8.0f;
@@ -620,13 +622,12 @@ void OptionsPage::handleInput()
         }
         else if (onMods)
         {
-            auto& model = activeModel();
             if (up != down)
             {
-                if (model.Grabbing())
+                if (activeModel().Grabbing())
                     shiftMod(up ? -1 : 1);
                 else
-                    model.Move(up ? -1 : 1);
+                    moveModsFocus(up ? -1 : 1);
                 modsEnsure_ = true;
             }
             if (select)
@@ -771,31 +772,85 @@ void OptionsPage::releaseWheel()
     ctx->WheelingWindowReleaseTimer  = 0.0f;
 }
 
+mods_list::Model& OptionsPage::sectionModel(size_t section)
+{
+    return section == 1 ? assets_ : mods_;
+}
+
+const mods_list::Model& OptionsPage::sectionModel(size_t section) const
+{
+    return section == 1 ? assets_ : mods_;
+}
+
+std::array<size_t, OptionsPage::kModsSections> OptionsPage::modsSectionSizes() const
+{
+    return { mods_.Rows().size(), assets_.Rows().size() };
+}
+
+// A grab or question belongs to its own section and keeps the focus; otherwise the section moves off an empty one.
+size_t OptionsPage::focusedSection() const
+{
+    for (size_t section = 0; section < kModsSections; ++section)
+    {
+        const auto& model = sectionModel(section);
+        if (model.Grabbing() || model.Confirmation() != mods_list::Confirm::kNone)
+            return section;
+    }
+    const auto at = mods_sections::Settle(modsSectionSizes(), { modsSection_, sectionModel(modsSection_).Highlight() });
+    return at ? at->section : modsSection_;
+}
+
 mods_list::Model& OptionsPage::activeModel()
 {
-    if (modsTab_ == maps_tab::kAssetsTab)
-        return assets_;
-    if (modsTab_ == maps_tab::kMapsTab)
-        return maps_;
-    return mods_;
+    return modsTab_ == maps_tab::kMapsTab ? maps_ : sectionModel(focusedSection());
 }
 
 const mods_list::Model& OptionsPage::activeModel() const
 {
-    if (modsTab_ == maps_tab::kAssetsTab)
-        return assets_;
+    return modsTab_ == maps_tab::kMapsTab ? maps_ : sectionModel(focusedSection());
+}
+
+// Keeps the remembered section equal to the one acted on, so a refresh cannot move the highlight's owner.
+void OptionsPage::settleFocus()
+{
+    modsSection_ = focusedSection();
+}
+
+// One list across the sections: the highlight crosses a section end into the next non-empty section.
+void OptionsPage::moveModsFocus(int direction)
+{
     if (modsTab_ == maps_tab::kMapsTab)
-        return maps_;
-    return mods_;
+    {
+        maps_.Move(direction);
+        return;
+    }
+    const size_t section = focusedSection();
+    const auto   to      = mods_sections::Step(modsSectionSizes(), { section, sectionModel(section).Highlight() }, direction);
+    if (!to)
+        return;
+    modsSection_ = to->section;
+    sectionModel(to->section).Select(to->row);
+    settleFocus();
+}
+
+bool OptionsPage::tabCanApply() const
+{
+    if (modsTab_ == maps_tab::kMapsTab)
+        return maps_.CanApply();
+    for (size_t section = 0; section < kModsSections; ++section)
+    {
+        const auto& model = sectionModel(section);
+        if (model.CanApply() && mods_sections::SaveVisits(model.Dirty(), model.LiveApply(), mods_.Dirty() || assets_.Dirty()))
+            return true;
+    }
+    return false;
 }
 
 std::string OptionsPage::modsTabText(title_text::Id packages, title_text::Id assets, title_text::Id maps) const
 {
-    if (modsTab_ == maps_tab::kAssetsTab)
-        return pageText(assets);
     if (modsTab_ == maps_tab::kMapsTab)
         return pageText(maps);
-    return pageText(packages);
+    return pageText(focusedSection() == 1 ? assets : packages);
 }
 
 bool OptionsPage::anyModsDirty() const
@@ -806,11 +861,12 @@ bool OptionsPage::anyModsDirty() const
 // Match F2 discard order: Packages, Assets, then Maps.
 bool OptionsPage::askDiscard()
 {
-    size_t tab = maps_tab::kPackagesTab;
+    size_t tab     = maps_tab::kPackagesTab;
+    size_t section = 0;
     if (!mods_.Dirty())
     {
         if (assets_.Dirty())
-            tab = maps_tab::kAssetsTab;
+            section = 1;
         else if (maps_.Dirty())
             tab = maps_tab::kMapsTab;
         else
@@ -822,8 +878,9 @@ bool OptionsPage::askDiscard()
             pages_.Select(i);
     }
     releaseWheel();
-    modsTab_    = tab;
-    auto& model = activeModel();
+    modsTab_     = tab;
+    modsSection_ = section;
+    auto& model  = tab == maps_tab::kMapsTab ? maps_ : sectionModel(section);
     for (int i = 0; i < 3 && model.Confirmation() != mods_list::Confirm::kDiscard; ++i)
         model.Back();
     return model.Confirmation() == mods_list::Confirm::kDiscard;
@@ -849,7 +906,12 @@ void OptionsPage::onBack()
         auto& model = activeModel();
         if (model.Grabbing() || model.Confirmation() != mods_list::Confirm::kNone)
         {
+            const bool   replaceAsked = model.Confirmation() == mods_list::Confirm::kReplace;
+            const size_t section      = modsTab_ == maps_tab::kMapsTab ? 0 : focusedSection();
             model.Back();
+            // Keep leaves that section unsaved; the sections after it are still saved.
+            if (replaceAsked && modsTab_ != maps_tab::kMapsTab)
+                applyFrom(section + 1);
             if (model.Confirmation() == mods_list::Confirm::kNone && handoffAsking_)
             {
                 handoffAsking_     = false;
@@ -1180,7 +1242,7 @@ void OptionsPage::drawPage(ImGuiIO& io)
                             titles.push_back(section.title);
                         break;
                     case PageKind::kMods:
-                        titles = { pageText(title_text::Id::kModsTabPackages), pageText(title_text::Id::kModsTabAssets), pageText(title_text::Id::kModsTabMaps) };
+                        titles = { pageText(title_text::Id::kModsTabPackages), pageText(title_text::Id::kModsTabMaps) };
                         break;
                     case PageKind::kAchievements:
                         titles = { pageText(title_text::Id::kAchievementsOriginal), pageText(title_text::Id::kAchievementsCustom) };
@@ -1641,6 +1703,7 @@ void OptionsPage::refreshModsIfDue()
         refreshAssets();
     if (mapsFrame_ < 0 || entry || frame - mapsFrame_ >= kModRefreshFrames || maps_.Revision() != mapsValidatedRevision_)
         refreshMaps();
+    settleFocus();
 }
 
 void OptionsPage::activateMod()
@@ -1670,12 +1733,12 @@ void OptionsPage::shiftMod(int direction)
     modsEnsure_ = true;
 }
 
-void OptionsPage::refreshActiveTab()
+void OptionsPage::refreshSection(size_t section)
 {
-    if (modsTab_ == maps_tab::kAssetsTab)
-        refreshAssets();
-    else if (modsTab_ == maps_tab::kMapsTab)
+    if (modsTab_ == maps_tab::kMapsTab)
         refreshMaps();
+    else if (section == 1)
+        refreshAssets();
     else
         refreshMods();
 }
@@ -1684,16 +1747,22 @@ void OptionsPage::acceptMods()
 {
     if (!takeRowAction())
         return;
-    auto& model = activeModel();
+    const size_t section = modsTab_ == maps_tab::kMapsTab ? 0 : focusedSection();
+    auto&        model   = activeModel();
     switch (model.Accept())
     {
         case mods_list::Accepted::kClose:
             finishDiscard();
             break;
         case mods_list::Accepted::kApplyReplacing:
-            refreshActiveTab();
+            refreshSection(section);
             if (model.CanApply())
-                runApply(true);
+                runApply(section, true);
+            if (model.Confirmation() != mods_list::Confirm::kNone)
+                modsSection_ = section;
+            else if (modsTab_ != maps_tab::kMapsTab)
+                applyFrom(section + 1);
+            questionShown_ = false;
             break;
         case mods_list::Accepted::kNone:
             break;
@@ -1702,15 +1771,37 @@ void OptionsPage::acceptMods()
 
 void OptionsPage::applyMods()
 {
-    // F2 may have saved since the last refresh: decide on the runtime as it is.
     if (!takeRowAction())
         return;
-    refreshActiveTab();
-    if (activeModel().Apply() == mods_list::ApplyStep::kApply)
-        runApply(false);
+    saveEdited_ = mods_.Dirty() || assets_.Dirty();
+    applyFrom(0);
 }
 
-void OptionsPage::runApply(bool replace)
+// Saves each section from `first` on, in order, until one needs its replace question answered; the later ones
+// wait for that answer, Keep included.
+void OptionsPage::applyFrom(size_t first)
+{
+    const bool   maps  = modsTab_ == maps_tab::kMapsTab;
+    const size_t count = maps ? 1 : kModsSections;
+    for (size_t section = first; section < count; ++section)
+    {
+        auto& model = maps ? maps_ : sectionModel(section);
+        // F2 may have saved since the last refresh: decide on the runtime as it is.
+        refreshSection(section);
+        if (!maps && !mods_sections::SaveVisits(model.Dirty(), model.LiveApply(), saveEdited_))
+            continue;
+        if (model.Apply() == mods_list::ApplyStep::kApply)
+            runApply(section, false);
+        if (model.Confirmation() != mods_list::Confirm::kNone)
+        {
+            modsSection_   = section;
+            questionShown_ = false;
+            return;
+        }
+    }
+}
+
+void OptionsPage::runApply(size_t section, bool replace)
 {
     auto* kernel  = REX_KERNEL_STATE();
     auto* runtime = kernel ? kernel->emulator() : nullptr;
@@ -1736,7 +1827,7 @@ void OptionsPage::runApply(bool replace)
         refreshMaps();
         return;
     }
-    if (modsTab_ == maps_tab::kAssetsTab)
+    if (section == 1)
     {
         const std::vector<std::string> staged = assets_.Staged();
         const auto                     result = runtime->ApplyAssetOverlayLoadout(staged, replace);
@@ -1820,10 +1911,24 @@ std::string OptionsPage::modsNote() const
 {
     using mods_list::NoteKind;
     using title_text::Id;
-    const auto& model = activeModel();
-    if (model.Confirmation() != mods_list::Confirm::kNone)
+    if (activeModel().Confirmation() != mods_list::Confirm::kNone)
         return {};
-    const auto note = model.FooterNote();
+    mods_list::Note note;
+    if (modsTab_ == maps_tab::kMapsTab)
+    {
+        note = maps_.FooterNote();
+    }
+    else
+    {
+        std::array<mods_list::Note, kModsSections>     notes;
+        std::array<mods_list::NoteKind, kModsSections> kinds;
+        for (size_t section = 0; section < kModsSections; ++section)
+        {
+            notes[section] = sectionModel(section).FooterNote();
+            kinds[section] = notes[section].kind;
+        }
+        note = std::move(notes[mods_sections::PickNote(kinds)]);
+    }
     switch (note.kind)
     {
         case NoteKind::kNone:
@@ -1850,187 +1955,251 @@ std::string OptionsPage::modsNote() const
 void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
 {
     using mods_list::RowKind;
-    auto&                             model     = activeModel();
+    const bool onMaps = modsTab_ == maps_tab::kMapsTab;
+    if (!onMaps)
+        settleFocus();
+    size_t                            focus     = onMaps ? 0 : focusedSection();
     const rex::ui::Style&             style     = imgui_drawer()->style();
     const rex::ui::AchievementsStyle& look      = style.achievements;
     const bool                        requested = modsEnsure_;
-    const bool                        locked    = model.Locked();
-    const bool                        question  = model.Confirmation() != mods_list::Confirm::kNone;
-    const float                       alpha     = locked ? 0.6f : 1.0f;
+    const bool                        busy      = modsBusy();
     float                             scrollY   = 0.0f;
     float                             scrollMax = 0.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    if (beginBodyChild(modsTab_ == maps_tab::kAssetsTab ? "##rerevved_assets_rows" : modsTab_ == maps_tab::kMapsTab ? "##rerevved_maps_rows"
-                                                                                                                    : "##rerevved_mods_rows",
-                       m))
+    if (beginBodyChild(onMaps ? "##rerevved_maps_rows" : "##rerevved_mods_rows", m))
     {
-        ImDrawList*  rows     = ImGui::GetWindowDrawList();
-        const float  rowH     = kModRowEm * m.em;
-        const float  pad      = kPadEm * m.em;
-        const float  boxSize  = kModBoxEm * m.em;
-        const float  iconSize = kModIconEm * m.em;
-        const float  arrowW   = kModArrowEm * m.em;
-        const ImVec2 origin   = ImGui::GetCursorScreenPos();
-        const float  winTop   = ImGui::GetWindowPos().y;
-        const float  winEnd   = winTop + ImGui::GetWindowHeight();
-        const float  panelTop = origin.y;
-        float        y        = panelTop;
-        const float  width    = ImGui::GetWindowWidth();
-        const auto&  list     = model.Rows();
+        ImDrawList*  rows         = ImGui::GetWindowDrawList();
+        const float  rowH         = kModRowEm * m.em;
+        const float  pad          = kPadEm * m.em;
+        const float  boxSize      = kModBoxEm * m.em;
+        const float  iconSize     = kModIconEm * m.em;
+        const float  arrowW       = kModArrowEm * m.em;
+        const float  headerH      = kModHeaderEm * m.em;
+        const ImVec2 origin       = ImGui::GetCursorScreenPos();
+        const float  winTop       = ImGui::GetWindowPos().y;
+        const float  winEnd       = winTop + ImGui::GetWindowHeight();
+        const float  panelTop     = origin.y;
+        float        y            = panelTop;
+        const float  width        = ImGui::GetWindowWidth();
+        const size_t sectionCount = onMaps ? 1 : kModsSections;
+        bool         anyRows      = false;
+        for (size_t s = 0; s < sectionCount; ++s)
+            anyRows = anyRows || !(onMaps ? maps_ : sectionModel(s)).Rows().empty();
         // Actions rebuild the rows being walked, so they wait for the walk.
         int  shiftDirection = 0;
         bool toggleRow      = false;
-        if (list.empty())
+        // The mouse picks its row before anything is drawn, so the highlight and the acted-on row agree this frame.
+        std::optional<mods_sections::Position> clickSelected;
+        if (!busy && anyRows && ImGui::IsWindowHovered())
         {
-            const std::string text = modsTabText(title_text::Id::kModsNone, title_text::Id::kAssetsNone, title_text::Id::kMapsNone);
+            const bool   click = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+            const ImVec2 mouse = ImGui::GetMousePos();
+            if ((click || io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) && mouse.x >= origin.x + pad && mouse.x < origin.x + width - pad)
+            {
+                float at = panelTop + pad;
+                for (size_t s = 0; s < sectionCount; ++s)
+                {
+                    auto&        model = onMaps ? maps_ : sectionModel(s);
+                    const size_t count = model.Rows().size();
+                    if (count == 0)
+                        continue;
+                    if (!onMaps)
+                        at += headerH;
+                    const float end = at + rowH * static_cast<float>(count);
+                    if (mouse.y >= at && mouse.y < end)
+                    {
+                        const size_t r = static_cast<size_t>((mouse.y - at) / rowH);
+                        if (s != focus || r != model.Highlight())
+                        {
+                            if (!onMaps)
+                                modsSection_ = s;
+                            model.Select(r);
+                            focus = onMaps ? 0 : focusedSection();
+                            if (click)
+                                clickSelected = mods_sections::Position{ s, r };
+                        }
+                        break;
+                    }
+                    at = end;
+                }
+            }
+        }
+        if (!anyRows)
+        {
+            const std::string text = pageText(onMaps ? title_text::Id::kMapsNone : title_text::Id::kModsNone);
             const ImVec2      size = ImGui::CalcTextSize(text.c_str());
             rows->AddText(ImVec2(std::floor(origin.x + (width - size.x) * 0.5f), std::floor(panelTop + m.em)), color(kValue), text.c_str());
             y += 3.0f * m.em;
         }
         else
         {
-            const float  panelH = pad + rowH * static_cast<float>(list.size()) + pad;
             const ImVec2 pMin(origin.x, panelTop);
-            const ImVec2 pMax(origin.x + width, panelTop + panelH);
-
-            for (size_t r = 0; r < list.size(); ++r)
+            const ImVec2 pMax(origin.x + width, panelTop);
+            bool         first = true;
+            y += pad;
+            for (size_t s = 0; s < sectionCount; ++s)
             {
-                const float rowY = pMin.y + pad + rowH * static_cast<float>(r);
-                if (r == model.Highlight() && requested)
-                {
-                    const float top    = r == 0 ? pMin.y : rowY;
-                    const float margin = m.em * 0.5f;
-                    if (top < winTop + margin)
-                        ImGui::SetScrollY(ImGui::GetScrollY() - (winTop + margin - top));
-                    else if (rowY + rowH > winEnd - margin)
-                        ImGui::SetScrollY(ImGui::GetScrollY() + (rowY + rowH - (winEnd - margin)));
-                    modsEnsure_ = false;
-                }
-                if (rowY + rowH < winTop || rowY > winEnd)
+                auto&       model = onMaps ? maps_ : sectionModel(s);
+                const auto& list  = model.Rows();
+                if (list.empty())
                     continue;
-                const auto&  row = list[r];
-                const ImVec2 min(pMin.x + pad, rowY);
-                const ImVec2 max(pMax.x - pad, rowY + rowH);
-                const bool   highlighted = r == model.Highlight();
-                const bool   enabled     = row.kind != RowKind::kDisabled;
-
-                ImGui::PushID(row.id.c_str());
-                ImGui::SetCursorScreenPos(min);
-                ImGui::InvisibleButton("##row", ImVec2(max.x - min.x, rowH), ImGuiButtonFlags_MouseButtonLeft);
-                const bool hovered = ImGui::IsItemHovered();
-                const bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-                ImGui::PopID();
-
-                const float zoneMin = max.x - pad - arrowW;
-                const bool  arrows  = highlighted && row.kind == RowKind::kEnabled;
-                if (!question && !model.Grabbing())
+                const float sectionTop = first ? panelTop : y;
+                first                  = false;
+                if (!onMaps)
                 {
-                    if (hovered && !highlighted && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f))
-                        model.Select(r);
-                    if (clicked)
+                    const std::string title = pageText(s == 1 ? title_text::Id::kModsSectionVisuals : title_text::Id::kModsSectionGameplay);
+                    rows->AddText(ImVec2(pMin.x + 2.0f * pad, std::floor(y + (headerH - ImGui::GetFontSize()) * 0.5f)), color(kGlow), title.c_str());
+                    y += headerH;
+                }
+                const bool  locked  = model.Locked();
+                const float alpha   = locked ? 0.6f : 1.0f;
+                const float rowsTop = y;
+                y += rowH * static_cast<float>(list.size());
+                for (size_t r = 0; r < list.size(); ++r)
+                {
+                    const float rowY = rowsTop + rowH * static_cast<float>(r);
+                    if (s == focus && r == model.Highlight() && requested)
                     {
-                        const float mouseX = ImGui::GetMousePos().x;
-                        if (!highlighted)
-                            model.Select(r);
-                        else if (arrows && mouseX >= zoneMin && mouseX < max.x - pad)
-                            shiftDirection = ImGui::GetMousePos().y < min.y + rowH * 0.5f ? -1 : 1;
-                        else
-                            toggleRow = true;
+                        const float top    = r == 0 ? sectionTop : rowY;
+                        const float margin = m.em * 0.5f;
+                        if (top < winTop + margin)
+                            ImGui::SetScrollY(ImGui::GetScrollY() - (winTop + margin - top));
+                        else if (rowY + rowH > winEnd - margin)
+                            ImGui::SetScrollY(ImGui::GetScrollY() + (rowY + rowH - (winEnd - margin)));
+                        modsEnsure_ = false;
                     }
-                }
+                    if (rowY + rowH < winTop || rowY > winEnd)
+                        continue;
+                    const auto&  row = list[r];
+                    const ImVec2 min(pMin.x + pad, rowY);
+                    const ImVec2 max(pMax.x - pad, rowY + rowH);
+                    const bool   highlighted = s == focus && r == model.Highlight();
+                    const bool   enabled     = row.kind != RowKind::kDisabled;
 
-                if (row.kind == RowKind::kEnabled)
-                    rows->AddRectFilled(min, max, color(look.row_unlocked_bg), look.row_rounding);
-                if (highlighted)
-                {
-                    drawBar(style, rows, min, max, rex::ui::ChromeState::kSelected);
-                    if (model.Grabbing())
-                        rows->AddRect(min, max, color(kArrow), 0.0f, 0, 2.0f);
-                }
+                    ImGui::PushID(static_cast<int>(s));
+                    ImGui::PushID(row.id.c_str());
+                    ImGui::SetCursorScreenPos(min);
+                    ImGui::InvisibleButton("##row", ImVec2(max.x - min.x, rowH), ImGuiButtonFlags_MouseButtonLeft);
+                    const bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+                    ImGui::PopID();
+                    ImGui::PopID();
 
-                const ImVec2 boxMin(min.x + pad, min.y + (rowH - boxSize) * 0.5f);
-                const ImVec2 boxMax(boxMin.x + boxSize, boxMin.y + boxSize);
-                rows->AddRectFilled(boxMin, boxMax, color(kNavyDeep, 0.8f), 0.2f * m.em);
-                rows->AddRect(boxMin, boxMax, color(enabled ? kArrow : kEdge, alpha), 0.2f * m.em, 0, 1.5f);
-                if (enabled)
-                {
-                    const ImVec2 a(boxMin.x + boxSize * 0.2f, boxMin.y + boxSize * 0.55f);
-                    const ImVec2 b(boxMin.x + boxSize * 0.42f, boxMin.y + boxSize * 0.78f);
-                    const ImVec2 c(boxMin.x + boxSize * 0.82f, boxMin.y + boxSize * 0.24f);
-                    rows->AddLine(a, b, color(kArrow, alpha), 2.5f);
-                    rows->AddLine(b, c, color(kArrow, alpha), 2.5f);
-                }
-                const ImVec2 iconMin(boxMax.x + 0.6f * m.em, min.y + (rowH - iconSize) * 0.5f);
-                const ImVec2 iconMax(iconMin.x + iconSize, iconMin.y + iconSize);
-                rows->AddRectFilled(iconMin, iconMax, color(kNavyDeep, 0.8f), 0.2f * m.em);
-                if (row.mod)
-                {
-                    if (auto* texture = modIcon(row.mod->iconPath))
-                        rows->AddImage(reinterpret_cast<ImTextureID>(texture), iconMin, iconMax, ImVec2(0, 0), ImVec2(1, 1), ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha)));
-                }
-                rows->AddRect(iconMin, iconMax, color(enabled ? kArrow : kEdge, enabled ? alpha : 0.7f * alpha), 0.2f * m.em);
-
-                const float  textX  = iconMax.x + 0.8f * m.em;
-                const float  stateR = max.x - pad - arrowW;
-                const float  stateX = stateR - kModStateEm * m.em;
-                const float  line1  = min.y + 0.55f * m.em;
-                const float  line2  = min.y + 1.95f * m.em;
-                const ImVec4 title  = highlighted ? rgba(255, 255, 255) : enabled ? look.unlocked_title
-                                                                                  : look.locked_title;
-                const ImVec4 desc   = highlighted ? rgba(255, 255, 255) : enabled ? look.unlocked_desc
-                                                                                  : look.locked_desc;
-                std::string  name;
-                std::string  meta;
-                std::string  second;
-                bool         warn = false;
-                if (row.mod)
-                {
-                    name = row.kind == RowKind::kEnabled ? std::to_string(row.position) + ". " + row.mod->name : row.mod->name;
-                    if (!row.mod->version.empty())
-                        meta = "v" + row.mod->version;
-                    if (!row.mod->author.empty())
-                        meta += (meta.empty() ? "" : "  ") + row.mod->author;
-                    if (!row.mod->messages.empty())
+                    const float zoneMin = max.x - pad - arrowW;
+                    const bool  arrows  = highlighted && row.kind == RowKind::kEnabled;
+                    if (!busy)
                     {
-                        second = row.mod->messages.front().text;
-                        warn   = true;
+                        if (clicked)
+                        {
+                            const float mouseX = ImGui::GetMousePos().x;
+                            if (!highlighted)
+                            {
+                                if (!onMaps)
+                                    modsSection_ = s;
+                                model.Select(r);
+                            }
+                            else if (clickSelected == mods_sections::Position{ s, r })
+                            {
+                            }
+                            else if (arrows && mouseX >= zoneMin && mouseX < max.x - pad)
+                                shiftDirection = ImGui::GetMousePos().y < min.y + rowH * 0.5f ? -1 : 1;
+                            else
+                                toggleRow = true;
+                        }
+                    }
+
+                    if (row.kind == RowKind::kEnabled)
+                        rows->AddRectFilled(min, max, color(look.row_unlocked_bg), look.row_rounding);
+                    if (highlighted)
+                    {
+                        drawBar(style, rows, min, max, rex::ui::ChromeState::kSelected);
+                        if (model.Grabbing())
+                            rows->AddRect(min, max, color(kArrow), 0.0f, 0, 2.0f);
+                    }
+
+                    const ImVec2 boxMin(min.x + pad, min.y + (rowH - boxSize) * 0.5f);
+                    const ImVec2 boxMax(boxMin.x + boxSize, boxMin.y + boxSize);
+                    rows->AddRectFilled(boxMin, boxMax, color(kNavyDeep, 0.8f), 0.2f * m.em);
+                    rows->AddRect(boxMin, boxMax, color(enabled ? kArrow : kEdge, alpha), 0.2f * m.em, 0, 1.5f);
+                    if (enabled)
+                    {
+                        const ImVec2 a(boxMin.x + boxSize * 0.2f, boxMin.y + boxSize * 0.55f);
+                        const ImVec2 b(boxMin.x + boxSize * 0.42f, boxMin.y + boxSize * 0.78f);
+                        const ImVec2 c(boxMin.x + boxSize * 0.82f, boxMin.y + boxSize * 0.24f);
+                        rows->AddLine(a, b, color(kArrow, alpha), 2.5f);
+                        rows->AddLine(b, c, color(kArrow, alpha), 2.5f);
+                    }
+                    const ImVec2 iconMin(boxMax.x + 0.6f * m.em, min.y + (rowH - iconSize) * 0.5f);
+                    const ImVec2 iconMax(iconMin.x + iconSize, iconMin.y + iconSize);
+                    rows->AddRectFilled(iconMin, iconMax, color(kNavyDeep, 0.8f), 0.2f * m.em);
+                    if (row.mod)
+                    {
+                        if (auto* texture = modIcon(row.mod->iconPath))
+                            rows->AddImage(reinterpret_cast<ImTextureID>(texture), iconMin, iconMax, ImVec2(0, 0), ImVec2(1, 1), ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha)));
+                    }
+                    rows->AddRect(iconMin, iconMax, color(enabled ? kArrow : kEdge, enabled ? alpha : 0.7f * alpha), 0.2f * m.em);
+
+                    const float  textX  = iconMax.x + 0.8f * m.em;
+                    const float  stateR = max.x - pad - arrowW;
+                    const float  stateX = stateR - kModStateEm * m.em;
+                    const float  line1  = min.y + 0.55f * m.em;
+                    const float  line2  = min.y + 1.95f * m.em;
+                    const ImVec4 title  = highlighted ? rgba(255, 255, 255) : enabled ? look.unlocked_title
+                                                                                      : look.locked_title;
+                    const ImVec4 desc   = highlighted ? rgba(255, 255, 255) : enabled ? look.unlocked_desc
+                                                                                      : look.locked_desc;
+                    std::string  name;
+                    std::string  meta;
+                    std::string  second;
+                    bool         warn = false;
+                    if (row.mod)
+                    {
+                        name = row.kind == RowKind::kEnabled ? std::to_string(row.position) + ". " + row.mod->name : row.mod->name;
+                        if (!row.mod->version.empty())
+                            meta = "v" + row.mod->version;
+                        if (!row.mod->author.empty())
+                            meta += (meta.empty() ? "" : "  ") + row.mod->author;
+                        if (!row.mod->messages.empty())
+                        {
+                            second = row.mod->messages.front().text;
+                            warn   = true;
+                        }
+                        else
+                        {
+                            second = row.mod->description;
+                        }
                     }
                     else
                     {
-                        second = row.mod->description;
+                        const std::vector<std::string> args = { row.id };
+                        name                                = std::to_string(row.position) + ". " + achievements_list::Substitute(pageText(title_text::Id::kModUnavailable), args);
+                        second                              = pageText(title_text::Id::kModUnavailableTip);
+                        warn                                = true;
+                    }
+                    rows->PushClipRect(ImVec2(textX, min.y), ImVec2(stateX, max.y), true);
+                    rows->AddText(ImVec2(textX, line1), color(title, alpha), name.c_str());
+                    if (!meta.empty())
+                        rows->AddText(ImVec2(textX + ImGui::CalcTextSize(name.c_str()).x + 0.8f * m.em, line1), color(highlighted ? rgba(255, 255, 255) : look.locked_desc, alpha), meta.c_str());
+                    rows->AddText(ImVec2(textX, line2), color(warn ? kArrow : desc, alpha), second.c_str());
+                    rows->PopClipRect();
+
+                    if (row.mod && row.mod->native)
+                        drawRightText(rows, stateX, stateR, line2, pageText(title_text::Id::kModNative), color(highlighted ? rgba(255, 255, 255) : look.locked_desc, alpha));
+                    if (arrows)
+                    {
+                        const float  half = m.em * 0.45f;
+                        const ImVec2 up(zoneMin + arrowW * 0.5f, min.y + rowH * 0.3f);
+                        const ImVec2 down(zoneMin + arrowW * 0.5f, min.y + rowH * 0.7f);
+                        const float  upAlpha   = locked || row.position <= 1 ? 0.25f : 1.0f;
+                        const float  downAlpha = locked || row.position >= model.EnabledCount() ? 0.25f : 1.0f;
+                        if (!drawSkinArrow(up, kOrderArrowEm * m.em, 3, upAlpha))
+                            drawVerticalArrow(rows, up, half, true, upAlpha);
+                        if (!drawSkinArrow(down, kOrderArrowEm * m.em, 1, downAlpha))
+                            drawVerticalArrow(rows, down, half, false, downAlpha);
                     }
                 }
-                else
-                {
-                    const std::vector<std::string> args = { row.id };
-                    name                                = std::to_string(row.position) + ". " + achievements_list::Substitute(pageText(title_text::Id::kModUnavailable), args);
-                    second                              = pageText(title_text::Id::kModUnavailableTip);
-                    warn                                = true;
-                }
-                rows->PushClipRect(ImVec2(textX, min.y), ImVec2(stateX, max.y), true);
-                rows->AddText(ImVec2(textX, line1), color(title, alpha), name.c_str());
-                if (!meta.empty())
-                    rows->AddText(ImVec2(textX + ImGui::CalcTextSize(name.c_str()).x + 0.8f * m.em, line1), color(highlighted ? rgba(255, 255, 255) : look.locked_desc, alpha), meta.c_str());
-                rows->AddText(ImVec2(textX, line2), color(warn ? kArrow : desc, alpha), second.c_str());
-                rows->PopClipRect();
-
-                if (row.mod && row.mod->native)
-                    drawRightText(rows, stateX, stateR, line2, pageText(title_text::Id::kModNative), color(highlighted ? rgba(255, 255, 255) : look.locked_desc, alpha));
-                if (arrows)
-                {
-                    const float  half = m.em * 0.45f;
-                    const ImVec2 up(zoneMin + arrowW * 0.5f, min.y + rowH * 0.3f);
-                    const ImVec2 down(zoneMin + arrowW * 0.5f, min.y + rowH * 0.7f);
-                    const float  upAlpha   = locked || row.position <= 1 ? 0.25f : 1.0f;
-                    const float  downAlpha = locked || row.position >= model.EnabledCount() ? 0.25f : 1.0f;
-                    if (!drawSkinArrow(up, kOrderArrowEm * m.em, 3, upAlpha))
-                        drawVerticalArrow(rows, up, half, true, upAlpha);
-                    if (!drawSkinArrow(down, kOrderArrowEm * m.em, 1, downAlpha))
-                        drawVerticalArrow(rows, down, half, false, downAlpha);
-                }
             }
-            y = pMax.y;
+            y += pad;
         }
         if (shiftDirection != 0)
             shiftMod(shiftDirection);
@@ -2137,8 +2306,22 @@ void OptionsPage::drawPanelSummary(const Metrics& m)
     const float  right = max.x - kFrameBorder - kGutterEm * m.em;
     if (currentKind() == PageKind::kMods)
     {
-        const auto&                    model  = activeModel();
-        const std::vector<std::string> counts = { std::to_string(model.InstalledCount()), std::to_string(model.EnabledCount()) };
+        size_t installed = 0;
+        size_t enabled   = 0;
+        if (modsTab_ == maps_tab::kMapsTab)
+        {
+            installed = maps_.InstalledCount();
+            enabled   = maps_.EnabledCount();
+        }
+        else
+        {
+            for (size_t section = 0; section < kModsSections; ++section)
+            {
+                installed += sectionModel(section).InstalledCount();
+                enabled += sectionModel(section).EnabledCount();
+            }
+        }
+        const std::vector<std::string> counts = { std::to_string(installed), std::to_string(enabled) };
         const std::string              text   = achievements_list::Substitute(pageText(Id::kModsSummary), counts);
         dl->AddText(ImVec2(left, y), color(kGlow), text.c_str());
         return;
@@ -2596,8 +2779,10 @@ void OptionsPage::footerLines(float wrap, int& tipLines, int& noteLines)
         }
         case PageKind::kMods:
         {
-            tipLines  = std::max(tipLines, lines(modsTabText(Id::kModsDiscardAsk, Id::kAssetsDiscardAsk, Id::kMapsDiscardAsk)));
-            tipLines  = std::max(tipLines, lines(modsTabText(Id::kModsReplaceAsk, Id::kAssetsReplaceAsk, Id::kMapsReplaceAsk)));
+            const std::vector<Id> questions = modsTab_ == maps_tab::kMapsTab ? std::vector<Id>{ Id::kMapsDiscardAsk, Id::kMapsReplaceAsk }
+                                                                             : std::vector<Id>{ Id::kModsDiscardAsk, Id::kModsReplaceAsk, Id::kAssetsDiscardAsk, Id::kAssetsReplaceAsk };
+            for (const Id question : questions)
+                tipLines = std::max(tipLines, lines(pageText(question)));
             tipLines  = std::clamp(tipLines, 1, kMaxTipLines);
             noteLines = 1;
             break;
@@ -2694,7 +2879,7 @@ void OptionsPage::drawLegend(const Metrics& m)
     if (mods && model.Confirmation() == mods_list::Confirm::kNone && !model.Grabbing())
     {
         const auto* current = model.Current();
-        actions             = (current && !model.Locked() ? 1 + (current->kind == mods_list::RowKind::kEnabled ? 1 : 0) : 0) + (model.CanApply() ? 1 : 0);
+        actions             = (current && !model.Locked() ? 1 + (current->kind == mods_list::RowKind::kEnabled ? 1 : 0) : 0) + (tabCanApply() ? 1 : 0);
     }
     const float actionW = options_skin::ActionWidth(actions, backX - gap - x, gap, buttonW);
     const float step    = actionW + gap;
@@ -2779,7 +2964,7 @@ void OptionsPage::drawLegend(const Metrics& m)
                         x += step;
                     }
                 }
-                if (model.CanApply())
+                if (tabCanApply())
                 {
                     const std::string apply = pageText(Id::kLegendApply);
                     if (legendButton("##legend_y", kGlyphY, apply.c_str(), ImVec2(x, rowTop), m, true, actionW))

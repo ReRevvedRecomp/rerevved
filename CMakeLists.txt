@@ -362,6 +362,7 @@ set(REREVVED_SOURCES
     src/achievement_icons.h
     src/maps_tab.cpp
     src/maps_tab.h
+    src/mods_sections.h
     src/assets_list.cpp
     src/assets_list.h
     src/mods_list.cpp

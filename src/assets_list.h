@@ -1,6 +1,6 @@
 #pragma once
 
-// F2 Asset Overrides through the Mods edit model; packages have no lock, saves need a restart.
+// F2's Visuals section through the Mods edit model; packages have no lock, saves need a restart.
 
 #include <vector>
 

@@ -76,8 +76,10 @@ maps need the same DLC on every player's computer.
 
 ## Asset overrides
 
-The **Asset Overrides** tab manages asset packages separately from code mods.
-The bundled ReRevved logo is enabled by default. Saving the list writes the
+Asset packages are managed separately from code mods. In F2 and on the
+in-game Mods page they are the **Visuals** section, below the **Gameplay**
+section of code mods in the Mods tab. **Save changes** saves both sections. The bundled
+ReRevved logo is enabled by default. Saving the list writes the
 active profile's `asset_order.txt`; restart to apply the selection and priority
 order. The first selected package that contains a file supplies it. An
 explicitly saved empty list disables the default selection.
