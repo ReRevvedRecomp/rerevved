@@ -17,9 +17,8 @@ namespace rerevved::maps_tab
 {
 
 inline constexpr size_t kPackagesTab  = 0;
-inline constexpr size_t kAssetsTab    = 1;
-inline constexpr size_t kMapsTab      = 2;
-inline constexpr size_t kModsTabCount = 3;
+inline constexpr size_t kMapsTab      = 1;
+inline constexpr size_t kModsTabCount = 2;
 
 constexpr size_t StepModsTab(size_t tab, int direction)
 {

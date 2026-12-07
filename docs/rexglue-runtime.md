@@ -837,8 +837,8 @@ after restart." or "Takes effect in the next game.". "Changed for this
 session, but it could not be saved." and "That value was not accepted." replace
 that note until the highlight moves; a rejected value changes nothing.
 
-**Mods page.** The second page has three tabs, Packages, Assets and Maps, on a tab
-strip with LB and RB at its ends (LB and RB wrap around the three tabs, are ignored while a
+**Mods page.** The second page has two tabs, Mods and Maps, on a tab
+strip with LB and RB at its ends (LB and RB wrap around the two tabs, are ignored while a
 mod is picked up or a question is up, and a switch ends the frame's input). Each
 tab keeps its highlighted row and its scroll while the screen is open (a tab
 switch never scrolls to the highlight; only moving the selection does, and a
@@ -847,8 +847,13 @@ hidden). Entering the Mods page reads the catalogs again from disk once
 (`Runtime::RescanModCatalog` and `RescanAssetOverlayCatalog`, F2's Rescan
 buttons, and the `maps` folder beside the executable), so packages installed or repaired while the screen is open appear;
 the rescan is synchronous on the UI thread, never per frame. The
-panel's title strip shows "N installed, M enabled" for the shown tab. The
-Packages tab lists every installed mod package from the same
+panel's title strip shows "N installed, M enabled" for the shown tab (the Mods
+tab counts both of its sections). The Mods tab is one scrolling list of sections,
+each under a header line and numbered from 1 inside itself; an empty section has
+no header, and "No mod packages are installed." shows once when every section is
+empty. Gameplay is first and Visuals is last; the section list is the page's
+`kModsSections` and the index arithmetic is `src/mods_sections.h`. The Gameplay
+section lists every installed mod package from the same
 runtime catalog the F2 manager reads (`Runtime::mod_catalog`), with the enabled
 ones first in load order (numbered, on a tinted row with a ticked box) and the
 disabled ones after them by name, as F2 sorts them. Each row has the package's icon (the manifest icon, a
@@ -863,8 +868,9 @@ problem, "Save changes to replace the invalid loadout." with the first problem
 of the saved file, "Unsaved changes", "Restart required for saved changes.", and
 the first non-blocking catalog warning.
 
-The Assets tab is F2's Asset Overrides tab through the same model
-(`src/assets_list.*` maps the catalog; `src/mods_list.*` holds the edits). It
+The Visuals section is F2's Asset Overrides tab through the same model
+(`src/assets_list.*` maps the catalog; `src/mods_list.*` holds the edits), one
+`mods_list::Model` per section. It
 lists the packs of `Runtime::asset_overlay_catalog` the same way (enabled packs
 first in priority order, the rest by name, each with its version, author, first
 diagnostic or description, and Enabled or Disabled; no icon, never native) and
@@ -883,11 +889,15 @@ the asset overlay loadout.". F2's asset pane has no multiplayer lock and none
 applies here (the lock reason covers only mod loadouts). F2's Rescan button is
 not on the page; the rescan on entry stands in for it.
 
-Up and Down (pad or arrows) move the highlight and stop at the ends. A (Enter)
-enables or disables the highlighted mod. Enabling appends it to the end of the
+Up and Down (pad or arrows) move the highlight through the rows of every
+section as one list, stop at its first and last rows, and never land on a
+header; the highlight crosses from the last Gameplay row to the first Visuals
+row and back, skipping an empty section. A (Enter)
+enables or disables the highlighted mod, in the section the highlight is in. Enabling appends it to the end of the
 load order, as F2 does, so the highlight follows the mod into the enabled block.
 X (key X) picks up the highlighted enabled mod: Up and Down then move it within
-the enabled mods (never into the disabled ones), A or X drops it where it is,
+the enabled mods of its own section (never into the disabled ones or another
+section), A or X drops it where it is,
 and B puts it back where it was picked up. LB, RB, LT and RT (page switching)
 are ignored while a mod is picked up. Y (key Y) applies. X and Y are read from
 the captured pad directly, since the SDK maps neither to an ImGui key, and the
@@ -898,7 +908,12 @@ it up or down one place, and the wheel scrolls. The footer prompts show only
 what can be done now: A (Enable, Disable or Remove), X (Move) on an enabled
 row, Y (Apply) when Apply would do something, and B (Back).
 
-Apply is F2's Save changes: it calls `Runtime::ApplyModLoadout` with the
+Apply is F2's Save changes on every section of the tab: Gameplay first, then
+Visuals, each through its own apply path. When any section has edits, only the
+sections with edits to write or, for Gameplay, a live Lua apply to run are
+visited, so an unchanged section with an invalid file does not ask to be
+replaced. With no edits anywhere every section is visited, which writes a
+missing order file and offers to replace an invalid one. For Gameplay it calls `Runtime::ApplyModLoadout` with the
 staged list, which validates it, writes `mod_order.txt` and, with the Lua rules
 host, replaces the Lua rules at once; native mods wait for a restart, which the
 footer reports. It is offered when the staged list differs from the saved one,
@@ -910,29 +925,29 @@ packages?" first (A Replace, B Keep), also when the SDK reports that only on
 the write. A failure shows the SDK's first diagnostic, or "Could not save the
 mod loadout.", and keeps the staged list.
 
-The Maps tab is the Assets tab for map packs and never appears in Assets. It
+The Maps tab is the Visuals section for map packs and never appears there. It
 lists the packs in the `maps` folder beside the executable (`src/maps_tab.*`
 scans it with `DiscoverAssetOverlayCatalog` and reads and writes the profile's
 `map_order.txt` through the SDK's order-file functions, since the runtime keeps
-no maps catalog), through the same model and rows as Assets, with "No map packs
+no maps catalog), through the same model and rows as Visuals, with "No map packs
 are installed." when the folder is empty. A pack is enabled and ordered only
 there, never by `asset_order.txt`. Y saves `map_order.txt`, which takes effect
 on the next launch: the footer reads "Restart required for saved changes."
 while the saved order differs from the one `map_packs::RegisterSelected` was
 given at launch, and saving the startup order again clears it. The SDK's
 unknown-field warning for the `[map_pack]` table is not shown. Its
-discard, replace and invalid-order questions and diagnostics follow the Assets
-tab's, worded for map packs.
+discard, replace and invalid-order questions and diagnostics follow the Visuals
+section's, worded for map packs.
 
 B with pending changes (F2's discard popup) asks "Discard enabled and
-load-order changes?" ("Discard asset overlay enable and priority changes?" on the
-Assets tab): A discards them and closes the screen, B keeps editing. With edits
-on several tabs the Packages question comes first and, once discarded, the Assets
-and then the Maps question follow on their tabs (no key or pad press acts on it until a
+load-order changes?" ("Discard asset overlay enable and priority changes?" for the
+Visuals section): A discards them and closes the screen, B keeps editing. With edits
+in several places the Gameplay question comes first and, once discarded, the Visuals
+and then the Maps question follow, each on its own section or tab (no key or pad press acts on it until a
 frame has drawn it, and its buttons ignore a click on that frame), as F2 asks about the mods and then the asset
 overrides; the screen closes after the last answer. B on Settings or
 Achievements with pending changes switches to the Mods page, to the tab with
-edits (Packages first), and asks the same question. Opening the F1 Settings window over pending Mods
+edits (Mods first, Gameplay before Visuals), and asks the same question. Opening the F1 Settings window over pending Mods
 changes does the same: an open picker, pick-up or question ends first,
 Settings is put away and kept away for as long as the question is up (a second
 press of its key is closed again), the press that opened it does not answer
@@ -952,6 +967,13 @@ is up, only A and B act. The multiplayer lock (`SetModLoadoutLockProvider`, from
 `gameplay_session::RuleReplacementAllowed`) shows the provider's reason, "Mods
 can't be changed during a multiplayer game.", in the footer, dims the rows, and
 makes them read-only; the highlight still moves so descriptions stay readable.
+The footer note is the most pressing one of the tab's sections: a
+move hint, a failed save or a validation error, then unsaved changes, then a
+required restart, then a lock, then a catalog warning; a tie goes to the earlier
+section, so one section's save failure or restart notice shows over another's lock. A
+replace question that Save changes raises is asked at once for its section and
+the sections after it are saved once it is answered, Replace or Keep (Keep
+leaves that section unsaved).
 The list is read again every 30 frames, when the page is shown, and after
 every change; a refresh keeps pending edits, and with none pending the list
 follows what F2 saved. Package names and descriptions are shown as written; the

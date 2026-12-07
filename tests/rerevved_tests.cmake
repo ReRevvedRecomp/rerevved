@@ -170,6 +170,7 @@ add_executable(rerevved_tests
     tests/achievement_icons_test.cpp
     tests/assets_list_test.cpp
     tests/maps_tab_test.cpp
+    tests/mods_sections_test.cpp
     tests/mods_list_test.cpp
     tests/intro_movie_test.cpp
     tests/legal_screen_test.cpp

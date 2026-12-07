@@ -113,8 +113,9 @@ TEST_CASE("title_text_has_english_for_every_string", "[ctest][title-text]")
     CHECK(tt::Entry(tt::Id::kLegendCancel, tt::Language::kEnglish) == "Cancel");
     CHECK(tt::Entry(tt::Id::kAchievementsOriginal, tt::Language::kEnglish) == "Original");
     CHECK(tt::Entry(tt::Id::kAchievementsCustom, tt::Language::kEnglish) == "Custom");
-    CHECK(tt::Entry(tt::Id::kModsTabPackages, tt::Language::kEnglish) == "Packages");
-    CHECK(tt::Entry(tt::Id::kModsTabAssets, tt::Language::kEnglish) == "Assets");
+    CHECK(tt::Entry(tt::Id::kModsTabPackages, tt::Language::kEnglish) == "Mods");
+    CHECK(tt::Entry(tt::Id::kModsSectionGameplay, tt::Language::kEnglish) == "Gameplay");
+    CHECK(tt::Entry(tt::Id::kModsSectionVisuals, tt::Language::kEnglish) == "Visuals");
     CHECK(tt::Entry(tt::Id::kCount, tt::Language::kEnglish).empty());
 }
 
@@ -355,7 +356,7 @@ TEST_CASE("title_text_writes_the_translators_list", "[.][manual][title-text]")
           { "choice.", "common." } },
         { "Settings: footer notes", "One-line notes under a highlighted setting.", { "note." } },
         { "Mods page",
-          "The Mods page, its Assets tab and the messages about packages. Package names and descriptions come from the packages and stay as written.",
+          "The Mods page, its Gameplay and Visuals sections and the messages about packages. Package names and descriptions come from the packages and stay as written.",
           { "mods.", "assets.", "diagnostic." } },
         { "Achievements page",
           "The Achievements page. Achievement names and descriptions come from the game or the data and stay as written. Dates are shown as YYYY-MM-DD.",
