@@ -136,6 +136,8 @@ set(REREVVED_SOURCES
     src/display_aspect_narrow_hooks.cpp
     src/portable_mode.cpp
     src/portable_mode.h
+    src/screenshots.cpp
+    src/screenshots.h
     src/gpu/guest_gpu_service.cpp
     src/gpu/guest_gpu_service.h
     src/gpu/completion/completion_ledger.cpp

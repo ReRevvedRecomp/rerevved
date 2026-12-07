@@ -46,6 +46,8 @@
 #include <rex/system/xmemory.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/monitors.h>
+#include <rex/ui/notifications.h>
+#include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
 
@@ -104,6 +106,7 @@
 #include "release_id.h"
 #include "retail_audio.h"
 #include "retail_dlc.h"
+#include "screenshots.h"
 #include "xenos_frame_counter.h"
 #if REREVVED_DEVELOPER
 #include "gpu/diagnostics/label_draw_capture.h"
@@ -481,6 +484,7 @@ namespace
 constexpr std::size_t kMaxReportedErrors = 10;
 constexpr const char* kNativeGuestTitle  = "ReRevved - Native D3D12";
 constexpr auto        kDiscordJoinWait   = std::chrono::seconds{ 10 };
+constexpr auto        kScreenshotToast   = std::chrono::seconds{ 3 };
 // Visible diagnostics for a held ledger span and for a failed bring-up session.
 constexpr const char* kCompletionDebtTitleSuffix    = " - waiting for GPU completion: ";
 constexpr const char* kCompletionFailureTitleSuffix = " - native bring-up stopped: ";
@@ -1208,6 +1212,12 @@ void App::OnPostSetup()
     }
     // A waiting Keybind row captures keys before ImGui and input drivers.
     window()->AddInputListener(&keybindCapture, rerevved::keybind_capture::kListenerZ);
+    (void)rerevved::screenshots::EnsureFolder(rerevved::screenshots::Folder(user_data_root()));
+    rex::ui::RegisterBind(rerevved::screenshots::kBindName, rerevved::screenshots::kDefaultKey, "Take screenshot", [this]
+                          {
+                              if (!keyDownRepeat)
+                                  takeScreenshot();
+                          });
     runtime()->SetModLoadoutChangedCallback([this]
                                             {
                                                 PublishModSnapshot(*runtime());
@@ -1442,6 +1452,7 @@ void App::OnShutdown()
     releaseOptionsPage();
     if (window())
         window()->RemoveInputListener(&keybindCapture);
+    rex::ui::UnregisterBind(rerevved::screenshots::kBindName);
     rerevved::gotw::SetSeedDispatcher({});
     rerevved::pause_menu::SetHostActions({});
     rerevved::online_host::SetHostActions({});
@@ -3148,7 +3159,25 @@ void App::OnBeforeHardExit()
 
 void App::OnKeyDown(rex::ui::KeyEvent& event)
 {
+    keyDownRepeat = event.prev_state();
     rex::ui::ProcessKeyEvent(event);
+}
+
+void App::takeScreenshot()
+{
+    // The guest image only: overlays and the Settings page are drawn above it.
+    auto*                 graphics  = runtime() ? runtime()->graphics_system() : nullptr;
+    rex::ui::Presenter*   presenter = graphics ? graphics->presenter() : nullptr;
+    rex::ui::RawImage     image;
+    std::filesystem::path file;
+    if (presenter && presenter->CaptureGuestOutput(image))
+        file = rerevved::screenshots::Save(user_data_root(), image.width, image.height, image.stride, image.data);
+    if (file.empty())
+    {
+        rex::ui::PostNotification("Screenshot failed", "The image could not be saved.", kScreenshotToast);
+        return;
+    }
+    rex::ui::PostNotification("Screenshot saved", rex::path_to_utf8(file.filename()), kScreenshotToast);
 }
 
 } // namespace rerevved

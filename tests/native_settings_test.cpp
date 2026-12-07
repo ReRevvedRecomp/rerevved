@@ -158,6 +158,7 @@ constexpr BindDef kBinds[] = {
     { "bind_mod_manager", kHotkeyCategory, "F2", "Toggle mod manager overlay" },
     { "bind_achievements", kHotkeyCategory, "F3", "Toggle achievements overlay" },
     { "bind_fps_counter", kHotkeyCategory, "F4", "Toggle FPS counter" },
+    { "bind_screenshot", kHotkeyCategory, "PrintScreen", "Take screenshot" },
 };
 
 class FakeServices final : public ns::Services
@@ -349,7 +350,8 @@ TEST_CASE("native_settings_rows_keep_the_f1_order_and_captions", "[ctest][native
                                                                      "Toggle Settings Overlay: F1",
                                                                      "Toggle Mod Manager Overlay: F2",
                                                                      "Toggle Achievements Overlay: F3",
-                                                                     "Toggle FPS Counter: F4" });
+                                                                     "Toggle FPS Counter: F4",
+                                                                     "Take Screenshot: PrintScreen" });
     CHECK(captionsOf(model, "Display") == std::vector<std::string>{ "Fullscreen: Off",
                                                                     "Monitor: Default",
                                                                     "Window Size: Default (1280x720)",
