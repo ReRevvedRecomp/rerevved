@@ -57,14 +57,6 @@ void require(bool condition, const char* reason)
         throw std::runtime_error(reason);
 }
 
-void write(const std::filesystem::path& path, std::span<const std::uint8_t> bytes)
-{
-    std::ofstream file(path, std::ios::binary);
-    file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    file.close();
-    require(bool(file), "adapter_save_failed");
-}
-
 std::vector<std::uint8_t> readFile(const std::filesystem::path& path)
 {
     const auto size = std::filesystem::file_size(path);
@@ -125,34 +117,6 @@ bool needsLinkage(std::span<const std::uint8_t> vs, std::span<const std::uint8_t
 {
     const auto vw = word(vs, 20), pw = word(ps, 20);
     return ((vw ^ pw) & 0x7FFFF) && (vs[8] & 7) != 7 && !(vw & 0x40000) && !(pw & 0x20000);
-}
-
-void saveRawInputs(const std::filesystem::path& root, const SolidDrawInputs& in)
-{
-    require(std::filesystem::create_directory(root), "adapter_directory_not_fresh");
-    write(root / "state.be.bin", in.state);
-    write(root / "vs-header.be.bin", in.vertexHeader);
-    write(root / "ps-header.be.bin", in.pixelHeader);
-    write(root / "vs-source.be.bin", in.vertexCode);
-    write(root / "ps.be.bin", in.pixelCode);
-    write(root / "vs-metadata.be.bin", in.vertexMetadata);
-    write(root / "ps-metadata.be.bin", in.pixelMetadata);
-    write(root / "vs-literals.be.bin", in.vertexLiterals);
-    write(root / "ps-literals.be.bin", in.pixelLiterals);
-    write(root / "fetch-templates.be.bin", in.fetchTemplates);
-    write(root / "fetch-records.be.bin", in.fetchRecords);
-    write(root / "declaration-header.be.bin", in.declarationHeader);
-    write(root / "declaration.be.bin", in.declaration);
-    write(root / "swizzle-table.be.bin", in.swizzleTable);
-    write(root / "format-table.bin", in.formatTable);
-    write(root / "vertices.be.bin", in.vertices);
-    write(root / "indices.be.bin", in.indices);
-    const auto&   a = in.arguments;
-    toml::table   metadata{ { "adapter_schema", 1 }, { "boundary", 0x826A3568LL }, { "before_original", true }, { "inputs_complete", in.inputsComplete }, { "caller", static_cast<std::int64_t>(a.caller) }, { "graphics", a.graphics }, { "primitive", a.primitive }, { "minimum_vertex", a.minimumVertex }, { "vertex_count", a.vertexCount }, { "index_count", a.indexCount }, { "source_indices", a.indices }, { "index_format", a.indexFormat }, { "source_vertices", a.vertices }, { "stride", a.stride }, { "vertex_object", in.vertexObject }, { "pixel_object", in.pixelObject }, { "declaration", in.declarationAddress }, { "variant", in.variant } };
-    std::ofstream file(root / "recipe.toml");
-    file << metadata;
-    file.close();
-    require(bool(file), "adapter_manifest_save");
 }
 
 } // namespace
@@ -972,75 +936,6 @@ bool BuildSolidDrawRecipe(const SolidDrawInputs& inputs, const NativeGameplaySha
             error = "adapter_recipe_rejected: " + error;
             return false;
         }
-        return true;
-    }
-    catch (const std::exception& exception)
-    {
-        error = exception.what();
-        return false;
-    }
-}
-
-bool SaveSolidDrawInputs(const std::filesystem::path& root, const SolidDrawInputs& in, const SolidDrawRecipe& recipe, std::string& error)
-{
-    try
-    {
-        saveRawInputs(root, in);
-        write(root / "vs-patched.be.bin", recipe.patchedVertexCode);
-        write(root / "effective-state.be.bin", recipe.effectiveState);
-        write(root / "vs.dxil", recipe.native.vertexShaderBytes());
-        write(root / "ps.dxil", recipe.native.pixelShaderBytes());
-        const auto& native = recipe.native;
-        write(root / "decoded-vertices.le.bin", native.vertexBytes());
-        std::vector<std::uint8_t> decodedIndices(native.indices.size() * 4);
-        for (std::size_t i = 0; i < native.indices.size(); ++i)
-            for (unsigned c = 0; c < 4; ++c)
-                decodedIndices[i * 4 + c] = static_cast<std::uint8_t>(native.indices[i] >> (c * 8));
-        write(root / "decoded-indices.le.bin", decodedIndices);
-        write(root / "vs-constants.le.bin", native.vertexConstants);
-        write(root / "ps-constants.le.bin", native.pixelConstants);
-        write(root / "shared-constants.le.bin", native.sharedConstants);
-        require(native.blend.sourceColor == NativeDrawReplayBlendFactor::SourceAlpha &&
-                    native.blend.destinationColor == NativeDrawReplayBlendFactor::InverseSourceAlpha &&
-                    native.blend.sourceAlpha == NativeDrawReplayBlendFactor::SourceAlpha &&
-                    native.blend.destinationAlpha == NativeDrawReplayBlendFactor::InverseSourceAlpha &&
-                    native.blend.colorOp == NativeDrawReplayBlendOp::Add && native.blend.alphaOp == NativeDrawReplayBlendOp::Add &&
-                    !native.depth.enabled && !native.stencil.enabled && !native.rasterizer.cull && !native.textureMask,
-                "adapter_native_export_tuple");
-        toml::table                          nativeMetadata{ { "schema_version", native.schemaVersion },
-                                                             { "paths", toml::table{ { "vertex_dxil", "vs.dxil" }, { "pixel_dxil", "ps.dxil" }, { "vertices", "decoded-vertices.le.bin" }, { "indices_u32", "decoded-indices.le.bin" }, { "vertex_constants", "vs-constants.le.bin" }, { "pixel_constants", "ps-constants.le.bin" }, { "shared_constants", "shared-constants.le.bin" } } },
-                                                             { "target", toml::table{ { "width", native.width }, { "height", native.height }, { "sample_count", native.sampleCount }, { "sample_mask", native.sampleMask }, { "clear_color_rgba8", toml::array{ native.clearColor[0], native.clearColor[1], native.clearColor[2], native.clearColor[3] } } } },
-                                                             { "draw", toml::table{ { "topology", "triangle_list" }, { "indexed", true }, { "vertex_stride_bytes", native.vertexStrideBytes }, { "vertex_attribute_count", native.vertexAttributeCount }, { "index_count", native.indexCount }, { "texture_mask", native.textureMask } } },
-                                                             { "shader", toml::table{ { "vertex_hash", "11213E38D7154104" }, { "pixel_hash", "3A92D78FE55C7B83" } } },
-                                                             { "viewport", toml::table{ { "x", native.viewport.x }, { "y", native.viewport.y }, { "width", native.viewport.width }, { "height", native.viewport.height }, { "min_depth", native.viewport.minDepth }, { "max_depth", native.viewport.maxDepth } } },
-                                                             { "scissor", toml::table{ { "left", native.scissor.left }, { "top", native.scissor.top }, { "right", native.scissor.right }, { "bottom", native.scissor.bottom } } },
-                                                             { "blend", toml::table{ { "enabled", native.blend.enabled }, { "alpha_to_coverage", native.blend.alphaToCoverage }, { "logic_op_enabled", native.blend.logicOpEnabled }, { "source_color", "source_alpha" }, { "destination_color", "inverse_source_alpha" }, { "source_alpha", "source_alpha" }, { "destination_alpha", "inverse_source_alpha" }, { "color_op", "add" }, { "alpha_op", "add" }, { "write_mask", native.blend.writeMask } } } };
-        constexpr std::array<const char*, 8> comparisons{ "never", "less", "equal", "less_equal", "greater", "not_equal", "greater_equal", "always" };
-        require(native.depth.compare >= 1 && native.depth.compare <= comparisons.size(), "adapter_native_depth_compare");
-        nativeMetadata.insert("depth", toml::table{ { "enabled", native.depth.enabled }, { "write_enabled", native.depth.writeEnabled }, { "compare", comparisons[native.depth.compare - 1] }, { "initial_clear", native.depth.initialClear } });
-        nativeMetadata.insert("rasterizer", toml::table{ { "cull", "none" }, { "front_counter_clockwise", native.rasterizer.frontCounterClockwise } });
-        std::ofstream nativeFile(root / "native-recipe.toml");
-        nativeFile << nativeMetadata;
-        nativeFile.close();
-        require(bool(nativeFile), "adapter_native_recipe_save");
-        return true;
-    }
-    catch (const std::exception& exception)
-    {
-        error = exception.what();
-        return false;
-    }
-}
-
-bool SaveRejectedSolidDrawInputs(const std::filesystem::path& root, const SolidDrawInputs& inputs, const std::string& reason, std::string& error)
-{
-    try
-    {
-        saveRawInputs(root, inputs);
-        std::ofstream file(root / "reason.toml");
-        file << toml::table{ { "reason", reason }, { "before_original", true }, { "inputs_complete", inputs.inputsComplete } };
-        file.close();
-        require(bool(file), "adapter_rejection_reason_save");
         return true;
     }
     catch (const std::exception& exception)

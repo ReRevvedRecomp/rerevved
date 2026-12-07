@@ -6,14 +6,11 @@
 #include <atomic>
 #include <cstring>
 
-#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xmemory.h>
-
-REXCVAR_DECLARE(bool, raging_barbarians_trace);
 
 namespace
 {
@@ -70,10 +67,6 @@ void diagnostic(grace::SpecialReason reason) noexcept
         if (reason != grace::SpecialReason::ProtectedFootprint && count == 1)
         {
             REXLOG_WARN("Capital grace: unsupported capability: {} (reason_refusals={})", descriptions[index], count);
-        }
-        else if (REXCVAR_GET(raging_barbarians_trace))
-        {
-            REXLOG_INFO("Capital grace: {}: {} (reason_refusals={})", reason == grace::SpecialReason::ProtectedFootprint ? "protected footprint" : "unsupported capability", descriptions[index], count);
         }
     }
     catch (...)

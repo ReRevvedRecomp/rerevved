@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import struct
@@ -13,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 TITLE_ROOT = Path(__file__).resolve().parents[2]
 ADAPTER_ROOT = TITLE_ROOT / "scripts" / "native-shader-adapter"
@@ -729,120 +726,6 @@ class NativeShaderAdapterTest(unittest.TestCase):
         result, _ = self._run("vs", words)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unsupported vertex register LOD", result.stderr)
-
-
-class CubeMatrixRunnerSchemaTest(unittest.TestCase):
-    def setUp(self) -> None:
-        sys.dont_write_bytecode = True
-        path = TITLE_ROOT / "scripts" / "gpu" / "test-native-prepared-cube-matrix.py"
-        spec = importlib.util.spec_from_file_location("cube_matrix_schema", path)
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        self.runner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.runner)
-
-    def test_matrix_receipt_requires_a_true_boolean_half_pixel_offset(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="cube-matrix-schema-") as directory:
-            root = Path(directory)
-            common = "schema_version = 2\nform_count = 3\npixel_tolerance = 0\n"
-            for field in ("", "half_pixel_offset = false\n", "half_pixel_offset = 1\n"):
-                with self.subTest(field=field):
-                    (root / "matrix.toml").write_text(common + field, encoding="ascii")
-                    with self.assertRaisesRegex(ValueError, "half_pixel_offset"):
-                        self.runner.check_results(argparse.Namespace(output=root))
-            (root / "matrix.toml").write_text(
-                common + "half_pixel_offset = true\n", encoding="ascii"
-            )
-            with self.assertRaisesRegex(ValueError, "completed_forms"):
-                self.runner.check_results(argparse.Namespace(output=root))
-
-    def test_coverage_counts_reject_booleans_and_missing_fields(self) -> None:
-        for key, count in (
-            ("native_mutation_count", 126),
-            ("native_mutation_count", 168),
-            ("native_mutation_count", 192),
-            ("alpha_invariance_count", 7),
-            ("face_perturbation_count", 42),
-            ("face_level_omission_count", 42),
-            ("face_level_omission_count", 48),
-            ("interpolated_parity_cases", 16),
-        ):
-            with self.subTest(key=key):
-                for receipt in ({}, {key: True}, {key: count - 1}):
-                    with self.assertRaises(ValueError):
-                        self.runner.expect_fields(
-                            receipt, {key: count}, "cube controls"
-                        )
-
-    def test_channel_mutation_must_change_the_selected_panel(self) -> None:
-        baseline = bytes(self.runner.PLANE_BYTES)
-        mutation = bytearray(baseline)
-        mutation[(1280 * 64 + 128) * 4] = 23
-        self.assertTrue(self.runner.changed_panel(mutation, baseline, 2, 1))
-        self.assertFalse(self.runner.changed_panel(mutation, baseline, 1, 1))
-        self.assertFalse(self.runner.changed_panel(mutation, baseline, 2, 0))
-
-    def test_cube_swizzle_matches_captured_descriptor(self) -> None:
-        for form, words in zip(self.runner.FORMS, self.runner.FETCH_WORDS, strict=True):
-            self.assertEqual(form[4], (words[3] >> 1) & 0xFFF)
-        self.assertEqual(
-            [(self.runner.FORMS[0][4] >> shift) & 7 for shift in (0, 3, 6, 9)],
-            [2, 1, 0, 5],
-        )
-
-    def test_alpha_control_requires_guest_changes_and_unchanged_outputs(self) -> None:
-        with (
-            tempfile.TemporaryDirectory(prefix="cube-alpha-schema-") as directory,
-            mock.patch.object(self.runner, "PLANE_BYTES", 4),
-        ):
-            root = Path(directory)
-            (root / "original-6.toml").write_text(
-                "schema_version = 2\nhalf_pixel_offset = true\nlevel = 6\nfaces = 6\n"
-                "channels = 4\ndata_channels = 3\nupdate_kind = 2\nprepared_draws = 48\n"
-                "cpu_partial_overlap_writes = true\nsource_raw_bytes_frozen = true\n"
-                "cpu_update_overlap_written = true\ncpu_update_outside_unchanged = true\n"
-                'failure = ""\ncollector_error = ""\n',
-                encoding="ascii",
-            )
-            base = bytes(98304)
-            before = bytes(94080)
-            after = bytearray(before)
-            for face in range(6):
-                after[50176 + face * 8192] = 255
-            for phase in ("old", "new"):
-                (root / f"original-6-{phase}-base.bin").write_bytes(base)
-                (root / f"original-6-{phase}-mips.bin").write_bytes(
-                    before if phase == "old" else after
-                )
-            for phase in ("baseline-", ""):
-                for kind in ("expected", "terminal"):
-                    (root / f"original-6-{phase}{kind}.rgba8.bin").write_bytes(bytes(4))
-            for route in ("candidate", "control"):
-                for phase in ("baseline", "updated"):
-                    (root / f"{route}-{phase}.bin").write_bytes(bytes(8))
-            self.runner.check_alpha_invariance(root, 6)
-            for name, contents, error in (
-                ("original-6-new-mips.bin", before, "exactly the selected guest alpha"),
-                (
-                    "original-6-new-mips.bin",
-                    after[:50177] + bytes([1]) + after[50178:],
-                    "exactly the selected guest alpha",
-                ),
-                (
-                    "original-6-terminal.rgba8.bin",
-                    bytes([1, 0, 0, 0]),
-                    "Original output",
-                ),
-                ("candidate-updated.bin", bytes([1, 0, 0, 0]) * 2, "candidate output"),
-                ("control-updated.bin", bytes([1, 0, 0, 0]) * 2, "control output"),
-            ):
-                with self.subTest(name=name, error=error):
-                    path = root / name
-                    original = path.read_bytes()
-                    path.write_bytes(contents)
-                    with self.assertRaisesRegex(ValueError, error):
-                        self.runner.check_alpha_invariance(root, 6)
-                    path.write_bytes(original)
 
 
 if __name__ == "__main__":

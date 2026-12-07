@@ -1265,13 +1265,6 @@ TEST_CASE("options_model_keeps_the_highlight_on_its_row_after_an_apply", "[ctest
 
 TEST_CASE("options_model_maps_the_apply_outcome_to_a_note", "[ctest][native-settings]")
 {
-    CHECK(ns::OutcomeNote(ns::ApplyStatus::kSaved).empty());
-    CHECK(ns::OutcomeNote(ns::ApplyStatus::kRejected) == ns::kNoteRejected);
-    CHECK(ns::OutcomeNote(ns::ApplyStatus::kUnsaved) == ns::kNoteUnsaved);
-    CHECK(ns::TimingNote(ns::Timing::kLive).empty());
-    CHECK(ns::TimingNote(ns::Timing::kRestart) == ns::kNoteRestart);
-    CHECK(ns::TimingNote(ns::Timing::kNextGame) == ns::kNoteNextGame);
-
     FakeServices     services;
     ns::OptionsModel model(services);
     selectRow(model, "show_research_prompt");
@@ -2212,7 +2205,7 @@ TEST_CASE("options_model_paste_applies_the_normalized_invite", "[ctest][native-s
     CHECK(model.PasteSecret("") == ns::ApplyStatus::kRejected);
     CHECK(model.PasteSecret(std::string(selectRow(model, "system_link_invite").rules.maxLength + 1, 'A')) == ns::ApplyStatus::kRejected);
     CHECK(services.applied.size() == 1);
-    CHECK(model.Note() == ns::OutcomeNote(ns::ApplyStatus::kRejected));
+    CHECK(model.Note() == ns::kNoteRejected);
 
     selectRow(model, "system_link_profile_name");
     CHECK(model.PasteSecret("RXR1-ZZZZ") == ns::ApplyStatus::kRejected);
@@ -2267,7 +2260,7 @@ TEST_CASE("options_model_types_the_custom_week_whole", "[ctest][native-settings]
     CHECK(services.applied[0] == std::pair<std::string, std::string>{ "gotw_week", "42" });
     CHECK_FALSE(model.TextOpen());
     CHECK(selectRow(model, "gotw_week").Caption() == "42");
-    CHECK(model.Note() == ns::TimingNote(ns::Timing::kNextGame));
+    CHECK(model.Note() == ns::kNoteNextGame);
 
     REQUIRE(model.Activate() == ns::OptionsModel::Press::kOpenText);
     model.TextEditor().Clear();
@@ -2530,7 +2523,7 @@ TEST_CASE("options_model_flags_a_key_other_binds_also_use_as_f1_does", "[ctest][
     selectRow(model, "keybind_a");
     REQUIRE(model.Activate() == ns::OptionsModel::Press::kCapture);
     CHECK(model.CommitBinding("Q") == ns::ApplyStatus::kRejected);
-    CHECK(model.Note() == ns::OutcomeNote(ns::ApplyStatus::kRejected));
+    CHECK(model.Note() == ns::kNoteRejected);
     CHECK(findRow(model, "keybind_a")->Caption() == ";");
 }
 

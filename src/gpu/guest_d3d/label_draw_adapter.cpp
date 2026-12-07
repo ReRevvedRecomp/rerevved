@@ -124,9 +124,8 @@ bool DecodeLabelSampler(const std::array<std::uint32_t, 6>& words, NativeDrawRep
         error = "label_texture_mip_levels";
         return false;
     }
-    // Ported from native_guest_menu_draw.cpp: base level only, mip filter
-    // point, linear or base map (all equal with one level), and
-    // texture_util's 2D axis normalization.
+    // Base level only, mip filter point, linear or base map (all equal with one
+    // level), and texture_util's 2D axis normalization.
     if (fetch.type != xenos::FetchConstantType::kTexture || fetch.dimension != xenos::DataDimension::k2DOrStacked ||
         fetch.stacked || fetch.mip_min_level || fetch.mip_address || fetch.packed_mips ||
         static_cast<unsigned>(fetch.mag_filter) > 1 || static_cast<unsigned>(fetch.min_filter) > 1 ||

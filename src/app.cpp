@@ -36,7 +36,6 @@
 #include <rex/cvar.h>
 #include <rex/discord_rpc.h>
 #include <rex/filesystem.h>
-#include <rex/graphics/xenos_fence_trace.h>
 #include <rex/input/input_system.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
@@ -241,9 +240,7 @@ REXCVAR_DEFINE_BOOL(native_frame_timing, false, "ReRevved", "Bring-up only for r
 #endif
 REXCVAR_DEFINE_BOOL(native_resolve_graph, true, "ReRevved", "Bring-up only for renderer=native: record off-screen resolves inside the frame's command stream with host readbacks; false replays each resolve in a frame of its own")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(native_resolve_alias, true, "ReRevved", "Bring-up only for renderer=native with native_resolve_graph: bind an off-screen resolve a presented draw samples as its frame texture instead of its read-back bytes")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(native_surface_registry, true, "ReRevved", "On by default for renderer=native: keep each off-screen resolve as a host surface by destination range across frames and bind it at draws in place of the alias table, ended by write locks, unlocked guest stores and frees")
+REXCVAR_DEFINE_BOOL(native_surface_registry, true, "ReRevved", "On by default for renderer=native: keep each off-screen resolve as a host surface by destination range across frames and bind it at draws, ended by write locks, unlocked guest stores and frees")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(native_stream_queue, true, "ReRevved", "Bring-up only for renderer=native: queue the next draw stream request while one records, admitted by the stream when it takes it; false makes each request wait for the stream to drain")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -1989,7 +1986,6 @@ bool App::createNativeFrames()
     config.mode                  = NativeDrawModeFromFlags();
     config.resolveGraph          = REXCVAR_GET(native_resolve_graph);
     config.eagerGraphSegments    = config.resolveGraph && REXCVAR_GET(native_eager_graph_segments);
-    config.resolveAlias          = config.resolveGraph && REXCVAR_GET(native_resolve_alias);
     config.adoptGammaWithoutWork = gpu::guest_d3d::GammaApplyRequested();
     // The lock, unlock, tiling and free hooks reach the registry the
     // assembler holds for as long as it lives.
@@ -2745,7 +2741,7 @@ void App::reportNativeFrameTiming(std::chrono::steady_clock::duration assembly)
     }
     if (graph)
     {
-        auto aliasMisses = std::format(" castable={} alias_hits={} alias_reproduced={}", unsigned(totals.graph.castable), totals.graph.aliasHits - last.graph.aliasHits, totals.graph.aliasReproduced - last.graph.aliasReproduced);
+        auto aliasMisses = std::format(" castable={}", unsigned(totals.graph.castable));
         for (std::size_t which = 0; which < gpu::guest_d3d::kNativeAliasMissNames.size(); ++which)
             aliasMisses += std::format(" alias_miss_{}={}", gpu::guest_d3d::kNativeAliasMissNames[which], totals.graph.aliasMisses[which] - last.graph.aliasMisses[which]);
         for (std::size_t which = 0; which < gpu::guest_d3d::kNativeAliasFormNames.size(); ++which)

@@ -196,8 +196,6 @@ bool BuildSceneMenuDraw(const IndexedBufferDrawInputs& inputs, const NativeGamep
 // Menu family combines IndexedBuffer Menu input with BuildSceneMenuDraw;
 // identity views outlive the family.
 NativeDrawFamily MakeSceneMenuDrawFamilyFor(ReadMemory read, NativeDrawFamilyShader shader, SceneMeshIdentity identity);
-// The same for the runtime's kSceneMenuIdentity.
-NativeDrawFamily MakeSceneMenuDrawFamily(ReadMemory read, NativeDrawFamilyShader shader);
 // The catalog as one family: the backdrop family for `identity`, then for a
 // draw it finds NotMine the band's MakeLeaderDrawFamily.
 NativeDrawFamily MakeSceneMenuCatalogFamily(ReadMemory read, SceneMenuDrawCatalog catalog, SceneMeshIdentity identity = kSceneMenuIdentity);

@@ -1,7 +1,6 @@
 #include "resource_identity_overrides.h"
 
 #include <algorithm>
-#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -14,7 +13,6 @@ const auto emptySnapshot = std::make_shared<const Snapshot>();
 // Apple libc++ has no std::atomic<std::shared_ptr>.
 std::mutex                      currentMutex;
 std::shared_ptr<const Snapshot> current = emptySnapshot;
-std::atomic<Observer>           observer{ nullptr };
 
 bool validRecord(Record record)
 {
@@ -36,7 +34,7 @@ bool validSnapshot(const Snapshot& snapshot)
 
 } // namespace
 
-bool Publish(std::span<const Record> records, std::source_location caller)
+bool Publish(std::span<const Record> records)
 {
     Snapshot sorted(records.begin(), records.end());
     std::sort(sorted.begin(), sorted.end(), [](Record left, Record right)
@@ -47,15 +45,10 @@ bool Publish(std::span<const Record> records, std::source_location caller)
     {
         return false;
     }
-    const auto                      next = sorted.empty() ? emptySnapshot : std::make_shared<const Snapshot>(std::move(sorted));
-    std::shared_ptr<const Snapshot> previous;
+    const auto next = sorted.empty() ? emptySnapshot : std::make_shared<const Snapshot>(std::move(sorted));
     {
         std::lock_guard lock(currentMutex);
-        previous = std::exchange(current, next);
-    }
-    if (const auto notify = observer.load())
-    {
-        notify(true, *previous, *next, caller);
+        current = next;
     }
     return true;
 }
@@ -66,22 +59,10 @@ std::shared_ptr<const Snapshot> Current()
     return current;
 }
 
-void Clear(std::source_location caller)
+void Clear()
 {
-    std::shared_ptr<const Snapshot> previous;
-    {
-        std::lock_guard lock(currentMutex);
-        previous = std::exchange(current, emptySnapshot);
-    }
-    if (const auto notify = observer.load())
-    {
-        notify(false, *previous, *emptySnapshot, caller);
-    }
-}
-
-void SetObserver(Observer value)
-{
-    observer.store(value);
+    std::lock_guard lock(currentMutex);
+    current = emptySnapshot;
 }
 
 std::vector<uint8_t> Serialize(const Snapshot& snapshot)

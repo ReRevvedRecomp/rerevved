@@ -321,10 +321,12 @@ void testMismatch()
 void testLocalMods()
 {
     UNSCOPED_INFO("no mods are published at first");
-    CHECK(LocalMods().empty());
-    PublishLocalMods(sample().mods);
+    CHECK(LocalModSnapshotForSettings().mods.empty());
+    LocalModSnapshot identities;
+    identities.mods = sample().mods;
+    PublishLocalModSnapshot(identities);
     UNSCOPED_INFO("published mods are returned");
-    CHECK(sameMods(LocalMods(), sample().mods));
+    CHECK(sameMods(LocalModSnapshotForSettings().mods, sample().mods));
     LocalModSnapshot verified;
     verified.mods               = sample().mods;
     verified.rulesDigestPresent = true;
@@ -337,9 +339,9 @@ void testLocalMods()
     InvalidateLocalModSnapshot();
     CHECK_FALSE(LocalModSnapshotForSettings().complete);
     CHECK(retained.complete);
-    PublishLocalMods({});
+    PublishLocalModSnapshot({});
     UNSCOPED_INFO("a later publish replaces the snapshot");
-    CHECK(LocalMods().empty());
+    CHECK(LocalModSnapshotForSettings().mods.empty());
     const auto replaced = LocalModSnapshotForSettings();
     CHECK(!replaced.rulesDigestPresent);
     CHECK((replaced.rulesDigest == std::array<uint8_t, 32>{}));
@@ -356,49 +358,6 @@ Status statusWith(State state, const std::vector<uint8_t>& bytes)
     return status;
 }
 
-void testResolveAiLimit()
-{
-    const auto  host = Encode(sample());
-    std::string source;
-
-    UNSCOPED_INFO("a single-player game uses the local value");
-    CHECK((ResolveAiLimit(false, statusWith(State::kNone, {}), 3, &source) == 3 && source == "local"));
-    UNSCOPED_INFO("a stale received value does not reach a single-player game");
-    CHECK((ResolveAiLimit(false, statusWith(State::kReceived, host), 3, &source) == 3 && source == "local"));
-    UNSCOPED_INFO("a stale hosted value does not reach a single-player game");
-    CHECK((ResolveAiLimit(false, statusWith(State::kHost, host), 3, &source) == 3 && source == "local"));
-
-    UNSCOPED_INFO("a host uses its own frozen value");
-    CHECK((ResolveAiLimit(true, statusWith(State::kHost, host), 4, &source) == 2 && source == "host"));
-    UNSCOPED_INFO("a peer uses the host's value");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, host), 4, &source) == 2 && source == "received"));
-    UNSCOPED_INFO("a peer with a lower own value still uses the host's");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, host), 0, &source) == 2 && source == "received"));
-
-    UNSCOPED_INFO("an unavailable host value rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kUnavailable, {}), 1, &source) == -1 && source == "unavailable"));
-    UNSCOPED_INFO("a host value still pending rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kPending, {}), 1, &source) == -1 && source == "unavailable"));
-    UNSCOPED_INFO("a network game with no session data rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kNone, {}), 1, &source) == -1 && source == "unavailable"));
-
-    UNSCOPED_INFO("a malformed host value rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, { 9, 9, 9 }), 1, &source) == -1 && source == "unavailable"));
-    UNSCOPED_INFO("an empty host value rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, {}), 1, &source) == -1 && source == "unavailable"));
-
-    UNSCOPED_INFO("a null source is accepted");
-    CHECK(ResolveAiLimit(true, statusWith(State::kReceived, host), 4, nullptr) == 2);
-    for (const int32_t selected : { 5, 6 })
-    {
-        CHECK(ResolveAiLimit(false, statusWith(State::kNone, {}), selected, nullptr) == selected);
-        CHECK(ResolveAiLimit(true, statusWith(State::kUnavailable, {}), selected, nullptr) == -1);
-        CHECK(ResolveAiLimit(true, statusWith(State::kReceived, {}), selected, nullptr) == -1);
-    }
-    CHECK(ResolveAiLimit(false, statusWith(State::kNone, {}), 9, nullptr) == 6);
-    CHECK(ResolveAiLimit(false, statusWith(State::kNone, {}), -1, nullptr) == 0);
-}
-
 } // namespace
 
 TEST_CASE("host_settings", "[ctest][host-settings][local-fast]")
@@ -410,7 +369,6 @@ TEST_CASE("host_settings", "[ctest][host-settings][local-fast]")
     testRejection();
     testMismatch();
     testLocalMods();
-    testResolveAiLimit();
 }
 
 TEST_CASE("host_settings gameplay snapshot validates complete policy", "[ctest][host-settings][local-fast]")

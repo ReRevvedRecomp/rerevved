@@ -4,14 +4,10 @@
 
 #include <cstring>
 
-#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
-
-REXCVAR_DEFINE_BOOL(city_founding_unit_trace, false, "ReRevved", "Log city founding unit gates, creator results and Loyalty writes")
-    .debug_only();
 
 REX_EXTERN(sub_82D11750);
 
@@ -115,29 +111,6 @@ private:
     PPCFPSCRRegister fpscr_;
 };
 
-const char* decisionName(rerevved::city_founding_unit::Decision decision)
-{
-    using rerevved::city_founding_unit::Decision;
-    switch (decision)
-    {
-        case Decision::Disabled:
-            return "disabled";
-        case Decision::InvalidFrame:
-            return "invalid_frame";
-        case Decision::OriginMismatch:
-            return "origin_mismatch";
-        case Decision::InvalidOwner:
-            return "invalid_owner";
-        case Decision::InvalidCity:
-            return "invalid_city";
-        case Decision::Reentry:
-            return "reentry";
-        case Decision::Admitted:
-            return "admitted";
-    }
-    return "unknown";
-}
-
 } // namespace
 
 void ApplyCityFoundingUnit(PPCRegister& stack, PPCRegister& citySlot, PPCRegister& owner, PPCRegister& threadPointer, PPCFPSCRRegister& fpscr)
@@ -147,23 +120,6 @@ void ApplyCityFoundingUnit(PPCRegister& stack, PPCRegister& citySlot, PPCRegiste
     {
         GuestWorld world(stack, threadPointer, fpscr);
         const auto result = rerevved::city_founding_unit::Apply(world, { stack.u32, citySlot.s32, owner.s32 });
-        if (REXCVAR_GET(city_founding_unit_trace))
-        {
-            REXLOG_INFO("City founding unit: gate={} frame={:08X} origin={:08X} city={} owner={} x={} y={} creator_called={} creator_result={} retained_unit={} loyalty_write={} upgrades_before={:08X} upgrades_after={:08X}",
-                        decisionName(result.decision),
-                        stack.u32,
-                        result.origin,
-                        citySlot.s32,
-                        owner.s32,
-                        result.x,
-                        result.y,
-                        result.creatorCalled,
-                        result.unitSlot,
-                        result.retainedUnit,
-                        result.loyaltyWritten,
-                        result.upgradesBefore,
-                        result.upgradesAfter);
-        }
         if (result.creatorCalled && !result.loyaltyWritten)
         {
             REXLOG_WARN("City founding unit: grant failed city={} owner={} creator_result={} retained_unit={}; no retry",

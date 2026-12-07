@@ -249,16 +249,13 @@ struct NativeFrameAssemblerConfig
     bool resolveGraph = false;
     // With resolveGraph: each graph resolve submits its segment when recorded.
     bool eagerGraphSegments = false;
-    // native_resolve_alias, with resolveGraph: off-screen resolves enter the
-    // alias table, which ResolvedTexture consults for a draw's fetches.
-    bool resolveAlias = false;
     // native_surface_registry holds off-screen resolves for later-frame
-    // imports. ResolvedTexture uses it instead of alias table; frames transfer
-    // resolve textures in and ended store keys out.
+    // imports. ResolvedTexture consults it; frames transfer resolve textures
+    // in and ended store keys out.
     std::shared_ptr<ResolveSurfaceRegistry> surfaces;
     // The renderer views guest-word resolve textures as Rgba8 or Rgb10a2
     // (NativeRendererD3D12::CastableGuestWordTextures); without it a packed
-    // destination is not aliased.
+    // destination does not bind.
     bool castableGuestWords = false;
     // native_gamma_apply: a swap without presented work whose only change from
     // the shown image is its gamma table adopts the table for the next present
@@ -290,9 +287,9 @@ struct NativeFrameAssemblerConfig
     // Names the shaders of a draw into an ended tiled MRT set. Only the pinned
     // loading-screen pairs are discarded there; empty discards nothing.
     NativeDrawShaderReader readShaders;
-    // Under assembler lock, arm one-shot guest write at scanout/resolveAlias
+    // Under assembler lock, arm one-shot guest write at scanout/resolve
     // record. GuestWrote never takes that lock. Without notice, unseen writes
-    // stay unmodeled and no resolve aliases.
+    // stay unmodeled.
     std::function<void(std::uint32_t physical, std::uint32_t length)> watchWrites;
     // Host writes outside guest stores run under assembler locks and may take
     // only locks not held around assembler calls.
@@ -304,264 +301,10 @@ struct NativeFrameAssemblerConfig
 inline constexpr std::array<const char*, 8> kNativeAliasMissNames{ "form", "coverage", "written", "superseded", "retired", "packing", "reset", "offscreen" };
 
 // Counter names of the fetch conditions a form miss failed, in the order
-// NativeResolveAliasTable checks them; the first failing one counts:
+// ResolveSurfaceForm checks them; the first failing one counts:
 // alias_form_<name>.
 inline constexpr std::array<const char*, 14> kNativeAliasFormNames{ "format", "type", "base", "endian", "pitch", "size", "stacked", "dimension", "signed", "exp_bias", "mip", "border", "packed_mips", "swizzle" };
 static_assert(kNativeAliasFormNames.size() == kResolveSurfaceFormConditions, "the surface view rule counts its refusals under the alias form names");
-
-// An off-screen resolve remains live until later resolve, guest write, or epoch
-// end; admitted graph segments can sample it on GPU.
-struct NativePendingResolve
-{
-    // textureId stays zero until a graph segment admits the resolve. chain is
-    // the open chain holding its texture, zero once that chain was reset.
-    std::uint64_t mark = 0, textureId = 0, chain = 0, epoch = 0;
-    // The copy's destination fetch and info words, as the encoder checked them.
-    std::array<std::uint32_t, 6> destFetch{};
-    std::uint32_t                destInfo = 0;
-    std::uint32_t                destBase = 0;
-    std::uint64_t                destEnd  = 0;
-    // The rectangle the resolve wrote, at its destination origin.
-    std::uint32_t          destX = 0, destY = 0, width = 0, height = 0;
-    NativeGuestWordPacking packing = NativeGuestWordPacking::None;
-    // Guest writes numbered above this, reported over the range, invalidate
-    // it: the watch is armed at record, before the image can land.
-    std::uint64_t watchedFrom = 0;
-    // The ledger wrote the image; a draw bound the texture.
-    bool landed = false, bound = false;
-};
-
-// The binding an aliased texture slot takes, and the resolve that produced it.
-struct NativeResolvedAlias
-{
-    NativeResolvedTexture texture;
-    std::uint64_t         mark = 0;
-};
-
-using NativeAliasLookup = std::variant<NativeResolvedAlias, NativeResolvedTextureMiss>;
-
-// Pending graph resolves by destination range, in op-mark order. Neutral:
-// only the predicate lives here; its owner serializes access.
-class NativeResolveAliasTable
-{
-public:
-    // Older entries beyond this are forgotten, so their readers take the bytes path.
-    static constexpr std::size_t kEntries = 256;
-
-    // A later resolve over an earlier one's range supersedes it. A resolve
-    // without a textureId is not admitted yet. A bound entry is kept for its
-    // epoch's re-records, so with every entry bound the resolve is not aliased.
-    void Register(const NativePendingResolve& resolve)
-    {
-        Supersede(resolve.destBase, resolve.destEnd);
-        if (entries.size() == kEntries)
-        {
-            const auto unbound = std::find_if(entries.begin(), entries.end(), [](const Entry& entry)
-                                              {
-                                                  return !entry.resolve.bound;
-                                              });
-            if (unbound == entries.end())
-                return;
-            entries.erase(unbound);
-        }
-        entries.push_back({ resolve, std::nullopt });
-    }
-
-    // Another resolve, recorded or not, wrote [begin, end).
-    void Supersede(std::uint64_t begin, std::uint64_t end)
-    {
-        for (auto& entry : entries)
-            if (!entry.ended && overlaps(entry.resolve, begin, end))
-                entry.ended = NativeResolvedTextureMiss::Superseded;
-    }
-
-    // A guest write reported as `number`, or without one any other writer,
-    // over [begin, end). A write numbered at or below an entry's watchedFrom
-    // predates its arming and was already in guest memory.
-    void Written(std::uint64_t begin, std::uint64_t end, std::optional<std::uint64_t> number = std::nullopt)
-    {
-        for (auto& entry : entries)
-            if (!entry.ended && overlaps(entry.resolve, begin, end) && (!number || *number > entry.resolve.watchedFrom))
-                entry.ended = NativeResolvedTextureMiss::Written;
-    }
-
-    // A graph segment of `chain` recorded the resolve at `mark` into `textureId`.
-    void Admit(std::uint64_t mark, std::uint64_t textureId, std::uint64_t chain)
-    {
-        if (auto* entry = live(mark))
-        {
-            entry->resolve.textureId = textureId;
-            entry->resolve.chain     = chain;
-        }
-    }
-
-    // The ledger wrote the image at `mark`.
-    void Landed(std::uint64_t mark)
-    {
-        if (auto* entry = live(mark))
-            entry->resolve.landed = true;
-    }
-
-    // The ledger never writes the images marked [first, last] not yet landed,
-    // so guest memory keeps bytes other than their textures.
-    void Unwritten(std::uint64_t first, std::uint64_t last)
-    {
-        for (auto& entry : entries)
-            if (!entry.ended && !entry.resolve.landed && first <= entry.resolve.mark && entry.resolve.mark <= last)
-                entry.ended = NativeResolvedTextureMiss::Written;
-    }
-
-    // A draw bound the texture of the resolve at `mark`.
-    void Bind(std::uint64_t mark)
-    {
-        if (auto* entry = live(mark))
-            entry->resolve.bound = true;
-    }
-
-    // The chain was reset: its textures leave the frames that follow, so its
-    // entries wait for the next chain or chainless frame to re-record them.
-    void EndChain(std::uint64_t chain)
-    {
-        for (auto& entry : entries)
-            if (entry.resolve.chain == chain)
-                entry.resolve.chain = 0;
-    }
-
-    // The bound entries of `epoch` no chain holds, by mark, now held by
-    // `chain`: a new chain or a chainless frame re-records each, ended or not,
-    // since draws bound it while it was live.
-    std::vector<std::uint64_t> Adopt(std::uint64_t epoch, std::uint64_t chain)
-    {
-        std::vector<std::uint64_t> marks;
-        for (auto& entry : entries)
-            if (entry.resolve.epoch == epoch && entry.resolve.bound && !entry.resolve.chain)
-            {
-                entry.resolve.chain = chain;
-                marks.push_back(entry.resolve.mark);
-            }
-        return marks;
-    }
-
-    // The epoch ended or was abandoned: no later frame re-records its textures.
-    void EndEpoch(std::uint64_t epoch)
-    {
-        for (auto& entry : entries)
-            if (entry.resolve.epoch == epoch)
-            {
-                entry.ended         = NativeResolvedTextureMiss::Retired;
-                entry.resolve.bound = false;
-            }
-    }
-
-    // Latest resolve before opMark(zero:after all recorded) covering fetch
-    // base; only open epoch and holding chain alias. No covering range=nullopt;
-    // formRefusal names first failing condition.
-    std::optional<NativeAliasLookup> Find(const std::array<std::uint32_t, 6>& fetch, std::uint64_t opMark, std::uint64_t epoch, std::uint64_t chain, bool castable, std::size_t* formRefusal = nullptr) const
-    {
-        const std::uint64_t base = fetch[1] & kPhysicalPages;
-        for (auto entry = entries.rbegin(); entry != entries.rend(); ++entry)
-        {
-            const auto& resolve = entry->resolve;
-            if ((opMark && resolve.mark >= opMark) || base < resolve.destBase || base >= resolve.destEnd)
-                continue;
-            if (entry->ended)
-                return *entry->ended;
-            if (!resolve.textureId)
-                return NativeResolvedTextureMiss::Unmodeled;
-            if (resolve.epoch != epoch)
-                return NativeResolvedTextureMiss::Retired;
-            if (resolve.chain != chain)
-                return NativeResolvedTextureMiss::Reset;
-            NativeResolvedAlias alias;
-            if (const auto refusal = form(fetch, resolve, alias); refusal < kNativeAliasFormNames.size())
-            {
-                if (formRefusal)
-                    *formRefusal = refusal;
-                return NativeResolvedTextureMiss::Form;
-            }
-            if (resolve.destX || resolve.destY || resolve.width != alias.texture.layout.width || resolve.height != alias.texture.layout.height)
-                return NativeResolvedTextureMiss::Coverage;
-            if (resolve.packing != NativeGuestWordPacking::None && !castable)
-                return NativeResolvedTextureMiss::Packing;
-            alias.texture.frameTextureId = resolve.textureId;
-            alias.mark                   = resolve.mark;
-            return alias;
-        }
-        return std::nullopt;
-    }
-
-    std::size_t Size() const noexcept
-    {
-        return entries.size();
-    }
-
-private:
-    struct Entry
-    {
-        NativePendingResolve                     resolve;
-        std::optional<NativeResolvedTextureMiss> ended;
-    };
-
-    std::vector<Entry> entries;
-
-    Entry* live(std::uint64_t mark)
-    {
-        for (auto entry = entries.rbegin(); entry != entries.rend(); ++entry)
-            if (entry->resolve.mark == mark)
-                return entry->ended ? nullptr : &*entry;
-        return nullptr;
-    }
-
-    // A fetch's base page as the bytes path reads it: the guest may name a
-    // virtual view, whose upper bits GetSubresourcesFromFetchConstant drops.
-    static constexpr std::uint32_t kPhysicalPages = 0x1FFFF000U;
-
-    static bool overlaps(const NativePendingResolve& resolve, std::uint64_t begin, std::uint64_t end)
-    {
-        return begin < resolve.destEnd && resolve.destBase < end;
-    }
-
-    // Resolve fetch match requires format 6/54 view, base, size, pitch, tiling,
-    // endian, one 2D level, unsigned and unbiased decode.
-    static std::size_t form(const std::array<std::uint32_t, 6>& fetch, const NativePendingResolve& resolve, NativeResolvedAlias& alias)
-    {
-        const auto& dest   = resolve.destFetch;
-        const auto  format = fetch[1] & 0x3F;
-        const bool  rgba8  = format == 6 && (resolve.packing == NativeGuestWordPacking::None || resolve.packing == NativeGuestWordPacking::Color8888);
-        const bool  wide   = format == 54 && resolve.packing == NativeGuestWordPacking::Color2101010;
-        // In kNativeAliasFormNames order; the swizzle is checked last, below.
-        const std::array<bool, kNativeAliasFormNames.size() - 1> refused{
-            !rgba8 && !wide,
-            (fetch[0] & 3) != 2,
-            (fetch[1] & kPhysicalPages) != resolve.destBase,
-            ((fetch[1] >> 6) & 3) != ((dest[1] >> 6) & 3),
-            (fetch[0] >> 22) != (dest[0] >> 22),
-            (fetch[2] & 0x3FFFFFFU) != (dest[2] & 0x3FFFFFFU),
-            (fetch[2] >> 26) || (fetch[1] & 0x400),
-            ((fetch[5] >> 9) & 3) != 1,
-            (fetch[0] & 0x3FC) || (fetch[3] & 1),
-            ((fetch[3] >> 13) & 63) != 0,
-            ((fetch[4] >> 2) & 0xFF) != 0,
-            (fetch[5] & 4) != 0,
-            (fetch[5] & 0x800) != (dest[5] & 0x800),
-        };
-        if (const auto first = std::find(refused.begin(), refused.end(), true); first != refused.end())
-            return static_cast<std::size_t>(first - refused.begin());
-        alias.texture.layout = { (fetch[2] & 8191) + 1, ((fetch[2] >> 13) & 8191) + 1, rgba8 ? NativeDrawReplayTextureFormat::Rgba8 : NativeDrawReplayTextureFormat::Rgb10a2, 1, NativeDrawReplayTextureDimension::Texture2D };
-        // The guest bytes hold red and blue exchanged when the copy swapped
-        // them; the host texture does not, so the selectors exchange instead.
-        const bool                            swapped = resolve.destInfo & (1U << 24);
-        constexpr std::array<std::uint8_t, 4> kSwapped{ 2, 1, 0, 3 };
-        for (std::size_t i = 0; i < alias.texture.swizzle.size(); ++i)
-        {
-            const auto selector = static_cast<std::uint8_t>((fetch[3] >> (1 + 3 * i)) & 7);
-            if (selector > 5)
-                return kNativeAliasFormNames.size() - 1;
-            alias.texture.swizzle[i] = selector < 4 && swapped ? kSwapped[selector] : selector;
-        }
-        return kNativeAliasFormNames.size();
-    }
-};
 
 // Each Swap yields one result; Failed submits no span and ends the session even
 // in skip mode.
@@ -578,9 +321,7 @@ struct NativeResolveGraphStats
     std::array<std::uint64_t, kNativeAliasMissNames.size()> aliasMisses{};
     // The form misses among them by their first failing kNativeAliasFormNames condition.
     std::array<std::uint64_t, kNativeAliasFormNames.size()> aliasForms{};
-    std::uint64_t                                           aliasHits       = 0;     // fetches bound to a resolve texture
-    std::uint64_t                                           aliasReproduced = 0;     // resolves re-recorded after a chain reset
-    bool                                                    castable        = false; // config.castableGuestWords
+    bool                                                    castable = false; // config.castableGuestWords
 };
 
 class GuestReadTemplates;
@@ -666,8 +407,8 @@ public:
     // The largest small-read size class.
     static constexpr std::size_t kMirroredReadBytes = kNativeMirroredReadBytes;
 
-    // Without config.surfaces, the family query takes only the alias leaf lock
-    // and never submits, waits, or peeks.
+    // Without config.surfaces, the family query misses as Unmodeled and never
+    // submits, waits, or peeks.
     std::optional<NativeResolvedTexture> ResolvedTexture(const std::array<std::uint32_t, 6>& fetch, std::uint64_t opMark, NativeResolvedTextureMiss& miss) noexcept;
 
     struct ReadMirrorStats

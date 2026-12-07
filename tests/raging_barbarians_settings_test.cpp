@@ -85,14 +85,8 @@ void testDepartureThreshold()
                 {
                     PPCRegister defenders{};
                     PPCRegister result{};
-                    PPCRegister origin{};
-                    defenders.s64 = count;
-                    result.s64    = threshold;
-                    origin.u64    = 0x123456780000003Full;
-                    ObserveRagingBarbariansDeparture(defenders, result, base, offset, origin);
-                    UNSCOPED_INFO("departure observer preserves all guest inputs");
-                    REQUIRE((defenders.s64 == count && result.s64 == threshold && base.u64 == 0 && offset.u64 == 0 &&
-                             origin.u64 == 0x123456780000003Full));
+                    defenders.s64   = count;
+                    result.s64      = threshold;
                     const bool held = defenders.s32 <= result.s32;
                     UNSCOPED_INFO("level 2 uses R=1; native level 1 uses R=2");
                     REQUIRE(held == (enabled ? count <= 1 : count <= 2));

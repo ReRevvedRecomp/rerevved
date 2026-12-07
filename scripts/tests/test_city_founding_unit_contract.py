@@ -47,10 +47,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
 
     def test_bridge_preserves_continuation_and_has_no_enable_cvar(self) -> None:
         source = (ROOT / "src/city_founding_unit_hooks.cpp").read_text(encoding="utf-8")
-        self.assertRegex(
-            source, r"REXCVAR_DEFINE_BOOL\(city_founding_unit_trace, false,"
-        )
-        self.assertEqual(source.count("REXCVAR_DEFINE_"), 1)
+        self.assertEqual(source.count("REXCVAR_DEFINE_"), 0)
         self.assertIn("PPCContext call{};", source)
         self.assertIn("call.r1.u64 = stack_.u32 - 0x70;", source)
         self.assertRegex(source, r"call\.r13\s*= threadPointer_;")
@@ -62,7 +59,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
             body,
             r"(?m)^\s*(?:stack|citySlot|owner|threadPointer|fpscr)(?:\.\w+)?\s*=",
         )
-        for field in ("gate={}", "creator_result={}", "loyalty_write={}", "no retry"):
+        for field in ("creator_result={}", "no retry"):
             self.assertIn(field, source)
 
     def test_bundle_appends_kind_and_preserves_atomic_staging(self) -> None:

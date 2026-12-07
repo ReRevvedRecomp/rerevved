@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[2]
 CMAKE = (ROOT / "CMakeLists.txt").read_text(encoding="ascii")
 TESTS_CMAKE = (ROOT / "tests/rerevved_tests.cmake").read_text(encoding="ascii")
 RENDER_CMAKE = (ROOT / "tests/gpu/render_tests.cmake").read_text(encoding="ascii")
-PREPARED_CMAKE = (ROOT / "tests/gpu/prepared_tests.cmake").read_text(encoding="ascii")
 SMOKE_CMAKE = (ROOT / "tests/gpu/native_app_smoke.cmake").read_text(encoding="ascii")
 WORKFLOW = (ROOT / ".github/workflows/build.yml").read_text(encoding="ascii")
 PRESETS = json.loads((ROOT / "CMakePresets.json").read_text(encoding="ascii"))
@@ -112,36 +111,13 @@ SCHEDULING_TAG = re.compile(r"^(native_gpu|run_serial|timeout-[0-9]+)$")
 CASE = re.compile(r'TEST_CASE\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*\)')
 
 
-def prepared_research_sources() -> set[Path]:
-    """Sources compiled only into rerevved_prepared_tests."""
-    stems = PREPARED_CMAKE.split("set(REREVVED_PREPARED_STEMS", 1)[1].split(")", 1)[0]
-    return {
-        ROOT / "tests/gpu" / f"{stem}{suffix}.cpp"
-        for stem in re.findall(r"native_\w+", stems)
-        for suffix in ("_test", "_original")
-    }
-
-
 def rerevved_tests_sources() -> set[Path]:
-    """Test sources named by the rerevved_tests build files.
-
-    The fixture builders are compiled into both executables; they carry no
-    cases and are not part of either exclusive set.
-    """
-    shared = set(
-        re.findall(
-            r"tests/gpu/\w+\.cpp",
-            RENDER_CMAKE.split("set(REREVVED_PREPARED_FIXTURE_SOURCES", 1)[1].split(
-                ")", 1
-            )[0],
-        )
-    )
+    """Test sources named by the rerevved_tests build files."""
     named = set()
     for path in (ROOT / "tests").rglob("*.cmake"):
-        if path.name != "prepared_tests.cmake":
-            named.update(re.findall(r"tests/[\w/]+\.cpp", path.read_text("ascii")))
+        named.update(re.findall(r"tests/[\w/]+\.cpp", path.read_text("ascii")))
     named.update(re.findall(r"tests/[\w/]+\.cpp", CMAKE))
-    return {ROOT / name for name in named - shared}
+    return {ROOT / name for name in named}
 
 
 def source_cases() -> list[tuple[str, tuple[str, ...], Path]]:
@@ -168,16 +144,11 @@ class LocalFastTierContractTests(unittest.TestCase):
         check_probe_registration(self)
         cases = source_cases()
         names = [name for name, _, _ in cases]
-        # The two executables register under different prefixes, so a name
-        # must be unique within its own executable only.
-        research = prepared_research_sources()
         main = rerevved_tests_sources()
-        self.assertFalse(main & research, "a source is in both test executables")
         for path in {path for _, _, path in cases}:
-            self.assertIn(path, main | research, f"{path.name} is in no executable")
-        for owner in (main, research):
-            owned = [name for name, _, path in cases if path in owner]
-            self.assertEqual(len(owned), len(set(owned)))
+            self.assertIn(path, main, f"{path.name} is in no executable")
+        owned = [name for name, _, path in cases if path in main]
+        self.assertEqual(len(owned), len(set(owned)))
         self.assertFalse(set(names) & other_registrations())
         for name, tags, path in cases:
             with self.subTest(case=name):
@@ -273,24 +244,8 @@ class LocalFastTierContractTests(unittest.TestCase):
             "tests/support/native_render_frame_ticket_export.cpp", non_windows
         )
 
-    def test_prepared_research_executable_is_optional_and_prefixed(self) -> None:
-        self.assertIn("include(tests/gpu/prepared_tests.cmake)", RENDER_CMAKE)
-        self.assertRegex(
-            PREPARED_CMAKE, r'option\(REREVVED_PREPARED_TESTS\s+"[^"]+"\s+OFF\)'
-        )
-        self.assertIn(
-            "if(BUILD_TESTING AND WIN32 AND REREVVED_PREPARED_TESTS)", PREPARED_CMAKE
-        )
-        self.assertEqual(PREPARED_CMAKE.count("add_executable("), 1)
-        self.assertIn("add_executable(rerevved_prepared_tests", PREPARED_CMAKE)
-        self.assertIn('TEST_PREFIX "prepared."', PREPARED_CMAKE)
-        self.assertIn("LABELS prepared-research", PREPARED_CMAKE)
-        # The representative cases keep their names in the unified executable.
-        unified = {
-            name
-            for name, _, path in source_cases()
-            if path not in prepared_research_sources()
-        }
+    def test_format_fixture_cases_stay_in_the_unified_executable(self) -> None:
+        unified = {name for name, _, _ in source_cases()}
         for name in (
             "native_prepared_bc1_fixture",
             "native_prepared_rgba8_matrix_fixture",

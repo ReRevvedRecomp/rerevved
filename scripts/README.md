@@ -37,7 +37,7 @@ a build directory configured with `REREVVED_DEVELOPER=ON`.
 `-SdkRepo` and `-SdkInstall` select an isolated SDK checkout and installed
 package. Omitting them preserves the sibling checkout and package defaults.
 
-## Native shaders and fixture checks
+## Native shaders
 
 Generate native shader stages with `rexglue.ps1 -Stage Codegen -ShaderRecipe
 <recipe.json>`. Add `-SelfTest` to validate the recipe without running tools.
@@ -47,47 +47,6 @@ recipe, pinned tools, DXIL/SPIR-V formats and requirement to use a new output di
 [Native shader adapter inputs](native-shader-adapter/README.md) pin the upstream
 source, raw interface, shared layout and adaptation for pixel register LOD. The
 builder reconstructs a fresh tool without modifying the upstream checkout.
-
-`python scripts/gpu/test-native-prepared.py <family> <command>` selects a bounded
-Prepared or pixel LOD proof. Its commands are `prepare`, `check` and `run`;
-`prepare --help` lists the explicit tool inputs.
-
-| Family | Fixture |
-|---|---|
-| `native-pixel-lod` | Pixel register LOD with eight mips |
-| `native-prepared-bc1` | Packed BC1, 128x128 |
-| `native-prepared-bc1-256` | Packed BC1, 256x256 |
-| `native-prepared-bc1-512` | Packed BC1, 512x512 |
-| `native-prepared-bc1-64` | Packed BC1, 64x64 |
-| `native-prepared-bc1-rect` | Packed BC1, 256x128 |
-| `native-prepared-bc2` | Packed BC2, 64x64 |
-| `native-prepared-bc2-128` | Packed BC2, 128x128 |
-| `native-prepared-bc2-rect` | Packed BC2, 128x256 |
-
-The separate `scripts/gpu/test-native-prepared-*-matrix.py` validators cover DXT, BC3,
-RGBA8/R8, float and cube fixtures and share the preparation code. All runners
-drive the optional `rerevved_prepared_tests`
-executable: configure with `-DREREVVED_PREPARED_TESTS=ON`, build
-`rerevved_prepared_tests` and pass its path as `--test-exe`; the runner calls its
-`<family>.emit` and `<family>.run` helper commands
-(`rerevved_prepared_tests --helper <command>`; `--helper list` prints them all).
-Prepare fresh catalogs, then use the runner's `run` command for issued
-original, independent control and candidate D3D12 comparisons. The
-`native_pixel_lod_fixture` case checks fixture guards, as
-`prepared.native_pixel_lod_fixture` under `ctest -L prepared-research`;
-`rerevved_tests` keeps a representative CPU-only case per format family.
-GPU comparisons require the prepared catalogs and fresh output path.
-
-`python scripts/gpu/test-native-prepared.py native-prepared-bc1 prepare --help`
-lists the tool inputs for the packed BC1 fixture. Pass
-`rerevved_prepared_tests` as `--test-exe`;
-the runner calls its `native-prepared-bc1.emit` and `native-prepared-bc1.run`
-helper commands. Prepare fresh catalogs,
-then use `run` to exercise installed Prepared callbacks, eight mip levels,
-CPU updates and original/control/native D3D12 comparisons. The
-`native_prepared_bc1_fixture` case checks fixture guards. GPU comparisons
-require the prepared catalogs and a fresh output path. Presenter captures normalize alpha to 255; the native
-comparisons use the same opaque background. This does not validate guest alpha.
 
 ## Release packaging
 

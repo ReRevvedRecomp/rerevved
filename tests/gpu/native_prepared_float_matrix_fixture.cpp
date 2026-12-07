@@ -1,5 +1,3 @@
-// Parameterized from native_prepared_bc2_rect_original.cpp. The matrix shares
-// its PM4 producer, callbacks, overlapping writes and copy retirement path.
 /*
  * Fixture setup adapted from ReXGlue's installed_prepared_control/control.cpp
  * at df8ec1c544c1e8f391dcfaff295ef387a1a7fea9. Original notice:

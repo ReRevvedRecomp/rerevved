@@ -134,14 +134,10 @@ struct Draft
     bool        mapped = false;
     // A direct lowerer root whose build waits for its commit.
     bool deferred = false;
-    // Inside config.build, whose resolved texture queries see `decoded`; and
-    // whether a tiled texture pass may yet take the draw into source content.
-    bool building = false, tiledPass = false;
+    // Inside config.build, whose resolved texture queries see `decoded`.
+    bool building = false;
     // Whether this build bound a converted depth texture.
     bool depthView = false;
-    // The epoch whose state set tiledPass, and the one whose resolve the
-    // draw bound (zero for none).
-    std::uint64_t buildEpoch = 0, aliasEpoch = 0;
     // An untiled draw while a tiled scanout left the presented EDRAM
     // undefined: its bounded writes, or why they are unbounded.
     std::optional<PresentedWrite> presentedWrite;
@@ -985,21 +981,6 @@ bool resolveFrame(const Work& item, NativeRenderFrame& frame, bool identity, std
     return BatchNativeRenderFrame(frame, error) && ValidateNativeRenderFrame(frame, error);
 }
 
-// Whether a draw samples a graph resolve the frame does not declare, which
-// only the open chain's segments produce.
-bool samplesChain(const NativeRenderFrame& frame)
-{
-    for (const auto& pass : frame.passes)
-        for (std::size_t index = 0; index < pass.DrawCount(); ++index)
-            for (const auto& texture : pass.Draw(index).textures)
-                if (texture.frameTextureId >= kGraphTextureBase && std::none_of(frame.textures.begin(), frame.textures.end(), [&](const NativeRenderFrameTexture& declared)
-                                                                                {
-                                                                                    return declared.id == texture.frameTextureId;
-                                                                                }))
-                    return true;
-    return false;
-}
-
 } // namespace
 
 struct NativeFrameAssembler::State
@@ -1378,11 +1359,6 @@ struct NativeFrameAssembler::State
             config.surfaces->Landed(mark);
         else if (config.surfaces)
             config.surfaces->Skipped(mark);
-        if (!aliasing())
-            return;
-        // The watch armed at record already covers writes before this landing.
-        std::lock_guard alias(aliasMutex);
-        aliases.Landed(mark);
     }
 
     // Under mutex: the off-screen resolve at `mark` writes `copy`'s
@@ -1402,7 +1378,7 @@ struct NativeFrameAssembler::State
             record.packing = framePacking(copy.packing);
             record.staged  = staged;
             {
-                // As below: the watch is armed before the image can land.
+                // The watch is armed before the image can land.
                 std::lock_guard writing(writesMutex);
                 record.watchedFrom = writeCount;
                 config.surfaces->Record(record);
@@ -1410,32 +1386,6 @@ struct NativeFrameAssembler::State
             if (config.watchWrites)
                 config.watchWrites(copy.destBase, static_cast<std::uint32_t>(std::min<std::uint64_t>(record.destEnd - copy.destBase, UINT32_MAX)));
         }
-        if (!aliasing())
-            return;
-        NativePendingResolve resolve;
-        resolve.mark      = mark;
-        resolve.destFetch = copy.destFetch;
-        resolve.destInfo  = copy.destInfo;
-        resolve.destBase  = copy.destBase;
-        resolve.destEnd   = resolveDestEnd(copy);
-        resolve.destX     = copy.destX;
-        resolve.destY     = copy.destY;
-        resolve.width     = copy.rectWidth;
-        resolve.height    = copy.rectHeight;
-        resolve.packing   = framePacking(copy.packing);
-        resolve.epoch     = epochs + 1;
-        {
-            // The watch is armed before the image can land, so every later
-            // guest write reports; one the image overwrites ends it too.
-            std::lock_guard writing(writesMutex);
-            std::lock_guard lock(aliasMutex);
-            resolve.watchedFrom = writeCount;
-            aliases.Register(resolve);
-            if (!config.watchWrites)
-                aliases.Written(resolve.destBase, resolve.destEnd);
-        }
-        if (config.watchWrites)
-            config.watchWrites(copy.destBase, static_cast<std::uint32_t>(std::min<std::uint64_t>(resolve.destEnd - copy.destBase, UINT32_MAX)));
     }
 
     // Attachment chain of the open epoch's segments; set once one was submitted.
@@ -1482,35 +1432,12 @@ struct NativeFrameAssembler::State
             graphCounts[which].fetch_add(1, std::memory_order_relaxed);
     }
 
-    // native_resolve_alias: off-screen resolves by destination. aliasMutex
-    // is a leaf: ResolvedTexture takes nothing else, and GuestWrote reports
-    // under writesMutex, so a registration and the writes it races stay in order.
-    std::mutex              aliasMutex;
-    NativeResolveAliasTable aliases;
-    // Under aliasMutex: the open chain's serial, zero while none is open, and
-    // the open epoch's number (epochs + 1).
-    std::uint64_t aliasChain = 0, aliasChains = 0, aliasEpoch = 1;
     // Counted only with config.timing, as NativeResolveGraphStats.
     std::array<std::atomic<std::uint64_t>, kNativeAliasMissNames.size()> aliasMisses{};
     std::array<std::atomic<std::uint64_t>, kNativeAliasFormNames.size()> aliasForms{};
-    std::atomic<std::uint64_t>                                           aliasHits{ 0 }, aliasReproduced{ 0 };
-    // Under swapMutex: each admitted resolve's work by mark, with its epoch,
-    // which a frame re-records after a chain reset, and the open graph
-    // segment's resolves, admitted once it was submitted.
-    std::map<std::uint64_t, std::pair<std::uint64_t, Work>> producers;
-    std::vector<Work>                                       segmentResolves;
-
-    // The surface registry replaces the alias table when both are configured.
-    bool aliasing() const
-    {
-        return config.resolveAlias && config.resolveGraph && !config.surfaces;
-    }
-
-    // Draws of a graph frame may view guest words as Rgba8 or Rgb10a2.
-    bool typedViews() const
-    {
-        return aliasing() && config.castableGuestWords;
-    }
+    // Under swapMutex: the open graph segment's resolves, admitted once it was
+    // submitted.
+    std::vector<Work> segmentResolves;
 
     // Under mutex: the Resolve in progress recorded a surface entry.
     bool surfaceNoted = false;
@@ -1541,100 +1468,13 @@ struct NativeFrameAssembler::State
         frame.releasedSurfaces.insert(frame.releasedSurfaces.end(), keys.begin(), keys.end());
     }
 
-    // Under swapMutex: a chain of `epoch` starts. Its admitted resolves alias
-    // for its draws; it returns the bound resolves no chain holds, by mark,
-    // which its first segment must re-record.
-    std::vector<std::uint64_t> beginChain(std::uint64_t epoch)
-    {
-        chain.emplace();
-        if (!aliasing())
-            return {};
-        std::lock_guard lock(aliasMutex);
-        aliasChain = ++aliasChains;
-        return aliases.Adopt(epoch, aliasChain);
-    }
-
-    // Under swapMutex: the chain ends, and no later frame holds its textures.
-    void endChain()
-    {
-        chain.reset();
-        if (!aliasing())
-            return;
-        std::lock_guard lock(aliasMutex);
-        if (aliasChain)
-            aliases.EndChain(std::exchange(aliasChain, 0));
-    }
-
-    // Under swapMutex: no frame of `epoch` re-records its resolves any more.
-    void endAliasEpoch(std::uint64_t epoch)
-    {
-        if (!aliasing())
-            return;
-        {
-            std::lock_guard lock(aliasMutex);
-            aliases.EndEpoch(epoch);
-        }
-        std::erase_if(producers, [&](const auto& entry)
-                      {
-                          return entry.second.first <= epoch;
-                      });
-    }
-
-    // Under swapMutex, once the segment recording segmentResolves of `epoch`
-    // was submitted.
-    void admitResolves(std::uint64_t epoch)
+    // Under swapMutex, once the segment recording segmentResolves was submitted.
+    void admitResolves()
     {
         auto resolves = std::exchange(segmentResolves, {});
         if (config.surfaces)
             for (const auto& item : resolves)
                 config.surfaces->Admit(item.sequence, surfaceImport(item));
-        if (!aliasing() || resolves.empty())
-            return;
-        {
-            std::lock_guard lock(aliasMutex);
-            for (const auto& item : resolves)
-                aliases.Admit(item.sequence, kGraphTextureBase + item.sequence, aliasChain);
-        }
-        for (auto& item : resolves)
-            producers.insert_or_assign(item.sequence, std::pair{ epoch, std::move(item) });
-    }
-
-    // Under swapMutex: `frame` starts with the source pass and resolve of each
-    // resolve at `marks`, into its own texture without a readback: the
-    // bound draws the frame replays sample them after a chain reset.
-    bool reproduce(NativeRenderFrame& frame, std::vector<std::uint64_t> marks, std::string& error)
-    {
-        std::sort(marks.begin(), marks.end());
-        std::vector<NativeRenderFramePass> passes;
-        for (const auto mark : marks)
-        {
-            const auto found = producers.find(mark);
-            if (found == producers.end())
-            {
-                error = std::format("alias_producer_missing: resolve {}", mark);
-                return false;
-            }
-            NativeRenderFrameTexture texture;
-            passes.push_back(sourcePass(found->second.second, std::nullopt, kGraphTextureBase + mark, texture));
-            if (std::none_of(frame.textures.begin(), frame.textures.end(), [&](const NativeRenderFrameTexture& declared)
-                             {
-                                 return declared.id == texture.id;
-                             }))
-                frame.textures.push_back(texture);
-        }
-        frame.passes.insert(frame.passes.begin(), std::make_move_iterator(passes.begin()), std::make_move_iterator(passes.end()));
-        if (config.timing)
-            aliasReproduced.fetch_add(marks.size(), std::memory_order_relaxed);
-        return true;
-    }
-
-    // A resolve, modeled or not, wrote [begin, end) of guest memory.
-    void aliasResolved(std::uint64_t begin, std::uint64_t end)
-    {
-        if (!aliasing())
-            return;
-        std::lock_guard lock(aliasMutex);
-        aliases.Supersede(begin, end);
     }
 
     // Return refusal or GraphCounts on success. Prefix packets refuse k_16_16;
@@ -1711,7 +1551,7 @@ struct NativeFrameAssembler::State
     }
 
     // Graph segments record work in op order under swapMutex and epoch.
-    bool graphSegment(std::vector<Work> work, const std::vector<Work>& main, std::uint64_t epoch, NativeCompletionSpan& span, std::vector<Work>& kept, std::string& error)
+    bool graphSegment(std::vector<Work> work, const std::vector<Work>& main, NativeCompletionSpan& span, std::vector<Work>& kept, std::string& error)
     {
         span.segment       = true;
         span.firstSequence = work.front().sequence;
@@ -1719,11 +1559,10 @@ struct NativeFrameAssembler::State
         segmentResolves.clear();
         NativeRenderFrame frame;
         frame.identityAttachments = true;
-        std::vector<std::uint64_t> adopted;
         if (!chain)
         {
-            graph   = {};
-            adopted = beginChain(epoch);
+            graph = {};
+            chain.emplace();
             for (auto item : main)
                 appendGraph(frame, item, nullptr);
         }
@@ -1738,24 +1577,19 @@ struct NativeFrameAssembler::State
                     ++span.coverage.admitted;
                 }
             }
-            else if (aliasing() || config.surfaces)
+            else if (config.surfaces)
             {
                 segmentResolves.push_back(item);
-                if (const auto surface = config.surfaces ? config.surfaces->FrameSurface(item.sequence, kGraphTextureBase + item.sequence) : std::nullopt)
+                if (const auto surface = config.surfaces->FrameSurface(item.sequence, kGraphTextureBase + item.sequence))
                     frame.surfaces.push_back(*surface);
             }
             appendGraph(frame, item, &span);
         }
-        // Identity attachments keep the re-recorded passes apart, and the
-        // first presented pass started fresh, as after them.
-        if (!adopted.empty() && !reproduce(frame, std::move(adopted), error))
-            return false;
         const auto presented          = std::find_if(frame.passes.begin(), frame.passes.end(), [](const NativeRenderFramePass& pass)
                                                      {
                                                 return pass.presented;
                                                      });
         span.assumptions.clearAssumed = presented != frame.passes.end() && !presented->preservePreviousAttachments && !presented->resumeAttachments && presented->clears.empty();
-        frame.typedGuestWords         = typedViews();
         declareSurfaces(frame, config.surfaces.get());
         if (!BatchNativeRenderFrame(frame, error) || !chain->Append(frame, error))
             return false;
@@ -1787,7 +1621,6 @@ struct NativeFrameAssembler::State
         frame.retainOnly          = true;
         frame.returnRawOutput     = true;
         frame.identityAttachments = true;
-        frame.typedGuestWords     = typedViews();
         // Validated as a fresh target; the source continues the chain's last pass.
         if (!ValidateNativeRenderFrame(frame, error))
             return false;
@@ -2328,13 +2161,6 @@ struct NativeFrameAssembler::State
         for (const auto& item : epoch.work)
             if (item.sequence > first && (item.resolve || item.clear || item.target != clear->target))
                 return fail(std::format("tiled_texture_pass_form: operation {} after clear {}", item.sequence, first));
-        // Source content outlives the epoch whose resolves its aliases name.
-        for (const auto& item : epoch.work)
-            if (item.sequence > first && std::ranges::any_of(item.draw.recipe().textures, [](const NativeDrawReplayTexture& texture)
-                                                             {
-                                                                 return texture.frameTextureId >= kGraphTextureBase;
-                                                             }))
-                return fail(std::format("tiled_texture_pass_alias: operation {}", item.sequence));
         std::vector<Work> kept;
         for (auto& item : epoch.work)
         {
@@ -2628,14 +2454,6 @@ void NativeFrameAssembler::build(const NativeDrawSubmission& submission) noexcep
             }
         } building{ current };
 
-        if (state->aliasing())
-        {
-            // Only resolvePresentedTile moves draws after the open tiled clear;
-            // later draws cannot join a prior pass.
-            std::lock_guard lock(state->mutex);
-            current.tiledPass  = !state->presentedWork || (state->epoch.tiledClear && !state->epoch.tiled);
-            current.buildEpoch = state->epochs + 1;
-        }
         current.building  = true;
         current.depthView = false;
         current.admitted  = state->config.build(submission, current.draw, current.detail);
@@ -2817,10 +2635,6 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
         // Backstop for a record that arrives after its swap closed the epoch.
         if (submission.sequence <= state->closedSequence && epoch.failure.empty())
             epoch.failure = describe("draw_crossed_swap");
-        // An admitted draw that bound a resolve of an epoch a swap closed
-        // during its build samples a texture no frame of this epoch re-records.
-        if (matched && !verdict && current.admitted && current.aliasEpoch && current.aliasEpoch != state->epochs + 1 && epoch.failure.empty())
-            epoch.failure = describe(std::format("alias_epoch_crossed: bound in epoch {}", current.aliasEpoch));
         if (!verdict)
         {
             ++epoch.coverage.admitted;
@@ -3275,7 +3089,6 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
     // open tiled scanout or fails the epoch.
     state->applyWrites();
     state->dropScanouts(&copy, !(frontbuffer && target.tiling));
-    state->aliasResolved(copy.destBase, resolveDestEnd(copy));
 
     // A resolve that records no surface entry still wrote the destination.
     struct SurfaceOverwrite
@@ -3664,11 +3477,6 @@ void NativeFrameAssembler::GuestImageWritten(std::uint64_t mark)
 void NativeFrameAssembler::GuestImageSkipped(std::uint64_t mark)
 {
     // Guest memory keeps its old bytes; reads stop waiting for the image.
-    if (state->aliasing())
-    {
-        std::lock_guard alias(state->aliasMutex);
-        state->aliases.Unwritten(mark, mark);
-    }
     state->imageEnded(mark, false);
 }
 
@@ -3689,9 +3497,7 @@ NativeResolveGraphStats NativeFrameAssembler::ResolveGraphStats() const noexcept
         stats.aliasMisses[which] = state->aliasMisses[which].load(std::memory_order_relaxed);
     for (std::size_t which = 0; which < stats.aliasForms.size(); ++which)
         stats.aliasForms[which] = state->aliasForms[which].load(std::memory_order_relaxed);
-    stats.aliasHits       = state->aliasHits.load(std::memory_order_relaxed);
-    stats.aliasReproduced = state->aliasReproduced.load(std::memory_order_relaxed);
-    stats.castable        = state->config.castableGuestWords;
+    stats.castable = state->config.castableGuestWords;
     return stats;
 }
 
@@ -3714,11 +3520,6 @@ void NativeFrameAssembler::DiscardGuestImagesThrough(std::uint64_t mark)
                           state->pendingImageEnded(image);
                           return true;
                       });
-        if (state->aliasing())
-        {
-            std::lock_guard alias(state->aliasMutex);
-            state->aliases.Unwritten(0, mark);
-        }
     }
     if (state->config.completion)
         state->config.completion->DiscardGuestImagesThrough(mark);
@@ -4050,6 +3851,7 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
 
 std::optional<NativeResolvedTexture> NativeFrameAssembler::ResolvedTexture(const std::array<std::uint32_t, 6>& fetch, std::uint64_t opMark, NativeResolvedTextureMiss& miss) noexcept
 {
+    static_cast<void>(opMark);
     miss = NativeResolvedTextureMiss::Unmodeled;
     if (const auto& surfaces = state->config.surfaces)
     {
@@ -4106,53 +3908,6 @@ std::optional<NativeResolvedTexture> NativeFrameAssembler::ResolvedTexture(const
             state->aliasForms[formRefusal].fetch_add(1, std::memory_order_relaxed);
         return std::nullopt;
     }
-    if (!state->aliasing())
-        return std::nullopt;
-    // Only presented draws bind; chain reset re-records their producer, while
-    // off-screen/tiled draws join source content.
-    const bool                       presented = draft.owner == this && draft.building && !draft.tiledPass && draft.decoded && presentable(*draft.decoded);
-    std::optional<NativeAliasLookup> lookup;
-    std::size_t                      formRefusal = kNativeAliasFormNames.size();
-    try
-    {
-        std::lock_guard lock(state->aliasMutex);
-        lookup = state->aliases.Find(fetch, opMark, state->aliasEpoch, state->aliasChain, state->config.castableGuestWords, &formRefusal);
-        // A draw binds resolves of the epoch tiledPass describes, the one
-        // Recorded checks.
-        if (lookup && presented)
-            if (const auto* alias = std::get_if<NativeResolvedAlias>(&*lookup))
-            {
-                if (draft.buildEpoch != state->aliasEpoch)
-                    lookup = NativeResolvedTextureMiss::Retired;
-                else
-                {
-                    state->aliases.Bind(alias->mark);
-                    draft.aliasEpoch = state->aliasEpoch;
-                }
-            }
-    }
-    catch (...)
-    {
-        return std::nullopt;
-    }
-    if (!lookup)
-        return std::nullopt;
-    if (const auto* alias = std::get_if<NativeResolvedAlias>(&*lookup))
-    {
-        if (presented)
-        {
-            if (state->config.timing)
-                state->aliasHits.fetch_add(1, std::memory_order_relaxed);
-            return alias->texture;
-        }
-        miss = NativeResolvedTextureMiss::Offscreen;
-    }
-    else
-        miss = std::get<NativeResolvedTextureMiss>(*lookup);
-    if (const auto which = static_cast<std::size_t>(miss); state->config.timing && which < state->aliasMisses.size())
-        state->aliasMisses[which].fetch_add(1, std::memory_order_relaxed);
-    if (state->config.timing && miss == NativeResolvedTextureMiss::Form && formRefusal < state->aliasForms.size())
-        state->aliasForms[formRefusal].fetch_add(1, std::memory_order_relaxed);
     return std::nullopt;
 }
 
@@ -4281,7 +4036,6 @@ void NativeFrameAssembler::ResolveUnmodeled(const std::optional<GuestResolveCopy
     state->endPresentedWrites("then resolve_unmodeled");
     state->applyWrites();
     state->dropScanouts(copy ? &*copy : nullptr);
-    state->aliasResolved(copy ? copy->destBase : 0, copy ? resolveDestEnd(*copy) : UINT64_MAX);
     if (state->config.surfaces)
         state->config.surfaces->Overwritten(copy ? copy->destBase : 0, copy ? resolveDestEnd(*copy) : UINT64_MAX);
 }
@@ -4299,11 +4053,6 @@ void NativeFrameAssembler::GuestWrote(std::uint32_t physical, std::uint32_t leng
         {
             state->writesLost = true;
         }
-        if (state->aliasing())
-        {
-            std::lock_guard alias(state->aliasMutex);
-            state->aliases.Written(physical, std::uint64_t(physical) + length, number);
-        }
         if (state->config.surfaces)
             state->config.surfaces->Written(physical, std::uint64_t(physical) + length, number);
     }
@@ -4313,12 +4062,6 @@ void NativeFrameAssembler::GuestWrote(std::uint32_t physical, std::uint32_t leng
 
 void NativeFrameAssembler::HostWriting(std::uint32_t physical, std::uint32_t length) noexcept
 {
-    // A host write, such as ledger progress, changes the bytes an alias stands for.
-    if (state->aliasing())
-    {
-        std::lock_guard alias(state->aliasMutex);
-        state->aliases.Written(physical, std::uint64_t(physical) + length);
-    }
     // Its images drop: a later landing would overwrite the host's words.
     if (state->config.surfaces)
         state->config.surfaces->Overwritten(physical, std::uint64_t(physical) + length, false);
@@ -4465,7 +4208,7 @@ void NativeFrameAssembler::abandonEpoch(std::uint64_t epoch)
     const auto graph = state->openGraph;
     {
         std::lock_guard lock(state->mutex);
-        state->endChain();
+        state->chain.reset();
         state->lastTarget.reset();
     }
     // Census flush leaves epoch open and bound resolves orphaned for the next
@@ -4531,13 +4274,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         state->endPresentedWrites("then swap");
         epoch        = std::exchange(state->epoch, {});
         result.epoch = ++state->epochs;
-        // Draws built from here on belong to the next epoch, so none binds
-        // this one's resolves.
-        if (state->aliasing())
-        {
-            std::lock_guard alias(state->aliasMutex);
-            state->aliasEpoch = state->epochs + 1;
-        }
         // An epoch with a scanout presents it or fails the session, so its
         // record becomes the displayed image now, while later writes still
         // reach it; the swap adds the interpretation.
@@ -4553,18 +4289,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         if (state->failure)
             epoch.failure = "session_failed: " + *state->failure;
     }
-
-    // Whatever the outcome, no later frame re-records the epoch's resolves.
-    struct AliasEpochEnd
-    {
-        NativeFrameAssembler::State& state;
-        std::uint64_t                epoch;
-
-        ~AliasEpochEnd()
-        {
-            state.endAliasEpoch(epoch);
-        }
-    } aliasEpochEnd{ *state, result.epoch };
 
     auto submittedMain = std::exchange(state->mainSubmitted, {});
     if (state->config.mode == NativeDrawMode::Census)
@@ -4650,11 +4374,11 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
             span.epoch      = result.epoch;
             span.status     = skipped ? NativeFrameStatus::Partial : NativeFrameStatus::Provisional;
             const auto from = resolves.front().sequence;
-            if (!state->graphSegment(std::move(resolves), submittedMain, result.epoch, span, kept, error))
+            if (!state->graphSegment(std::move(resolves), submittedMain, span, kept, error))
                 return fail("segment_invalid: " + error);
             if (!submit(std::move(span), from, error))
                 return state->stopped ? stop() : fail(std::move(error));
-            state->admitResolves(result.epoch);
+            state->admitResolves();
         }
     }
     // Off-screen resolves still open go first as their own producer frames.
@@ -4668,7 +4392,7 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         }
         if (!state->config.completion)
             return fail("no_completion_source");
-        state->endChain();
+        state->chain.reset();
         state->lastTarget.reset();
         state->graph = {};
         NativeCompletionSpan span;
@@ -4739,22 +4463,8 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
     // The graph chain the final span continues, unless it replays the epoch.
     const bool chainOpen = state->chain.has_value();
     const auto context   = chainOpen && !replay ? std::exchange(state->graph, {}) : State::GraphChain{};
-    // The source runs the terminal frame after the chain's segments, so with
-    // aliasing its draws are validated against the chain.
-    std::optional<NativeRenderFramePrefixState> prefix;
-    // Bound resolves no chain holds, which only a chainless terminal can
-    // follow: an open chain adopted every one when it began.
-    std::vector<std::uint64_t> adopted;
-    if (state->aliasing())
-    {
-        prefix = std::move(state->chain);
-        std::lock_guard lock(state->aliasMutex);
-        adopted = state->aliases.Adopt(result.epoch, 0);
-    }
-    state->graph = {};
-    state->endChain();
-    if (chainOpen && !adopted.empty())
-        return fail("frame_invalid: alias_producer_unplaced");
+    state->graph         = {};
+    state->chain.reset();
     if (const auto clear = std::find_if(epoch.work.begin(), epoch.work.end(), isTiledClear); !backgrounds.empty() && clear != epoch.work.end())
     {
         clear->clear->rectangle = scissorOf(epoch.tiled->tiling.rects[0]);
@@ -4852,16 +4562,12 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         resolve.height    = kOutputHeight;
         resolve.samples   = { 0, 3 };
         frame.passes.back().resolves.push_back(resolve);
-        // A chainless graph frame starts fresh, so the re-recorded passes go first.
-        if (!adopted.empty() && !state->reproduce(frame, std::move(adopted), error))
-            return fail("frame_invalid: " + error);
         frame.outputTextureId      = kOutputTexture;
         frame.gammaTable           = swap.gammaTable;
         frame.returnGpuOutput      = !state->config.readback;
         frame.returnResolvedOutput = state->config.readback;
-        frame.typedGuestWords      = graph && state->typedViews();
         declareSurfaces(frame, state->config.surfaces.get());
-        if (!BatchNativeRenderFrame(frame, error) || !(prefix && samplesChain(frame) ? prefix->ValidateTerminal(frame, error) : ValidateNativeRenderFrame(frame, error)))
+        if (!BatchNativeRenderFrame(frame, error) || !ValidateNativeRenderFrame(frame, error))
             return fail("frame_invalid: " + error);
         // Validated as a fresh target; the source continues the segment chain
         // instead, but only on the target the last segment ended with. A graph
@@ -5090,14 +4796,14 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
             span.frame.emplace();
             if (!resolveFrame(item, *span.frame, state->config.resolveGraph, error, state->config.surfaces.get()))
                 return fail("resolve_frame_invalid: " + error);
-            state->endChain();
+            state->chain.reset();
             state->lastTarget.reset();
             state->graph = {};
         }
         else if (graphCut)
         {
             first = work.front().sequence;
-            if (!state->graphSegment(std::move(work), state->mainSubmitted, epochNumber, span, kept, error))
+            if (!state->graphSegment(std::move(work), state->mainSubmitted, span, kept, error))
                 return fail("segment_invalid: " + error);
         }
         else if (!work.empty())
@@ -5124,12 +4830,9 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
             // Only the target the previous segment ended with carries over.
             frame.passes.front().preservePreviousAttachments = state->lastTarget && *state->lastTarget == frame.passes.front().target;
             span.assumptions.clearAssumed                    = !frame.passes.front().preservePreviousAttachments && frame.passes.front().clears.empty();
-            frame.typedGuestWords                            = state->typedViews();
             declareSurfaces(frame, state->config.surfaces.get());
-            // Only a graph segment re-records bound resolves; with the graph
-            // a segment of plain work is always one.
-            if (!state->chain && !state->beginChain(epochNumber).empty())
-                return fail("segment_invalid: alias_producer_unplaced");
+            if (!state->chain)
+                state->chain.emplace();
             if (!state->chain->Append(frame, error))
                 return fail("segment_invalid: " + error);
             state->lastTarget = frame.passes.back().target;
@@ -5154,7 +4857,7 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
         }
         state->mainSubmitted.insert(state->mainSubmitted.end(), std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
         if (graphCut)
-            state->admitResolves(epochNumber);
+            state->admitResolves();
         if (terminal && state->config.surfaces)
             state->config.surfaces->Admit(work.front().sequence, surfaceImport(work.front()));
         if (more)
