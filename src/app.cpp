@@ -87,6 +87,7 @@
 #include "gpu/present/native_immediate_drawer.h"
 #include "tools/presentation_fixture.h"
 #endif
+#include "host_mod_match.h"
 #include "host_settings.h"
 #include "keybind_defaults.h"
 #include "keyboard_icons.h"
@@ -640,7 +641,7 @@ void PublishModSnapshot(rex::Runtime& activeRuntime)
         const auto& packages = activeRuntime.active_mods_info();
         const auto  package  = std::ranges::find(packages, active.id, &rex::system::ModPackage::id);
         luaOnly              = luaOnly && package != packages.end() && package->payload_kind == rex::system::ModPayloadKind::kLua;
-        snapshot.mods.push_back({ active.id, package != packages.end() ? package->version : std::string{}, package != packages.end() ? package->display_name : std::string{} });
+        snapshot.mods.push_back({ active.id, package != packages.end() ? package->version : std::string{}, package != packages.end() ? package->display_name : std::string{}, static_cast<uint32_t>(active.order) });
     }
     const auto& digest          = activeRuntime.active_mod_script_digest();
     snapshot.rulesDigestPresent = luaOnly && digest.size() == 64;
@@ -673,6 +674,7 @@ void App::OnPreSetup(rex::RuntimeConfig& config)
     // Sent to every peer that joins a game this machine hosts.
     rex::session_data::SetHostDataProvider([]
                                            {
+                                               host_mod_match::RestoreBeforeHosting(std::chrono::seconds{ 2 });
                                                return host_settings::Encode(host_settings::LocalSettings());
                                            });
 
@@ -1216,11 +1218,16 @@ void App::OnPostSetup()
     // overlay locks loadout edits instead of saving them for a restart.
     runtime()->SetModLoadoutLockProvider([]() -> std::optional<std::string>
                                          {
-                                             if (rerevved::gameplay_session::RuleReplacementAllowed())
+                                             if (!rerevved::gameplay_session::RuleReplacementAllowed())
                                              {
-                                                 return std::nullopt;
+                                                 return std::string(rerevved::gameplay_session::kModsLockedReason);
                                              }
-                                             return std::string(rerevved::gameplay_session::kModsLockedReason);
+                                             // Saving here would overwrite the player's own loadout with a mix of both.
+                                             if (rerevved::host_mod_match::Active())
+                                             {
+                                                 return std::string(rerevved::host_mod_match::kLockedReason);
+                                             }
+                                             return std::nullopt;
                                          });
 
     // Resolve selected package assets after the SDK has built the loadout and
@@ -1335,6 +1342,25 @@ void App::OnPostSetup()
     }
 
     rerevved::StartPresence();
+    rerevved::host_mod_match::SetAppHooks({
+        .post = [this, alive = std::weak_ptr(gameplayUiAlive)](std::function<void()> job)
+        {
+            const auto live = alive.lock();
+            if (!live || !live->load())
+                return false;
+            return app_context().CallInUIThreadDeferred([alive, job = std::move(job)]
+                                                        {
+                                                            const auto live = alive.lock();
+                                                            if (live && live->load())
+                                                                job();
+                                                        });
+        },
+        .inFrontend = []
+        {
+            GameplayState state{};
+            return GetGameplayState(&state, sizeof(state)) == GAMEPLAY_OK && (state.validFields & GAMEPLAY_VALID_FRONTEND) != 0 && !state.gameplayActive;
+        },
+    });
     rerevved::lobby_content_watch::Start();
 
     // Keep the internal app name lowercase and brand the window title separately.

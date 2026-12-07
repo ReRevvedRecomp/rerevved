@@ -2417,13 +2417,14 @@ time.
 ## Multiplayer gameplay snapshots
 
 [Online play](online-play.md#gameplay-settings-and-mods) describes the player
-settings and compatibility requirements. The version-9 title payload in
+settings and compatibility requirements. The version-10 title payload in
 [host_settings.cpp](../src/host_settings.cpp) carries AI count from 0 to 6,
 Resources, Raging Barbarians, OCC, the AI research, production, gold, food and
 culture bonus percentages (0 to 200), the technology cost multiplier (1 to 100, the byte after the unit movement byte), Domination minimum turns (5 or 10), combat
 speed, the Turn Limit index (0 to 4), the Starting Era index (0 to 4), the
 multiplayer AI difficulty (2, 3 or 4), the spaceship scene skip (0 or 1), unit movement (0 normal, 1 fast, 2 instant)
-and Game of the Week selections. Peers reject any other version.
+and Game of the Week selections, then each mod's ID, version, display name
+and rank in the host's load order. Peers reject any other version.
 The override applies to that game and leaves local CVars unchanged.
 
 Before gameplay settings are frozen for a new game,
@@ -2431,10 +2432,22 @@ Before gameplay settings are frozen for a new game,
 `PrepareForGame` and waits up to 15 seconds for a ready authenticated snapshot.
 Lobby bytes do not satisfy this requirement. The host captures its current
 provider for each game. Joiners request that game's fresh snapshot.
-`ResolveForGame` requires ready host or received status, a valid version-9
+`ResolveForGame` requires ready host or received status, a valid version-10
 payload, complete matching package IDs and versions, and matching verified Lua
 digests when mod content is present. Old, missing, malformed, truncated or
 unverified data rejects setup without a local gameplay fallback.
+
+A joiner whose lobby comparison fails first tries to take the host's loadout.
+[`host_mod_match`](../src/host_mod_match.cpp) plans the host's mods in rank order
+from the installed catalog, applies them on the UI thread through the SDK's
+non-persisting `ApplyModScriptLoadout`, and checks the comparison again. It
+never writes `mod_order.txt`. The lobby watch asks for the saved loadout back
+once the session is gone, the gameplay snapshot reports the frontend and rule
+replacement is allowed, and a refused ready press retries the match. A ready
+press is refused while a match is queued or running. The host data provider
+waits up to two seconds for a pending restore before it encodes, so a lobby
+opened right after leaving a host describes the saved loadout. Each outcome
+logs a `Host mods:` line.
 
 The [new-game wrapper](../src/start_resources_runtime.cpp) classifies the current
 setup mode before entering `SetupGate`: 1/2 are local, 3 is a load, and 4/5/6

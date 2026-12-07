@@ -1,6 +1,7 @@
 #include "lobby_content_watch.h"
 
 #include "gameplay_session_settings.h"
+#include "host_mod_match.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,7 +28,10 @@ std::thread             thread;
 void postWarning(const host_settings::LobbyWarning& warning)
 {
     REXLOG_WARN("Lobby content: {}", warning.title);
-    rex::ui::PostNotification(warning.title, warning.message);
+    if (!host_mod_match::RequestMatch(warning, false))
+    {
+        rex::ui::PostNotification(warning.title, warning.message);
+    }
 }
 
 host_settings::HostSettings localSettings()
@@ -42,7 +46,12 @@ void run()
     {
         try
         {
-            watch.Poll(rex::session_data::Current(), localSettings, postWarning);
+            const auto status = rex::session_data::Current();
+            watch.Poll(status, localSettings, postWarning);
+            if (host_mod_match::Active() && status.state == rex::session_data::State::kNone && gameplay_session::RuleReplacementAllowed())
+            {
+                host_mod_match::RequestRestore();
+            }
         }
         catch (...)
         {
@@ -127,13 +136,23 @@ void Stop()
 bool RefuseLobbyReady()
 try
 {
-    const auto refusal = rerevved::lobby_content_watch::ReadyRefusal(rex::session_data::Current(), rerevved::host_settings::LocalSettings);
+    const auto status = rex::session_data::Current();
+    // A running match holds the rule boundary, which ReadyRefusal reads as nothing to refuse.
+    if (rerevved::host_mod_match::MatchPending() && rerevved::host_mod_match::Joined(status.state) && !status.game_ready)
+    {
+        REXLOG_WARN("Lobby content: ready press refused during the mod match");
+        rex::ui::PostNotification("You can't ready up", "Your mods are still being matched to the host's. Try again in a moment.");
+        return true;
+    }
+    const auto refusal = rerevved::lobby_content_watch::ReadyRefusal(status, rerevved::host_settings::LocalSettings);
     if (!refusal)
     {
         return false;
     }
     REXLOG_WARN("Lobby content: ready press refused");
     rex::ui::PostNotification("You can't ready up", refusal->message);
+    // Try again in case the first match was refused; this press already told the player.
+    (void)rerevved::host_mod_match::RequestMatch(*refusal, true);
     return true;
 }
 catch (...)
