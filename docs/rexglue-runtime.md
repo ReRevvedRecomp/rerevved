@@ -1972,6 +1972,16 @@ holds their selection and arithmetic. Static evidence is in rerevved-research ma
   hook reports UEA8 inactive at its threshold call (return PC `0x82CF10FC`) when
   `B` in r31 is 0 through 19 unsigned, so those baselines stay `B`. Larger
   baselines keep the native discount and negative baselines stay native.
+- **Great Wall segments.** A city view draws the Great Wall only while its
+  wonder entry list holds normalized wonder 1. The world pass that creates the
+  entries of built wonders skips that wonder at `0x82D58428`. The other creators
+  are the pass for a wonder under construction and the city screen's item list,
+  so a view of the owning city can lack the entry and hide the built wall. A
+  hook on the city view refresh `sub_82E25EA8` calls the native entry creator
+  `sub_82E25860` after the refresh when the wonder table names the view's city
+  and the list has no such entry. The next refresh builds the wall and its
+  prune keeps the entry. Other wonders, the wonder table and the wall's defense
+  are unchanged.
 - **AI Spy missions.** `config/spy_mission_ai_hooks.toml` holds this hook.
   The AI unit filter sends a newly created Spy at the nearest city with a bare
   city number, which the Spy effect reads as mission 0, Disrupt defensive
