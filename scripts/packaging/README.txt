@@ -40,6 +40,7 @@ F1  Settings: gameplay, notifications, online play, controls and keybinds,
 F2  Manage code mods and asset overrides.
 F3  Achievements.
 F4  Toggle the FPS counter.
+Print Screen  Save a screenshot to userdata\screenshots.
 
 Change overlay keys in F1 > Controls > Overlay Hotkeys. Rebind game controls
 under Controls > Keybinds > Controller. Overlays need a mouse or keyboard;
@@ -79,7 +80,7 @@ Double-click host-online.cmd to host.
 
 USER FILES AND BACKUPS
 
-Config, logs, saves, and caches are in the userdata folder beside
+Config, logs, saves, screenshots, and caches are in the userdata folder beside
 rerevved.exe (rerevved on Linux). Deleting the game folder removes them.
 
 Exit ReRevved before backing up or restoring. Copy the user data folder to

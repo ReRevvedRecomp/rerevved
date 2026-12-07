@@ -135,6 +135,10 @@ conventions:
 | `Tab` | Back | Information menu |
 | `Esc` | Start | Game menu |
 
+`Print Screen` saves the game image, without Settings or other overlays, as a
+PNG in `userdata/screenshots`. A message names the new file, and earlier
+screenshots are never replaced.
+
 To pan the map with the mouse, turn on **Controls > Drag to Pan**, then hold
 the left mouse button and move the mouse.
 

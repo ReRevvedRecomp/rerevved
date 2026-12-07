@@ -207,7 +207,13 @@ console, subject to their persistence policy.
 
 The overlay bindings are `bind_settings`, `bind_mod_manager`,
 `bind_achievements` and `bind_fps_counter`. A binding saved to config keeps
-its saved key. Overlays accept mouse and keyboard input, not controller
+its saved key. The title registers `bind_screenshot` (default `PrintScreen`)
+beside them in `App::OnPostSetup`. A press, not a key repeat, captures the
+presenter's guest output on the UI thread and writes
+`screenshots/ReRevved_<date>_<time>.png` under the active user data root
+([`screenshots.h`](../src/screenshots.h)); a name already in use gets a
+numbered suffix. The image excludes overlays, and the native renderer has no
+presenter image to capture. Overlays accept mouse and keyboard input, not controller
 navigation. The title's input layer keeps overlay input separate from guest
 controller input.
 

@@ -111,6 +111,7 @@ add_executable(rerevved_tests
     src/portable_mode.cpp
     src/raging_barbarians_hooks.cpp
     src/raging_barbarians_settings.cpp
+    src/screenshots.cpp
     src/capital_grace.cpp
     src/capital_grace_hooks.cpp
     src/capital_grace_special.cpp
@@ -208,6 +209,7 @@ add_executable(rerevved_tests
     tests/occ_settings_test.cpp
     tests/portable_mode_test.cpp
     tests/raging_barbarians_settings_test.cpp
+    tests/screenshots_test.cpp
     tests/capital_grace_test.cpp
     tests/capital_grace_hooks_test.cpp
     tests/capital_grace_nuclear_test.cpp
