@@ -25,7 +25,9 @@
 #include <barrier>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -5784,36 +5786,79 @@ private:
     Import raw3_{ 0x826A7138, fixtureSub826A7138 };
 };
 
+void step(const char* name, void (*run)())
+{
+    std::cerr << "native_draw_dispatch: " << name << std::endl;
+    run();
+}
+
+class TerminateReport
+{
+public:
+    TerminateReport()
+    : previous_(std::set_terminate(report))
+    {
+    }
+
+    ~TerminateReport()
+    {
+        std::set_terminate(previous_);
+    }
+
+private:
+    static void report()
+    {
+        try
+        {
+            if (const auto active = std::current_exception())
+                std::rethrow_exception(active);
+            std::cerr << "native_draw_dispatch: terminate without an exception" << std::endl;
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "native_draw_dispatch: terminate on " << error.what() << std::endl;
+        }
+        catch (...)
+        {
+            std::cerr << "native_draw_dispatch: terminate on an unknown exception" << std::endl;
+        }
+        std::abort();
+    }
+
+    std::terminate_handler previous_;
+};
+
 void runDispatch()
 {
     DispatchFixtures fixtures;
+    TerminateReport  report;
     UNSCOPED_INFO("only the six draw entries are dispatched");
     REQUIRE((FindNativeDrawHook(0x826A3048) == NativeDrawHook::IndexedUpLowerer && !FindNativeDrawHook(0x826AD150)));
-    testRouteCensus();
-    testNormalizationAndAbi();
-    testFailurePropagation();
-    testNestingMismatch();
-    testStrictMode();
-    testSequencer();
-    testSequencerRemoval();
-    testFirstSeenBound();
-    testThreads();
-    testRemovalWaitsForInFlight();
-    testStaleRoot();
-    testRemoveFromCallback();
-    testExitingThreadReleasesStaleRoot();
-    testHeldLowerer();
-    testDrawDirtyReplay();
-    testDrawDirtyPreflight();
-    testDrawDirtyRetainedReaders();
-    testDrawDirtyLaterOriginal();
-    testConsumeIndexedBuffer();
-    testConsumeUserPointer();
-    testConsumesWaitForPublishedStubs();
-    testConsumeLowerer();
-    testConsumedChildNote();
-    testTileListShape();
-    testSceneParser();
+    step("testRouteCensus", testRouteCensus);
+    step("testNormalizationAndAbi", testNormalizationAndAbi);
+    step("testFailurePropagation", testFailurePropagation);
+    step("testNestingMismatch", testNestingMismatch);
+    step("testStrictMode", testStrictMode);
+    step("testSequencer", testSequencer);
+    step("testSequencerRemoval", testSequencerRemoval);
+    step("testFirstSeenBound", testFirstSeenBound);
+    step("testThreads", testThreads);
+    step("testRemovalWaitsForInFlight", testRemovalWaitsForInFlight);
+    step("testStaleRoot", testStaleRoot);
+    step("testRemoveFromCallback", testRemoveFromCallback);
+    step("testExitingThreadReleasesStaleRoot", testExitingThreadReleasesStaleRoot);
+    step("testHeldLowerer", testHeldLowerer);
+    step("testDrawDirtyReplay", testDrawDirtyReplay);
+    step("testDrawDirtyPreflight", testDrawDirtyPreflight);
+    step("testDrawDirtyRetainedReaders", testDrawDirtyRetainedReaders);
+    step("testDrawDirtyLaterOriginal", testDrawDirtyLaterOriginal);
+    step("testConsumeIndexedBuffer", testConsumeIndexedBuffer);
+    step("testConsumeUserPointer", testConsumeUserPointer);
+    step("testConsumesWaitForPublishedStubs", testConsumesWaitForPublishedStubs);
+    step("testConsumeLowerer", testConsumeLowerer);
+    step("testConsumedChildNote", testConsumedChildNote);
+    step("testTileListShape", testTileListShape);
+    step("testSceneParser", testSceneParser);
 }
 
 } // namespace
