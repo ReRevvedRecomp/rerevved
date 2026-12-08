@@ -186,4 +186,21 @@ int32_t RebaseDominationElapsed(int32_t elapsed, int32_t minimumTurns) noexcept
     return static_cast<int32_t>(std::clamp<int64_t>(rebased, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
 }
 
+namespace
+{
+
+std::atomic<bool> whosWinningRowsServed{ false };
+
+} // namespace
+
+void SetWhosWinningRowsServed(bool served) noexcept
+{
+    whosWinningRowsServed.store(served, std::memory_order_relaxed);
+}
+
+bool WhosWinningRowsServed() noexcept
+{
+    return whosWinningRowsServed.load(std::memory_order_relaxed);
+}
+
 } // namespace rerevved::gameplay_fixes

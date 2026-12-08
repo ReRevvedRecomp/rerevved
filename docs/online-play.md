@@ -57,6 +57,12 @@ window, with the game closed:
 - **Export Logs** zips the newest game logs for a bug report. Review the zip
   before sharing it.
 
+## Lobby size
+
+A free-for-all lobby holds up to 7 players. Head-to-head holds 2, and team and
+scenario games hold 4. Every player in the lobby needs a version of the game
+with this limit.
+
 ## Gameplay settings and mods
 
 For each new multiplayer game, the host supplies AI civilization count, Resources,

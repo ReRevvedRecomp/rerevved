@@ -14,3 +14,15 @@ registers = ["r4"]
 address = 0x82DF5C0C
 name = "UseHistographRowsMovie"
 registers = ["r4"]
+
+# Staging screen constructor: r4 names the lobby movie copied into the screen object.
+[[midasm_hook]]
+address = 0x82D72D28
+name = "UseStagingRowsMovie"
+registers = ["r4"]
+
+# Who's Winning screen constructor: r4 names the movie passed to 0x82C7C3D0.
+[[midasm_hook]]
+address = 0x82E561F8
+name = "UseWhosWinningRowsMovie"
+registers = ["r4"]

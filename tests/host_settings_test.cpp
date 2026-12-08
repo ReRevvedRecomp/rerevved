@@ -71,7 +71,7 @@ void testRoundTrip()
     UNSCOPED_INFO("the encoding fits the channel");
     CHECK(bytes.size() <= rex::session_data::kMaxBytes);
     UNSCOPED_INFO("the first byte is the format version");
-    CHECK(bytes[0] == 10);
+    CHECK(bytes[0] == 11);
 
     const auto decoded = Decode(bytes);
     UNSCOPED_INFO("an encoding decodes");
@@ -184,8 +184,11 @@ void testRejection()
     CHECK(!Decode(std::vector<uint8_t>{ 1, 2, 0 }).has_value());
 
     auto version = good;
-    version[0]   = 11;
+    version[0]   = 12;
     UNSCOPED_INFO("an unknown version is rejected");
+    CHECK(!Decode(version).has_value());
+    version[0] = 10;
+    UNSCOPED_INFO("the version 10 payload from a four-human free-for-all build is rejected");
     CHECK(!Decode(version).has_value());
     version[0] = 9;
     UNSCOPED_INFO("the version 9 payload without load order ranks is rejected");

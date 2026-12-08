@@ -17,7 +17,7 @@ namespace
 {
 
 // Gate built-in gameplay semantics as well as the serialized field layout.
-constexpr uint8_t kFormatVersion    = 10;
+constexpr uint8_t kFormatVersion    = 11;
 constexpr uint8_t kTruncatedFlag    = 0x01;
 constexpr uint8_t kCapitalGraceFlag = 0x20;
 constexpr size_t  kHeaderSize       = 27;

@@ -7,6 +7,23 @@
 address = 0x82D21FF8
 name = "ConfigureExpandedAiSetup"
 
+# Inside the native human-mask loop sub_82CD59A8, after the reload of the player
+# count (lwz r11,172(r28) at 0x82CD5A1C) and before the loop compare. Ordinals
+# 5 and 6 can hold humans in a seven-player lobby.
+[[midasm_hook]]
+address = 0x82CD5A20
+name = "ScanAllHumanOrdinals"
+registers = ["r11"]
+
+# Native AI civilization draw in sub_82D217C8: before the duplicate scan, which
+# compares only lower ordinals. Redraw (jump to the draw at 0x82D22DF0) when a
+# human at a higher ordinal holds the drawn civilization.
+[[midasm_hook]]
+address = 0x82D22F58
+name = "RedrawLaterHumanDuplicate"
+registers = ["r29"]
+jump_address_on_true = 0x82D22DF0
+
 # Preserve the accepted layout when native code stores the count and Barbarian slot.
 # The native special two-player override remains later in the function.
 [[midasm_hook]]

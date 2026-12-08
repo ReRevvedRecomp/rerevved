@@ -17,7 +17,7 @@ namespace
 
 constexpr uint32_t kUnitTable            = 0x830F2BF0;
 constexpr uint32_t kUnitRecordSize       = 0x54;
-constexpr int32_t  kPlayerCount          = 6;
+constexpr int32_t  kPlayerCount          = 8;
 constexpr int32_t  kUnitsPerPlayer       = 256;
 constexpr uint32_t kTerrainTable         = 0x8312B288;
 constexpr uint32_t kAttackerPlayerOffset = 1572;

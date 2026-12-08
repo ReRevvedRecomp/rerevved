@@ -152,8 +152,11 @@ void testCreationResults()
     REQUIRE(!IsCreationResultValid(5, 3, 256));
     UNSCOPED_INFO("disabled barbarian ordinal is invalid");
     REQUIRE(!IsCreationResultValid(-1, 3, 0));
+    UNSCOPED_INFO("ordinals 6 and 7 index the seventh and eighth unit pools");
+    REQUIRE(IsCreationResultValid(6, 3, 0));
+    REQUIRE(IsCreationResultValid(7, 5, 255));
     UNSCOPED_INFO("invalid owner cannot index guest memory");
-    REQUIRE(!IsCreationResultValid(6, 3, 0));
+    REQUIRE(!IsCreationResultValid(8, 3, 0));
     UNSCOPED_INFO("other production types are outside diagnostic");
     REQUIRE(!IsCreationResultValid(5, 7, 0));
 }

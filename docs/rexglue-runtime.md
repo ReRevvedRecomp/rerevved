@@ -2766,13 +2766,22 @@ zero. Game of the Week, restricted civilization selections and the native
 special two-player setup retain their native participant counts.
 
 In multiplayer the host snapshot value R (0 to 6) applies to every peer. With H
-humans in the five native civilization slots, the setup keeps A = min(R, 7 - H)
+humans in civilization slots 0 to 6, the setup keeps A = min(R, 7 - H)
 ordinary AI and uses N = max(6, H + A + 1, highest human ordinal + 2)
 participants with Barbarians in slot N - 1. It widens the native layout only
 when N exceeds 6 and N is at most 8 with every human below the Barbarian slot;
 otherwise the native layout and the removal limit apply. The setup logs the
 request, H, A, N, Barbarian slot and human mask. Peers do not compare rosters; a
 mismatch appears as a desync.
+
+The native AI civilization draw in `0x82D217C8` compares a drawn civilization
+only with lower player ordinals. A midasm hook at `0x82D22F58`, before that
+scan, also compares it with every human at a higher ordinal below the player
+count at `0x82F700AC`, using the civilization table at `0x830ECD28` and the
+human mask at `0x8312E608`. On a match it jumps back to the draw at
+`0x82D22DF0`. A game with either restriction halfword (`0x8314F1CC`,
+`0x8314F1D0`) set keeps the native draw. The hook reads guest memory only and
+never fires with a single human at ordinal 0.
 
 - A game with one human keeps at least one AI civilization, so 0 (**None**)
   applies only to multiplayer games with two or more humans. Domination then
@@ -2805,6 +2814,38 @@ number of removed units and a digest of the removed units, so two peers can
 compare their logs. When the limit removes no civilization,
 the line says `unchanged` and gives the limit, slot layout, human player mask,
 network game flag and local player instead.
+
+The Who's Winning screen fill at `0x82E56290` ranks five civilizations for each
+of four victory paths. In a widened layout whose screen was built with the
+patched movie described below, midasm hooks in
+[gameplay_hooks.toml](../config/gameplay_hooks.toml) rank every civilization
+below the Barbarian slot instead, so six or seven. They replace the literal 5
+in the five rank vector sizes, the pair vector helper at `0x821C4860` (its
+size compare, both append counts and the shrink end), the bar count sent to the
+movie at `0x82E56640` and the five rank loop bounds. The loops read the
+per-civilization tables at `0x830ECB40`, `0x830ECB84`, `0x830ECBE4`,
+`0x830ECC08`, `0x830ECD28`, `0x830ED2D8`, `0x830ED3F8`, `0x830ED41C` and
+`0x830EDD08`, which the save serializer writes as 8 or 9 words each (16 for
+`0x830ECC08` and 64 for `0x830ED2D8`), so entries 5 and 6 exist. Retail and
+two-player layouts, and widened layouts whose screen uses the retail movie,
+keep the native literal 5.
+
+In a widened layout the game also reads your own `gfx_whoswinning.gfx` from
+`Common0.FPK` and shows a copy as `GFX_WhosWinningRows.gfx`. Each victory path
+gets two more ranking bar clips (`team5` and `team6`), the clip hiding and bar
+width loops cover seven bars, and the bar heights shrink from 12 and 20 to 9 and
+15 pixels so seven bars stay legible. The screen constructor hook records
+whether it substituted the copy, and the fill ranks more than five civilizations
+only when it did. A movie that does not match the retail layout, including one
+that already has the new clips or removes their depths, is left unchanged and
+logged, and the fill then ranks five.
+
+The online lobby lists seven players when the session's human limit is above
+four. The game then reads your own `gfx_stagingscreen.gfx` from `Common0.FPK`,
+adds list rows 5 to 7 with their portraits, clocks and check marks and a second
+portrait mask for them, shrinks the list to 57 percent and starts with seven
+options, and shows the copy as `GFX_StagingScreenRows.gfx`. A movie that does
+not match the retail layout is left unchanged and logged.
 
 ## Host left notice
 

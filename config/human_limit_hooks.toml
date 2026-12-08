@@ -1,0 +1,250 @@
+# Free-for-all online lobbies hold seven humans. Each hook sits on a native
+# `li rX,4` that produces the online limit, takes the limit register and the
+# session object register used by the preceding `lwz rN,280(rM)`, and skips the
+# `li` (jump to the next instruction) when the rule yields 7.
+
+[[midasm_hook]]
+address = 0x82DAD638
+name = "ExpandHumanLimit"
+registers = ["r3", "r9"]
+jump_address_on_true = 0x82DAD63C
+
+[[midasm_hook]]
+address = 0x82D7DE44
+name = "ExpandHumanLimit"
+registers = ["r9", "r10"]
+jump_address_on_true = 0x82D7DE48
+
+[[midasm_hook]]
+address = 0x82D83098
+name = "ExpandHumanLimit"
+registers = ["r9", "r10"]
+jump_address_on_true = 0x82D8309C
+
+[[midasm_hook]]
+address = 0x82D89700
+name = "ExpandHumanLimit"
+registers = ["r8", "r10"]
+jump_address_on_true = 0x82D89704
+
+[[midasm_hook]]
+address = 0x82D8B470
+name = "ExpandHumanLimit"
+registers = ["r9", "r10"]
+jump_address_on_true = 0x82D8B474
+
+[[midasm_hook]]
+address = 0x82D8B510
+name = "ExpandHumanLimit"
+registers = ["r9", "r10"]
+jump_address_on_true = 0x82D8B514
+
+[[midasm_hook]]
+address = 0x82D8CE48
+name = "ExpandHumanLimit"
+registers = ["r8", "r11"]
+jump_address_on_true = 0x82D8CE4C
+
+[[midasm_hook]]
+address = 0x82D8D774
+name = "ExpandHumanLimit"
+registers = ["r30", "r3"]
+jump_address_on_true = 0x82D8D778
+
+[[midasm_hook]]
+address = 0x82D8D7F4
+name = "ExpandHumanLimit"
+registers = ["r30", "r3"]
+jump_address_on_true = 0x82D8D7F8
+
+[[midasm_hook]]
+address = 0x82D8E3EC
+name = "ExpandHumanLimit"
+registers = ["r6", "r10"]
+jump_address_on_true = 0x82D8E3F0
+
+[[midasm_hook]]
+address = 0x82D913CC
+name = "ExpandHumanLimit"
+registers = ["r10", "r31"]
+jump_address_on_true = 0x82D913D0
+
+[[midasm_hook]]
+address = 0x82DAD9FC
+name = "ExpandHumanLimit"
+registers = ["r9", "r31"]
+jump_address_on_true = 0x82DADA00
+
+[[midasm_hook]]
+address = 0x82DBEF8C
+name = "ExpandHumanLimit"
+registers = ["r9", "r10"]
+jump_address_on_true = 0x82DBEF90
+
+[[midasm_hook]]
+address = 0x82DBF34C
+name = "ExpandHumanLimit"
+registers = ["r9", "r10"]
+jump_address_on_true = 0x82DBF350
+
+[[midasm_hook]]
+address = 0x82DBF530
+name = "ExpandHumanLimit"
+registers = ["r9", "r10"]
+jump_address_on_true = 0x82DBF534
+
+[[midasm_hook]]
+address = 0x82DBF994
+name = "ExpandHumanLimit"
+registers = ["r10", "r8"]
+jump_address_on_true = 0x82DBF998
+
+[[midasm_hook]]
+address = 0x82E4B94C
+name = "ExpandHumanLimit"
+registers = ["r10", "r8"]
+jump_address_on_true = 0x82E4B950
+
+[[midasm_hook]]
+address = 0x82E4BA84
+name = "ExpandHumanLimit"
+registers = ["r10", "r28"]
+jump_address_on_true = 0x82E4BA88
+
+[[midasm_hook]]
+address = 0x82E4BB50
+name = "ExpandHumanLimit"
+registers = ["r10", "r28"]
+jump_address_on_true = 0x82E4BB54
+
+[[midasm_hook]]
+address = 0x82E4BD0C
+name = "ExpandHumanLimit"
+registers = ["r10", "r28"]
+jump_address_on_true = 0x82E4BD10
+
+[[midasm_hook]]
+address = 0x82E4BDE4
+name = "ExpandHumanLimit"
+registers = ["r8", "r10"]
+jump_address_on_true = 0x82E4BDE8
+
+[[midasm_hook]]
+address = 0x82E4BE4C
+name = "ExpandHumanLimit"
+registers = ["r8", "r10"]
+jump_address_on_true = 0x82E4BE50
+
+[[midasm_hook]]
+address = 0x82E4BEAC
+name = "ExpandHumanLimit"
+registers = ["r8", "r10"]
+jump_address_on_true = 0x82E4BEB0
+
+[[midasm_hook]]
+address = 0x82E4BF14
+name = "ExpandHumanLimit"
+registers = ["r8", "r10"]
+jump_address_on_true = 0x82E4BF18
+
+[[midasm_hook]]
+address = 0x82E4BF8C
+name = "ExpandHumanLimit"
+registers = ["r8", "r10"]
+jump_address_on_true = 0x82E4BF90
+
+[[midasm_hook]]
+address = 0x82E4C02C
+name = "ExpandHumanLimit"
+registers = ["r11", "r7"]
+jump_address_on_true = 0x82E4C030
+
+[[midasm_hook]]
+address = 0x82E4C0CC
+name = "ExpandHumanLimit"
+registers = ["r8", "r10"]
+jump_address_on_true = 0x82E4C0D0
+
+[[midasm_hook]]
+address = 0x82E4C168
+name = "ExpandHumanLimit"
+registers = ["r10", "r5"]
+jump_address_on_true = 0x82E4C16C
+
+[[midasm_hook]]
+address = 0x82E4C1AC
+name = "ExpandHumanLimit"
+registers = ["r10", "r5"]
+jump_address_on_true = 0x82E4C1B0
+
+[[midasm_hook]]
+address = 0x82E4D1F0
+name = "ExpandHumanLimit"
+registers = ["r11", "r6"]
+jump_address_on_true = 0x82E4D1F4
+
+[[midasm_hook]]
+address = 0x82E4D290
+name = "ExpandHumanLimit"
+registers = ["r10", "r11"]
+jump_address_on_true = 0x82E4D294
+
+[[midasm_hook]]
+address = 0x82E4D47C
+name = "ExpandHumanLimit"
+registers = ["r11", "r6"]
+jump_address_on_true = 0x82E4D480
+
+[[midasm_hook]]
+address = 0x82E4D9F4
+name = "ExpandHumanLimit"
+registers = ["r10", "r8"]
+jump_address_on_true = 0x82E4D9F8
+
+[[midasm_hook]]
+address = 0x82E4DA54
+name = "ExpandHumanLimit"
+registers = ["r10", "r9"]
+jump_address_on_true = 0x82E4DA58
+
+[[midasm_hook]]
+address = 0x82E4DAAC
+name = "ExpandHumanLimit"
+registers = ["r3", "r10"]
+jump_address_on_true = 0x82E4DAB0
+
+[[midasm_hook]]
+address = 0x82E4DB00
+name = "ExpandHumanLimit"
+registers = ["r3", "r10"]
+jump_address_on_true = 0x82E4DB04
+
+[[midasm_hook]]
+address = 0x82E4DB60
+name = "ExpandHumanLimit"
+registers = ["r9", "r8"]
+jump_address_on_true = 0x82E4DB64
+
+[[midasm_hook]]
+address = 0x82E4DBDC
+name = "ExpandHumanLimit"
+registers = ["r10", "r8"]
+jump_address_on_true = 0x82E4DBE0
+
+[[midasm_hook]]
+address = 0x82E4DC48
+name = "ExpandHumanLimit"
+registers = ["r10", "r8"]
+jump_address_on_true = 0x82E4DC4C
+
+[[midasm_hook]]
+address = 0x82E4DCC0
+name = "ExpandHumanLimit"
+registers = ["r4", "r8"]
+jump_address_on_true = 0x82E4DCC4
+
+[[midasm_hook]]
+address = 0x82E4DD40
+name = "ExpandHumanLimit"
+registers = ["r10", "r8"]
+jump_address_on_true = 0x82E4DD44

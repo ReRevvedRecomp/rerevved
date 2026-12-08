@@ -50,6 +50,14 @@ void UseHistographPlayerCount(PPCRegister& players);
 void MatchHistographBarbarian(PPCRegister& slot, PPCCRRegister& cr6);
 void BoundHistographPlayers(PPCRegister& slot, PPCCRRegister& cr6);
 bool SumHistographSample(PPCRegister& total, PPCRegister& sample);
+void UseRankedCivilizationCount(PPCRegister& count);
+void UseRankedBarCount(PPCRegister& bars);
+void BoundRankedCivilizations(PPCRegister& size, PPCCRRegister& cr6);
+void AppendRankedCivilizations(PPCRegister& count);
+void EndRankedCivilizations(PPCRegister& end);
+bool ContinueRankedWords(PPCRegister& index);
+bool ContinueRankedPairs(PPCRegister& index);
+bool ContinueRankedCivilizations(PPCRegister& index);
 bool RefuseTowerPair(PPCRegister& local, PPCRegister& other, PPCRegister& picker);
 bool RefuseTeslaPair(PPCRegister& local, PPCRegister& other, PPCRegister& picker);
 void ProjectAlwaysAtWarEarly();
@@ -1194,6 +1202,95 @@ TEST_CASE("histograph_total_halves_only_the_barbarian_slot", "[ctest][gameplay-f
     sample[14] = -1;
     sample[15] = 0;
     CHECK(gf::HistographTotal(sample, 8, 7) == 12 + 34 + 56 + 78 + 91 + 31 + 25 - 5);
+}
+
+TEST_CASE("ranked_civilizations_stop_at_the_barbarian_slot_of_widened_layouts", "[ctest][gameplay-fixes]")
+{
+    namespace gf = rerevved::gameplay_fixes;
+    STATIC_REQUIRE(gf::RankedCivilizationCount(6, 5, true) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(2, -1, true) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(7, 6, true) == 6);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(8, 7, true) == 7);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(8, 5, true) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(9, 8, true) == 5);
+
+    // The retail movie holds five bars, so an unserved screen ranks five in every layout.
+    STATIC_REQUIRE(gf::RankedCivilizationCount(7, 6, false) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(8, 7, false) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(6, 5, false) == 5);
+}
+
+TEST_CASE("ranked_civilization_hooks_widen_only_expanded_layouts", "[ctest][gameplay-fixes]")
+{
+    rex::Runtime runtime(std::filesystem::path{});
+    REQUIRE(runtime.Setup(rex::RuntimeConfig{
+                .kernel_init = rex::kernel::InitializeKernel,
+                .tool_mode   = true,
+            }) == 0);
+    auto* memory = runtime.memory();
+    auto* heap   = memory->LookupHeap(0x82F70000u);
+    REQUIRE(heap);
+    REQUIRE(heap->AllocFixed(0x82F70000u, 0x10000u, 0x10000, rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit, rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite));
+    const auto word = [&](uint32_t address, uint32_t value)
+    {
+        rex::memory::store_and_swap<uint32_t>(memory->TranslateVirtual<uint8_t*>(address), value);
+    };
+
+    // Only a widened layout whose screen got the patched movie ranks more than 5.
+    for (const auto [liveCount, liveBarbarian, served, ranked] :
+         { std::tuple{ 6u, 5u, true, 5 }, std::tuple{ 2u, 0xFFFFFFFFu, true, 5 }, std::tuple{ 8u, 5u, true, 5 }, std::tuple{ 7u, 6u, true, 6 }, std::tuple{ 8u, 7u, true, 7 }, std::tuple{ 7u, 6u, false, 5 }, std::tuple{ 8u, 7u, false, 5 } })
+    {
+        rerevved::gameplay_fixes::SetWhosWinningRowsServed(served);
+        word(0x82F700AC, liveCount);
+        word(0x82F700B0, liveBarbarian);
+
+        PPCRegister count{};
+        count.s64 = 5;
+        UseRankedCivilizationCount(count);
+        CHECK(count.s64 == ranked);
+
+        PPCRegister bars{};
+        bars.f64 = 5.0;
+        UseRankedBarCount(bars);
+        CHECK(bars.f64 == ranked);
+
+        PPCRegister   size{};
+        PPCCRRegister cr6{};
+        for (uint32_t s = 0; s < 9; ++s)
+        {
+            size.u64 = s;
+            cr6      = {};
+            cr6.lt   = s < 5;
+            cr6.gt   = s > 5;
+            cr6.eq   = s == 5;
+            BoundRankedCivilizations(size, cr6);
+            CHECK(cr6.lt == (s < static_cast<uint32_t>(ranked)));
+            CHECK(cr6.gt == (s > static_cast<uint32_t>(ranked)));
+            CHECK(cr6.eq == (s == static_cast<uint32_t>(ranked)));
+        }
+
+        PPCRegister append{};
+        append.s64 = 3;
+        AppendRankedCivilizations(append);
+        CHECK(append.s64 == 3 + ranked - 5);
+
+        PPCRegister end{};
+        end.u64 = 0x40000028;
+        EndRankedCivilizations(end);
+        CHECK(end.u64 == 0x40000028u + 8u * static_cast<uint32_t>(ranked - 5));
+
+        // Each loop continues while its index is below the native bound scaled by the ranked count.
+        // Retail layouts leave the decision to the native branch.
+        for (uint32_t i = 0; i < 64; ++i)
+        {
+            PPCRegister index{};
+            index.u64 = i;
+            CHECK(ContinueRankedWords(index) == (ranked > 5 && i < 4u * static_cast<uint32_t>(ranked)));
+            CHECK(ContinueRankedPairs(index) == (ranked > 5 && i < 8u * static_cast<uint32_t>(ranked)));
+            CHECK(ContinueRankedCivilizations(index) == (ranked > 5 && i < static_cast<uint32_t>(ranked)));
+        }
+    }
+    rerevved::gameplay_fixes::SetWhosWinningRowsServed(false);
 }
 
 TEST_CASE("ending_screen_hooks_follow_the_live_layout", "[ctest][gameplay-fixes]")

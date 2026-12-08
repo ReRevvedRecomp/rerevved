@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace rerevved
@@ -22,5 +23,12 @@ bool TryPlanGreatGeneralCoordinateRepair(
     const GreatGeneralUnitState& general,
     int16_t&                     repairedX,
     int16_t&                     repairedY);
+
+// Unit pools the whole-table repair scans: the live player slots, never fewer
+// than the six retail slots or more than the eight pools the guest holds.
+constexpr int32_t GreatGeneralRepairPlayerCount(int32_t livePlayerCount)
+{
+    return std::clamp(livePlayerCount, 6, 8);
+}
 
 } // namespace rerevved

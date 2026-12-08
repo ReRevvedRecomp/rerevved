@@ -1,6 +1,8 @@
 #include "ai_civilizations.h"
 #include "button_icons.h"
+#include "gameplay_fixes.h"
 #include "gfx_movie_rows.h"
+#include "human_limit.h"
 #include "keyboard_icons.h"
 #include "main_menu_logo_asset.h"
 #include "place_badges.h"
@@ -51,7 +53,7 @@ struct ServedAsset
     bool       logged = false;
 };
 
-std::array<ServedAsset, 2>                                                                            rowsMovies;
+std::array<ServedAsset, rerevved::gfx_movie_rows::kRowsMovies>                                        rowsMovies;
 std::array<ServedAsset, rerevved::gfx_movie_rows::kPromptMovies>                                      promptMovies;
 std::array<ServedAsset, rerevved::place_badges::kLastPlace - rerevved::place_badges::kFirstPlace + 1> badges;
 
@@ -238,6 +240,28 @@ bool isExpandedLayout(rex::memory::Memory* memory)
     return (count == 7 || count == 8) && barbarian == count - 1;
 }
 
+// The lobby screen is built before its rows are known, so it follows the session's human limit.
+bool isExpandedLobby(rex::memory::Memory* memory)
+{
+    namespace human = rerevved::human_limit;
+    if (!isGuestRangeAccessible(memory, human::kSessionGlobal, sizeof(uint32_t), false))
+    {
+        return false;
+    }
+    const uint32_t session = rex::memory::load_and_swap<uint32_t>(
+        memory->TranslateVirtual<const uint8_t*>(human::kSessionGlobal));
+    constexpr uint32_t kFieldsSize = human::kGameTypeOffset + sizeof(uint32_t);
+    if (session == 0 || session > std::numeric_limits<uint32_t>::max() - kFieldsSize ||
+        !isGuestRangeAccessible(memory, session, kFieldsSize, false))
+    {
+        return false;
+    }
+    const auto* object = memory->TranslateVirtual<const uint8_t*>(session);
+    const auto  mode   = rex::memory::load_and_swap<uint32_t>(object + human::kModeOffset);
+    const auto  type   = rex::memory::load_and_swap<uint32_t>(object + human::kGameTypeOffset);
+    return human::HumanLimit(mode, type) > human::kNativeLimit;
+}
+
 } // namespace
 
 // r30 is the requested name; a match replaces the data pointer in r11 and SP+84.
@@ -346,12 +370,15 @@ namespace
 {
 
 // r4 is the screen's movie name; a widened game with a prepared copy asks for that copy instead.
-void useRowsMovie(PPCRegister& movieName, rerevved::gfx_movie_rows::Movie movie)
+// Returns true only when the name was replaced.
+bool useRowsMovie(PPCRegister&                    movieName,
+                  rerevved::gfx_movie_rows::Movie movie,
+                  bool (*isExpanded)(rex::memory::Memory*))
 {
     auto* memory = REX_KERNEL_MEMORY();
-    if (!memory || !isExpandedLayout(memory))
+    if (!memory || !isExpanded(memory))
     {
-        return;
+        return false;
     }
     const auto&     prepared = rerevved::gfx_movie_rows::PreparedMovie(movie);
     ServedAsset&    rows     = rowsMovies[static_cast<size_t>(movie)];
@@ -363,7 +390,7 @@ void useRowsMovie(PPCRegister& movieName, rerevved::gfx_movie_rows::Movie movie)
             REXLOG_WARN("GfxMovieRows: {} kept retail ({})", rerevved::gfx_movie_rows::RowsMovieName(movie), prepared.reason);
             rows.logged = true;
         }
-        return;
+        return false;
     }
     const std::string_view name = rerevved::gfx_movie_rows::RowsMovieName(movie);
     if (rows.name == 0)
@@ -371,7 +398,7 @@ void useRowsMovie(PPCRegister& movieName, rerevved::gfx_movie_rows::Movie movie)
         const uint32_t guestName = memory->SystemHeapAlloc(static_cast<uint32_t>(name.size() + 1));
         if (guestName == 0 || !isGuestRangeAccessible(memory, guestName, static_cast<uint32_t>(name.size() + 1), true))
         {
-            return;
+            return false;
         }
         auto* destination = memory->TranslateVirtual<char*>(guestName);
         std::memcpy(destination, name.data(), name.size());
@@ -379,16 +406,28 @@ void useRowsMovie(PPCRegister& movieName, rerevved::gfx_movie_rows::Movie movie)
         rows.name                = guestName;
     }
     movieName.u64 = rows.name;
+    return true;
 }
 
 } // namespace
 
 void UseWinLoseRowsMovie(PPCRegister& movieName)
 {
-    useRowsMovie(movieName, rerevved::gfx_movie_rows::Movie::WinLoseScreen);
+    useRowsMovie(movieName, rerevved::gfx_movie_rows::Movie::WinLoseScreen, isExpandedLayout);
 }
 
 void UseHistographRowsMovie(PPCRegister& movieName)
 {
-    useRowsMovie(movieName, rerevved::gfx_movie_rows::Movie::Histograph);
+    useRowsMovie(movieName, rerevved::gfx_movie_rows::Movie::Histograph, isExpandedLayout);
+}
+
+void UseStagingRowsMovie(PPCRegister& movieName)
+{
+    useRowsMovie(movieName, rerevved::gfx_movie_rows::Movie::StagingScreen, isExpandedLobby);
+}
+
+void UseWhosWinningRowsMovie(PPCRegister& movieName)
+{
+    rerevved::gameplay_fixes::SetWhosWinningRowsServed(
+        useRowsMovie(movieName, rerevved::gfx_movie_rows::Movie::WhosWinning, isExpandedLayout));
 }

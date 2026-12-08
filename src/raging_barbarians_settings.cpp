@@ -33,7 +33,7 @@ void RestoreForGame(bool enabled) noexcept
 
 bool IsCreationResultValid(int32_t owner, int32_t type, int32_t slot) noexcept
 {
-    return owner >= 0 && owner < 6 && type >= 3 && type <= 5 && slot >= 0 && slot < 256;
+    return owner >= 0 && owner < 8 && type >= 3 && type <= 5 && slot >= 0 && slot < 256;
 }
 
 } // namespace rerevved::raging_barbarians

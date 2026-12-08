@@ -30,6 +30,8 @@ BARBARIAN_MESSAGE_TABLE = ROOT / "src" / "barbarian_messages.h"
 AI_CIV_HOOK_CONFIG = ROOT / "config" / "ai_civilizations_hooks.toml"
 AI_CIV_SOURCE = ROOT / "src" / "ai_civilizations_hooks.cpp"
 AI_CIV_TABLE = ROOT / "src" / "ai_civilizations.h"
+HUMAN_LIMIT_HOOK_CONFIG = ROOT / "config" / "human_limit_hooks.toml"
+HUMAN_LIMIT_SOURCE = ROOT / "src" / "human_limit_hooks.cpp"
 OVERLAY_SETTINGS_SOURCE = ROOT / "src" / "overlay_settings.cpp"
 NATIVE_PRESENT_HOOK_CONFIG = ROOT / "config" / "native_present_hooks.toml"
 NATIVE_PRESENT_SOURCE = ROOT / "src" / "gpu" / "guest_d3d" / "present_hook.cpp"
@@ -39,6 +41,51 @@ RING_STUB_SOURCES = [
     ROOT / "src" / "gpu" / "guest_d3d" / "ring_stub_hooks.cpp",
 ]
 MANIFEST = ROOT / "rerevved_manifest.toml"
+# Native `li rX,4` address: (limit register rX, session register of the
+# preceding `lwz rN,280(rM)`). The getter is the first row.
+HUMAN_LIMIT_SITES = {
+    0x82DAD638: ("r3", "r9"),
+    0x82D7DE44: ("r9", "r10"),
+    0x82D83098: ("r9", "r10"),
+    0x82D89700: ("r8", "r10"),
+    0x82D8B470: ("r9", "r10"),
+    0x82D8B510: ("r9", "r10"),
+    0x82D8CE48: ("r8", "r11"),
+    0x82D8D774: ("r30", "r3"),
+    0x82D8D7F4: ("r30", "r3"),
+    0x82D8E3EC: ("r6", "r10"),
+    0x82D913CC: ("r10", "r31"),
+    0x82DAD9FC: ("r9", "r31"),
+    0x82DBEF8C: ("r9", "r10"),
+    0x82DBF34C: ("r9", "r10"),
+    0x82DBF530: ("r9", "r10"),
+    0x82DBF994: ("r10", "r8"),
+    0x82E4B94C: ("r10", "r8"),
+    0x82E4BA84: ("r10", "r28"),
+    0x82E4BB50: ("r10", "r28"),
+    0x82E4BD0C: ("r10", "r28"),
+    0x82E4BDE4: ("r8", "r10"),
+    0x82E4BE4C: ("r8", "r10"),
+    0x82E4BEAC: ("r8", "r10"),
+    0x82E4BF14: ("r8", "r10"),
+    0x82E4BF8C: ("r8", "r10"),
+    0x82E4C02C: ("r11", "r7"),
+    0x82E4C0CC: ("r8", "r10"),
+    0x82E4C168: ("r10", "r5"),
+    0x82E4C1AC: ("r10", "r5"),
+    0x82E4D1F0: ("r11", "r6"),
+    0x82E4D290: ("r10", "r11"),
+    0x82E4D47C: ("r11", "r6"),
+    0x82E4D9F4: ("r10", "r8"),
+    0x82E4DA54: ("r10", "r9"),
+    0x82E4DAAC: ("r3", "r10"),
+    0x82E4DB00: ("r3", "r10"),
+    0x82E4DB60: ("r9", "r8"),
+    0x82E4DBDC: ("r10", "r8"),
+    0x82E4DC48: ("r10", "r8"),
+    0x82E4DCC0: ("r4", "r8"),
+    0x82E4DD40: ("r10", "r8"),
+}
 HOOK_SOURCES = [
     ROOT / "src" / "rerevved_hooks.cpp",
     ROOT / "src" / "great_general_attachment.cpp",
@@ -182,6 +229,16 @@ EXPECTED_HOOKS = [
     {
         "address": 0x82DF5C0C,
         "name": "UseHistographRowsMovie",
+        "registers": ["r4"],
+    },
+    {
+        "address": 0x82D72D28,
+        "name": "UseStagingRowsMovie",
+        "registers": ["r4"],
+    },
+    {
+        "address": 0x82E561F8,
+        "name": "UseWhosWinningRowsMovie",
         "registers": ["r4"],
     },
     {
@@ -747,6 +804,86 @@ EXPECTED_HOOKS = [
         "name": "SumHistographSample",
         "registers": ["r3", "r4"],
         "jump_address_on_true": 0x82DF59DC,
+    },
+    {
+        "address": 0x82E566A8,
+        "name": "UseRankedCivilizationCount",
+        "registers": ["r4"],
+    },
+    {
+        "address": 0x82E5671C,
+        "name": "UseRankedCivilizationCount",
+        "registers": ["r4"],
+    },
+    {
+        "address": 0x82E56734,
+        "name": "UseRankedCivilizationCount",
+        "registers": ["r4"],
+    },
+    {
+        "address": 0x82E56744,
+        "name": "UseRankedCivilizationCount",
+        "registers": ["r4"],
+    },
+    {
+        "address": 0x82E56754,
+        "name": "UseRankedCivilizationCount",
+        "registers": ["r4"],
+    },
+    {
+        "address": 0x82E56640,
+        "name": "UseRankedBarCount",
+        "registers": ["f1"],
+    },
+    {
+        "address": 0x821C488C,
+        "name": "BoundRankedCivilizations",
+        "registers": ["r11", "cr6"],
+    },
+    {
+        "address": 0x821C48A8,
+        "name": "AppendRankedCivilizations",
+        "registers": ["r5"],
+    },
+    {
+        "address": 0x821C48D4,
+        "name": "AppendRankedCivilizations",
+        "registers": ["r5"],
+    },
+    {
+        "address": 0x821C48F0,
+        "name": "EndRankedCivilizations",
+        "registers": ["r10"],
+    },
+    {
+        "address": 0x82E56AE4,
+        "name": "ContinueRankedWords",
+        "registers": ["r11"],
+        "jump_address_on_true": 0x82E56A34,
+    },
+    {
+        "address": 0x82E56B68,
+        "name": "ContinueRankedPairs",
+        "registers": ["r11"],
+        "jump_address_on_true": 0x82E56B48,
+    },
+    {
+        "address": 0x82E572BC,
+        "name": "ContinueRankedPairs",
+        "registers": ["r23"],
+        "jump_address_on_true": 0x82E56C20,
+    },
+    {
+        "address": 0x82E57470,
+        "name": "ContinueRankedPairs",
+        "registers": ["r29"],
+        "jump_address_on_true": 0x82E572E0,
+    },
+    {
+        "address": 0x82E574D4,
+        "name": "ContinueRankedCivilizations",
+        "registers": ["r29"],
+        "jump_address_on_true": 0x82E5747C,
     },
     {
         "address": 0x82D11304,
@@ -3540,6 +3677,33 @@ class HookContractTests(unittest.TestCase):
         self.assertLess(show.index(advisor), show.index(leader))
         self.assertLess(show.index(leader), show.index("loc_82CE87A8:"))
 
+    def test_human_limit_hooks_cover_every_native_limit_site(self) -> None:
+        hooks = read_hooks(HUMAN_LIMIT_HOOK_CONFIG)
+        self.assertEqual(len(hooks), 41)
+        self.assertEqual(len(HUMAN_LIMIT_SITES), 41)
+        for hook in hooks:
+            address = hook["address"]
+            limit, session = HUMAN_LIMIT_SITES[address]
+            self.assertEqual(hook["name"], "ExpandHumanLimit")
+            self.assertEqual(hook["registers"], [limit, session])
+            self.assertEqual(hook["jump_address_on_true"], address + 4)
+        self.assertEqual({hook["address"] for hook in hooks}, set(HUMAN_LIMIT_SITES))
+        manifest = MANIFEST.read_text(encoding="ascii")
+        self.assertEqual(manifest.count('"config/human_limit_hooks.toml"'), 1)
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("src/human_limit_hooks.cpp", cmake)
+        self.assertIn("src/human_limit.h", cmake)
+
+        source = HUMAN_LIMIT_SOURCE.read_text(encoding="utf-8")
+        self.assertIn(
+            "bool ExpandHumanLimit(PPCRegister& limit, PPCRegister& session)", source
+        )
+        # The value register may be overwritten by the native li, so the hook
+        # reads the session object register.
+        self.assertIn("session.u32", source)
+        self.assertIn("kModeOffset", source)
+        self.assertIn("kGameTypeOffset", source)
+
     def test_ai_civilizations_hooks_are_default_off(self) -> None:
         with AI_CIV_HOOK_CONFIG.open("rb") as stream:
             hooks = tomllib.load(stream)["midasm_hook"]
@@ -3547,6 +3711,17 @@ class HookContractTests(unittest.TestCase):
             hooks,
             [
                 {"address": 0x82D21FF8, "name": "ConfigureExpandedAiSetup"},
+                {
+                    "address": 0x82CD5A20,
+                    "name": "ScanAllHumanOrdinals",
+                    "registers": ["r11"],
+                },
+                {
+                    "address": 0x82D22F58,
+                    "name": "RedrawLaterHumanDuplicate",
+                    "registers": ["r29"],
+                    "jump_address_on_true": 0x82D22DF0,
+                },
                 {
                     "address": 0x82D22918,
                     "name": "PreserveExpandedAiSetup",

@@ -384,6 +384,9 @@ set(REREVVED_SOURCES
     src/network_admission_hooks.h
     src/join_refusal_hooks.cpp
     src/join_refusal_hooks.h
+    src/human_limit.h
+    src/human_limit_hooks.cpp
+    src/human_limit_hooks.h
     src/host_left_hooks.cpp
     src/lobby_content_watch.cpp
     src/lobby_content_watch.h

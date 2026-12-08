@@ -65,4 +65,13 @@ TEST_CASE("great_general_attachment", "[ctest][great-general-attachment]")
     UNSCOPED_INFO("never cross player ownership");
     CHECK(!rerevved::TryPlanGreatGeneralCoordinateRepair(
         carrier, otherPlayer, repairedX, repairedY));
+
+    UNSCOPED_INFO("the whole-table repair scans the live player pools");
+    CHECK(rerevved::GreatGeneralRepairPlayerCount(6) == 6);
+    CHECK(rerevved::GreatGeneralRepairPlayerCount(7) == 7);
+    CHECK(rerevved::GreatGeneralRepairPlayerCount(8) == 8);
+    UNSCOPED_INFO("a count outside six to eight is clamped");
+    CHECK(rerevved::GreatGeneralRepairPlayerCount(0) == 6);
+    CHECK(rerevved::GreatGeneralRepairPlayerCount(-1) == 6);
+    CHECK(rerevved::GreatGeneralRepairPlayerCount(9) == 8);
 }

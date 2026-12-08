@@ -1,8 +1,13 @@
 #include "gfx_movie_rows.h"
 
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -179,6 +184,8 @@ struct Placed
     uint16_t    character = 0;
     bool        scaled    = false;
     int32_t     scale     = 0;
+    int32_t     scaleY    = 0;
+    uint16_t    clipDepth = 0;
     int32_t     x         = 0;
     int32_t     y         = 0;
     std::string name;
@@ -196,6 +203,10 @@ uint32_t readBits(const Bytes& data, size_t& bit, unsigned width)
 
 int32_t readSigned(const Bytes& data, size_t& bit, unsigned width)
 {
+    if (width == 0)
+    {
+        return 0;
+    }
     uint32_t value = readBits(data, bit, width);
     if ((value >> (width - 1)) & 1)
     {
@@ -215,7 +226,7 @@ Placed decodePlace(const Bytes& body)
     {
         const unsigned width = readBits(body, bit, 5);
         placed.scale         = readSigned(body, bit, width);
-        readSigned(body, bit, width);
+        placed.scaleY        = readSigned(body, bit, width);
     }
     readBits(body, bit, 1);
     const unsigned width = readBits(body, bit, 5);
@@ -223,10 +234,23 @@ Placed decodePlace(const Bytes& body)
     placed.y             = readSigned(body, bit, width);
 
     const size_t transformStart = (bit + 7) / 8;
-    bit                         = transformStart * 8 + 2;
-    const size_t transformBytes = (6 + size_t{ readBits(body, bit, 4) } * 4 + 7) / 8;
-    placed.name.assign(body.begin() + static_cast<ptrdiff_t>(transformStart + transformBytes),
-                       body.end() - 1);
+    size_t       transformBytes = 0;
+    if ((body[0] & 0x08) != 0)
+    {
+        bit            = transformStart * 8 + 2;
+        transformBytes = (6 + size_t{ readBits(body, bit, 4) } * 4 + 7) / 8;
+    }
+    size_t end = body.size();
+    if ((body[0] & 0x40) != 0)
+    {
+        placed.clipDepth = static_cast<uint16_t>(body[end - 2] | (body[end - 1] << 8));
+        end -= 2;
+    }
+    if ((body[0] & 0x20) != 0)
+    {
+        placed.name.assign(body.begin() + static_cast<ptrdiff_t>(transformStart + transformBytes),
+                           body.begin() + static_cast<ptrdiff_t>(end - 1));
+    }
     return placed;
 }
 
@@ -397,6 +421,390 @@ Bytes histographMovie(int32_t  row3Y           = 2794,
                    tag(kTagShowFrame, {}) });
 }
 
+Bytes constantPool(std::string_view text)
+{
+    Bytes action{ 0x88, 0, 0, 1, 0 };
+    action.insert(action.end(), text.begin(), text.end());
+    action.push_back(0);
+    action[1] = static_cast<uint8_t>(action.size() - 3);
+    return action;
+}
+
+// Push constant 0 and the integer `value`, then DefineLocal.
+Bytes defineNumOptions(uint8_t value)
+{
+    return { 0x96, 7, 0, 8, 0, 7, value, 0, 0, 0, 0x3c };
+}
+
+// Root script that defines numOptions as `value`. Variant 1 gives the root 5 and puts the
+// retail push in a function body (3: DefineFunction2); variant 2 replaces the pool before the
+// push; variant 4 puts a truncated DefineFunction2 before it.
+Bytes numOptionsScript(uint8_t value, int variant = 0)
+{
+    Bytes body = constantPool("numOptions");
+    if (variant == 1 || variant == 3)
+    {
+        const Bytes inner = defineNumOptions(4);
+        const Bytes root  = defineNumOptions(5);
+        const auto  size  = static_cast<uint8_t>(inner.size());
+        // Variant 3 is a DefineFunction2 with one register parameter.
+        const Bytes action = variant == 1 ? Bytes{ 0x9b, 6, 0, 'f', 0, 0, 0, size, 0 }
+                                          : Bytes{ 0x8e, 12, 0, 'f', 0, 1, 0, 4, 0, 0, 1, 'a', 0, size, 0 };
+        body.insert(body.end(), root.begin(), root.end());
+        body.insert(body.end(), action.begin(), action.end());
+        body.insert(body.end(), inner.begin(), inner.end());
+    }
+    else
+    {
+        if (variant == 4)
+        {
+            // A DefineFunction2 cut off after two bytes.
+            body.insert(body.end(), { 0x8e, 2, 0, 0, 0 });
+        }
+        if (variant == 2)
+        {
+            const Bytes other = constantPool("other");
+            body.insert(body.end(), other.begin(), other.end());
+        }
+        const Bytes push = defineNumOptions(value);
+        body.insert(body.end(), push.begin(), push.end());
+    }
+    body.push_back(0);
+    return tag(12, body);
+}
+
+// Shape definition whose bounds are xmin, xmax, ymin, ymax in twips.
+Bytes shapeDefinition(uint16_t id, const int32_t (&bounds)[4])
+{
+    Bytes body;
+    put16(body, id);
+    Bits rect;
+    rect.Put(5, 16);
+    for (const int32_t value : bounds)
+    {
+        rect.Put(16, static_cast<uint32_t>(value) & 0xffff);
+    }
+    body.insert(body.end(), rect.bytes.begin(), rect.bytes.end());
+    body.insert(body.end(), { 0, 0, 0 });
+    return tag(2, body);
+}
+
+struct StagingOptions
+{
+    int32_t  infoBar2Y      = 4256;
+    uint8_t  numOptions     = 4;
+    uint16_t maskClip       = 61;
+    uint16_t maskChar       = 193;
+    bool     extraAtDepth44 = false;
+    bool     extraAtDepth81 = false;
+    int32_t  boardsX        = 13113;
+    bool     endFrame       = true;
+    bool     withScript     = true;
+    int      scriptVariant  = 0;
+    bool     withShape      = true;
+    int32_t  shapeYMax      = 8267;
+    uint16_t missingSprite  = 0;
+};
+
+// Retail lobby structure: root script, sprite 216 holding the rows, the mask and the root placement.
+Bytes stagingMovie(const StagingOptions& options = {})
+{
+    std::vector<Bytes> children;
+    if (options.extraAtDepth81)
+    {
+        children.push_back(place(81, 300, 0, 0, "extra81"));
+    }
+    if (options.extraAtDepth44)
+    {
+        children.push_back(place(44, 300, 0, 0, "extra"));
+    }
+    const int32_t  clockY[]   = { 3491, 5611, 7702 };
+    const int32_t  checkY[]   = { 3457, 5577, 7668 };
+    const int32_t  portrait[] = { 2126, 4253, 6380 };
+    const int32_t  barY[]     = { 2128, options.infoBar2Y, 6384 };
+    const uint16_t clockD[]   = { 62, 68, 74 };
+    const uint16_t checkD[]   = { 66, 72, 78 };
+    const uint16_t portD[]    = { 55, 57, 59 };
+    const uint16_t barD[]     = { 12, 26, 40 };
+    for (int i = 2; i >= 0; --i)
+    {
+        const std::string n = std::to_string(i + 1);
+        children.push_back(place(checkD[i], 177, 6775, checkY[i], "theCheckMark" + n));
+        children.push_back(place(clockD[i], 184, 6802, clockY[i], "theClock" + n));
+    }
+    for (int i = 2; i >= 0; --i)
+    {
+        children.push_back(place(portD[i], 194, -1914, portrait[i], "portraitImage" + std::to_string(i + 1), false));
+    }
+    children.push_back(tag(kTagPlace2, { 0x46, 54, 0, static_cast<uint8_t>(options.maskChar), 0, 0, static_cast<uint8_t>(options.maskClip), 0 }));
+    for (int i = 2; i >= 0; --i)
+    {
+        children.push_back(place(barD[i], 210, -1862, barY[i], "infoBar" + std::to_string(i + 1)));
+    }
+    children.push_back(place(1, 215, -1862, 0, "infoBar0"));
+    if (options.endFrame)
+    {
+        children.push_back(tag(kTagShowFrame, {}));
+    }
+    std::vector<Bytes> top;
+    if (options.withScript)
+    {
+        top.push_back(numOptionsScript(options.numOptions, options.scriptVariant));
+    }
+    top.push_back(sprite(216, 1, children));
+    top.push_back(place(29, 216, options.boardsX, 2257, "theBoards"));
+    top.push_back(tag(kTagShowFrame, {}));
+    const int32_t bounds[] = { -1818, -189, 42, options.shapeYMax };
+    if (options.withShape)
+    {
+        top.push_back(shapeDefinition(193, bounds));
+    }
+    for (const uint16_t id : { 215, 210, 194, 184, 177 })
+    {
+        if (id != options.missingSprite)
+        {
+            top.push_back(sprite(id, 1, { tag(kTagShowFrame, {}) }));
+        }
+    }
+    return movie(top);
+}
+
+struct StagingRow
+{
+    const char* name;
+    uint16_t    character;
+    uint16_t    depth;
+    int32_t     x;
+    int32_t     y;
+};
+
+// Rows 4..6 of each column, as pinned values: each continues from row 3 at the
+// 2128 twip row pitch.
+constexpr StagingRow kStagingAdded[] = {
+    { "infoBar4", 210, 44, -1862, 8512 },
+    { "infoBar5", 210, 48, -1862, 10640 },
+    { "infoBar6", 210, 52, -1862, 12768 },
+    { "portraitImage4", 194, 80, -1914, 8508 },
+    { "portraitImage5", 194, 82, -1914, 10636 },
+    { "portraitImage6", 194, 84, -1914, 12764 },
+    { "theClock4", 184, 86, 6802, 9830 },
+    { "theClock5", 184, 92, 6802, 11958 },
+    { "theClock6", 184, 98, 6802, 14086 },
+    { "theCheckMark4", 177, 90, 6775, 9796 },
+    { "theCheckMark5", 177, 96, 6775, 11924 },
+    { "theCheckMark6", 177, 102, 6775, 14052 },
+};
+
+Bytes poolOf(const std::vector<std::string_view>& names)
+{
+    Bytes action{ 0x88, 0, 0, static_cast<uint8_t>(names.size()), 0 };
+    for (const std::string_view name : names)
+    {
+        action.insert(action.end(), name.begin(), name.end());
+        action.push_back(0);
+    }
+    action[1] = static_cast<uint8_t>(action.size() - 3);
+    return action;
+}
+
+void append(Bytes& out, const Bytes& more)
+{
+    out.insert(out.end(), more.begin(), more.end());
+}
+
+Bytes pushName(uint8_t index)
+{
+    return { 0x96, 2, 0, 8, index };
+}
+
+// `Push name; GetVariable; Push limit; Less2; Not; If`.
+Bytes lessGuard(uint8_t nameIndex, uint8_t limit)
+{
+    Bytes out = pushName(nameIndex);
+    out.push_back(0x1c);
+    append(out, { 0x96, 5, 0, 7, limit, 0, 0, 0, 0x48, 0x12, 0x9d, 2, 0, 0, 0 });
+    return out;
+}
+
+// The same with the limit read as `myArray.length` (register 2, constant `lengthIndex`).
+Bytes lengthGuard(uint8_t nameIndex, uint8_t lengthIndex)
+{
+    Bytes out = pushName(nameIndex);
+    out.push_back(0x1c);
+    append(out, { 0x96, 4, 0, 4, 2, 8, lengthIndex, 0x4e, 0x48, 0x12, 0x9d, 2, 0, 0, 0 });
+    return out;
+}
+
+Bytes defineLocalInteger(uint8_t nameIndex, uint8_t value)
+{
+    return { 0x96, 7, 0, 8, nameIndex, 7, value, 0, 0, 0, 0x3c };
+}
+
+Bytes scriptTag(const Bytes& actions)
+{
+    Bytes body = actions;
+    body.push_back(0);
+    return tag(12, body);
+}
+
+// Every placement is long form, as the retail team clips are.
+Bytes longPlace(uint16_t depth, uint16_t character, int32_t x, int32_t y, std::string_view name, uint16_t clipDepth = 0)
+{
+    const Bytes shortForm = place(depth, character, x, y, name, false, clipDepth);
+    Bytes       out;
+    put16(out, static_cast<uint16_t>((kTagPlace2 << 6) | 63));
+    put32(out, static_cast<uint32_t>(shortForm.size() - 2));
+    out.insert(out.end(), shortForm.begin() + 2, shortForm.end());
+    return out;
+}
+
+struct WhosWinningOptions
+{
+    int              bars            = 5; // team0.. placed in the path
+    uint8_t          guardLimit      = 5; // root `numTeams < n`
+    uint8_t          hideLimit       = 5; // root `r < n`
+    uint8_t          minHeight       = 12;
+    uint8_t          maxHeight       = 20;
+    bool             lengthFromArray = false;
+    uint8_t          loopLimit       = 5;   // SetLengths `i < n`
+    uint16_t         codeSize        = 292; // declared size of SetLengths
+    std::string_view lengthName      = "length";
+    int32_t          team3Y          = 1877;
+    uint16_t         team2Depth      = 34;
+    uint16_t         starDepth       = 46;
+    uint16_t         extraDepth      = 0; // an unnamed placement at this depth
+    bool             extraBeforeStar = false;
+    uint16_t         maskClip        = 0; // a clip layer at depth 40 hiding up to this depth
+    bool             endFrame        = true;
+    bool             withPath        = true;
+    bool             withBarSprite   = true;
+    bool             withRootScript  = true;
+    bool             withMaxHeight   = true;
+    bool             twiceHeight     = false; // a second theMinHeightStatic definition
+    uint16_t         removeDepth     = 0;     // depth of a RemoveObject (kind 1) or RemoveObject2 (kind 2)
+    int              removeKind      = 0;
+
+    static WhosWinningOptions Patched()
+    {
+        WhosWinningOptions options;
+        options.bars            = 7;
+        options.guardLimit      = 7;
+        options.hideLimit       = 7;
+        options.minHeight       = 9;
+        options.maxHeight       = 15;
+        options.lengthFromArray = true;
+        return options;
+    }
+};
+
+// Retail Who's Winning structure: root script, bar sprite 94 with the height script and
+// sprite 121 with the team clips, the star and the SetLengths script.
+Bytes whosWinningMovie(const WhosWinningOptions& options = {})
+{
+    std::vector<Bytes> top;
+    if (options.withBarSprite)
+    {
+        Bytes heights = poolOf({ "theMinHeightStatic", "theMaxHeightStatic" });
+        append(heights, defineLocalInteger(0, options.minHeight));
+        if (options.withMaxHeight)
+        {
+            append(heights, defineLocalInteger(1, options.maxHeight));
+        }
+        if (options.twiceHeight)
+        {
+            append(heights, defineLocalInteger(0, options.minHeight));
+        }
+        top.push_back(sprite(94, 1, { scriptTag(heights), tag(kTagShowFrame, {}) }));
+    }
+
+    if (options.withPath)
+    {
+        std::vector<Bytes> children;
+        children.push_back(place(5, 83, 0, 0, "portMask", false, 13));
+        if (options.maskClip != 0)
+        {
+            children.push_back(place(40, 300, 0, 0, "clip", false, options.maskClip));
+        }
+        for (int i = 0; i < options.bars; ++i)
+        {
+            const uint16_t depth = i == 2 ? options.team2Depth : static_cast<uint16_t>(i < 5 ? 26 + 4 * i : 43 + (i - 5));
+            children.push_back(longPlace(depth, 94, 3443, i == 3 ? options.team3Y : 1877, "team" + std::to_string(i)));
+        }
+        if (options.extraBeforeStar)
+        {
+            children.push_back(longPlace(47, 300, 0, 0, "extra"));
+        }
+        children.push_back(longPlace(options.starDepth, 99, 0, 0, "theStar"));
+        if (options.extraDepth != 0)
+        {
+            children.push_back(longPlace(options.extraDepth, 300, 0, 0, "other"));
+        }
+
+        Bytes lengths = poolOf({ "SetLengths", "i", options.lengthName });
+        append(lengths, pushName(0));
+        Bytes function{ 0x8e, 17, 0, 0, 1, 0, 3, 0x29, 0, 2, 'm', 'y', 'A', 'r', 'r', 'a', 'y', 0 };
+        put16(function, options.codeSize);
+        append(lengths, function);
+        Bytes code = options.lengthFromArray ? lengthGuard(1, 2) : lessGuard(1, options.loopLimit);
+        code.resize(options.codeSize, 0x17);
+        append(lengths, code);
+        append(lengths, lessGuard(1, 5));
+        children.push_back(scriptTag(lengths));
+        if (options.removeKind == 1)
+        {
+            Bytes body;
+            put16(body, 300);
+            put16(body, options.removeDepth);
+            children.push_back(tag(5, body));
+        }
+        else if (options.removeKind == 2)
+        {
+            Bytes body;
+            put16(body, options.removeDepth);
+            children.push_back(tag(kTagRemove2, body));
+        }
+        if (options.endFrame)
+        {
+            children.push_back(tag(kTagShowFrame, {}));
+        }
+        top.push_back(sprite(121, 1, children));
+    }
+
+    if (options.withRootScript)
+    {
+        Bytes root = poolOf({ "StartBuilding", "r", "numTeams" });
+        append(root, lessGuard(2, options.guardLimit));
+        append(root, lessGuard(1, options.hideLimit));
+        top.push_back(scriptTag(root));
+    }
+    top.push_back(tag(kTagShowFrame, {}));
+    return movie(top);
+}
+
+size_t countBytes(const Bytes& haystack, const Bytes& needle)
+{
+    size_t count = 0;
+    for (auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end());
+         it != haystack.end();
+         it = std::search(it + 1, haystack.end(), needle.begin(), needle.end()))
+    {
+        ++count;
+    }
+    return count;
+}
+
+const ParsedTag* findSprite(const std::vector<ParsedTag>& tags, uint16_t id)
+{
+    for (const ParsedTag& parsed : tags)
+    {
+        if (parsed.code == kTagDefineSprite && (parsed.body[0] | (parsed.body[1] << 8)) == id)
+        {
+            return &parsed;
+        }
+    }
+    return nullptr;
+}
+
 uint16_t placedCharacter(const ParsedTag& placed)
 {
     return static_cast<uint16_t>(placed.body[3] | (placed.body[4] << 8));
@@ -418,6 +826,14 @@ TEST_CASE("gfx_movie_rows_find_movie", "[ctest][gfx-movie-rows]")
     CHECK((FindRowsMovie("ui\\sub/GFX_HISTOGRAPHROWS.GFX") == Movie::Histograph));
     CHECK((FindRowsMovie(RowsMovieName(Movie::WinLoseScreen)) == Movie::WinLoseScreen));
     CHECK((FindRowsMovie(RowsMovieName(Movie::Histograph)) == Movie::Histograph));
+    CHECK((FindRowsMovie("lobby/gfx_stagingscreenrows.gfx") == Movie::StagingScreen));
+    CHECK((FindRowsMovie(RowsMovieName(Movie::StagingScreen)) == Movie::StagingScreen));
+    CHECK(RowsMovieName(Movie::StagingScreen) == "GFX_StagingScreenRows.gfx");
+    CHECK(!FindRowsMovie("GFX_StagingScreen.gfx"));
+    CHECK((FindRowsMovie("ui/gfx_whoswinningrows.gfx") == Movie::WhosWinning));
+    CHECK((FindRowsMovie(RowsMovieName(Movie::WhosWinning)) == Movie::WhosWinning));
+    CHECK(RowsMovieName(Movie::WhosWinning) == "GFX_WhosWinningRows.gfx");
+    CHECK(!FindRowsMovie("GFX_WhosWinning.gfx"));
     CHECK(!FindRowsMovie("GFX_WinLoseScreen.gfx"));
     CHECK(!FindRowsMovie("GFX_Histograph.gfx"));
     CHECK(!FindRowsMovie("ui/"));
@@ -575,6 +991,497 @@ TEST_CASE("gfx_movie_rows_histograph_adds_legend_rows", "[ctest][gfx-movie-rows]
     const auto sourceTags = topLevel(source);
     CHECK((tags[1].raw == sourceTags[1].raw));
     CHECK((tags[2].raw == sourceTags[2].raw));
+}
+
+TEST_CASE("gfx_movie_rows_staging_adds_lobby_rows", "[ctest][gfx-movie-rows]")
+{
+    const Bytes source = stagingMovie();
+    const auto  result = rerevved::gfx_movie_rows::PatchMovie(Movie::StagingScreen, source);
+    REQUIRE(!result.bytes.empty());
+    CHECK(result.reason.empty());
+
+    const Bytes& patched = result.bytes;
+    CHECK((patched[4] | (patched[5] << 8) | (patched[6] << 16)) ==
+          static_cast<int>(patched.size()));
+
+    const auto tags       = topLevel(patched);
+    const auto sourceTags = topLevel(source);
+    REQUIRE(tags.size() == 11);
+
+    UNSCOPED_INFO("the initial row count becomes seven");
+    CHECK((tags[0].raw == numOptionsScript(7)));
+
+    UNSCOPED_INFO("the list shrinks to 0.57 about its top edge and stays centred on the rows");
+    const Placed boards = decodePlace(tags[2].body);
+    CHECK(boards.name == "theBoards");
+    CHECK(boards.character == 216);
+    CHECK(boards.depth == 29);
+    CHECK(boards.scaled);
+    CHECK(boards.scale == 37356);
+    CHECK(boards.scaleY == 37356);
+    CHECK(boards.x == 14448);
+    CHECK(boards.y == 2257);
+
+    REQUIRE(tags[1].code == kTagDefineSprite);
+    const Bytes& body = tags[1].body;
+    CHECK((body[0] | (body[1] << 8)) == 216);
+    CHECK((body[2] | (body[3] << 8)) == 1);
+    const auto inner       = walk(body, 4, body.size());
+    const auto sourceInner = walk(sourceTags[1].body, 4, sourceTags[1].body.size());
+    REQUIRE(inner.size() == sourceInner.size() + 13);
+    CHECK(inner.back().code == kTagEnd);
+    CHECK(inner[inner.size() - 2].code == kTagShowFrame);
+
+    for (const StagingRow& row : kStagingAdded)
+    {
+        UNSCOPED_INFO(row.name);
+        const ParsedTag* found = nullptr;
+        for (const ParsedTag& child : inner)
+        {
+            if (child.code == kTagPlace2 && decodePlace(child.body).name == row.name)
+            {
+                found = &child;
+            }
+        }
+        REQUIRE(found != nullptr);
+        const Placed added = decodePlace(found->body);
+        CHECK(added.character == row.character);
+        CHECK(added.depth == row.depth);
+        CHECK(!added.scaled);
+        CHECK(added.x == row.x);
+        CHECK(added.y == row.y);
+        UNSCOPED_INFO("a portrait loader clip keeps its form without a colour transform");
+        CHECK(((found->body[0] & 0x08) == 0) == (row.character == 194));
+    }
+
+    UNSCOPED_INFO("the retail mask is untouched and a second one is shifted three row pitches");
+    std::vector<ParsedTag> masks;
+    for (const ParsedTag& child : inner)
+    {
+        if (child.code == kTagPlace2 && (child.body[0] & 0x40) != 0)
+        {
+            masks.push_back(child);
+        }
+    }
+    REQUIRE(masks.size() == 2);
+    const Placed retail = decodePlace(masks[0].body);
+    CHECK(retail.depth == 54);
+    CHECK(retail.clipDepth == 61);
+    CHECK(!retail.scaled);
+    CHECK(retail.x == 0);
+    CHECK(retail.y == 0);
+    const Placed second = decodePlace(masks[1].body);
+    CHECK(second.depth == 79);
+    CHECK(second.character == 193);
+    CHECK(second.clipDepth == 85);
+    CHECK(!second.scaled);
+    CHECK(second.x == 0);
+    CHECK(second.y == 6384);
+
+    UNSCOPED_INFO("every retail row placement is copied as it was");
+    size_t kept = 0;
+    for (const ParsedTag& original : sourceInner)
+    {
+        for (const ParsedTag& child : inner)
+        {
+            kept += child.raw == original.raw ? 1 : 0;
+        }
+    }
+    CHECK(kept == sourceInner.size());
+}
+
+TEST_CASE("gfx_movie_rows_staging_refuses_non_retail_structure", "[ctest][gfx-movie-rows]")
+{
+    UNSCOPED_INFO("a row off its retail position");
+    StagingOptions off;
+    off.infoBar2Y = 4257;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(off)));
+
+    UNSCOPED_INFO("a row count other than the retail four");
+    StagingOptions five;
+    five.numOptions = 5;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(five)));
+    StagingOptions noScript;
+    noScript.withScript = false;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(noScript)));
+
+    UNSCOPED_INFO("a nested function or a replaced pool is not the root default");
+    StagingOptions nested;
+    nested.scriptVariant = 1;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(nested)));
+    StagingOptions nested2;
+    nested2.scriptVariant = 3;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(nested2)));
+    StagingOptions truncated;
+    truncated.scriptVariant = 4;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(truncated)));
+    StagingOptions replacedPool;
+    replacedPool.scriptVariant = 2;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(replacedPool)));
+
+    UNSCOPED_INFO("a mask shape that is missing or has other bounds, or a missing row sprite");
+    StagingOptions noShape;
+    noShape.withShape = false;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(noShape)));
+    StagingOptions otherBounds;
+    otherBounds.shapeYMax = 8268;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(otherBounds)));
+    StagingOptions noSprite;
+    noSprite.missingSprite = 184;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(noSprite)));
+
+    UNSCOPED_INFO("a mask that is not retail");
+    StagingOptions shortMask;
+    shortMask.maskClip = 60;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(shortMask)));
+    StagingOptions otherMask;
+    otherMask.maskChar = 194;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(otherMask)));
+
+    UNSCOPED_INFO("a new row depth that is already taken");
+    StagingOptions taken;
+    taken.extraAtDepth44 = true;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(taken)));
+
+    UNSCOPED_INFO("a placement inside the new mask's depth range");
+    StagingOptions clipped;
+    clipped.extraAtDepth81 = true;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(clipped)));
+
+    UNSCOPED_INFO("a list that is not at its retail placement");
+    StagingOptions moved;
+    moved.boardsX = 13114;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(moved)));
+
+    UNSCOPED_INFO("rows that are not in a first frame");
+    StagingOptions noFrame;
+    noFrame.endFrame = false;
+    CHECK(refused(Movie::StagingScreen, stagingMovie(noFrame)));
+
+    UNSCOPED_INFO("a patched movie is not patched twice");
+    const auto once = rerevved::gfx_movie_rows::PatchMovie(Movie::StagingScreen, stagingMovie());
+    REQUIRE(!once.bytes.empty());
+    CHECK(refused(Movie::StagingScreen, once.bytes));
+
+    UNSCOPED_INFO("the other movies' structure");
+    CHECK(refused(Movie::StagingScreen, winLoseMovie()));
+    CHECK(refused(Movie::StagingScreen, histographMovie()));
+    CHECK(refused(Movie::WinLoseScreen, stagingMovie()));
+    CHECK(refused(Movie::StagingScreen, Bytes{}));
+}
+
+TEST_CASE("gfx_movie_rows_whos_winning_adds_ranking_bars", "[ctest][gfx-movie-rows]")
+{
+    const Bytes source = whosWinningMovie();
+    const auto  result = rerevved::gfx_movie_rows::PatchMovie(Movie::WhosWinning, source);
+    REQUIRE(!result.bytes.empty());
+    CHECK(result.reason.empty());
+
+    const Bytes& patched = result.bytes;
+    CHECK((patched[4] | (patched[5] << 8) | (patched[6] << 16)) ==
+          static_cast<int>(patched.size()));
+
+    UNSCOPED_INFO("only the bars, the three loop literals, the heights and the lengths change");
+    CHECK((patched == whosWinningMovie(WhosWinningOptions::Patched())));
+
+    const auto       tags       = topLevel(patched);
+    const auto       sourceTags = topLevel(source);
+    const ParsedTag* path       = findSprite(tags, 121);
+    const ParsedTag* sourcePath = findSprite(sourceTags, 121);
+    REQUIRE(path != nullptr);
+    REQUIRE(sourcePath != nullptr);
+    const auto inner       = walk(path->body, 4, path->body.size());
+    const auto sourceInner = walk(sourcePath->body, 4, sourcePath->body.size());
+    REQUIRE(inner.size() == sourceInner.size() + 2);
+
+    UNSCOPED_INFO("team5 and team6 copy team4 and sit between it and the star");
+    std::vector<const ParsedTag*> named;
+    for (const ParsedTag& child : inner)
+    {
+        if (child.code == kTagPlace2 && !decodePlace(child.body).name.empty())
+        {
+            named.push_back(&child);
+        }
+    }
+    REQUIRE(named.size() == 9);
+    const char* const order[] = { "team0", "team1", "team2", "team3", "team4", "team5", "team6", "theStar" };
+    for (size_t i = 0; i < 8; ++i)
+    {
+        CHECK(decodePlace(named[i + 1]->body).name == order[i]);
+    }
+    const uint16_t depths[] = { 43, 44 };
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const ParsedTag& added = *named[6 + i];
+        const Placed     bar   = decodePlace(added.body);
+        CHECK(bar.name == "team" + std::to_string(5 + i));
+        CHECK(bar.character == 94);
+        CHECK(bar.depth == depths[i]);
+        CHECK(!bar.scaled);
+        CHECK(bar.x == 3443);
+        CHECK(bar.y == 1877);
+        CHECK(added.raw.size() == named[5]->raw.size());
+        CHECK(added.raw[0] == named[5]->raw[0]);
+        CHECK(added.raw[1] == named[5]->raw[1]);
+    }
+
+    UNSCOPED_INFO("the sprite and file lengths follow the two added tags");
+    CHECK(path->body.size() == sourcePath->body.size() + 2 * named[5]->raw.size());
+    CHECK(patched.size() == source.size() + 2 * named[5]->raw.size());
+
+    UNSCOPED_INFO("every tag in the path but its script is copied as it was");
+    size_t kept = 0;
+    for (const ParsedTag& original : sourceInner)
+    {
+        for (const ParsedTag& child : inner)
+        {
+            kept += child.raw == original.raw ? 1 : 0;
+        }
+    }
+    CHECK(kept == sourceInner.size() - 1);
+
+    UNSCOPED_INFO("the root guard and hide loop count seven");
+    const Bytes& root = tags[tags.size() - 3].raw;
+    CHECK(countBytes(root, lessGuard(2, 7)) == 1);
+    CHECK(countBytes(root, lessGuard(1, 7)) == 1);
+    CHECK(countBytes(root, lessGuard(2, 5)) == 0);
+    CHECK(countBytes(root, lessGuard(1, 5)) == 0);
+
+    UNSCOPED_INFO("the bar heights shrink to 9 and 15");
+    const ParsedTag* barSprite = findSprite(tags, 94);
+    REQUIRE(barSprite != nullptr);
+    CHECK(countBytes(barSprite->raw, defineLocalInteger(0, 9)) == 1);
+    CHECK(countBytes(barSprite->raw, defineLocalInteger(1, 15)) == 1);
+    CHECK(countBytes(barSprite->raw, defineLocalInteger(0, 12)) == 0);
+    CHECK(countBytes(barSprite->raw, defineLocalInteger(1, 20)) == 0);
+
+    UNSCOPED_INFO("SetLengths reads the array length and the loop outside it keeps its five");
+    CHECK(countBytes(path->raw, lengthGuard(1, 2)) == 1);
+    CHECK(countBytes(path->raw, lessGuard(1, 5)) == 1);
+    CHECK(path->raw.size() == sourcePath->raw.size() + 2 * named[5]->raw.size());
+}
+
+TEST_CASE("gfx_movie_rows_whos_winning_refuses_non_retail_structure", "[ctest][gfx-movie-rows]")
+{
+    const auto refusesWith = [](auto change)
+    {
+        WhosWinningOptions options;
+        change(options);
+        return refused(Movie::WhosWinning, whosWinningMovie(options));
+    };
+
+    UNSCOPED_INFO("a bar that is missing, moved or at another depth");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.bars = 4;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.team3Y = 1878;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.team2Depth = 35;
+                      }));
+
+    UNSCOPED_INFO("a path that already holds team5 or team6");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.bars = 6;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.bars = 7;
+                      }));
+
+    UNSCOPED_INFO("a star that is not the next tag after team4 at depth 46");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.starDepth = 47;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.extraBeforeStar = true;
+                      }));
+
+    UNSCOPED_INFO("new depths that are used or hidden by a clip layer");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.extraDepth = 43;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.extraDepth = 44;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.maskClip = 43;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.maskClip = 44;
+                      }));
+
+    UNSCOPED_INFO("a removal of either new depth, in either tag kind");
+    for (const int kind : { 1, 2 })
+    {
+        for (const uint16_t depth : { uint16_t{ 43 }, uint16_t{ 44 } })
+        {
+            CHECK(refusesWith(
+                [&](WhosWinningOptions& o)
+                {
+                    o.removeKind  = kind;
+                    o.removeDepth = depth;
+                }));
+        }
+    }
+    UNSCOPED_INFO("a removal of a depth the patch does not use is fine");
+    {
+        WhosWinningOptions other;
+        other.removeKind  = 1;
+        other.removeDepth = 45;
+        CHECK(!refused(Movie::WhosWinning, whosWinningMovie(other)));
+        other.removeKind = 2;
+        CHECK(!refused(Movie::WhosWinning, whosWinningMovie(other)));
+    }
+
+    UNSCOPED_INFO("bars outside the first frame");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.endFrame = false;
+                      }));
+
+    UNSCOPED_INFO("a missing sprite or script");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.withPath = false;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.withBarSprite = false;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.withRootScript = false;
+                      }));
+
+    UNSCOPED_INFO("a height that is not the retail value, missing or defined twice");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.minHeight = 13;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.maxHeight = 21;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.withMaxHeight = false;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.twiceHeight = true;
+                      }));
+
+    UNSCOPED_INFO("a root guard or hide loop that is not at five");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.guardLimit = 6;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.hideLimit = 6;
+                      }));
+
+    UNSCOPED_INFO("a SetLengths loop that is not at five, a function of another size or no length name");
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.loopLimit = 6;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.codeSize = 291;
+                      }));
+    CHECK(refusesWith([](WhosWinningOptions& o)
+                      {
+                          o.lengthName = "other";
+                      }));
+
+    UNSCOPED_INFO("a patched movie is not patched twice");
+    const auto once = rerevved::gfx_movie_rows::PatchMovie(Movie::WhosWinning, whosWinningMovie());
+    REQUIRE(!once.bytes.empty());
+    CHECK(refused(Movie::WhosWinning, once.bytes));
+
+    UNSCOPED_INFO("the other movies' structure");
+    CHECK(refused(Movie::WhosWinning, winLoseMovie()));
+    CHECK(refused(Movie::WhosWinning, stagingMovie()));
+    CHECK(refused(Movie::StagingScreen, whosWinningMovie()));
+    CHECK(refused(Movie::WinLoseScreen, whosWinningMovie()));
+    CHECK(refused(Movie::WhosWinning, Bytes{}));
+}
+
+std::string environmentValue(const char* name)
+{
+    std::string value;
+#if defined(_WIN32)
+    char*       text   = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&text, &length, name) == 0 && text)
+    {
+        value = text;
+    }
+    std::free(text);
+#else
+    if (const char* text = std::getenv(name))
+    {
+        value = text;
+    }
+#endif
+    return value;
+}
+
+// Manual: set REREVVED_STAGING_GFX to the player's gfx_stagingscreen.gfx and, optionally,
+// REREVVED_STAGING_GFX_OUT to a path that receives the patched movie.
+TEST_CASE("gfx_movie_rows_staging_patches_supplied_retail_movie", "[.][manual][gfx-movie-rows]")
+{
+    const std::string input = environmentValue("REREVVED_STAGING_GFX");
+    if (input.empty() || !std::filesystem::is_regular_file(input))
+    {
+        SKIP("Set REREVVED_STAGING_GFX to a retail gfx_stagingscreen.gfx");
+    }
+    std::ifstream file(input, std::ios::binary);
+    const Bytes   source{ std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>() };
+    const auto    result = rerevved::gfx_movie_rows::PatchMovie(Movie::StagingScreen, source);
+    INFO(result.reason);
+    REQUIRE(!result.bytes.empty());
+    if (const std::string output = environmentValue("REREVVED_STAGING_GFX_OUT"); !output.empty())
+    {
+        std::ofstream out(output, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(result.bytes.data()),
+                  static_cast<std::streamsize>(result.bytes.size()));
+    }
+}
+
+// Manual: set REREVVED_WHOSWINNING_GFX to the player's gfx_whoswinning.gfx and, optionally,
+// REREVVED_WHOSWINNING_GFX_OUT to a path that receives the patched movie.
+TEST_CASE("gfx_movie_rows_whos_winning_patches_supplied_retail_movie", "[.][manual][gfx-movie-rows]")
+{
+    const std::string input = environmentValue("REREVVED_WHOSWINNING_GFX");
+    if (input.empty() || !std::filesystem::is_regular_file(input))
+    {
+        SKIP("Set REREVVED_WHOSWINNING_GFX to a retail gfx_whoswinning.gfx");
+    }
+    std::ifstream file(input, std::ios::binary);
+    const Bytes   source{ std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>() };
+    const auto    result = rerevved::gfx_movie_rows::PatchMovie(Movie::WhosWinning, source);
+    INFO(result.reason);
+    REQUIRE(!result.bytes.empty());
+    if (const std::string output = environmentValue("REREVVED_WHOSWINNING_GFX_OUT"); !output.empty())
+    {
+        std::ofstream out(output, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(result.bytes.data()),
+                  static_cast<std::streamsize>(result.bytes.size()));
+    }
 }
 
 TEST_CASE("gfx_movie_rows_refuses_non_retail_structure", "[ctest][gfx-movie-rows]")

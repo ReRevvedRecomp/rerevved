@@ -788,7 +788,7 @@ void testHookUnmatched()
         query           = chineseLibrary(mode);
         query.cityOwner = 4;
         unmatched(query, "a city owned by another player is native");
-        for (int32_t owner : { -1, registry::kPlayerCount, registry::kPlayerCount + 1, INT32_MIN, INT32_MAX })
+        for (int32_t owner : { -1, 8, 9, INT32_MIN, INT32_MAX })
         {
             query            = chineseLibrary(mode);
             query.ownerIndex = owner;
@@ -805,13 +805,18 @@ void testHookUnmatched()
         query.cityOwner  = registry::kPlayerCount - 1;
         UNSCOPED_INFO("the last owner slot matches");
         REQUIRE(registry::EvaluateCachePhase(query).status == registry::HookStatus::kMatched);
+        query            = chineseLibrary(mode);
+        query.ownerIndex = 6;
+        query.cityOwner  = 6;
+        UNSCOPED_INFO("owner 6 matches");
+        REQUIRE(registry::EvaluateCachePhase(query).status == registry::HookStatus::kMatched);
         setAmount(3);
     }
     for (int32_t mode : { -2, 1, 2, INT32_MIN, INT32_MAX })
     {
         unmatched(chineseLibrary(mode), "other modes are native");
     }
-    static_assert(registry::kPlayerCount == 6);
+    static_assert(registry::kPlayerCount == 8);
     for (auto mode : { registry::kModeCacheOnly, registry::kModeCredit })
     {
         auto query         = chineseLibrary(mode);

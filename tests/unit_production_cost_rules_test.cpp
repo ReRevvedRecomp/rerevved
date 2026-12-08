@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 #include <rex/kernel/init.h>
 #include <rex/memory/utils.h>
@@ -249,4 +250,20 @@ TEST_CASE("unit_production_cost_hook_city_owner", "[ctest][unit-production-cost-
     REQUIRE(costScalar.u64 == 0xABCDEF000000000Aull);
     REQUIRE(cityOffset.u64 == 0x12345678000000BCull);
     REQUIRE(unitType.u64 == (0x8765432100000000ull | UNIT_TYPE_WARRIOR));
+
+    // City 1 owner byte: ordinal 6 is the seventh civilization slot.
+    // Ordinal 8 would read the table that follows the eight civilization words.
+    rex::memory::store_and_swap<uint32_t>(memory->TranslateVirtual(0x830ECD28 + 6 * 4), CIVILIZATION_AZTEC);
+    rex::memory::store_and_swap<uint32_t>(memory->TranslateVirtual(0x830ECD28 + 7 * 4), 0xFFFFFFFFu);
+    rex::memory::store_and_swap<uint32_t>(memory->TranslateVirtual(0x830ECD28 + 8 * 4), CIVILIZATION_AZTEC);
+    for (const auto [owner, expected] : { std::pair<uint8_t, uint64_t>{ 6, 5 },
+                                          std::pair<uint8_t, uint64_t>{ 7, 0xABCDEF000000000Aull },
+                                          std::pair<uint8_t, uint64_t>{ 8, 0xABCDEF000000000Aull } })
+    {
+        *memory->TranslateVirtual<uint8_t*>(kCityOwner) = owner;
+        costScalar.u64                                  = 0xABCDEF000000000Aull;
+        ApplyUnitProductionCostPercent(cityOffset, unitType, costScalar);
+        UNSCOPED_INFO("owner " << int{ owner });
+        REQUIRE(costScalar.u64 == expected);
+    }
 }

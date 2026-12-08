@@ -130,6 +130,7 @@ add_executable(rerevved_tests
     src/resync_record.cpp
     src/network_admission.cpp
     src/join_refusal_hooks.cpp
+    src/human_limit_hooks.cpp
     src/lobby_content_watch.cpp
     src/host_mod_match.cpp
     src/terrain_yield_rules.cpp
@@ -148,6 +149,7 @@ add_executable(rerevved_tests
     tests/advisor_popups_test.cpp
     tests/ai_civilizations_test.cpp
     tests/ai_civilization_setup_test.cpp
+    tests/human_limit_test.cpp
     tests/ai_economy_settings_test.cpp
     tests/custom_achievements_test.cpp
     tests/ai_economy_hooks_test.cpp
