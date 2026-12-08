@@ -198,6 +198,11 @@ public:
         return staged_ != state_.applied;
     }
 
+    bool LiveApply() const
+    {
+        return state_.liveApply;
+    }
+
     // Requires changes or live Lua, a valid list, and no lock.
     bool CanApply() const;
 

@@ -200,8 +200,7 @@ inline int RunNativePixelLodOriginal(const NativePixelLodOriginalParams& params,
     return RunNativePixelLodOriginal(params, nullptr, result, error);
 }
 
-// Construction pieces shared by the fixture builder (native_pixel_lod_fixture.cpp)
-// and the Original oracle (native_pixel_lod_original.cpp).
+// Construction pieces of the fixture builder (native_pixel_lod_fixture.cpp).
 namespace pixel_lod_parts
 {
 

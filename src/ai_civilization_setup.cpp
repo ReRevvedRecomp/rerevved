@@ -2,9 +2,11 @@
 
 #include "ai_civilizations.h"
 
+#include <array>
 #include <bit>
 
 #include <rex/logging.h>
+#include <rex/memory/utils.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
@@ -165,7 +167,7 @@ void configure()
         reject("unsupported_layout");
         return;
     }
-    const int32_t nativeHumans = std::popcount(humans & kCivilizationSlots);
+    const int32_t nativeHumans = std::popcount(humans & (network ? kNetworkCivilizationSlots : kCivilizationSlots));
     int32_t       ai           = state.requested;
     int32_t       count        = state.requested + 2;
     int32_t       barbarian    = state.requested + 1;
@@ -282,6 +284,11 @@ void ConfigureExpandedAiSetup()
     rerevved::ai_civilizations::configure();
 }
 
+void ScanAllHumanOrdinals(PPCRegister& count)
+{
+    count.u64 = rerevved::ai_civilizations::HumanScanCount(count.u32);
+}
+
 void PreserveExpandedAiSetup(PPCRegister& count, PPCRegister& barbarian)
 {
     if (rerevved::ai_civilizations::ExpandedCount() != 0)
@@ -289,4 +296,50 @@ void PreserveExpandedAiSetup(PPCRegister& count, PPCRegister& barbarian)
         count.u64     = rerevved::ai_civilizations::ExpandedCount();
         barbarian.u64 = rerevved::ai_civilizations::ExpandedBarbarian();
     }
+}
+
+bool RedrawLaterHumanDuplicate(PPCRegister& player)
+{
+    namespace civ = rerevved::ai_civilizations;
+    if (player.s32 < 0 || player.s32 >= civ::kCivilizationOrdinals)
+    {
+        return false;
+    }
+    auto* kernel = REX_KERNEL_STATE();
+    auto* memory = kernel ? kernel->memory() : nullptr;
+    if (!memory)
+    {
+        return false;
+    }
+    const auto readable = [memory](uint32_t address, uint32_t size) -> const uint8_t*
+    {
+        auto* heap = memory->LookupHeap(address);
+        if (!heap || memory->LookupHeap(address + size - 1) != heap ||
+            (static_cast<uint32_t>(heap->QueryRangeAccess(address, address + size - 1)) &
+             static_cast<uint32_t>(rex::memory::PageAccess::kReadOnly)) == 0)
+        {
+            return nullptr;
+        }
+        return memory->TranslateVirtual<const uint8_t*>(address);
+    };
+    const auto* humans = readable(civ::kHumanMaskGlobal, 4);
+    const auto* count  = readable(civ::kPlayerCountGlobal, 4);
+    const auto* flagA  = readable(civ::kSelectionFlagA, 2);
+    const auto* flagB  = readable(civ::kSelectionFlagB, 2);
+    const auto* table  = readable(civ::kCivilizationTable, 4 * civ::kCivilizationOrdinals);
+    if (!humans || !count || !flagA || !flagB || !table)
+    {
+        return false;
+    }
+    std::array<uint32_t, civ::kCivilizationOrdinals> civilizations{};
+    for (int32_t i = 0; i < civ::kCivilizationOrdinals; ++i)
+    {
+        civilizations[i] = rex::memory::load_and_swap<uint32_t>(table + 4 * i);
+    }
+    return civ::RedrawsForLaterHuman(civilizations,
+                                     rex::memory::load_and_swap<uint32_t>(humans),
+                                     static_cast<int32_t>(rex::memory::load_and_swap<uint32_t>(count)),
+                                     player.s32,
+                                     rex::memory::load_and_swap<uint16_t>(flagA),
+                                     rex::memory::load_and_swap<uint16_t>(flagB));
 }

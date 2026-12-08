@@ -207,7 +207,13 @@ console, subject to their persistence policy.
 
 The overlay bindings are `bind_settings`, `bind_mod_manager`,
 `bind_achievements` and `bind_fps_counter`. A binding saved to config keeps
-its saved key. Overlays accept mouse and keyboard input, not controller
+its saved key. The title registers `bind_screenshot` (default `PrintScreen`)
+beside them in `App::OnPostSetup`. A press, not a key repeat, captures the
+presenter's guest output on the UI thread and writes
+`screenshots/ReRevved_<date>_<time>.png` under the active user data root
+([`screenshots.h`](../src/screenshots.h)); a name already in use gets a
+numbered suffix. The image excludes overlays, and the native renderer has no
+presenter image to capture. Overlays accept mouse and keyboard input, not controller
 navigation. The title's input layer keeps overlay input separate from guest
 controller input.
 
@@ -837,8 +843,8 @@ after restart." or "Takes effect in the next game.". "Changed for this
 session, but it could not be saved." and "That value was not accepted." replace
 that note until the highlight moves; a rejected value changes nothing.
 
-**Mods page.** The second page has three tabs, Packages, Assets and Maps, on a tab
-strip with LB and RB at its ends (LB and RB wrap around the three tabs, are ignored while a
+**Mods page.** The second page has two tabs, Mods and Maps, on a tab
+strip with LB and RB at its ends (LB and RB wrap around the two tabs, are ignored while a
 mod is picked up or a question is up, and a switch ends the frame's input). Each
 tab keeps its highlighted row and its scroll while the screen is open (a tab
 switch never scrolls to the highlight; only moving the selection does, and a
@@ -847,8 +853,13 @@ hidden). Entering the Mods page reads the catalogs again from disk once
 (`Runtime::RescanModCatalog` and `RescanAssetOverlayCatalog`, F2's Rescan
 buttons, and the `maps` folder beside the executable), so packages installed or repaired while the screen is open appear;
 the rescan is synchronous on the UI thread, never per frame. The
-panel's title strip shows "N installed, M enabled" for the shown tab. The
-Packages tab lists every installed mod package from the same
+panel's title strip shows "N installed, M enabled" for the shown tab (the Mods
+tab counts both of its sections). The Mods tab is one scrolling list of sections,
+each under a header line and numbered from 1 inside itself; an empty section has
+no header, and "No mod packages are installed." shows once when every section is
+empty. Gameplay is first and Visuals is last; the section list is the page's
+`kModsSections` and the index arithmetic is `src/mods_sections.h`. The Gameplay
+section lists every installed mod package from the same
 runtime catalog the F2 manager reads (`Runtime::mod_catalog`), with the enabled
 ones first in load order (numbered, on a tinted row with a ticked box) and the
 disabled ones after them by name, as F2 sorts them. Each row has the package's icon (the manifest icon, a
@@ -863,8 +874,9 @@ problem, "Save changes to replace the invalid loadout." with the first problem
 of the saved file, "Unsaved changes", "Restart required for saved changes.", and
 the first non-blocking catalog warning.
 
-The Assets tab is F2's Asset Overrides tab through the same model
-(`src/assets_list.*` maps the catalog; `src/mods_list.*` holds the edits). It
+The Visuals section is F2's Visuals section through the same model
+(`src/assets_list.*` maps the catalog; `src/mods_list.*` holds the edits), one
+`mods_list::Model` per section. It
 lists the packs of `Runtime::asset_overlay_catalog` the same way (enabled packs
 first in priority order, the rest by name, each with its version, author, first
 diagnostic or description, and Enabled or Disabled; no icon, never native) and
@@ -883,11 +895,15 @@ the asset overlay loadout.". F2's asset pane has no multiplayer lock and none
 applies here (the lock reason covers only mod loadouts). F2's Rescan button is
 not on the page; the rescan on entry stands in for it.
 
-Up and Down (pad or arrows) move the highlight and stop at the ends. A (Enter)
-enables or disables the highlighted mod. Enabling appends it to the end of the
+Up and Down (pad or arrows) move the highlight through the rows of every
+section as one list, stop at its first and last rows, and never land on a
+header; the highlight crosses from the last Gameplay row to the first Visuals
+row and back, skipping an empty section. A (Enter)
+enables or disables the highlighted mod, in the section the highlight is in. Enabling appends it to the end of the
 load order, as F2 does, so the highlight follows the mod into the enabled block.
 X (key X) picks up the highlighted enabled mod: Up and Down then move it within
-the enabled mods (never into the disabled ones), A or X drops it where it is,
+the enabled mods of its own section (never into the disabled ones or another
+section), A or X drops it where it is,
 and B puts it back where it was picked up. LB, RB, LT and RT (page switching)
 are ignored while a mod is picked up. Y (key Y) applies. X and Y are read from
 the captured pad directly, since the SDK maps neither to an ImGui key, and the
@@ -898,7 +914,12 @@ it up or down one place, and the wheel scrolls. The footer prompts show only
 what can be done now: A (Enable, Disable or Remove), X (Move) on an enabled
 row, Y (Apply) when Apply would do something, and B (Back).
 
-Apply is F2's Save changes: it calls `Runtime::ApplyModLoadout` with the
+Apply is F2's Save changes on every section of the tab: Gameplay first, then
+Visuals, each through its own apply path. When any section has edits, only the
+sections with edits to write or, for Gameplay, a live Lua apply to run are
+visited, so an unchanged section with an invalid file does not ask to be
+replaced. With no edits anywhere every section is visited, which writes a
+missing order file and offers to replace an invalid one. For Gameplay it calls `Runtime::ApplyModLoadout` with the
 staged list, which validates it, writes `mod_order.txt` and, with the Lua rules
 host, replaces the Lua rules at once; native mods wait for a restart, which the
 footer reports. It is offered when the staged list differs from the saved one,
@@ -910,29 +931,29 @@ packages?" first (A Replace, B Keep), also when the SDK reports that only on
 the write. A failure shows the SDK's first diagnostic, or "Could not save the
 mod loadout.", and keeps the staged list.
 
-The Maps tab is the Assets tab for map packs and never appears in Assets. It
+The Maps tab is the Visuals section for map packs and never appears there. It
 lists the packs in the `maps` folder beside the executable (`src/maps_tab.*`
 scans it with `DiscoverAssetOverlayCatalog` and reads and writes the profile's
 `map_order.txt` through the SDK's order-file functions, since the runtime keeps
-no maps catalog), through the same model and rows as Assets, with "No map packs
+no maps catalog), through the same model and rows as Visuals, with "No map packs
 are installed." when the folder is empty. A pack is enabled and ordered only
 there, never by `asset_order.txt`. Y saves `map_order.txt`, which takes effect
 on the next launch: the footer reads "Restart required for saved changes."
 while the saved order differs from the one `map_packs::RegisterSelected` was
 given at launch, and saving the startup order again clears it. The SDK's
 unknown-field warning for the `[map_pack]` table is not shown. Its
-discard, replace and invalid-order questions and diagnostics follow the Assets
-tab's, worded for map packs.
+discard, replace and invalid-order questions and diagnostics follow the Visuals
+section's, worded for map packs.
 
 B with pending changes (F2's discard popup) asks "Discard enabled and
-load-order changes?" ("Discard asset overlay enable and priority changes?" on the
-Assets tab): A discards them and closes the screen, B keeps editing. With edits
-on several tabs the Packages question comes first and, once discarded, the Assets
-and then the Maps question follow on their tabs (no key or pad press acts on it until a
+load-order changes?" ("Discard asset overlay enable and priority changes?" for the
+Visuals section): A discards them and closes the screen, B keeps editing. With edits
+in several places the Gameplay question comes first and, once discarded, the Visuals
+and then the Maps question follow, each on its own section or tab (no key or pad press acts on it until a
 frame has drawn it, and its buttons ignore a click on that frame), as F2 asks about the mods and then the asset
 overrides; the screen closes after the last answer. B on Settings or
 Achievements with pending changes switches to the Mods page, to the tab with
-edits (Packages first), and asks the same question. Opening the F1 Settings window over pending Mods
+edits (Mods first, Gameplay before Visuals), and asks the same question. Opening the F1 Settings window over pending Mods
 changes does the same: an open picker, pick-up or question ends first,
 Settings is put away and kept away for as long as the question is up (a second
 press of its key is closed again), the press that opened it does not answer
@@ -952,6 +973,13 @@ is up, only A and B act. The multiplayer lock (`SetModLoadoutLockProvider`, from
 `gameplay_session::RuleReplacementAllowed`) shows the provider's reason, "Mods
 can't be changed during a multiplayer game.", in the footer, dims the rows, and
 makes them read-only; the highlight still moves so descriptions stay readable.
+The footer note is the most pressing one of the tab's sections: a
+move hint, a failed save or a validation error, then unsaved changes, then a
+required restart, then a lock, then a catalog warning; a tie goes to the earlier
+section, so one section's save failure or restart notice shows over another's lock. A
+replace question that Save changes raises is asked at once for its section and
+the sections after it are saved once it is answered, Replace or Keep (Keep
+leaves that section unsaved).
 The list is read again every 30 frames, when the page is shown, and after
 every change; a refresh keeps pending edits, and with none pending the list
 follows what F2 saved. Package names and descriptions are shown as written; the
@@ -1215,7 +1243,9 @@ Otherwise the retail callback runs.
 
 The `combat_speed` setting accepts `normal` or `fast` and defaults to `normal`.
 `fast` uses the guest's native faster combat presentation pace while preserving
-resolution and completion. Network games always use the normal pace.
+resolution and completion. A battle between two air units has no native faster
+pace. There `fast` plays the native sequence at four times its rate. Network
+games always use the normal pace.
 
 ## Unit movement setting
 
@@ -1338,57 +1368,6 @@ choice records: anchor, ring terrain mix, chosen coordinates, override use and
 final identities. It defaults to `false`; skipped resources always log.
 Legendary records include player, tile, terrain, ordinal, override use, skip
 reason and final identity.
-
-`resource_identity_trace=true` enables a read-only identity and yield observer, default
-off. At `0x82CF15C4`, it records calls with a nonempty override snapshot only
-when the physical index exactly matches a record. Each decision includes the
-reader's caller LR, input coordinates/player, full r11, r8 before/after, r7 terrain base,
-terrain byte and flag indicating a successful read, snapshot address/count and
-override decision.
-A terrain mismatch is reported separately from an applied override.
-
-A wrapper around reader `0x82CF1558` records returned ordinals for matching
-indices, including early native absence returns. Food caller LR is `0x82CF1F10`;
-production caller LR is `0x82CF1CB0`. A return's `decision_seq` links a newly
-logged decision from the same call; zero means that decision was suppressed or
-the call did not reach the override site. Returns also include the decision,
-or `native return` for early exits. After a clear, the last nonempty tile
-list remains a trace filter: `retained_watch=true` with `count=0` identifies
-native reads while the snapshot is empty. Tiles chosen only by a future
-publication cannot be identified before that first publication. For each
-caller LR, tile index and player key, decisions and returns are independently
-logged only when r8 after or the returned ordinal, respectively, or the decision
-changes. A bounded map retains up to 4096 keys and resets on every publish or
-clear, so the first decision and return for each key are logged again.
-
-Wrappers around food `0x82CF1CE8`, production `0x82CF1AF0` and trade
-`0x82CF17C8` log caller LR, raw coordinates, city input r5, player input r6
-and returned yield. They include exact override indices, indices normalized
-with the live map bounds, and all out-of-bounds inputs. Raw and wrapped indices
-remain separate; observation never normalizes the guest registers. Food steps
-record native/effective terrain food, city terrain bonuses, terrain ability
-arguments/results, the tile bitmask/count and bonus gates, identity/class,
-`0x82CF1F30 -> 0x82CF0630` ordinal and contribution, and the final player
-modifier before/after division. Each step includes its total and resolved player.
-City `0x82D13978` owner calls retain the same per-tile inputs; when any worked
-tile matches an override, `0x82D13F2C` logs the city's summed work-tile food,
-production and trade before later city modifiers. Settlers `0x82D931B8` logs
-coordinates and food; `0x82D931D0` logs the icon, incoming food and cached food
-at icon `+0x74`, with a flag indicating a successful read. Yield results
-are deduplicated by
-owner, caller, raw coordinates, both context inputs and result; intermediate,
-city and overlay samples also include their observed values in bounded keys.
-All sample histories reset on publish/clear and use the retained tile watch.
-
-Publish and clear records include previous/current tile-index:ordinal lists,
-counts, source function/line and reasons such as setup publish, load reset clear
-and sidecar restore. Snapshot addresses identify the retained objects in flight;
-sequence numbers order log emission, and a concurrent publication can become
-visible before its notification is logged. All sites share one process-wide
-sequence capped at 4096 events, followed by one truncation marker. Publish and
-clear events are never deduplicated and share that cap. Restart for
-each comparison if the cap is reached. A truncated trace cannot establish
-complete ordering. The observer performs no guest stores or extra guest calls.
 
 Snapshot schema 1 encodes a version byte, big-endian U16 record count and packed
 U16 index/U8 ordinal triples. With [Save sidecar](#save-sidecar) enabled, a matching
@@ -1594,22 +1573,10 @@ fallback selection and command delivery remain native. These instruction
 boundaries do not establish a fixed spawn multiplier, departure rate, forced
 attacks or complete Beta Centauri parity.
 
-The diagnostic `--raging_barbarians_trace=true` is off by default. It logs
-cumulative override hits, verified barbarian unit creations and native
-allocation failures. It also logs the frozen selection, native/effective input, weighted
-presence, mode, production credit, city coordinates and creator result. It
-logs aggression overrides with city ordinal, native/effective `a` and `R`.
-The read-only departure observer at `0x82CC1308` logs weighted defenders,
-`R`, the unit weight byte and whether the local hold clears or retains the
-selected target. The production observers run at `0x82D1544C` and
-`0x82D15AB4`. A creation is counted only when
-a valid returned slot has the requested owner/type and matches the city's
-coordinates; slot `0` is valid and `-1` is failure. `production_at_return`
-precedes the native cost subtraction. Counters cover events while tracing is
-enabled in the current process. Actual session child/result identity, a
-completed presence rebuild and an ordered join with readers of the same cell remain
-conditional. Runtime spawn cadence, save/load acceptance and delivered or
-executed departures and attacks require gameplay validation.
+Actual session child/result identity, a completed presence rebuild and an
+ordered join with readers of the same cell remain conditional. Runtime spawn
+cadence, save/load acceptance and delivered or executed departures and attacks
+require gameplay validation.
 
 ## Gameplay One City Challenge
 
@@ -1664,15 +1631,10 @@ Civilization selection precedes the freeze. Its Mongolian Ancient ability
 text reads **Start with Horseback Riding** while the live OCC checkbox is
 checked. Otherwise it uses native text or text published by mods.
 
-The diagnostic `--occ_trace=true` is off by default. It logs blocked Settlers
-comparisons, the shared policy identity and `R`, AI no-choice exits, village
-Settlers replacements, reward applications, owned city indices, population
-before/after, cap skips, helper entry/return mask samples and marker
-retention. An application completes only after all owned cities have been
-visited. Helper calls must return while retaining city owner/population, saved
-frames, and marker memory. Actual mask
-production/order and session-child dispatch/lifetime remain runtime acceptance
-conditions; entry/return mask samples alone do not prove intermediate reads.
+An application completes only after all owned cities have been visited. Helper
+calls must return while retaining city owner/population, saved frames, and
+marker memory. Actual mask production/order and session-child dispatch/lifetime
+remain runtime acceptance conditions.
 Village Gold instead of Settlers on Chieftain and Warlord, human and AI
 rejection, continuation of turns with no candidates, one reward per
 milestone, cap behavior, later tiers, and checkbox changes across new games
@@ -2010,6 +1972,16 @@ holds their selection and arithmetic. Static evidence is in rerevved-research ma
   hook reports UEA8 inactive at its threshold call (return PC `0x82CF10FC`) when
   `B` in r31 is 0 through 19 unsigned, so those baselines stay `B`. Larger
   baselines keep the native discount and negative baselines stay native.
+- **Great Wall segments.** A city view draws the Great Wall only while its
+  wonder entry list holds normalized wonder 1. The world pass that creates the
+  entries of built wonders skips that wonder at `0x82D58428`. The other creators
+  are the pass for a wonder under construction and the city screen's item list,
+  so a view of the owning city can lack the entry and hide the built wall. A
+  hook on the city view refresh `sub_82E25EA8` calls the native entry creator
+  `sub_82E25860` after the refresh when the wonder table names the view's city
+  and the list has no such entry. The next refresh builds the wall and its
+  prune keeps the entry. Other wonders, the wonder table and the wall's defense
+  are unchanged.
 - **AI Spy missions.** `config/spy_mission_ai_hooks.toml` holds this hook.
   The AI unit filter sends a newly created Spy at the nearest city with a bare
   city number, which the Spy effect reads as mission 0, Disrupt defensive
@@ -2415,13 +2387,14 @@ time.
 ## Multiplayer gameplay snapshots
 
 [Online play](online-play.md#gameplay-settings-and-mods) describes the player
-settings and compatibility requirements. The version-9 title payload in
+settings and compatibility requirements. The version-10 title payload in
 [host_settings.cpp](../src/host_settings.cpp) carries AI count from 0 to 6,
 Resources, Raging Barbarians, OCC, the AI research, production, gold, food and
 culture bonus percentages (0 to 200), the technology cost multiplier (1 to 100, the byte after the unit movement byte), Domination minimum turns (5 or 10), combat
 speed, the Turn Limit index (0 to 4), the Starting Era index (0 to 4), the
 multiplayer AI difficulty (2, 3 or 4), the spaceship scene skip (0 or 1), unit movement (0 normal, 1 fast, 2 instant)
-and Game of the Week selections. Peers reject any other version.
+and Game of the Week selections, then each mod's ID, version, display name
+and rank in the host's load order. Peers reject any other version.
 The override applies to that game and leaves local CVars unchanged.
 
 Before gameplay settings are frozen for a new game,
@@ -2429,10 +2402,22 @@ Before gameplay settings are frozen for a new game,
 `PrepareForGame` and waits up to 15 seconds for a ready authenticated snapshot.
 Lobby bytes do not satisfy this requirement. The host captures its current
 provider for each game. Joiners request that game's fresh snapshot.
-`ResolveForGame` requires ready host or received status, a valid version-9
+`ResolveForGame` requires ready host or received status, a valid version-10
 payload, complete matching package IDs and versions, and matching verified Lua
 digests when mod content is present. Old, missing, malformed, truncated or
 unverified data rejects setup without a local gameplay fallback.
+
+A joiner whose lobby comparison fails first tries to take the host's loadout.
+[`host_mod_match`](../src/host_mod_match.cpp) plans the host's mods in rank order
+from the installed catalog, applies them on the UI thread through the SDK's
+non-persisting `ApplyModScriptLoadout`, and checks the comparison again. It
+never writes `mod_order.txt`. The lobby watch asks for the saved loadout back
+once the session is gone, the gameplay snapshot reports the frontend and rule
+replacement is allowed, and a refused ready press retries the match. A ready
+press is refused while a match is queued or running. The host data provider
+waits up to two seconds for a pending restore before it encodes, so a lobby
+opened right after leaving a host describes the saved loadout. Each outcome
+logs a `Host mods:` line.
 
 The [new-game wrapper](../src/start_resources_runtime.cpp) classifies the current
 setup mode before entering `SetupGate`: 1/2 are local, 3 is a load, and 4/5/6
@@ -2781,13 +2766,22 @@ zero. Game of the Week, restricted civilization selections and the native
 special two-player setup retain their native participant counts.
 
 In multiplayer the host snapshot value R (0 to 6) applies to every peer. With H
-humans in the five native civilization slots, the setup keeps A = min(R, 7 - H)
+humans in civilization slots 0 to 6, the setup keeps A = min(R, 7 - H)
 ordinary AI and uses N = max(6, H + A + 1, highest human ordinal + 2)
 participants with Barbarians in slot N - 1. It widens the native layout only
 when N exceeds 6 and N is at most 8 with every human below the Barbarian slot;
 otherwise the native layout and the removal limit apply. The setup logs the
 request, H, A, N, Barbarian slot and human mask. Peers do not compare rosters; a
 mismatch appears as a desync.
+
+The native AI civilization draw in `0x82D217C8` compares a drawn civilization
+only with lower player ordinals. A midasm hook at `0x82D22F58`, before that
+scan, also compares it with every human at a higher ordinal below the player
+count at `0x82F700AC`, using the civilization table at `0x830ECD28` and the
+human mask at `0x8312E608`. On a match it jumps back to the draw at
+`0x82D22DF0`. A game with either restriction halfword (`0x8314F1CC`,
+`0x8314F1D0`) set keeps the native draw. The hook reads guest memory only and
+never fires with a single human at ordinal 0.
 
 - A game with one human keeps at least one AI civilization, so 0 (**None**)
   applies only to multiplayer games with two or more humans. Domination then
@@ -2820,6 +2814,38 @@ number of removed units and a digest of the removed units, so two peers can
 compare their logs. When the limit removes no civilization,
 the line says `unchanged` and gives the limit, slot layout, human player mask,
 network game flag and local player instead.
+
+The Who's Winning screen fill at `0x82E56290` ranks five civilizations for each
+of four victory paths. In a widened layout whose screen was built with the
+patched movie described below, midasm hooks in
+[gameplay_hooks.toml](../config/gameplay_hooks.toml) rank every civilization
+below the Barbarian slot instead, so six or seven. They replace the literal 5
+in the five rank vector sizes, the pair vector helper at `0x821C4860` (its
+size compare, both append counts and the shrink end), the bar count sent to the
+movie at `0x82E56640` and the five rank loop bounds. The loops read the
+per-civilization tables at `0x830ECB40`, `0x830ECB84`, `0x830ECBE4`,
+`0x830ECC08`, `0x830ECD28`, `0x830ED2D8`, `0x830ED3F8`, `0x830ED41C` and
+`0x830EDD08`, which the save serializer writes as 8 or 9 words each (16 for
+`0x830ECC08` and 64 for `0x830ED2D8`), so entries 5 and 6 exist. Retail and
+two-player layouts, and widened layouts whose screen uses the retail movie,
+keep the native literal 5.
+
+In a widened layout the game also reads your own `gfx_whoswinning.gfx` from
+`Common0.FPK` and shows a copy as `GFX_WhosWinningRows.gfx`. Each victory path
+gets two more ranking bar clips (`team5` and `team6`), the clip hiding and bar
+width loops cover seven bars, and the bar heights shrink from 12 and 20 to 9 and
+15 pixels so seven bars stay legible. The screen constructor hook records
+whether it substituted the copy, and the fill ranks more than five civilizations
+only when it did. A movie that does not match the retail layout, including one
+that already has the new clips or removes their depths, is left unchanged and
+logged, and the fill then ranks five.
+
+The online lobby lists seven players when the session's human limit is above
+four. The game then reads your own `gfx_stagingscreen.gfx` from `Common0.FPK`,
+adds list rows 5 to 7 with their portraits, clocks and check marks and a second
+portrait mask for them, shrinks the list to 57 percent and starts with seven
+options, and shows the copy as `GFX_StagingScreenRows.gfx`. A movie that does
+not match the retail layout is left unchanged and logged.
 
 ## Host left notice
 
@@ -3065,8 +3091,8 @@ The renderer selection and a successful build do not certify graphics coverage.
 The settled guest behavior belongs in [`scaleform-gfx.md`](scaleform-gfx.md).
 
 The scene capture, route trace, shader harvest, Xenos frame reference, label
-adapter capture and guest API call counts, and the `native_draw_replay` and
-`native_vulkan_draw_compare` tools, exist only in a developer build
+adapter capture and guest API call counts, and the `native_draw_replay`
+tool, exist only in a developer build
 (`REREVVED_DEVELOPER=ON`, see [Development](development.md#developer-build)).
 The player build does not define their console variables, and its draw, clear
 and resolve consumes have no recorder reason to run Original; the consume
@@ -6988,43 +7014,9 @@ only with `--native_resolve_graph` and sends recorded graph passes as segments
 during the epoch. With false, the swap submits the open resolves as one
 segment.
 
-`--native_resolve_alias` is read only at startup and is true by default. It is
-effective only with `--native_resolve_graph` and keeps a table of off-screen
-resolves by
-destination. A resolve enters it when recorded, which arms the guest write
-notice over the destination, and a graph segment admits it with its texture.
-The swap that closes its epoch, a later resolve over its destination, an image
-the ledger never writes, a guest write reported after it was recorded, or a
-host write over the destination ends it. Before a family reads a texture
-fetch's bytes it asks the table. A fetch matches when its base page lies in an
-admitted resolve's destination, in the open epoch and chain, and it reads
-k_8_8_8_8 (6) or k_2_10_10_10_AS_16_16_16_16 (54) with the destination's exact
-layout, covering the whole copy; its texture samples with the fetch's swizzle,
-red and blue exchanged for a swapped copy. Packed guest words match only on a
-renderer with castable storage: the app session reports its producer's device
-when the session starts (Direct3D 12 enhanced barriers and relaxed format
-casting); on a device without it they are refused as `packing`.
-
-Only a draw into the presented target binds a matched texture, in place of the
-fetch's bytes; an off-screen draw is refused as `offscreen` and reads them.
-When a fallback frame ends the chain, the producer's source pass and resolve
-are recorded again, without a readback, in front of the frame that next
-replays the bound draws: the fallback frame at a swap, a frame without a
-chain, or the next chain's first segment. A bound match is never evicted from
-the table. While no chain is open, a match from an ended chain still binds;
-once a later chain opens, a match it did not adopt, being unbound when it
-began, is refused as `reset`. A presented draw before the epoch's first
-presented work, or after its tiled clear and before its tiled scanout, may
-still join a tiled texture pass's off-screen content and is refused as
-`offscreen` too; a tiled texture pass whose draws sample a matched texture
-fails as `tiled_texture_pass_alias`. A draw binds matches of the epoch its
-build began in: one of a later epoch is refused as `retired`, and an admitted
-draw that bound a resolve and is recorded after a swap closed the resolve's
-epoch fails the next epoch as `alias_epoch_crossed`.
-
 `--native_surface_registry=true` is read only at startup. It binds texture fetches of
-resolve destinations through a registry of the resolves' host textures in
-place of the alias table; it is on by default, and off restores the alias table. Each
+resolve destinations through a registry of the resolves' host textures; it is
+on by default, and with it off every texture fetch reads its bytes. Each
 off-screen resolve enters it by its destination's physical range when
 recorded, and takes effect at once. The tile resolves of a predicated-tiling
 bracket write one pending version instead: a host texture of the destination
@@ -7345,10 +7337,8 @@ attachments and those that replayed it whole, resolves that fell back to a
 frame of their own by reason (segment not ready, a k_16_16 target slot, no
 source content, or another resolve at the same swap falling back), guest peeks
 that waited on a pending graph resolve with
-their total wait, and with `--native_resolve_alias` whether packed words
-can alias (`castable`, 1 for castable storage), the fetches bound to a
-resolve's texture (`alias_hits`), producers recorded again after a chain ended
-(`alias_reproduced`) and the table's refusals of texture fetches as
+their total wait, whether packed words can bind (`castable`, 1 for castable
+storage) and the registry's refusals of texture fetches as
 `alias_miss_<reason>`: `form`, `coverage`, `written`, `superseded`, `retired`,
 `packing`, `reset` and `offscreen`. Each form miss also counts as
 `alias_form_<condition>`, the first fetch condition it failed: `format`
@@ -7664,33 +7654,6 @@ Native command passes contain at most 4,096 commands. Fenced draw groups reuse
 descriptor storage after their actual fences. Shared uploads, attachments and
 texture versions survive their last native use.
 Only a completed frame produces output.
-
-To replay a completed recording, place this recipe alongside its recording and
-validated directories of shader catalogs:
-
-```toml
-gameplay_sequence_schema_version = 1
-recording = "gameplay-recording/session.toml"
-shaders = "gameplay-shaders"
-```
-
-```powershell
-cd <repo>; .\scripts\rexglue.ps1 -Stage Replay -ReplayRecipe out/gameplay-sequence.toml -ReplayOutput out/gameplay-sequence-result.toml
-```
-
-Replay verifies the ledger and payloads, submits any prior native producer, then
-renders successive frames on one native renderer. It writes an RGB10 output per
-frame and a result manifest with hashes, conversion/rendering times and
-submission counts. `capture_us` retains the original recording's capture cost;
-`conversion_us` measures native frame assembly after loading the saved input.
-`render_us` measures submission through completed output, including file writing.
-Counters in nanoseconds break down the renderer's CPU work into draw recording,
-fence waits and uploads; uploads are included in draw recording and must not be
-added to it.
-These are CPU measurements, not GPU timestamps or live presentation timings.
-Unsupported shader, state or resource dependencies stop replay explicitly.
-A completed recording establishes input continuity; image comparison requires
-separate validation.
 
 ## Build and validation
 

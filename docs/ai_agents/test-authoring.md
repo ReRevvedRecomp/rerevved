@@ -34,7 +34,7 @@ Pick the first level that can expose the defect:
 3. A registry, Lua publication, or guest hook seam without the application.
    [Mod script rules](../../tests/mod_script_rules_test.cpp) exercise publication.
 4. A GPU fixture with prepared inputs, as in the
-   [BC1 proof](../../tests/gpu/native_prepared_bc1_test.cpp).
+   [depth-only frame proof](../../tests/gpu/native_depth_only_frame_test.cpp).
 5. A bounded presentation lifecycle through
    [native_app_harness.py](../../tests/gpu/native_app_harness.py).
    Use its full application mode only when the presentation session is insufficient.
@@ -49,10 +49,6 @@ by distinct format, packing, mip, dimension, update, and failure mechanism.
 Explain what each representative covers. Preserve literal expected values.
 
 The default format smoke cases keep one representative per family.
-[Prepared tests](../../tests/gpu/prepared_tests.cmake) own the full matrices
-in `rerevved_prepared_tests`, enabled on Windows with `REREVVED_PREPARED_TESTS=ON`.
-Their `prepared-research` CTest cases check CPU fixtures. GPU comparisons use
-the Python runners with `--test-exe` and prepared catalogs.
 Repeat faults only for distinct failure paths or partial states. When reducing
 a matrix, state the lost coverage and retain its data checks in the same change.
 

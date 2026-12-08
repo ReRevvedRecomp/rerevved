@@ -1,13 +1,13 @@
 #pragma once
 
-// The single definition of the friend access types the renderer and the SDK
-// presenter grant to tests. Every test source that needs them includes this
-// header; defining either type locally breaks the one-definition rule once all
-// tests link into rerevved_tests. This is the union of the accessors the
-// native_frame_stream, native_prepared_bc1 and native_frame_assembler_d3d12
-// sources defined for themselves. The ticket helpers compile everywhere; the
-// renderer and presenter accessors need the Windows D3D12 headers and the
-// Windows-only renderer, so they exist only under _WIN32.
+// The single definition of the friend access type the renderer grants to
+// tests. Every test source that needs it includes this header; defining it
+// locally breaks the one-definition rule once all tests link into
+// rerevved_tests. This is the union of the accessors the native_frame_stream,
+// native_prepared_bc1 and native_frame_assembler_d3d12 sources defined for
+// themselves. The ticket helpers compile everywhere; the renderer accessors
+// need the Windows D3D12 headers and the Windows-only renderer, so they exist
+// only under _WIN32.
 
 #include "gpu/d3d12/native_renderer_d3d12.h"
 
@@ -24,7 +24,6 @@
 
 #ifdef _WIN32
 #include <d3d12.h>
-#include <rex/ui/d3d12/d3d12_presenter.h>
 #endif
 
 namespace rerevved::gpu::detail
@@ -218,20 +217,3 @@ struct NativeRenderFrameTestAccess
 };
 
 } // namespace rerevved::gpu::detail
-
-#ifdef _WIN32
-namespace rex::ui::d3d12::detail
-{
-
-// Block the actual SDK consumer queue without blocking native production.
-struct GpuGuestOutputTestAccess
-{
-    static ID3D12CommandQueue* CopyQueue(D3D12Presenter& presenter)
-    {
-        return presenter.gpu_guest_output_copy_queue_.Get();
-    }
-};
-
-} // namespace rex::ui::d3d12::detail
-
-#endif // _WIN32

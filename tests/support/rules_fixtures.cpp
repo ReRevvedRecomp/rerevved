@@ -144,6 +144,9 @@ void reset()
     building_effect_rules::ResetForTests();
     wonder_effect_rules::ResetForTests();
     city_founding_unit::ResetForTests();
+    naval_city_attack::ResetForTests();
+    naval_air_rank::ResetForTests();
+    naval_air_upgrade::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -187,6 +190,18 @@ std::string snapshot()
     const bool militiaEnabled = city_founding_unit::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&militiaCount), sizeof(militiaCount));
     bytes.append(reinterpret_cast<const char*>(&militiaEnabled), sizeof(militiaEnabled));
+    const auto navalCount   = naval_city_attack::RuleCount();
+    const bool navalEnabled = naval_city_attack::IsEnabled();
+    bytes.append(reinterpret_cast<const char*>(&navalCount), sizeof(navalCount));
+    bytes.append(reinterpret_cast<const char*>(&navalEnabled), sizeof(navalEnabled));
+    const auto rankCount   = naval_air_rank::RuleCount();
+    const bool rankEnabled = naval_air_rank::IsEnabled();
+    bytes.append(reinterpret_cast<const char*>(&rankCount), sizeof(rankCount));
+    bytes.append(reinterpret_cast<const char*>(&rankEnabled), sizeof(rankEnabled));
+    const auto upgradeCount   = naval_air_upgrade::RuleCount();
+    const bool upgradeEnabled = naval_air_upgrade::IsEnabled();
+    bytes.append(reinterpret_cast<const char*>(&upgradeCount), sizeof(upgradeCount));
+    bytes.append(reinterpret_cast<const char*>(&upgradeEnabled), sizeof(upgradeEnabled));
     return bytes;
 }
 

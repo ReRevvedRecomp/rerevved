@@ -198,6 +198,38 @@ TEST_CASE("ai_civilization_setup_choices_retry_and_commit", "[ctest][ai-civiliza
     }
 }
 
+TEST_CASE("ai_civilization_setup_network_counts_seven_humans", "[ctest][ai-civilizations]")
+{
+    World world;
+    world.Base()[ai::kNetworkGameByte] = 1;
+    world.Word(ai::kHumanMaskGlobal, 0);
+    {
+        ai::SetupScope scope(6, false, world.Base());
+        // Seven humans leave no room for AI.
+        world.Word(ai::kHumanMaskGlobal, 0x7F);
+        ConfigureExpandedAiSetup();
+        CHECK(ai::ExpandedAiLimit() == 0);
+        CHECK(ai::ExpandedCount() == 8);
+        CHECK(ai::ExpandedBarbarian() == 7);
+        world.CheckLayout(8, 7);
+    }
+    world.CheckLayout(6, 5);
+}
+
+TEST_CASE("ai_civilization_setup_scan_raises_the_ordinal_count", "[ctest][ai-civilizations]")
+{
+    PPCRegister count{};
+    for (const uint64_t value : { 1ull, 6ull })
+    {
+        count.u64 = 0xAABBCCDD00000000ull | value;
+        ScanAllHumanOrdinals(count);
+        CHECK(count.u64 == 7);
+    }
+    count.u64 = 8;
+    ScanAllHumanOrdinals(count);
+    CHECK(count.u64 == 8);
+}
+
 TEST_CASE("ai_civilization_setup_failed_scope_rolls_back", "[ctest][ai-civilizations]")
 {
     World world;

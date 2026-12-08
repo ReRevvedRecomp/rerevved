@@ -48,10 +48,11 @@ bool TryPlanGreatGeneralCoordinateRepair(
 namespace
 {
 
-constexpr uint32_t kUnitTable      = 0x830F2BF0;
-constexpr uint32_t kUnitRecordSize = 0x54;
-constexpr int32_t  kPlayerCount    = 6;
-constexpr int32_t  kUnitsPerPlayer = 256;
+constexpr uint32_t kUnitTable       = 0x830F2BF0;
+constexpr uint32_t kLivePlayerCount = 0x82F700AC;
+constexpr uint32_t kUnitRecordSize  = 0x54;
+constexpr int32_t  kPlayerCount     = 8;
+constexpr int32_t  kUnitsPerPlayer  = 256;
 
 bool isGuestPointer(uint32_t address)
 {
@@ -184,9 +185,23 @@ void repairPairsForCarrier(int32_t player, int32_t carrierUnit)
     }
 }
 
+int32_t readLivePlayerCount()
+{
+    if (!isGuestReadableRange(kLivePlayerCount, sizeof(uint32_t)))
+    {
+        return 0;
+    }
+
+    const auto* memory = REX_KERNEL_MEMORY();
+    return std::bit_cast<int32_t>(readBigEndianU32(
+        memory->TranslateVirtual<const uint8_t*>(kLivePlayerCount)));
+}
+
 void repairAllPairs()
 {
-    for (int32_t player = 0; player < kPlayerCount; ++player)
+    const int32_t players =
+        rerevved::GreatGeneralRepairPlayerCount(readLivePlayerCount());
+    for (int32_t player = 0; player < players; ++player)
     {
         for (int32_t generalUnit = 0; generalUnit < kUnitsPerPlayer;
              ++generalUnit)

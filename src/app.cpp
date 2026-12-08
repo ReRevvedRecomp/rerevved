@@ -36,7 +36,6 @@
 #include <rex/cvar.h>
 #include <rex/discord_rpc.h>
 #include <rex/filesystem.h>
-#include <rex/graphics/xenos_fence_trace.h>
 #include <rex/input/input_system.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
@@ -46,6 +45,8 @@
 #include <rex/system/xmemory.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/monitors.h>
+#include <rex/ui/notifications.h>
+#include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
 
@@ -87,6 +88,7 @@
 #include "gpu/present/native_immediate_drawer.h"
 #include "tools/presentation_fixture.h"
 #endif
+#include "host_mod_match.h"
 #include "host_settings.h"
 #include "keybind_defaults.h"
 #include "keyboard_icons.h"
@@ -104,6 +106,7 @@
 #include "release_id.h"
 #include "retail_audio.h"
 #include "retail_dlc.h"
+#include "screenshots.h"
 #include "xenos_frame_counter.h"
 #if REREVVED_DEVELOPER
 #include "gpu/diagnostics/label_draw_capture.h"
@@ -237,9 +240,7 @@ REXCVAR_DEFINE_BOOL(native_frame_timing, false, "ReRevved", "Bring-up only for r
 #endif
 REXCVAR_DEFINE_BOOL(native_resolve_graph, true, "ReRevved", "Bring-up only for renderer=native: record off-screen resolves inside the frame's command stream with host readbacks; false replays each resolve in a frame of its own")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(native_resolve_alias, true, "ReRevved", "Bring-up only for renderer=native with native_resolve_graph: bind an off-screen resolve a presented draw samples as its frame texture instead of its read-back bytes")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(native_surface_registry, true, "ReRevved", "On by default for renderer=native: keep each off-screen resolve as a host surface by destination range across frames and bind it at draws in place of the alias table, ended by write locks, unlocked guest stores and frees")
+REXCVAR_DEFINE_BOOL(native_surface_registry, true, "ReRevved", "On by default for renderer=native: keep each off-screen resolve as a host surface by destination range across frames and bind it at draws, ended by write locks, unlocked guest stores and frees")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(native_stream_queue, true, "ReRevved", "Bring-up only for renderer=native: queue the next draw stream request while one records, admitted by the stream when it takes it; false makes each request wait for the stream to drain")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -481,6 +482,7 @@ namespace
 constexpr std::size_t kMaxReportedErrors = 10;
 constexpr const char* kNativeGuestTitle  = "ReRevved - Native D3D12";
 constexpr auto        kDiscordJoinWait   = std::chrono::seconds{ 10 };
+constexpr auto        kScreenshotToast   = std::chrono::seconds{ 3 };
 // Visible diagnostics for a held ledger span and for a failed bring-up session.
 constexpr const char* kCompletionDebtTitleSuffix    = " - waiting for GPU completion: ";
 constexpr const char* kCompletionFailureTitleSuffix = " - native bring-up stopped: ";
@@ -640,7 +642,7 @@ void PublishModSnapshot(rex::Runtime& activeRuntime)
         const auto& packages = activeRuntime.active_mods_info();
         const auto  package  = std::ranges::find(packages, active.id, &rex::system::ModPackage::id);
         luaOnly              = luaOnly && package != packages.end() && package->payload_kind == rex::system::ModPayloadKind::kLua;
-        snapshot.mods.push_back({ active.id, package != packages.end() ? package->version : std::string{}, package != packages.end() ? package->display_name : std::string{} });
+        snapshot.mods.push_back({ active.id, package != packages.end() ? package->version : std::string{}, package != packages.end() ? package->display_name : std::string{}, static_cast<uint32_t>(active.order) });
     }
     const auto& digest          = activeRuntime.active_mod_script_digest();
     snapshot.rulesDigestPresent = luaOnly && digest.size() == 64;
@@ -673,6 +675,7 @@ void App::OnPreSetup(rex::RuntimeConfig& config)
     // Sent to every peer that joins a game this machine hosts.
     rex::session_data::SetHostDataProvider([]
                                            {
+                                               host_mod_match::RestoreBeforeHosting(std::chrono::seconds{ 2 });
                                                return host_settings::Encode(host_settings::LocalSettings());
                                            });
 
@@ -1208,6 +1211,12 @@ void App::OnPostSetup()
     }
     // A waiting Keybind row captures keys before ImGui and input drivers.
     window()->AddInputListener(&keybindCapture, rerevved::keybind_capture::kListenerZ);
+    (void)rerevved::screenshots::EnsureFolder(rerevved::screenshots::Folder(user_data_root()));
+    rex::ui::RegisterBind(rerevved::screenshots::kBindName, rerevved::screenshots::kDefaultKey, "Take screenshot", [this]
+                          {
+                              if (!keyDownRepeat)
+                                  takeScreenshot();
+                          });
     runtime()->SetModLoadoutChangedCallback([this]
                                             {
                                                 PublishModSnapshot(*runtime());
@@ -1216,11 +1225,16 @@ void App::OnPostSetup()
     // overlay locks loadout edits instead of saving them for a restart.
     runtime()->SetModLoadoutLockProvider([]() -> std::optional<std::string>
                                          {
-                                             if (rerevved::gameplay_session::RuleReplacementAllowed())
+                                             if (!rerevved::gameplay_session::RuleReplacementAllowed())
                                              {
-                                                 return std::nullopt;
+                                                 return std::string(rerevved::gameplay_session::kModsLockedReason);
                                              }
-                                             return std::string(rerevved::gameplay_session::kModsLockedReason);
+                                             // Saving here would overwrite the player's own loadout with a mix of both.
+                                             if (rerevved::host_mod_match::Active())
+                                             {
+                                                 return std::string(rerevved::host_mod_match::kLockedReason);
+                                             }
+                                             return std::nullopt;
                                          });
 
     // Resolve selected package assets after the SDK has built the loadout and
@@ -1231,9 +1245,10 @@ void App::OnPostSetup()
         rerevved::display_aspect::NarrowLatched() ? rerevved::main_menu_logo::kNarrowScale : 1.0f);
     rerevved::retail_dlc::RegisterFolder(rex::filesystem::GetExecutableFolder() /
                                          rerevved::retail_dlc::kDlcDirectory);
-    rerevved::map_packs::RegisterSelected(rerevved::map_packs::SelectEnabled(
-        runtime()->user_data_root(),
-        rex::filesystem::GetExecutableFolder() / rerevved::map_packs::kMapsDirectory));
+    rerevved::map_packs::RegisterSelected(
+        rerevved::map_packs::SelectEnabled(
+            runtime()->user_data_root(),
+            rex::filesystem::GetExecutableFolder() / rerevved::map_packs::kMapsDirectory));
 
     // Latch after the SDK window is attached so "auto" sees the launch pad.
     if (rerevved::button_icons::ActiveFamily() == rerevved::button_icons::Family::kKeyboard)
@@ -1335,6 +1350,25 @@ void App::OnPostSetup()
     }
 
     rerevved::StartPresence();
+    rerevved::host_mod_match::SetAppHooks({
+        .post = [this, alive = std::weak_ptr(gameplayUiAlive)](std::function<void()> job)
+        {
+            const auto live = alive.lock();
+            if (!live || !live->load())
+                return false;
+            return app_context().CallInUIThreadDeferred([alive, job = std::move(job)]
+                                                        {
+                                                            const auto live = alive.lock();
+                                                            if (live && live->load())
+                                                                job();
+                                                        });
+        },
+        .inFrontend = []
+        {
+            GameplayState state{};
+            return GetGameplayState(&state, sizeof(state)) == GAMEPLAY_OK && (state.validFields & GAMEPLAY_VALID_FRONTEND) != 0 && !state.gameplayActive;
+        },
+    });
     rerevved::lobby_content_watch::Start();
 
     // Keep the internal app name lowercase and brand the window title separately.
@@ -1347,6 +1381,19 @@ void App::OnPostSetup()
 void App::OnPostLaunchModule(rex::system::XThread* thread)
 {
     rex::ReXApp::OnPostLaunchModule(thread);
+    // Script dispatch has decided which mods are active. This must run before the guest main thread starts.
+    std::vector<rerevved::map_packs::ModContent> modContent;
+    for (const auto& mod : runtime()->active_mods_info())
+    {
+        auto            root = mod.mod_root / rerevved::map_packs::kModContentDirectory;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(root / rerevved::map_packs::kArchiveName, ec))
+        {
+            const auto* entry = runtime()->mod_catalog().Find(mod.id);
+            modContent.push_back({ mod.id, std::move(root), entry && entry->active });
+        }
+    }
+    rerevved::map_packs::RegisterModArchives(modContent, game_data_root(), rerevved::retail_dlc::RegisteredEntryNames());
     PublishModSnapshot(*runtime());
     rerevved::support_log::LogLoadout(*runtime());
     rerevved::support_log::EnterPhase("guest launched");
@@ -1442,6 +1489,7 @@ void App::OnShutdown()
     releaseOptionsPage();
     if (window())
         window()->RemoveInputListener(&keybindCapture);
+    rex::ui::UnregisterBind(rerevved::screenshots::kBindName);
     rerevved::gotw::SetSeedDispatcher({});
     rerevved::pause_menu::SetHostActions({});
     rerevved::online_host::SetHostActions({});
@@ -1938,7 +1986,6 @@ bool App::createNativeFrames()
     config.mode                  = NativeDrawModeFromFlags();
     config.resolveGraph          = REXCVAR_GET(native_resolve_graph);
     config.eagerGraphSegments    = config.resolveGraph && REXCVAR_GET(native_eager_graph_segments);
-    config.resolveAlias          = config.resolveGraph && REXCVAR_GET(native_resolve_alias);
     config.adoptGammaWithoutWork = gpu::guest_d3d::GammaApplyRequested();
     // The lock, unlock, tiling and free hooks reach the registry the
     // assembler holds for as long as it lives.
@@ -2694,7 +2741,7 @@ void App::reportNativeFrameTiming(std::chrono::steady_clock::duration assembly)
     }
     if (graph)
     {
-        auto aliasMisses = std::format(" castable={} alias_hits={} alias_reproduced={}", unsigned(totals.graph.castable), totals.graph.aliasHits - last.graph.aliasHits, totals.graph.aliasReproduced - last.graph.aliasReproduced);
+        auto aliasMisses = std::format(" castable={}", unsigned(totals.graph.castable));
         for (std::size_t which = 0; which < gpu::guest_d3d::kNativeAliasMissNames.size(); ++which)
             aliasMisses += std::format(" alias_miss_{}={}", gpu::guest_d3d::kNativeAliasMissNames[which], totals.graph.aliasMisses[which] - last.graph.aliasMisses[which]);
         for (std::size_t which = 0; which < gpu::guest_d3d::kNativeAliasFormNames.size(); ++which)
@@ -3148,7 +3195,25 @@ void App::OnBeforeHardExit()
 
 void App::OnKeyDown(rex::ui::KeyEvent& event)
 {
+    keyDownRepeat = event.prev_state();
     rex::ui::ProcessKeyEvent(event);
+}
+
+void App::takeScreenshot()
+{
+    // The guest image only: overlays and the Settings page are drawn above it.
+    auto*                 graphics  = runtime() ? runtime()->graphics_system() : nullptr;
+    rex::ui::Presenter*   presenter = graphics ? graphics->presenter() : nullptr;
+    rex::ui::RawImage     image;
+    std::filesystem::path file;
+    if (presenter && presenter->CaptureGuestOutput(image))
+        file = rerevved::screenshots::Save(user_data_root(), image.width, image.height, image.stride, image.data);
+    if (file.empty())
+    {
+        rex::ui::PostNotification("Screenshot failed", "The image could not be saved.", kScreenshotToast);
+        return;
+    }
+    rex::ui::PostNotification("Screenshot saved", rex::path_to_utf8(file.filename()), kScreenshotToast);
 }
 
 } // namespace rerevved

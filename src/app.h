@@ -98,6 +98,7 @@ protected:
     void OnKeyDown(rex::ui::KeyEvent& event) override;
 
 private:
+    void                       takeScreenshot();
     bool                       setupNativePresentation();
     bool                       selectGameData();
     bool                       startGuestVideoServices();
@@ -158,6 +159,8 @@ private:
                                                             return optionsPage && optionsPage->CapturingBind();
                                                         } };
     std::uint64_t optionsPageGeneration = 0;
+    // UI thread. A held screenshot key saves one image.
+    bool keyDownRepeat = false;
     // The guest's modal gate retains this page id until its dialog is destroyed.
     std::uint64_t                                      optionsPageId = 0;
     std::shared_ptr<rerevved::options_modal::PageGate> optionsGate   = std::make_shared<rerevved::options_modal::PageGate>();

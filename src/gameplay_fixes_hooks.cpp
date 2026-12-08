@@ -403,6 +403,25 @@ void setSignedCompare(PPCCRRegister& cr, int32_t left, int32_t right)
     cr.eq = left == right;
 }
 
+void setUnsignedCompare(PPCCRRegister& cr, uint32_t left, uint32_t right)
+{
+    cr.lt = left < right;
+    cr.gt = left > right;
+    cr.eq = left == right;
+}
+
+int32_t rankedCivilizations()
+{
+    const Layout layout = endingLayout();
+    return rerevved::gameplay_fixes::RankedCivilizationCount(layout.count, layout.barbarian, rerevved::gameplay_fixes::WhosWinningRowsServed());
+}
+
+bool continueRanking(uint32_t index, uint32_t stride)
+{
+    const int32_t ranked = rankedCivilizations();
+    return ranked > rerevved::gameplay_fixes::kRetailRankedCivilizations && index < stride * static_cast<uint32_t>(ranked);
+}
+
 } // namespace
 
 void CaptureLeaderManager(PPCRegister& manager)
@@ -494,6 +513,58 @@ bool SumHistographSample(PPCRegister& total, PPCRegister& sample)
     }
     total.s64 = rerevved::gameplay_fixes::HistographTotal(halves, layout.count, layout.barbarian);
     return true;
+}
+
+// The Who's Winning fill sizes every rank vector with the literal 5; these hooks
+// swap in the ranked count and leave retail layouts native.
+void UseRankedCivilizationCount(PPCRegister& count)
+{
+    if (const int32_t ranked = rankedCivilizations(); ranked > rerevved::gameplay_fixes::kRetailRankedCivilizations)
+    {
+        count.s64 = ranked;
+    }
+}
+
+void UseRankedBarCount(PPCRegister& bars)
+{
+    if (const int32_t ranked = rankedCivilizations(); ranked > rerevved::gameplay_fixes::kRetailRankedCivilizations)
+    {
+        bars.f64 = ranked;
+    }
+}
+
+void BoundRankedCivilizations(PPCRegister& size, PPCCRRegister& cr6)
+{
+    if (const int32_t ranked = rankedCivilizations(); ranked > rerevved::gameplay_fixes::kRetailRankedCivilizations)
+    {
+        setUnsignedCompare(cr6, size.u32, static_cast<uint32_t>(ranked));
+    }
+}
+
+void AppendRankedCivilizations(PPCRegister& count)
+{
+    count.s64 += rankedCivilizations() - rerevved::gameplay_fixes::kRetailRankedCivilizations;
+}
+
+void EndRankedCivilizations(PPCRegister& end)
+{
+    end.s64 += 8 * (rankedCivilizations() - rerevved::gameplay_fixes::kRetailRankedCivilizations);
+}
+
+// Loop indices count words (4 per civilization) or pair entries (8 per civilization).
+bool ContinueRankedWords(PPCRegister& index)
+{
+    return continueRanking(index.u32, 4);
+}
+
+bool ContinueRankedPairs(PPCRegister& index)
+{
+    return continueRanking(index.u32, 8);
+}
+
+bool ContinueRankedCivilizations(PPCRegister& index)
+{
+    return continueRanking(index.u32, 1);
 }
 
 // Network games keep the native scenes, so every peer runs the same presentation.
@@ -761,4 +832,70 @@ void DropRepeatedMapAPress(PPCRegister& event)
         return;
     }
     deliveredMapAPress = mapAPressEdges;
+}
+
+REX_EXTERN(__imp__sub_82E25EA8);
+REX_EXTERN(__imp__sub_82E25860);
+
+namespace
+{
+
+// Wonder table rows are 8 bytes: owner (-1 while unbuilt), then city index.
+constexpr uint32_t kWonderTable = 0x830E5148;
+// City view: city index, then begin and end of its wonder entry pointers. Each
+// entry holds its normalized wonder at +8.
+constexpr uint32_t kCityViewCity        = 0x70;
+constexpr uint32_t kCityViewEntryBegin  = 0x6A8;
+constexpr uint32_t kCityViewEntryEnd    = 0x6AC;
+constexpr uint32_t kWonderEntryWonder   = 8;
+constexpr uint32_t kWonderEntryScanCap  = 64;
+constexpr auto     kGreatWallWonderWord = static_cast<uint32_t>(rerevved::gameplay_fixes::kGreatWallWonder);
+
+// Any unreadable word or a list longer than the cap leaves the view native.
+bool cityViewLacksGreatWallEntry(uint32_t view)
+{
+    const uint32_t row   = kWonderTable + 8 * kGreatWallWonderWord;
+    uint32_t       owner = 0, city = 0, viewCity = 0, begin = 0, end = 0;
+    if (!readGuestU32(row, owner) || !readGuestU32(row + 4, city) || !readGuestU32(view + kCityViewCity, viewCity) ||
+        !readGuestU32(view + kCityViewEntryBegin, begin) || !readGuestU32(view + kCityViewEntryEnd, end))
+    {
+        return false;
+    }
+    bool hasEntry = false;
+    if (begin != 0)
+    {
+        if (end < begin || (end - begin) / 4 > kWonderEntryScanCap)
+        {
+            return false;
+        }
+        for (uint32_t slot = begin; slot < end && !hasEntry; slot += 4)
+        {
+            uint32_t entry = 0, wonder = 0;
+            if (!readGuestU32(slot, entry) || !readGuestU32(entry + kWonderEntryWonder, wonder))
+            {
+                return false;
+            }
+            hasEntry = wonder == kGreatWallWonderWord;
+        }
+    }
+    return rerevved::gameplay_fixes::NeedsGreatWallEntry(
+        static_cast<int32_t>(owner), static_cast<int32_t>(city), static_cast<int32_t>(viewCity), hasEntry);
+}
+
+} // namespace
+
+// The entry creator runs after the refresh, on a view that is laid out.
+REX_HOOK_RAW(sub_82E25EA8)
+{
+    const uint64_t view = ctx.r3.u64;
+    __imp__sub_82E25EA8(ctx, base);
+    if (cityViewLacksGreatWallEntry(static_cast<uint32_t>(view)))
+    {
+        PPCContext call = ctx;
+        call.r3.u64     = view;
+        call.r4.u64     = kGreatWallWonderWord;
+        __imp__sub_82E25860(call, base);
+        ctx.fpscr = call.fpscr;
+        REXLOG_INFO("GameplayFix: created the Great Wall entry of a city view");
+    }
 }

@@ -285,8 +285,7 @@ inline int RunNativePreparedFloatMatrixOriginal(NativePreparedFloatMatrixOrigina
     return RunNativePreparedFloatMatrixOriginal(params, nullptr, result, error);
 }
 
-// Construction pieces shared by the fixture builder (native_prepared_float_matrix_fixture.cpp)
-// and the Original oracle (native_prepared_float_matrix_original.cpp).
+// Construction pieces of the fixture builder (native_prepared_float_matrix_fixture.cpp).
 namespace float_matrix_parts
 {
 

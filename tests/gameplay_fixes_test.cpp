@@ -50,6 +50,14 @@ void UseHistographPlayerCount(PPCRegister& players);
 void MatchHistographBarbarian(PPCRegister& slot, PPCCRRegister& cr6);
 void BoundHistographPlayers(PPCRegister& slot, PPCCRRegister& cr6);
 bool SumHistographSample(PPCRegister& total, PPCRegister& sample);
+void UseRankedCivilizationCount(PPCRegister& count);
+void UseRankedBarCount(PPCRegister& bars);
+void BoundRankedCivilizations(PPCRegister& size, PPCCRRegister& cr6);
+void AppendRankedCivilizations(PPCRegister& count);
+void EndRankedCivilizations(PPCRegister& end);
+bool ContinueRankedWords(PPCRegister& index);
+bool ContinueRankedPairs(PPCRegister& index);
+bool ContinueRankedCivilizations(PPCRegister& index);
 bool RefuseTowerPair(PPCRegister& local, PPCRegister& other, PPCRegister& picker);
 bool RefuseTeslaPair(PPCRegister& local, PPCRegister& other, PPCRegister& picker);
 void ProjectAlwaysAtWarEarly();
@@ -59,6 +67,7 @@ void RefuseContactChoice(PPCRegister& choice, PPCRegister& p, PPCRegister& q);
 bool RefuseRelationRequest(PPCRegister& p, PPCRegister& q, PPCRegister& value);
 bool RefuseDeliveredRelation(PPCRegister& p, PPCRegister& q, PPCRegister& value);
 REX_EXTERN(sub_82CF0CB0);
+REX_EXTERN(sub_82E25EA8);
 
 namespace gf = rerevved::gameplay_fixes;
 
@@ -1195,6 +1204,95 @@ TEST_CASE("histograph_total_halves_only_the_barbarian_slot", "[ctest][gameplay-f
     CHECK(gf::HistographTotal(sample, 8, 7) == 12 + 34 + 56 + 78 + 91 + 31 + 25 - 5);
 }
 
+TEST_CASE("ranked_civilizations_stop_at_the_barbarian_slot_of_widened_layouts", "[ctest][gameplay-fixes]")
+{
+    namespace gf = rerevved::gameplay_fixes;
+    STATIC_REQUIRE(gf::RankedCivilizationCount(6, 5, true) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(2, -1, true) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(7, 6, true) == 6);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(8, 7, true) == 7);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(8, 5, true) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(9, 8, true) == 5);
+
+    // The retail movie holds five bars, so an unserved screen ranks five in every layout.
+    STATIC_REQUIRE(gf::RankedCivilizationCount(7, 6, false) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(8, 7, false) == 5);
+    STATIC_REQUIRE(gf::RankedCivilizationCount(6, 5, false) == 5);
+}
+
+TEST_CASE("ranked_civilization_hooks_widen_only_expanded_layouts", "[ctest][gameplay-fixes]")
+{
+    rex::Runtime runtime(std::filesystem::path{});
+    REQUIRE(runtime.Setup(rex::RuntimeConfig{
+                .kernel_init = rex::kernel::InitializeKernel,
+                .tool_mode   = true,
+            }) == 0);
+    auto* memory = runtime.memory();
+    auto* heap   = memory->LookupHeap(0x82F70000u);
+    REQUIRE(heap);
+    REQUIRE(heap->AllocFixed(0x82F70000u, 0x10000u, 0x10000, rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit, rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite));
+    const auto word = [&](uint32_t address, uint32_t value)
+    {
+        rex::memory::store_and_swap<uint32_t>(memory->TranslateVirtual<uint8_t*>(address), value);
+    };
+
+    // Only a widened layout whose screen got the patched movie ranks more than 5.
+    for (const auto [liveCount, liveBarbarian, served, ranked] :
+         { std::tuple{ 6u, 5u, true, 5 }, std::tuple{ 2u, 0xFFFFFFFFu, true, 5 }, std::tuple{ 8u, 5u, true, 5 }, std::tuple{ 7u, 6u, true, 6 }, std::tuple{ 8u, 7u, true, 7 }, std::tuple{ 7u, 6u, false, 5 }, std::tuple{ 8u, 7u, false, 5 } })
+    {
+        rerevved::gameplay_fixes::SetWhosWinningRowsServed(served);
+        word(0x82F700AC, liveCount);
+        word(0x82F700B0, liveBarbarian);
+
+        PPCRegister count{};
+        count.s64 = 5;
+        UseRankedCivilizationCount(count);
+        CHECK(count.s64 == ranked);
+
+        PPCRegister bars{};
+        bars.f64 = 5.0;
+        UseRankedBarCount(bars);
+        CHECK(bars.f64 == ranked);
+
+        PPCRegister   size{};
+        PPCCRRegister cr6{};
+        for (uint32_t s = 0; s < 9; ++s)
+        {
+            size.u64 = s;
+            cr6      = {};
+            cr6.lt   = s < 5;
+            cr6.gt   = s > 5;
+            cr6.eq   = s == 5;
+            BoundRankedCivilizations(size, cr6);
+            CHECK(cr6.lt == (s < static_cast<uint32_t>(ranked)));
+            CHECK(cr6.gt == (s > static_cast<uint32_t>(ranked)));
+            CHECK(cr6.eq == (s == static_cast<uint32_t>(ranked)));
+        }
+
+        PPCRegister append{};
+        append.s64 = 3;
+        AppendRankedCivilizations(append);
+        CHECK(append.s64 == 3 + ranked - 5);
+
+        PPCRegister end{};
+        end.u64 = 0x40000028;
+        EndRankedCivilizations(end);
+        CHECK(end.u64 == 0x40000028u + 8u * static_cast<uint32_t>(ranked - 5));
+
+        // Each loop continues while its index is below the native bound scaled by the ranked count.
+        // Retail layouts leave the decision to the native branch.
+        for (uint32_t i = 0; i < 64; ++i)
+        {
+            PPCRegister index{};
+            index.u64 = i;
+            CHECK(ContinueRankedWords(index) == (ranked > 5 && i < 4u * static_cast<uint32_t>(ranked)));
+            CHECK(ContinueRankedPairs(index) == (ranked > 5 && i < 8u * static_cast<uint32_t>(ranked)));
+            CHECK(ContinueRankedCivilizations(index) == (ranked > 5 && i < static_cast<uint32_t>(ranked)));
+        }
+    }
+    rerevved::gameplay_fixes::SetWhosWinningRowsServed(false);
+}
+
 TEST_CASE("ending_screen_hooks_follow_the_live_layout", "[ctest][gameplay-fixes]")
 {
     rex::Runtime runtime(std::filesystem::path{});
@@ -1266,4 +1364,92 @@ TEST_CASE("ending_screen_hooks_follow_the_live_layout", "[ctest][gameplay-fixes]
             CHECK(total.s64 == 12 * 7 + 6);
         }
     }
+}
+
+TEST_CASE("city_view_refresh_creates_a_missing_great_wall_entry", "[ctest][gameplay-fixes]")
+{
+    CHECK(gf::NeedsGreatWallEntry(0, 14, 14, false));
+    CHECK(!gf::NeedsGreatWallEntry(0, 14, 14, true));
+    CHECK(!gf::NeedsGreatWallEntry(-1, 14, 14, false));
+    CHECK(!gf::NeedsGreatWallEntry(0, 13, 14, false));
+
+    rex::Runtime runtime(std::filesystem::path{});
+    REQUIRE(runtime.Setup(rex::RuntimeConfig{
+                .kernel_init = rex::kernel::InitializeKernel,
+                .tool_mode   = true,
+            }) == 0);
+    auto* memory = runtime.memory();
+    for (const uint32_t page : { 0x82F70000u, 0x830E0000u })
+    {
+        auto* heap = memory->LookupHeap(page);
+        REQUIRE(heap);
+        REQUIRE(heap->AllocFixed(page, 0x10000u, 0x10000, rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit, rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite));
+    }
+    const auto word = [&](uint32_t address, uint32_t value)
+    {
+        rex::memory::store_and_swap<uint32_t>(memory->TranslateVirtual<uint8_t*>(address), value);
+    };
+    constexpr uint32_t kView = 0x82F71000, kList = 0x82F72000, kOther = 0x82F73000, kWall = 0x82F73100;
+    constexpr uint32_t kCreate = 0x82E25860, kRefresh = 0x82E25EA8, kWallRow = 0x830E5148 + 8;
+    constexpr uint64_t kHigh = 0x1234567800000000ull;
+    const auto         list  = [&](uint32_t count)
+    {
+        word(kView + 0x6A8, count != 0 ? kList : 0);
+        word(kView + 0x6AC, count != 0 ? kList + 4 * count : 0);
+    };
+    word(kView + 0x70, 14);
+    word(kOther + 8, 5);
+    word(kWall + 8, 1);
+    word(kList, kOther);
+
+    namespace gi             = rerevved::tests::guest_imports;
+    uint32_t         created = 0, refreshed = 0;
+    gi::ScopedImport create(kCreate, [&](uint32_t, PPCContext& guest, uint8_t*)
+                            {
+                                CHECK(refreshed == 1);
+                                CHECK(guest.r3.u64 == (kHigh | kView));
+                                CHECK(guest.r4.u64 == 1);
+                                CHECK(guest.r1.u64 == 0x7000F000ull);
+                                // The native creator appends its entry and clobbers volatile registers.
+                                word(kList + 4, kWall);
+                                list(2);
+                                guest.r3.u64 = 0xAAull;
+                                guest.r5.u64 = 0xBBull;
+                                ++created;
+                            });
+    gi::ScopedImport refresh(kRefresh, [&](uint32_t, PPCContext& guest, uint8_t*)
+                             {
+                                 CHECK(guest.r3.u64 == (kHigh | kView));
+                                 CHECK(guest.r4.u64 == (kHigh | 0x44));
+                                 CHECK(guest.r5.u64 == (kHigh | 0x55));
+                                 CHECK(created == 0);
+                                 guest.r3.u64 = 0x77ull;
+                                 ++refreshed;
+                             });
+    const auto       run = [&](uint32_t owner, uint32_t city, uint32_t entries)
+    {
+        word(kWallRow, owner);
+        word(kWallRow + 4, city);
+        list(entries);
+        created   = 0;
+        refreshed = 0;
+        PPCContext ctx{};
+        ctx.r1.u64 = 0x7000F000ull;
+        ctx.r3.u64 = kHigh | kView;
+        ctx.r4.u64 = kHigh | 0x44;
+        ctx.r5.u64 = kHigh | 0x55;
+        sub_82E25EA8(ctx, nullptr);
+        CHECK(refreshed == 1);
+        // Only the refresh result reaches the caller.
+        CHECK(ctx.r3.u64 == 0x77ull);
+        CHECK(ctx.r5.u64 == (kHigh | 0x55));
+        return created;
+    };
+    // Built in this city: an empty list or one without the wall gains the entry once.
+    CHECK(run(0, 14, 0) == 1);
+    CHECK(run(0, 14, 1) == 1);
+    CHECK(run(0, 14, 2) == 0);
+    // Unbuilt, or built in another city.
+    CHECK(run(0xFFFFFFFFu, 14, 0) == 0);
+    CHECK(run(0, 13, 1) == 0);
 }

@@ -22,7 +22,8 @@ the selection, and Apply succeeds during such a game, but the new selection
 applies from your next game or a save load. Native DLL mods and asset packs stay
 active.
 
-F2 locks mod changes during a multiplayer game. Leave the network game
+F2 locks mod changes during a multiplayer game, and while your mods are
+matched to a host's after joining their game. Leave the network game
 to change mods, then save them before creating or joining the next game.
 [Online play](online-play.md#gameplay-settings-and-mods) describes the required
 matching loadouts.
@@ -75,8 +76,10 @@ maps need the same DLC on every player's computer.
 
 ## Asset overrides
 
-The **Asset Overrides** tab manages asset packages separately from code mods.
-The bundled ReRevved logo is enabled by default. Saving the list writes the
+Asset packages are managed separately from code mods. In F2 and on the
+in-game Mods page they are the **Visuals** section, below the **Gameplay**
+section of code mods in the Mods tab. **Save changes** saves both sections. The bundled
+ReRevved logo is enabled by default. Saving the list writes the
 active profile's `asset_order.txt`; restart to apply the selection and priority
 order. The first selected package that contains a file supplies it. An
 explicitly saved empty list disables the default selection.

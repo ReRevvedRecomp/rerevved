@@ -1,0 +1,46 @@
+# Ships attack enemy cities. Native sub_82CF0268 returns 0 for a ship aimed at land.
+
+# Selected-unit command path, before displaced mr r25,r3.
+# r3 result, r30 unit record offset, r24 wrapped target X, r23 target Y.
+[[midasm_hook]]
+address = 0x82D2C480
+name = "ApplyNavalCityAttackSelectedGate"
+registers = ["r3", "r30", "r24", "r23"]
+
+# AI direction filter in sub_82CBF570, before displaced cmpwi cr6,r3,0.
+# r3 result, r20 unit record offset, r22 wrapped target X, r21 target Y.
+[[midasm_hook]]
+address = 0x82CC0000
+name = "ApplyNavalCityAttackAiGate"
+registers = ["r3", "r20", "r22", "r21"]
+
+# Cursor classifier sub_82CF5D30, before displaced cmpwi cr6,r3,0. A zero result selects
+# the blocked cursor. r3 result, r22 player, r29 unit slot, r14 target X, r31 target Y.
+[[midasm_hook]]
+address = 0x82CF6620
+name = "ApplyNavalCityAttackCursorGate"
+registers = ["r3", "r22", "r29", "r14", "r31"]
+
+# Move 17 submit in the selected-unit handler, before displaced lwz r7,-21248(r11).
+# r3 command, r4 player, r5 unit slot. True resumes at the handler's consumed-command
+# return.
+[[midasm_hook]]
+address = 0x82D2CDFC
+name = "RefuseNavalCityAttackMove"
+registers = ["r3", "r4", "r5"]
+jump_address_on_true = 0x82D2D2E0
+
+# Combat resolver, after both support amounts are scaled, before displaced lwz r24,152(r1).
+# r1 resolver frame, r21 attacker support amount, r20 defender amount.
+[[midasm_hook]]
+address = 0x82CDA200
+name = "ApplyNavalCityAttackSupport"
+registers = ["r1", "r21"]
+
+# Attacker core halving for a flag 0x2 unit on non-Sea defender terrain, before displaced
+# lis r11,-31979. r1 resolver frame. True resumes at 0x82CDB050.
+[[midasm_hook]]
+address = 0x82CDB000
+name = "SkipNavalCityAttackCoreHalving"
+registers = ["r1"]
+jump_address_on_true = 0x82CDB050

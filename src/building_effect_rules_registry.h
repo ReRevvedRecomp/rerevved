@@ -39,7 +39,7 @@ void ResetForTests();
 // Hook decision core for guest CityUpdate. These functions read no guest memory;
 // the hook glue supplies guest values and applies the reported writes.
 
-constexpr int32_t kPlayerCount   = 6;  // Owner indices are [0, kPlayerCount).
+constexpr int32_t kPlayerCount   = 8;  // Owner indices are [0, kPlayerCount).
 constexpr int32_t kModeCacheOnly = -1; // Compose the cached Gold halfword only.
 constexpr int32_t kModeCredit    = 0;  // Cache, owner aggregate, and later reserve credit.
 

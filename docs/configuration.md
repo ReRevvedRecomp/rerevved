@@ -218,8 +218,10 @@ silence the game when its window is unfocused or minimized.
 ReRevved keeps its player data in a `userdata` folder beside `rerevved.exe`
 (`rerevved` on Linux and macOS), so deleting the game folder removes every file
 it wrote. On Windows, Discord Join also registers a `discord-<id>` link handler
-in the current user's registry, which stays behind. The folder holds `rerevved.toml`, `logs/`, `cache/`, saves,
-achievements, and saved mod/asset selections. **F1 > General > Open Log Folder**
+in the current user's registry, which stays behind. The folder holds `rerevved.toml`, `logs/`, `cache/`, `screenshots/`, saves,
+achievements, and saved mod/asset selections. `Print Screen` saves a PNG named
+by date and time to `screenshots/`, which is created when missing; change the
+key under **Controls > Overlay Hotkeys**. **F1 > General > Open Log Folder**
 opens the active log folder, including when a profile or log override is used.
 
 The game folder must be writable. If ReRevved cannot create or write

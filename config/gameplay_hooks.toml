@@ -53,6 +53,13 @@ name = "SuppressStaleFirstDiscoveryCaption"
 registers = ["r15", "r16", "r29"]
 jump_address_on_true = 0x82D0A280
 
+# A battle between two air units stores a playback rate of 2.0, 3.0 or 4.0 in
+# the pace global. Fast combat multiplies that rate by four, which leaves a
+# value the later divisor override does not match.
+[[midasm_hook]]
+address = 0x82D670DC
+name = "ApplyAirCombatPaceOverride"
+
 # Fast combat selects the guest's native 0.5 presentation divisor only after
 # setup selected a native 2.0, 1.5 or 1.0 divisor.
 [[midasm_hook]]
@@ -314,6 +321,87 @@ address = 0x82DF58C8
 name = "SumHistographSample"
 registers = ["r3", "r4"]
 jump_address_on_true = 0x82DF59DC
+
+# The Who's Winning fill at 0x82E56290 and its pair vector helper at 0x821C4860 rank 5 civilizations; widened layouts rank every civilization below the Barbarian slot.
+[[midasm_hook]]
+address = 0x82E566A8
+name = "UseRankedCivilizationCount"
+registers = ["r4"]
+
+[[midasm_hook]]
+address = 0x82E5671C
+name = "UseRankedCivilizationCount"
+registers = ["r4"]
+
+[[midasm_hook]]
+address = 0x82E56734
+name = "UseRankedCivilizationCount"
+registers = ["r4"]
+
+[[midasm_hook]]
+address = 0x82E56744
+name = "UseRankedCivilizationCount"
+registers = ["r4"]
+
+[[midasm_hook]]
+address = 0x82E56754
+name = "UseRankedCivilizationCount"
+registers = ["r4"]
+
+[[midasm_hook]]
+address = 0x82E56640
+name = "UseRankedBarCount"
+registers = ["f1"]
+
+[[midasm_hook]]
+address = 0x821C488C
+name = "BoundRankedCivilizations"
+registers = ["r11", "cr6"]
+
+[[midasm_hook]]
+address = 0x821C48A8
+name = "AppendRankedCivilizations"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x821C48D4
+name = "AppendRankedCivilizations"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x821C48F0
+name = "EndRankedCivilizations"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x82E56AE4
+name = "ContinueRankedWords"
+registers = ["r11"]
+jump_address_on_true = 0x82E56A34
+
+[[midasm_hook]]
+address = 0x82E56B68
+name = "ContinueRankedPairs"
+registers = ["r11"]
+jump_address_on_true = 0x82E56B48
+
+[[midasm_hook]]
+address = 0x82E572BC
+name = "ContinueRankedPairs"
+registers = ["r23"]
+jump_address_on_true = 0x82E56C20
+
+[[midasm_hook]]
+address = 0x82E57470
+name = "ContinueRankedPairs"
+registers = ["r29"]
+jump_address_on_true = 0x82E572E0
+
+[[midasm_hook]]
+address = 0x82E574D4
+name = "ContinueRankedCivilizations"
+registers = ["r29"]
+jump_address_on_true = 0x82E5747C
 
 # Unlimited skips the native deadline check at 0x82D10FD8 and its warning, native 2100 and Game of the Week stay unchanged.
 [[midasm_hook]]

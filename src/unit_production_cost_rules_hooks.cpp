@@ -16,7 +16,7 @@ namespace
 constexpr uint32_t kCities              = 0x8314FE28;
 constexpr uint32_t kCityStride          = 0xBC;
 constexpr uint32_t kPlayerCivilizations = 0x830ECD28;
-constexpr int32_t  kPlayerCount         = 6;
+constexpr int32_t  kPlayerCount         = 8;
 constexpr int32_t  kNativeCostPercent   = 100;
 
 bool tryReadByte(uint32_t address, uint8_t& value)

@@ -18,8 +18,8 @@ namespace rerevved::gpu::guest_d3d
 {
 
 // Why a texture fetch has no resolved texture to bind. The first eight name
-// the stage 2 alias refusals; Unmodeled means no resolve alias is modeled for
-// the fetch: aliasing is off, or its resolve has no graph texture.
+// the counted form refusals; Unmodeled means no resolve surface is modeled
+// for the fetch: there is no surface registry, or its resolve was not admitted.
 enum class NativeResolvedTextureMiss : std::uint8_t
 {
     Form,
@@ -205,8 +205,6 @@ std::string PixelShaderWordDigest(std::uint32_t pixelObject, const ReadMemory& r
 // active PS selects.
 std::string VertexShaderWordDigest(std::uint32_t vertexObject, const ReadMemory& read);
 bool        BuildSolidDrawRecipe(const SolidDrawInputs& inputs, const NativeGameplayShaderInterface& shader, SolidDrawRecipe& recipe, std::string& error);
-bool        SaveSolidDrawInputs(const std::filesystem::path& root, const SolidDrawInputs& inputs, const SolidDrawRecipe& recipe, std::string& error);
-bool        SaveRejectedSolidDrawInputs(const std::filesystem::path& root, const SolidDrawInputs& inputs, const std::string& reason, std::string& error);
 bool        LoadSolidDrawInputs(const std::filesystem::path& root, SolidDrawInputs& inputs, std::string& error);
 
 struct FixedWord

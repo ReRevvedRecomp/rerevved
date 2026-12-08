@@ -107,8 +107,7 @@
             "inherits": "win-amd64-release",
             "cacheVariables": {
                 "REREVVED_DEVELOPER": "ON",
-                "BUILD_TESTING": "ON",
-                "REREVVED_PREPARED_TESTS": "ON"
+                "BUILD_TESTING": "ON"
             }
         },
         {

@@ -113,25 +113,6 @@ bool resolveInput(const std::filesystem::path& root, const toml::node* node, std
 
 } // namespace
 
-bool ValidateNativeDrawFramesRecipe(const NativeDrawFramesRecipe& recipe, std::string& error)
-{
-    error.clear();
-    if (recipe.frames.empty() || recipe.frames.size() > 8)
-    {
-        error = "native menu replay requires one through eight consecutive frames";
-        return false;
-    }
-    std::size_t                     bytes = 0;
-    std::size_t                     count = 0;
-    std::unordered_set<const void*> sharedPayloads;
-    for (const auto& frame : recipe.frames)
-    {
-        if (!validateNativeDrawSpan(frame, 1280, count, bytes, sharedPayloads, error))
-            return false;
-    }
-    return true;
-}
-
 bool ValidateNativeDrawFrame(std::span<const NativeDrawReplayRecipe> draws, std::string& error)
 {
     error.clear();

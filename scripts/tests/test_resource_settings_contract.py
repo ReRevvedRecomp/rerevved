@@ -11,169 +11,15 @@ from generated_scan import WindowCollector, chunk_lines, scan_once
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Pre-instruction sites in the generated PPC owners.
-TRACE_SITES = {
-    0x82CF1D78: (
-        "TraceTerrainInput",
-        ["r10", "r8", "r29"],
-        "sub_82CF1CE8",
-        "beq cr6,0x82cf1d80",
-    ),
-    0x82CF1D98: (
-        "TraceTerrainNative",
-        ["r10", "r6", "r29"],
-        "sub_82CF1CE8",
-        "extsb r30,r6",
-    ),
-    0x82CF1DA0: (
-        "TraceTerrainEffective",
-        ["r30", "r10", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r10,2",
-    ),
-    0x82CF1DC0: (
-        "TracePlainsBonus",
-        ["r30", "r8", "r29"],
-        "sub_82CF1CE8",
-        "addi r30,r30,2",
-    ),
-    0x82CF1DE8: (
-        "TraceSeaBonus",
-        ["r30", "r8", "r29"],
-        "sub_82CF1CE8",
-        "addi r30,r30,1",
-    ),
-    0x82CF1DEC: (
-        "TraceTerrainBonuses",
-        ["r30", "r10", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r29,-1",
-    ),
-    0x82CF1E28: (
-        "TraceTerrainAbility",
-        ["r30", "r3", "r29"],
-        "sub_82CF1CE8",
-        "bl 0x82cf0cb0",
-    ),
-    0x82CF1E2C: (
-        "TraceTerrainAbilityResult",
-        ["r30", "r3", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r3,0",
-    ),
-    0x82CF1E38: (
-        "TraceAbilityTotal",
-        ["r30", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r30,0",
-    ),
-    0x82CF1EB0: (
-        "TraceTileBits",
-        ["r30", "r9", "r10", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r9,1",
-    ),
-    0x82CF1EC8: (
-        "TraceTileBonusAbility",
-        ["r30", "r3", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r3,0",
-    ),
-    0x82CF1EF4: (
-        "TraceTileBonusPlayerMask",
-        ["r30", "r4", "r11", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r4,0",
-    ),
-    0x82CF1EFC: (
-        "TraceTileBonus",
-        ["r30", "r29"],
-        "sub_82CF1CE8",
-        "addi r30,r30,1",
-    ),
-    0x82CF1F10: (
-        "TraceFoodIdentity",
-        ["r30", "r3", "r29"],
-        "sub_82CF1CE8",
-        "mr r10,r3",
-    ),
-    0x82CF1F20: (
-        "TraceResourceClass",
-        ["r30", "r3", "r10", "r29"],
-        "sub_82CF1CE8",
-        "cmpwi cr6,r3,0",
-    ),
-    0x82CF1F30: (
-        "TraceResourceFoodCall",
-        ["r30", "r3", "r4", "r29"],
-        "sub_82CF1CE8",
-        "bl 0x82cf0630",
-    ),
-    0x82CF1F34: (
-        "TraceResourceFoodResult",
-        ["r30", "r3", "r29"],
-        "sub_82CF1CE8",
-        "add r30,r3,r30",
-    ),
-    0x82CF1F54: (
-        "TracePlayerModifier",
-        ["r30", "r11", "r29"],
-        "sub_82CF1CE8",
-        "addi r7,r11,1",
-    ),
-    0x82CF1F5C: (
-        "TracePlayerModifierAdd",
-        ["r30", "r11", "r7", "r29"],
-        "sub_82CF1CE8",
-        "add r30,r11,r30",
-    ),
-    0x82CF1F60: (
-        "TraceFoodFinal",
-        ["r30", "r29"],
-        "sub_82CF1CE8",
-        "mr r3,r30",
-    ),
-    0x82D13F2C: (
-        "TraceCityWorkTotals",
-        ["r1"],
-        "sub_82D13978",
-        "cmpwi cr6,r22,0",
-    ),
-    0x82D931B8: (
-        "TraceSettlersFood",
-        ["r29", "r30", "r3", "r31"],
-        "sub_82D92FA0",
-        "mr r5,r3",
-    ),
-    0x82D931D0: (
-        "TraceSettlersFoodCache",
-        ["r29", "r30", "r3", "r5", "r31"],
-        "sub_82D92FA0",
-        "bl 0x82d92590",
-    ),
-}
-
-
 IDENTITY_NAMES = ("ApplyResourceIdentityOverride", "SkipBalancedIndiaStartingResource")
-YIELD_WRAPPERS = ("sub_82CF1CE8", "sub_82CF1AF0", "sub_82CF17C8", "sub_82D13978")
-YIELD_CITY_CALLS = {
-    0x82D13E24: ("82CF1CE8", "82D13E28", 144),
-    0x82D13E44: ("82CF1AF0", "82D13E48", 128),
-    0x82D13E6C: ("82CF17C8", "82D13E70", 136),
-}
 READER_CALLERS = ("82CF1F10", "82CF1CB0")
 
 
 def scan_generated(paths):
-    """One pass over the generated chunks for all three generated-code tests."""
+    """One pass over the generated chunks for the identity hooks and reader."""
     identity = WindowCollector()
     identity_counts = dict.fromkeys(IDENTITY_NAMES, 0)
     identity_owners: dict[str, str] = {}
-
-    definitions = dict.fromkeys(YIELD_WRAPPERS, 0)
-    yield_counts = dict.fromkeys(TRACE_SITES.keys() | YIELD_CITY_CALLS.keys(), 0)
-    yield_sites = WindowCollector()
-    yield_locations: dict[int, tuple[str, str]] = {}
 
     reader_definitions = 0
     reader_lines: list[str] = []
@@ -183,18 +29,12 @@ def scan_generated(paths):
     for lines in chunk_lines(paths):
         id_previous: deque[str] = deque(maxlen=112)
         id_owner = ""
-        yield_previous: deque[str] = deque(maxlen=36)
-        yield_owner = ""
-        yield_address = 0
         caller_previous: deque[str] = deque(maxlen=8)
         caller_owner = ""
         for line in lines:
             defines = line.startswith("DEFINE_REX_FUNC(")
             identity.advance(line)
-            yield_sites.advance(line)
             callers.advance(line)
-
-            # Identity and India start hooks.
             if defines:
                 id_owner = line.split("(", 1)[1].split(")", 1)[0]
             if "(" in line:
@@ -205,33 +45,6 @@ def scan_generated(paths):
                         identity.start(name, [*id_previous, line], 125)
             id_previous.append(line)
 
-            # Yield trace sites.
-            if defines:
-                definition = re.match(r"DEFINE_REX_FUNC\((sub_([0-9A-F]+))\)", line)
-                if definition:
-                    yield_owner = definition[1]
-                    yield_address = int(definition[2], 16)
-                    if yield_owner in definitions:
-                        definitions[yield_owner] += 1
-                    yield_previous.clear()
-            if line.startswith("loc_"):
-                label = re.match(r"loc_([0-9A-F]+):", line)
-                if label:
-                    yield_address = int(label[1], 16)
-            if "// " in line:
-                instruction = re.match(r"\s*// (.+)", line)
-                if instruction:
-                    if yield_address in yield_counts:
-                        yield_counts[yield_address] += 1
-                        yield_locations[yield_address] = (
-                            yield_owner,
-                            instruction[1].strip(),
-                        )
-                        yield_sites.start(yield_address, [*yield_previous, line], 48)
-                    yield_address += 4
-            yield_previous.append(line)
-
-            # Reader wrapper and its yield callers.
             if defines:
                 caller_owner = line.split("(", 1)[1].split(")", 1)[0]
                 if caller_owner == "sub_82CF1558":
@@ -245,16 +58,11 @@ def scan_generated(paths):
                         callers.start(name, [*caller_previous, line], 20)
             caller_previous.append(line)
         identity.end_chunk()
-        yield_sites.end_chunk()
         callers.end_chunk()
     return SimpleNamespace(
         identity_counts=identity_counts,
         identity_owners=identity_owners,
         identity_windows=identity.windows,
-        definitions=definitions,
-        yield_counts=yield_counts,
-        yield_windows=yield_sites.windows,
-        yield_locations=yield_locations,
         reader_definitions=reader_definitions,
         reader="".join(reader_lines),
         caller_counts=caller_counts,
@@ -454,16 +262,8 @@ class ResourceSettingsContractTests(unittest.TestCase):
             (ROOT / "config/terrain_hooks.toml").read_text(encoding="utf-8")
         )
         hooks = config["midasm_hook"]
-        # Default-off observers may follow; they must never redirect control flow.
-        traces = [hook for hook in hooks if hook["name"].startswith("Trace")]
-        for hook in traces:
-            self.assertNotIn("jump_address_on_true", hook)
         self.assertEqual(
-            [
-                hook
-                for hook in hooks
-                if hook not in traces and not hook["name"].startswith("ApplyTerrain")
-            ],
+            [hook for hook in hooks if not hook["name"].startswith("ApplyTerrain")],
             [
                 {
                     "address": 0x82CF15C4,
@@ -541,150 +341,6 @@ class ResourceSettingsContractTests(unittest.TestCase):
             "ctx.lr = 0x82D23330;\n\tREX_CALL_INDIRECT_FUNC(ctx.ctr.u32);\nloc_82D23330:\n\t// b 0x82d23938",
             india,
         )
-
-    def test_identity_trace_wrapper_is_read_only_and_default_off(self) -> None:
-        hooks = (ROOT / "src/resource_identity_hooks.cpp").read_text(encoding="utf-8")
-        wrapper = hooks.split("REX_HOOK_RAW(sub_82CF1558)", 1)[1].split(
-            "void ApplyResourceIdentityOverride", 1
-        )[0]
-        self.assertIn("trace(ctx.lr, ctx.r3.u64, ctx.r4.u64, ctx.r5.u64)", wrapper)
-        self.assertLess(
-            wrapper.index("__imp__sub_82CF1558(ctx, base);"),
-            wrapper.index("trace.Returned(ctx.r3.s32);"),
-        )
-        self.assertNotRegex(wrapper, r"ctx\.\w+(?:\.\w+)?\s*=")
-        trace = (ROOT / "src/resource_identity_trace.cpp").read_text(encoding="utf-8")
-        self.assertIn("REXCVAR_DEFINE_BOOL(resource_identity_trace, false,", trace)
-        self.assertNotIn("REX_STORE_", trace)
-        self.assertNotIn("REX_CALL_", trace)
-
-    def test_yield_trace_observers_are_read_only(self) -> None:
-        config = tomllib.loads(
-            (ROOT / "config/terrain_hooks.toml").read_text(encoding="utf-8")
-        )
-        self.assertEqual(
-            [
-                hook
-                for hook in config["midasm_hook"]
-                if hook["name"].startswith("Trace")
-            ],
-            [
-                {"address": address, "name": name, "registers": registers}
-                for address, (name, registers, _, _) in TRACE_SITES.items()
-            ],
-        )
-        hooks = (ROOT / "src/resource_identity_hooks.cpp").read_text(encoding="utf-8")
-        for owner in ("82CF1CE8", "82CF1AF0", "82CF17C8", "82D13978"):
-            wrapper = re.search(
-                rf"REX_HOOK_RAW\(sub_{owner}\)\s*\{{(.*?)\n\}}", hooks, re.S
-            )
-            self.assertIsNotNone(wrapper)
-            assert wrapper is not None
-            body = wrapper.group(1)
-            self.assertEqual(body.count(f"__imp__sub_{owner}(ctx, base);"), 1)
-            self.assertIn("Scope trace(", body)
-            self.assertNotRegex(body, r"ctx\.\w+(?:\.\w+)?\s*=")
-            if owner != "82D13978":
-                self.assertIn("ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64", body)
-                self.assertLess(
-                    body.index(f"__imp__sub_{owner}"),
-                    body.index("trace.Returned(ctx.r3.s32)"),
-                )
-        for name, _, _, _ in TRACE_SITES.values():
-            observer = re.search(
-                rf"void {name}\([^)]*\) noexcept\s*\{{(.*?)\n\}}", hooks, re.S
-            )
-            self.assertIsNotNone(observer, name)
-            assert observer is not None
-            self.assertNotRegex(observer.group(1), r"\b\w+\.\w+\s*=|REX_STORE_|__imp__")
-        trace = (ROOT / "src/resource_identity_trace.cpp").read_text(encoding="utf-8")
-        for event in (
-            "yield_return",
-            "food_step",
-            "city_work_totals",
-            "overlay_food",
-            "overlay_cache",
-        ):
-            self.assertIn(f"event={event}", trace)
-        self.assertIn("readU32(0x82F77364, boundsA)", trace)
-        self.assertIn("readU32(0x82F77448, boundsB)", trace)
-        self.assertIn("QueryRangeAccess", trace)
-        self.assertRegex(
-            trace, r"retained\s*= coordinate.exact \|\| coordinate.wrapped"
-        )
-        self.assertIn("activeCity->matched", trace)
-        self.assertNotIn("REX_STORE_", trace)
-        self.assertNotIn("REX_CALL_", trace)
-        for function in (
-            "YieldScope::YieldScope(",
-            "void FoodStep(",
-            "void CityTotals(",
-            "void OverlayFood(",
-            "void OverlayCache(",
-        ):
-            body = trace.split(function, 1)[1].split("\n}", 1)[0]
-            self.assertIn("!REXCVAR_GET(resource_identity_trace)", body)
-            self.assertIn("return;", body)
-
-    def test_generated_yield_trace_sites_across_all_chunks(self) -> None:
-        generated, scan = scan_once("resource_settings", scan_generated)
-        if not generated:
-            self.skipTest("generated guest code is not present")
-        wrappers = set(YIELD_WRAPPERS)
-        definitions = scan.definitions
-        city_calls = YIELD_CITY_CALLS
-        counts = scan.yield_counts
-        windows = scan.yield_windows
-        locations = scan.yield_locations
-        self.assertEqual(definitions, dict.fromkeys(wrappers, 1))
-        self.assertEqual(counts, dict.fromkeys(counts, 1))
-        for address, (name, registers, owner, instruction) in TRACE_SITES.items():
-            self.assertEqual(locations[address], (owner, instruction), name)
-        for address, callee, lr in (
-            (0x82CF1F30, "82CF0630", "82CF1F34"),
-            (0x82CF1E28, "82CF0CB0", "82CF1E2C"),
-            (0x82D931D0, "82D92590", "82D931D4"),
-        ):
-            self.assertIn(
-                f"ctx.lr = 0x{lr};\n\tsub_{callee}(ctx, base);", windows[address]
-            )
-        for address, (callee, lr, stack_offset) in city_calls.items():
-            window = windows[address]
-            self.assertEqual(
-                locations[address], ("sub_82D13978", f"bl 0x{callee.lower()}")
-            )
-            self.assertIn(f"ctx.lr = 0x{lr};\n\tsub_{callee}(ctx, base);", window)
-            self.assertIn("ctx.r3.u64 = ctx.r30.u64;", window)
-            self.assertIn("ctx.r4.u64 = ctx.r29.u64;", window)
-            self.assertIn("ctx.r5.u64 = REX_LOAD_U32(ctx.r1.u32 + 372);", window)
-            self.assertIn("ctx.r6.s64 = -1;", window)
-            self.assertRegex(
-                window,
-                rf"REX_STORE_U32\(ctx.r1.u32 \+ {stack_offset}, ctx.r\d+\.u32\);",
-            )
-        trace = (ROOT / "src/resource_identity_trace.cpp").read_text(encoding="utf-8")
-        for offset, variable in ((144, "food"), (128, "production"), (136, "trade")):
-            self.assertIn(f"+ {offset}, {variable})", trace)
-        self.assertIn("+ 0x74, cached)", trace)
-
-    def test_regenerated_yield_trace_hooks_are_present_and_bound(self) -> None:
-        generated, scan = scan_once("resource_settings", scan_generated)
-        if not generated:
-            self.skipTest("generated guest code is not present")
-        config = ROOT / "config/terrain_hooks.toml"
-        generated_mtime = min(path.stat().st_mtime_ns for path in generated)
-        if generated_mtime < config.stat().st_mtime_ns:
-            self.skipTest(
-                "generated guest code predates terrain_hooks.toml; "
-                "regenerate to check hook binding"
-            )
-        for address, (name, registers, _, instruction) in TRACE_SITES.items():
-            with self.subTest(hook=name):
-                window = scan.yield_windows[address]
-                self.assertIn(f"{name}(", window, "regenerated output lacks the hook")
-                arguments = ", ".join(f"ctx.{register}" for register in registers)
-                self.assertIn(f"{name}({arguments});", window)
-                self.assertIn(f"// {instruction}\n\t{name}({arguments});", window)
 
     def test_generated_reader_wrapper_and_yield_callers_across_all_chunks(self) -> None:
         generated, scan = scan_once("resource_settings", scan_generated)

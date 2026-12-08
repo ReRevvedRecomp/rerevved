@@ -71,7 +71,7 @@ void testRoundTrip()
     UNSCOPED_INFO("the encoding fits the channel");
     CHECK(bytes.size() <= rex::session_data::kMaxBytes);
     UNSCOPED_INFO("the first byte is the format version");
-    CHECK(bytes[0] == 9);
+    CHECK(bytes[0] == 11);
 
     const auto decoded = Decode(bytes);
     UNSCOPED_INFO("an encoding decodes");
@@ -96,8 +96,19 @@ void testOrderIsDeterministic()
 {
     HostSettings shuffled = sample();
     std::swap(shuffled.mods[0], shuffled.mods[1]);
-    UNSCOPED_INFO("mod order does not change the bytes");
+    shuffled.mods[0].order = 1;
+    UNSCOPED_INFO("explicit orders make the list position irrelevant");
     CHECK(Encode(shuffled) == Encode(sample()));
+
+    HostSettings reordered  = sample();
+    reordered.mods[0].order = 7;
+    reordered.mods[1].order = 3;
+    const auto decoded      = Decode(Encode(reordered));
+    UNSCOPED_INFO("load order round trips as ranks");
+    CHECK((decoded && decoded->mods.size() == 2 && decoded->mods[0].id == "hills_production" && decoded->mods[0].order == 1 &&
+           decoded->mods[1].order == 0));
+    UNSCOPED_INFO("load order changes the bytes");
+    CHECK(Encode(reordered) != Encode(sample()));
 
     HostSettings doubled = sample();
     doubled.mods.push_back(doubled.mods[0]);
@@ -173,8 +184,14 @@ void testRejection()
     CHECK(!Decode(std::vector<uint8_t>{ 1, 2, 0 }).has_value());
 
     auto version = good;
-    version[0]   = 10;
+    version[0]   = 12;
     UNSCOPED_INFO("an unknown version is rejected");
+    CHECK(!Decode(version).has_value());
+    version[0] = 10;
+    UNSCOPED_INFO("the version 10 payload from a four-human free-for-all build is rejected");
+    CHECK(!Decode(version).has_value());
+    version[0] = 9;
+    UNSCOPED_INFO("the version 9 payload without load order ranks is rejected");
     CHECK(!Decode(version).has_value());
     version[0] = 8;
     UNSCOPED_INFO("the version 8 payload without a technology cost is rejected");
@@ -231,9 +248,19 @@ void testRejection()
     UNSCOPED_INFO("the encoder always sorts");
     CHECK(Decode(Encode(unsorted)).has_value());
     auto swapped = Encode(unsorted);
-    std::swap(swapped[28], swapped[33]);
+    std::swap(swapped[28], swapped[34]);
     UNSCOPED_INFO("mods out of id order are rejected");
     CHECK(!Decode(swapped).has_value());
+
+    // Each entry here is six bytes; its rank is the last.
+    auto ranks = Encode(unsorted);
+    REQUIRE((ranks.size() == 39 && ranks[32] == 1 && ranks[38] == 0));
+    ranks[38] = 1;
+    UNSCOPED_INFO("a repeated rank is rejected");
+    CHECK(!Decode(ranks).has_value());
+    ranks[38] = 2;
+    UNSCOPED_INFO("a rank past the count is rejected");
+    CHECK(!Decode(ranks).has_value());
 }
 
 void testMismatch()
@@ -297,10 +324,12 @@ void testMismatch()
 void testLocalMods()
 {
     UNSCOPED_INFO("no mods are published at first");
-    CHECK(LocalMods().empty());
-    PublishLocalMods(sample().mods);
+    CHECK(LocalModSnapshotForSettings().mods.empty());
+    LocalModSnapshot identities;
+    identities.mods = sample().mods;
+    PublishLocalModSnapshot(identities);
     UNSCOPED_INFO("published mods are returned");
-    CHECK(sameMods(LocalMods(), sample().mods));
+    CHECK(sameMods(LocalModSnapshotForSettings().mods, sample().mods));
     LocalModSnapshot verified;
     verified.mods               = sample().mods;
     verified.rulesDigestPresent = true;
@@ -313,9 +342,9 @@ void testLocalMods()
     InvalidateLocalModSnapshot();
     CHECK_FALSE(LocalModSnapshotForSettings().complete);
     CHECK(retained.complete);
-    PublishLocalMods({});
+    PublishLocalModSnapshot({});
     UNSCOPED_INFO("a later publish replaces the snapshot");
-    CHECK(LocalMods().empty());
+    CHECK(LocalModSnapshotForSettings().mods.empty());
     const auto replaced = LocalModSnapshotForSettings();
     CHECK(!replaced.rulesDigestPresent);
     CHECK((replaced.rulesDigest == std::array<uint8_t, 32>{}));
@@ -332,49 +361,6 @@ Status statusWith(State state, const std::vector<uint8_t>& bytes)
     return status;
 }
 
-void testResolveAiLimit()
-{
-    const auto  host = Encode(sample());
-    std::string source;
-
-    UNSCOPED_INFO("a single-player game uses the local value");
-    CHECK((ResolveAiLimit(false, statusWith(State::kNone, {}), 3, &source) == 3 && source == "local"));
-    UNSCOPED_INFO("a stale received value does not reach a single-player game");
-    CHECK((ResolveAiLimit(false, statusWith(State::kReceived, host), 3, &source) == 3 && source == "local"));
-    UNSCOPED_INFO("a stale hosted value does not reach a single-player game");
-    CHECK((ResolveAiLimit(false, statusWith(State::kHost, host), 3, &source) == 3 && source == "local"));
-
-    UNSCOPED_INFO("a host uses its own frozen value");
-    CHECK((ResolveAiLimit(true, statusWith(State::kHost, host), 4, &source) == 2 && source == "host"));
-    UNSCOPED_INFO("a peer uses the host's value");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, host), 4, &source) == 2 && source == "received"));
-    UNSCOPED_INFO("a peer with a lower own value still uses the host's");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, host), 0, &source) == 2 && source == "received"));
-
-    UNSCOPED_INFO("an unavailable host value rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kUnavailable, {}), 1, &source) == -1 && source == "unavailable"));
-    UNSCOPED_INFO("a host value still pending rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kPending, {}), 1, &source) == -1 && source == "unavailable"));
-    UNSCOPED_INFO("a network game with no session data rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kNone, {}), 1, &source) == -1 && source == "unavailable"));
-
-    UNSCOPED_INFO("a malformed host value rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, { 9, 9, 9 }), 1, &source) == -1 && source == "unavailable"));
-    UNSCOPED_INFO("an empty host value rejects the game");
-    CHECK((ResolveAiLimit(true, statusWith(State::kReceived, {}), 1, &source) == -1 && source == "unavailable"));
-
-    UNSCOPED_INFO("a null source is accepted");
-    CHECK(ResolveAiLimit(true, statusWith(State::kReceived, host), 4, nullptr) == 2);
-    for (const int32_t selected : { 5, 6 })
-    {
-        CHECK(ResolveAiLimit(false, statusWith(State::kNone, {}), selected, nullptr) == selected);
-        CHECK(ResolveAiLimit(true, statusWith(State::kUnavailable, {}), selected, nullptr) == -1);
-        CHECK(ResolveAiLimit(true, statusWith(State::kReceived, {}), selected, nullptr) == -1);
-    }
-    CHECK(ResolveAiLimit(false, statusWith(State::kNone, {}), 9, nullptr) == 6);
-    CHECK(ResolveAiLimit(false, statusWith(State::kNone, {}), -1, nullptr) == 0);
-}
-
 } // namespace
 
 TEST_CASE("host_settings", "[ctest][host-settings][local-fast]")
@@ -386,7 +372,6 @@ TEST_CASE("host_settings", "[ctest][host-settings][local-fast]")
     testRejection();
     testMismatch();
     testLocalMods();
-    testResolveAiLimit();
 }
 
 TEST_CASE("host_settings gameplay snapshot validates complete policy", "[ctest][host-settings][local-fast]")
@@ -722,4 +707,51 @@ TEST_CASE("host_settings lobby warning waits for lobby bytes and runs the admiss
         status.game_ready = true;
         CHECK(warns == (ResolveForGame(true, status, local).state == SnapshotState::Incompatible));
     }
+}
+
+TEST_CASE("host_settings match plan lists the host's mods in load order or says why not", "[ctest][host-settings]")
+{
+    HostSettings host                         = sample();
+    host.rulesDigestPresent                   = true;
+    host.mods[0].order                        = 1;
+    host.mods[1].order                        = 0;
+    const std::vector<InstalledMod> installed = { { "hills_production", "1.2.0", "Hills Production", true, true },
+                                                  { "keshik_movement", "0.4.1", "Keshik Movement", true, true },
+                                                  { "unused", "1", "Unused", true, true } };
+
+    auto plan = PlanHostMatch(host, installed, false);
+    CHECK(plan.problem.empty());
+    CHECK(plan.ids == std::vector<std::string>{ "keshik_movement", "hills_production" });
+
+    HostSettings bare;
+    bare.rulesDigestPresent = true;
+    plan                    = PlanHostMatch(bare, installed, false);
+    CHECK((plan.problem.empty() && plan.ids.empty()));
+    // Nothing applied here could be confirmed against a host that sent no digest.
+    CHECK(PlanHostMatch(HostSettings{}, installed, false).problem == "The host's mods can't be matched automatically");
+
+    auto shadowed = installed;
+    shadowed.insert(shadowed.begin(), { "keshik_movement", "0.4.1", "Keshik Movement", true, false });
+    CHECK(PlanHostMatch(host, shadowed, false).problem.empty());
+
+    auto other       = installed;
+    other[0].version = "1.3.0";
+    other[1].lua     = false;
+    other.push_back({ "broken", "2", "Broken", true, false });
+    host.mods.push_back({ "absent", "1", "Absent Mod", 2 });
+    host.mods.push_back({ "broken", "2", "", 3 });
+    plan = PlanHostMatch(host, other, false);
+    CHECK(plan.ids.empty());
+    CHECK(plan.problem == "Keshik Movement: needs a restart to turn on. Hills Production: host has version 1.2.0, you have 1.3.0. "
+                          "Absent Mod: not installed. broken: your copy can't be used");
+
+    host.mods.push_back({ "fifth", "1", "Fifth", 4 });
+    CHECK(PlanHostMatch(host, other, false).problem.ends_with("broken: your copy can't be used. 1 more mods can't be matched"));
+
+    host = sample();
+    CHECK(PlanHostMatch(host, installed, false).problem == "The host's mods can't be matched automatically");
+    host.rulesDigestPresent = true;
+    CHECK(PlanHostMatch(host, installed, true).problem == "One of your mods needs a restart to turn off");
+    host.modsTruncated = true;
+    CHECK(PlanHostMatch(host, installed, false).problem == "The host's full mod list could not be checked");
 }

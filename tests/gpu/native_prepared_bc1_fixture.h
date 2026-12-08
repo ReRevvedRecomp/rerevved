@@ -293,8 +293,7 @@ inline int RunNativePreparedBc1Original(const NativePreparedBc1OriginalParams& p
     return RunNativePreparedBc1Original(params, nullptr, result, error);
 }
 
-// Construction pieces shared by the fixture builder (native_prepared_bc1_fixture.cpp)
-// and the Original oracle (native_prepared_bc1_original.cpp).
+// Construction pieces of the fixture builder (native_prepared_bc1_fixture.cpp).
 namespace bc1_parts
 {
 

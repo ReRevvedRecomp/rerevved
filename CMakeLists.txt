@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
-project(rerevved VERSION 0.8.2 LANGUAGES C CXX)
+project(rerevved VERSION 0.8.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Embed source-relative paths in __FILE__ and debug info, not the build host's.
 add_compile_options(-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=)
 
-find_package(rexglue 0.13.0 REQUIRED CONFIG)
+find_package(rexglue 0.14.0 REQUIRED CONFIG)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/rexglue-sdk.lock.json" REREVVED_SDK_LOCK)
@@ -136,6 +136,8 @@ set(REREVVED_SOURCES
     src/display_aspect_narrow_hooks.cpp
     src/portable_mode.cpp
     src/portable_mode.h
+    src/screenshots.cpp
+    src/screenshots.h
     src/gpu/guest_gpu_service.cpp
     src/gpu/guest_gpu_service.h
     src/gpu/completion/completion_ledger.cpp
@@ -174,10 +176,6 @@ set(REREVVED_SOURCES
     src/gpu/d3d12/native_menu_panel.h
     src/gpu/d3d12/native_menu_draw.cpp
     src/gpu/d3d12/native_menu_draw.h
-    src/gpu/d3d12/native_guest_menu_draw.cpp
-    src/gpu/d3d12/native_guest_menu_draw.h
-    src/gpu/d3d12/native_menu_frame.cpp
-    src/gpu/d3d12/native_menu_frame.h
     src/gpu/d3d12/native_texture_upload.cpp
     src/gpu/d3d12/native_texture_upload.h
     src/gpu/guest_d3d/developer_hooks.h
@@ -243,8 +241,6 @@ set(REREVVED_SOURCES
     src/gpu/guest_d3d/ring_words.h
     src/gpu/guest_d3d/solid_draw_adapter.cpp
     src/gpu/guest_d3d/solid_draw_adapter.h
-    src/gpu/guest_d3d/solid_draw_reference.cpp
-    src/gpu/guest_d3d/solid_draw_reference.h
     src/gpu/diagnostics/native_renderer_guest_state.cpp
     src/gpu/diagnostics/native_renderer_guest_state.h
     src/nation_select_text.cpp
@@ -360,6 +356,7 @@ set(REREVVED_SOURCES
     src/achievement_icons.h
     src/maps_tab.cpp
     src/maps_tab.h
+    src/mods_sections.h
     src/assets_list.cpp
     src/assets_list.h
     src/mods_list.cpp
@@ -387,9 +384,14 @@ set(REREVVED_SOURCES
     src/network_admission_hooks.h
     src/join_refusal_hooks.cpp
     src/join_refusal_hooks.h
+    src/human_limit.h
+    src/human_limit_hooks.cpp
+    src/human_limit_hooks.h
     src/host_left_hooks.cpp
     src/lobby_content_watch.cpp
     src/lobby_content_watch.h
+    src/host_mod_match.cpp
+    src/host_mod_match.h
     src/research_prompt.h
     src/research_prompt_hooks.cpp
     src/advisor_popups.h
@@ -516,6 +518,15 @@ list(APPEND REREVVED_SOURCES
     src/city_founding_unit_rules.h
     src/city_founding_unit_hooks.cpp
     src/city_founding_unit_hooks.h
+    src/naval_city_attack_rules.cpp
+    src/naval_city_attack_rules.h
+    src/naval_city_attack_hooks.cpp
+    src/naval_air_rank_rules.cpp
+    src/naval_air_rank_rules.h
+    src/naval_air_rank_hooks.cpp
+    src/naval_air_upgrade_rules.cpp
+    src/naval_air_upgrade_rules.h
+    src/naval_air_upgrade_hooks.cpp
     src/game_language.cpp
     src/game_language.h
     src/gotw_practice.cpp
@@ -537,8 +548,6 @@ list(APPEND REREVVED_SOURCES
     src/start_resources_runtime.h
     src/resource_identity_overrides.h
     src/resource_identity_overrides.cpp
-    src/resource_identity_trace.h
-    src/resource_identity_trace.cpp
     src/resource_identity_hooks.cpp
     src/start_resources_runtime.cpp
 )
@@ -616,8 +625,6 @@ if(WIN32)
     # compile with one command, built once as objects. Targets that need other
     # include directories or options list these sources themselves.
     set(REREVVED_NATIVE_FIXTURE_SOURCES
-        tools/gameplay_input.cpp
-        tools/gameplay_input.h
         src/gpu/d3d12/native_gameplay_frame.cpp
         src/gpu/d3d12/native_gameplay_draw.cpp
         src/gpu/d3d12/native_gameplay_shaders.cpp
@@ -625,11 +632,8 @@ if(WIN32)
         src/gpu/d3d12/native_gameplay_clear.cpp
         src/gpu/d3d12/native_menu_draw.cpp
         src/gpu/guest_d3d/solid_draw_adapter.cpp
-        src/gpu/guest_d3d/solid_draw_reference.cpp
         src/gpu/d3d12/native_menu_panel.cpp
         src/gpu/guest_d3d/solid_draw_samples.cpp
-        tools/solid_adapter.cpp
-        tools/solid_adapter.h
         src/gpu/d3d12/native_renderer_d3d12.cpp
         src/gpu/d3d12/native_render_frame.cpp
         src/gpu/d3d12/native_render_frame.h
@@ -669,8 +673,6 @@ if(WIN32)
     if(REREVVED_DEVELOPER)
         add_executable(native_draw_replay
             tools/main.cpp
-            tools/sequence.cpp
-            tools/sequence.h
         )
         target_include_directories(native_draw_replay PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
@@ -690,30 +692,6 @@ if(WIN32)
             COMMAND_EXPAND_LISTS
             VERBATIM
         )
-        set(REREVVED_VULKAN_INCLUDE_DIR "$ENV{REREVVED_VULKAN_INCLUDE_DIR}" CACHE PATH "Vulkan header include directory for the offline draw comparison")
-        if(REREVVED_VULKAN_INCLUDE_DIR)
-            if(NOT EXISTS "${REREVVED_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
-                message(FATAL_ERROR "REREVVED_VULKAN_INCLUDE_DIR must contain vulkan/vulkan.h")
-            endif()
-            add_executable(native_vulkan_draw_compare
-                ${REREVVED_NATIVE_FIXTURE_SOURCES}
-                tools/vulkan_compare.cpp
-                tools/vulkan_draw.cpp
-                tools/vulkan_draw.h
-            )
-            target_include_directories(native_vulkan_draw_compare PRIVATE
-                ${CMAKE_CURRENT_SOURCE_DIR}
-                ${CMAKE_CURRENT_SOURCE_DIR}/src
-                ${REREVVED_VULKAN_INCLUDE_DIR}
-            )
-            target_link_libraries(native_vulkan_draw_compare PRIVATE rex::runtime d3d12 dxgi dxguid d3dcompiler)
-            rexglue_apply_target_settings(native_vulkan_draw_compare)
-            add_custom_command(TARGET native_vulkan_draw_compare POST_BUILD
-                COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:native_vulkan_draw_compare>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:native_vulkan_draw_compare>;$<TARGET_FILE_DIR:native_vulkan_draw_compare>>"
-                COMMAND_EXPAND_LISTS
-                VERBATIM
-            )
-        endif()
     endif()
 endif()
 

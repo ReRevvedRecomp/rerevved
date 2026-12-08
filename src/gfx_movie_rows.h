@@ -16,20 +16,32 @@ enum class Movie
 {
     WinLoseScreen,
     Histograph,
+    StagingScreen,
+    WhosWinning,
 };
+
+inline constexpr size_t kRowsMovies = 4;
 
 // GFx keeps the retail movies it loaded at startup, so widened games ask for
 // the patched copies under names it has never loaded.
-inline constexpr std::string_view kRetailArchive      = "Common0.FPK";
-inline constexpr std::string_view kWinLoseEntry       = "gfx_winlosescreen.gfx";
-inline constexpr std::string_view kHistographEntry    = "gfx_histograph.gfx";
-inline constexpr std::string_view kWinLoseRowsName    = "GFX_WinLoseScreenRows.gfx";
-inline constexpr std::string_view kHistographRowsName = "GFX_HistographRows.gfx";
+inline constexpr std::string_view kRetailArchive       = "Common0.FPK";
+inline constexpr std::string_view kWinLoseEntry        = "gfx_winlosescreen.gfx";
+inline constexpr std::string_view kHistographEntry     = "gfx_histograph.gfx";
+inline constexpr std::string_view kStagingEntry        = "gfx_stagingscreen.gfx";
+inline constexpr std::string_view kWhosWinningEntry    = "gfx_whoswinning.gfx";
+inline constexpr std::string_view kWinLoseRowsName     = "GFX_WinLoseScreenRows.gfx";
+inline constexpr std::string_view kHistographRowsName  = "GFX_HistographRows.gfx";
+inline constexpr std::string_view kStagingRowsName     = "GFX_StagingScreenRows.gfx";
+inline constexpr std::string_view kWhosWinningRowsName = "GFX_WhosWinningRows.gfx";
 
 // Rows the patched movies hold: win/lose place clips port1..port6 (port0 is the
-// winner) and Histograph legend rows playerInfo1..playerInfo8.
+// winner) and Histograph legend rows playerInfo1..playerInfo8. The lobby list
+// holds infoBar0..infoBar6. Who's Winning holds team0..team6 ranking bars in each
+// victory path.
 inline constexpr uint32_t kWinLosePlaceRows = 6;
 inline constexpr uint32_t kHistographRows   = 8;
+inline constexpr uint32_t kStagingRows      = 7;
+inline constexpr uint32_t kWhosWinningRows  = 7;
 
 // Retail movies that draw their button icons as shapes instead of loading images.
 enum class PromptMovie

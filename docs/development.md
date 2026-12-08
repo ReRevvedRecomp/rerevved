@@ -108,14 +108,14 @@ counters of that line, their console variables (`native_scene_capture*`,
 `native_set_predication_exit_check` and `native_gamma_observe_check`, plus
 `native_frame_timing`, `native_cadence_trace`, `native_present_trace` and
 `native_present_script`) and tests,
-and the `native_draw_replay` and `native_vulkan_draw_compare` executables. The
+and the `native_draw_replay` executable. The
 runtime hooks, resource mirror, ring stubs and consumes are the same in both
 builds; only the recorders and comparisons around them differ. In the player build a draw, clear or resolve consume never waits
 for a recorder; in a developer build it still runs Original while a harvest,
 scene capture or route trace is on.
 
 Configure a developer build in its own directory so the default one stays a
-player build. The Windows preset also enables the Prepared research executable:
+player build:
 
 ```powershell
 cmake --preset win-amd64-developer "-Drexglue_DIR=<sdk-install>/lib/cmake/rexglue"
@@ -213,33 +213,11 @@ executable, run as `rerevved_tests.exe --helper <family>.<command> <arguments>`.
 Cases tagged `[manual]` are hidden from the automatic registrations and run only
 through a helper.
 
-The Prepared format matrices (BC1, BC2, BC3, DXT, RGBA8/R8, float, cube and the
-register LOD fixture), their fixture guards and their GPU checks comparing
-Original with native output live in the optional `rerevved_prepared_tests` executable. `rerevved_tests`
-keeps one CPU-only representative per format family: `native_prepared_bc1_fixture`
-(BC), `native_prepared_rgba8_matrix_fixture` (`rgba8-8-packed-base`),
-`native_prepared_float_matrix_fixture` (`r32-float-512-tiled`),
-`native_prepared_cube_matrix_fixture` (`rgba8-cube-64-packed`) and
-`native_pixel_lod_fixture`. Build the research executable explicitly:
-
-```powershell
-cmake --preset win-amd64-release -DREREVVED_PREPARED_TESTS=ON
-cmake --build --preset win-amd64-release --target rerevved_prepared_tests --parallel 4
-ctest --test-dir out/build/win-amd64-release -C Release -L prepared-research
-```
-
-The `win-amd64-developer` preset enables it already.
-
-CTest registers the executable's 14 cases that check fixture guards as
-`prepared.<case>` with the `prepared-research` label; they run without a GPU.
-Its fixture emitters and GPU proofs run as `rerevved_prepared_tests.exe --helper
-<family>.<command> <arguments>` (for example `--helper native-prepared-bc1.emit
---emit-fixture <fresh-dir>`; `--helper list` prints every name). The
-`scripts/gpu/test-native-prepared.py <family> <command>` runner and the separate
-`scripts/gpu/test-native-prepared-*-matrix.py` validators call those helpers; pass
-the path of `rerevved_prepared_tests.exe` as
-`--test-exe`. Configure with `-DREREVVED_PREPARED_TESTS=OFF` to return to the
-default build.
+`rerevved_tests` keeps one CPU-only representative per Prepared format family:
+`native_prepared_bc1_fixture` (BC), `native_prepared_rgba8_matrix_fixture`
+(`rgba8-8-packed-base`), `native_prepared_float_matrix_fixture`
+(`r32-float-512-tiled`), `native_prepared_cube_matrix_fixture`
+(`rgba8-cube-64-packed`) and `native_pixel_lod_fixture`.
 
 Some tests require graphics or game inputs. State which checks ran, skipped,
 or failed; a successful build is not proof of gameplay or visual correctness.

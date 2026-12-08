@@ -1,6 +1,4 @@
-// One representative Prepared fixture per format family. The remaining forms,
-// the Original-versus-native GPU proofs and their helper commands live in
-// rerevved_prepared_tests (tests/gpu/prepared_tests.cmake).
+// One representative Prepared fixture per format family.
 #include "native_format_smoke_fixtures.h"
 
 #include <catch2/catch_test_macros.hpp>

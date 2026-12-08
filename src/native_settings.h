@@ -146,10 +146,6 @@ enum class Timing
     kRestart,
 };
 
-// English, as F1 words it; the model translates it for the page.
-std::string_view TimingNote(Timing timing);
-std::string_view OutcomeNote(ApplyStatus status);
-
 enum class RowKind
 {
     kChoice,

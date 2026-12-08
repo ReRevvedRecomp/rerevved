@@ -123,17 +123,26 @@ public:
 private:
     void activate();
     // Mods consumes B for a grab, question or any tab's pending edits.
-    void                    onBack();
-    size_t                  tabCount() const;
-    size_t                  currentTab() const;
-    bool                    stepTab(int direction);
-    void                    selectTab(size_t tab);
-    void                    releaseWheel();
-    mods_list::Model&       activeModel();
-    const mods_list::Model& activeModel() const;
-    bool                    anyModsDirty() const;
-    bool                    askDiscard();
-    void                    finishDiscard();
+    void   onBack();
+    size_t tabCount() const;
+    size_t currentTab() const;
+    bool   stepTab(int direction);
+    void   selectTab(size_t tab);
+    void   releaseWheel();
+    // Section 0 is Gameplay (the mod packages), 1 is Visuals (the asset packs); the Maps tab has one list.
+    static constexpr size_t           kModsSections = 2;
+    mods_list::Model&                 sectionModel(size_t section);
+    const mods_list::Model&           sectionModel(size_t section) const;
+    size_t                            focusedSection() const;
+    void                              settleFocus();
+    std::array<size_t, kModsSections> modsSectionSizes() const;
+    mods_list::Model&                 activeModel();
+    const mods_list::Model&           activeModel() const;
+    void                              moveModsFocus(int direction);
+    bool                              tabCanApply() const;
+    bool                              anyModsDirty() const;
+    bool                              askDiscard();
+    void                              finishDiscard();
     // Apply input after the strip; a same-frame mouse page switch drops it.
     void  runDeferredInput();
     void  beginSettingsHandoff();
@@ -163,7 +172,7 @@ private:
     void                       refreshAssets();
     void                       refreshMaps();
     void                       rescanMaps();
-    void                       refreshActiveTab();
+    void                       refreshSection(size_t section);
     std::string                modsTabText(title_text::Id packages, title_text::Id assets, title_text::Id maps) const;
     std::filesystem::path      mapsProfileRoot() const;
     void                       activateMod();
@@ -171,7 +180,8 @@ private:
     void                       shiftMod(int direction);
     void                       acceptMods();
     void                       applyMods();
-    void                       runApply(bool replace);
+    void                       applyFrom(size_t first);
+    void                       runApply(size_t section, bool replace);
     bool                       modsBusy() const;
     std::string                modsTip() const;
     std::string                modsNote() const;
@@ -216,17 +226,20 @@ private:
     mods_list::Model                 assets_;
     mods_list::Model                 maps_;
     rex::system::AssetOverlayCatalog mapsCatalog_;
-    int                              mapsFrame_               = -1;
-    uint64_t                         mapsValidatedRevision_   = ~uint64_t{ 0 };
-    size_t                           modsTab_                 = 0;
-    int                              modsFrame_               = -1;
-    uint64_t                         modsValidatedRevision_   = ~uint64_t{ 0 };
-    int                              assetsFrame_             = -1;
-    uint64_t                         assetsValidatedRevision_ = ~uint64_t{ 0 };
-    bool                             modsEnsure_              = true;
-    std::function<void()>            deferredInput_;
-    size_t                           inputPage_ = 0;
-    size_t                           inputTab_  = 0;
+    int                              mapsFrame_             = -1;
+    uint64_t                         mapsValidatedRevision_ = ~uint64_t{ 0 };
+    size_t                           modsTab_               = 0;
+    size_t                           modsSection_           = 0;
+    // Whether the save in progress began with edits in a Mods tab section.
+    bool                  saveEdited_              = false;
+    int                   modsFrame_               = -1;
+    uint64_t              modsValidatedRevision_   = ~uint64_t{ 0 };
+    int                   assetsFrame_             = -1;
+    uint64_t              assetsValidatedRevision_ = ~uint64_t{ 0 };
+    bool                  modsEnsure_              = true;
+    std::function<void()> deferredInput_;
+    size_t                inputPage_ = 0;
+    size_t                inputTab_  = 0;
     // Keep Settings closed during the question, ignoring its departing frame and the question's opening frame.
     bool handoffAsking_     = false;
     int  handoffQuietUntil_ = 0;

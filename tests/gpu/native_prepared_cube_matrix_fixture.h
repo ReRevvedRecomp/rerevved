@@ -472,8 +472,7 @@ inline int RunNativePreparedCubeMatrixOriginal(NativePreparedCubeMatrixOriginalP
     return RunNativePreparedCubeMatrixOriginal(params, nullptr, result, error);
 }
 
-// Construction pieces shared by the fixture builder (native_prepared_cube_matrix_fixture.cpp)
-// and the Original oracle (native_prepared_cube_matrix_original.cpp).
+// Construction pieces of the fixture builder (native_prepared_cube_matrix_fixture.cpp).
 namespace cube_matrix_parts
 {
 

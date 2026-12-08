@@ -336,12 +336,6 @@ constexpr UnitMovement ParseUnitMovement(std::string_view text) noexcept
                                                                    : UnitMovement::Normal;
 }
 
-constexpr std::string_view UnitMovementName(UnitMovement movement) noexcept
-{
-    return movement == UnitMovement::Fast ? "fast" : movement == UnitMovement::Instant ? "instant"
-                                                                                       : "normal";
-}
-
 constexpr int32_t kFastMovementFactor = 3;
 // Largest quantum with quantum + quantum / 2 fitting a signed 32-bit word.
 constexpr int32_t kMaxMovementQuantum = 1431655765;
@@ -425,6 +419,14 @@ constexpr int32_t AssignLeaderSlot(LeaderSlots& slots, int32_t ordinal, int32_t 
     return kLeaderSlotBase + chosen;
 }
 
+// Normalized wonder index.
+constexpr int32_t kGreatWallWonder = 1;
+
+constexpr bool NeedsGreatWallEntry(int32_t wonderOwner, int32_t wonderCity, int32_t viewCity, bool hasEntry) noexcept
+{
+    return wonderOwner != -1 && wonderCity == viewCity && !hasEntry;
+}
+
 constexpr int32_t kHistographSlots = 8;
 
 // Widened games put Barbarians last among 7 or 8 participants.
@@ -432,6 +434,20 @@ constexpr bool ExpandedLayout(int32_t count, int32_t barbarian) noexcept
 {
     return count > 6 && count <= kHistographSlots && barbarian == count - 1;
 }
+
+constexpr int32_t kRetailRankedCivilizations = 5;
+
+// Who's Winning ranks the civilizations below the Barbarian slot, but only when the
+// screen was built with the patched seven-bar movie; the retail movie holds five bars.
+constexpr int32_t RankedCivilizationCount(int32_t count, int32_t barbarian, bool rowsMovieServed) noexcept
+{
+    return rowsMovieServed && ExpandedLayout(count, barbarian) ? barbarian : kRetailRankedCivilizations;
+}
+
+// Set by the Who's Winning constructor hook: true when this construction was renamed to
+// the patched movie. The fill that follows reads it.
+void SetWhosWinningRowsServed(bool served) noexcept;
+bool WhosWinningRowsServed() noexcept;
 
 // Histograph samples hold a tens and a ones halfword per player; the
 // Barbarian slot counts half, rounded toward zero as the native srawi/addze.

@@ -284,16 +284,6 @@ class OccContractTests(unittest.TestCase):
         )
         self.assertNotIn("0x82D11750", source)
         self.assertNotIn("0x82D09208", source)
-        self.assertIn("REXCVAR_DEFINE_BOOL(occ_trace, false,", source)
-        for field in (
-            "blocked_settlers",
-            "population_before={}",
-            "population_after={}",
-            "at_cap={}",
-            "growth_helper={}",
-            "marker_retained=1",
-        ):
-            self.assertIn(field, source)
 
     def test_generated_preservation(self):
         names = [hook["name"] for hook in EXPECTED_HOOKS]

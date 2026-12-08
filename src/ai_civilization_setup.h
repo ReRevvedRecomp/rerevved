@@ -30,3 +30,5 @@ void ResetOnLoad() noexcept;
 
 void ConfigureExpandedAiSetup();                                          // 0x82D21FF8, after the native human-mask rebuild.
 void PreserveExpandedAiSetup(PPCRegister& count, PPCRegister& barbarian); // 0x82D22918, before both count stores.
+void ScanAllHumanOrdinals(PPCRegister& count);                            // 0x82CD5A20, in the human-mask loop.
+bool RedrawLaterHumanDuplicate(PPCRegister& player);                      // 0x82D22F58, before the native duplicate scan; true redraws.

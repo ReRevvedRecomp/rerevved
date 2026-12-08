@@ -302,7 +302,6 @@ public:
 #endif
     NativeDrawReplayResult ReplayOffscreen(const NativeDrawReplayRecipe& recipe);
     NativeDrawReplayResult ReplayFrame(NativeFrameReplayRecipe recipe);
-    NativeDrawReplayResult ReplayDrawFrames(const NativeDrawFramesRecipe& recipe);
 #if REREVVED_DEVELOPER
     // Times pipeline creations and recording phases into ReplayTimingStats; off by default.
     void SetPipelineTiming(bool enabled) noexcept;
@@ -378,8 +377,6 @@ private:
     void                frameReplayThreadMain(NativeFrameReplayRecipe              recipe,
                                               std::promise<NativeDrawReplayResult> result);
     void                handleRendererFailure();
-    void                drawFramesThreadMain(NativeDrawFramesRecipe               recipe,
-                                             std::promise<NativeDrawReplayResult> result);
 
     std::shared_ptr<const void> completedTextureForTesting(const std::shared_ptr<const NativeRenderFrameTextureVersion>& version,
                                                            ID3D12Resource*&                                              resource) const;

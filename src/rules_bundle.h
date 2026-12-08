@@ -1,6 +1,9 @@
 #pragma once
 
 #include "city_founding_unit_rules.h"
+#include "naval_air_rank_rules.h"
+#include "naval_air_upgrade_rules.h"
+#include "naval_city_attack_rules.h"
 
 #include <building_effect_rules.h>
 #include <cstddef>
@@ -24,7 +27,7 @@
 namespace rerevved::rules_bundle
 {
 
-using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule>;
+using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule, naval_city_attack::Rule, naval_air_rank::Rule, naval_air_upgrade::Rule>;
 
 struct IndexedRequest
 {
@@ -48,7 +51,10 @@ enum class Domain
     NationSelectTextRule,
     BuildingEffectRule,
     WonderEffectRule,
-    CityFoundingUnitRule
+    CityFoundingUnitRule,
+    NavalCityAttackRule,
+    NavalAirRankRule,
+    NavalAirUpgradeRule
 };
 
 struct PublishResult
@@ -103,6 +109,21 @@ struct TextSelectors
     std::string_view displayForm;
 };
 
+// The text fields and tokens of a naval_air_upgrade rule. `against` is empty when absent.
+// `icon` is a native token or a package key.
+struct UpgradeFields
+{
+    std::string_view unitClass;
+    std::string_view icon;
+    std::string_view effect;
+    std::string_view against;
+    std::string_view name;
+    std::string_view moniker;
+    std::string_view description;
+    int32_t          slot;
+    int32_t          amount;
+};
+
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept;
 
 struct RuleParameter
@@ -124,5 +145,9 @@ int32_t BuildUnitProductionCostRule(RuleIdentity ids, UnitSelectors unit, int32_
 int32_t BuildEraTechnologyAbility(RuleIdentity ids, std::string_view civilization, std::string_view unlockEra, std::string_view technology, EraAbilityReplacement& out) noexcept;
 int32_t BuildNationSelectTextRule(RuleIdentity ids, TextSelectors selectors, std::string_view text, NationSelectTextRule& out) noexcept;
 int32_t BuildCityFoundingUnitRule(RuleIdentity ids, bool enable, city_founding_unit::Rule& out) noexcept;
+int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out) noexcept;
+int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept;
+// On failure `reason`, when given, is "field: reason".
+int32_t BuildNavalAirUpgradeRule(RuleIdentity ids, const UpgradeFields& fields, naval_air_upgrade::Rule& out, const char** reason = nullptr) noexcept;
 
 } // namespace rerevved::rules_bundle

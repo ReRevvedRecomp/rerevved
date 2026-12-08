@@ -58,6 +58,9 @@ add_executable(rerevved_tests
     src/discord_presence_text.cpp
     src/display_aspect.cpp
     src/city_founding_unit_rules.cpp
+    src/naval_city_attack_rules.cpp
+    src/naval_air_rank_rules.cpp
+    src/naval_air_upgrade_rules.cpp
     src/gotw_hooks.cpp
     src/game_language.cpp
     src/gotw_practice.cpp
@@ -108,6 +111,7 @@ add_executable(rerevved_tests
     src/portable_mode.cpp
     src/raging_barbarians_hooks.cpp
     src/raging_barbarians_settings.cpp
+    src/screenshots.cpp
     src/capital_grace.cpp
     src/capital_grace_hooks.cpp
     src/capital_grace_special.cpp
@@ -126,7 +130,9 @@ add_executable(rerevved_tests
     src/resync_record.cpp
     src/network_admission.cpp
     src/join_refusal_hooks.cpp
+    src/human_limit_hooks.cpp
     src/lobby_content_watch.cpp
+    src/host_mod_match.cpp
     src/terrain_yield_rules.cpp
     src/terrain_yield_rules_hooks.cpp
     src/unique_era_abilities.cpp
@@ -143,6 +149,7 @@ add_executable(rerevved_tests
     tests/advisor_popups_test.cpp
     tests/ai_civilizations_test.cpp
     tests/ai_civilization_setup_test.cpp
+    tests/human_limit_test.cpp
     tests/ai_economy_settings_test.cpp
     tests/custom_achievements_test.cpp
     tests/ai_economy_hooks_test.cpp
@@ -153,6 +160,9 @@ add_executable(rerevved_tests
     tests/discord_presence_text_test.cpp
     tests/display_aspect_test.cpp
     tests/city_founding_unit_rules_test.cpp
+    tests/naval_city_attack_rules_test.cpp
+    tests/naval_air_rank_rules_test.cpp
+    tests/naval_air_upgrade_rules_test.cpp
     tests/gameplay_fixes_test.cpp
     tests/apollo_discovery_test.cpp
     tests/backfill_government_test.cpp
@@ -170,6 +180,7 @@ add_executable(rerevved_tests
     tests/achievement_icons_test.cpp
     tests/assets_list_test.cpp
     tests/maps_tab_test.cpp
+    tests/mods_sections_test.cpp
     tests/mods_list_test.cpp
     tests/intro_movie_test.cpp
     tests/legal_screen_test.cpp
@@ -201,13 +212,13 @@ add_executable(rerevved_tests
     tests/occ_settings_test.cpp
     tests/portable_mode_test.cpp
     tests/raging_barbarians_settings_test.cpp
+    tests/screenshots_test.cpp
     tests/capital_grace_test.cpp
     tests/capital_grace_hooks_test.cpp
     tests/capital_grace_nuclear_test.cpp
     tests/capital_grace_type24_test.cpp
     tests/research_prompt_test.cpp
     tests/resource_identity_overrides_test.cpp
-    tests/resource_identity_trace_test.cpp
     tests/resource_settings_test.cpp
     tests/retail_ui_art_test.cpp
     tests/rules_bundle_test.cpp
@@ -215,6 +226,7 @@ add_executable(rerevved_tests
     tests/support_log_test.cpp
     tests/network_admission_test.cpp
     tests/lobby_content_watch_test.cpp
+    tests/host_mod_match_test.cpp
     tests/rush_cost_test.cpp
     tests/unit_sale_value_test.cpp
     tests/save_sidecar_test.cpp
@@ -324,13 +336,19 @@ add_test(NAME gotw_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_gotw_contract.py)
 add_test(NAME city_founding_unit_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_city_founding_unit_contract.py)
+add_test(NAME naval_city_attack_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_city_attack_contract.py)
+add_test(NAME naval_air_rank_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_air_rank_contract.py)
+add_test(NAME naval_air_upgrade_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_air_upgrade_contract.py)
 add_test(NAME resync_record_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_resync_record_contract.py)
 add_test(NAME network_admission_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_network_admission_contract.py)
 foreach(_python_contract IN ITEMS
     save_sidecar_contract resource_settings_contract raging_barbarians_contract capital_grace_contract
-    occ_contract gotw_contract city_founding_unit_contract resync_record_contract
-    network_admission_contract)
+    occ_contract gotw_contract city_founding_unit_contract naval_city_attack_contract
+    naval_air_rank_contract naval_air_upgrade_contract resync_record_contract network_admission_contract)
     set_property(TEST ${_python_contract} APPEND PROPERTY LABELS python-contract)
 endforeach()

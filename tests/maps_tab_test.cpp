@@ -69,17 +69,14 @@ struct TempProfile
 
 } // namespace
 
-TEST_CASE("maps tab indexes map to the three Mods tabs and wrap", "[ctest][maps-tab]")
+TEST_CASE("maps tab indexes map to the two Mods tabs and wrap", "[ctest][maps-tab]")
 {
-    CHECK(mt::kModsTabCount == 3);
+    CHECK(mt::kModsTabCount == 2);
     CHECK(mt::kPackagesTab == 0);
-    CHECK(mt::kAssetsTab == 1);
-    CHECK(mt::kMapsTab == 2);
+    CHECK(mt::kMapsTab == 1);
     CHECK(mt::StepModsTab(0, 1) == 1);
-    CHECK(mt::StepModsTab(1, 1) == 2);
-    CHECK(mt::StepModsTab(2, 1) == 0);
-    CHECK(mt::StepModsTab(0, -1) == 2);
-    CHECK(mt::StepModsTab(2, -1) == 1);
+    CHECK(mt::StepModsTab(1, 1) == 0);
+    CHECK(mt::StepModsTab(0, -1) == 1);
     CHECK(mt::StepModsTab(1, -1) == 0);
 }
 
