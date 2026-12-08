@@ -13,7 +13,7 @@ namespace
 {
 
 constexpr uint32_t kPlayerCivilizations = 0x830ECD28;
-constexpr int32_t  kPlayerCount         = 6;
+constexpr int32_t  kPlayerCount         = 8;
 
 bool tryReadCivilization(int32_t player, CivilizationId& civilization)
 {

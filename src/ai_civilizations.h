@@ -4,6 +4,9 @@
 // ai_civilizations_hooks.cpp, kept free of guest memory so it can be tested
 // on the host.
 
+#include "human_limit.h"
+
+#include <array>
 #include <bit>
 #include <cstdint>
 
@@ -30,9 +33,24 @@ constexpr uint32_t kSessionGlobal = 0x8314EFE0;
 constexpr int32_t kPlayerCount     = 6;
 constexpr int32_t kBarbarianPlayer = 5;
 // Civilization slots 0..4; the barbarian slot 5 is never removed.
-constexpr uint32_t kCivilizationSlots      = 0x1F;
-constexpr int32_t  kMaxAiCivilizations     = 6;
-constexpr int32_t  kMaxCivilizationPlayers = 7;
+constexpr uint32_t kCivilizationSlots = 0x1F;
+// A network game seats humans at civilization ordinals below the lobby limit.
+constexpr int32_t  kNetworkHumanOrdinals     = static_cast<int32_t>(human_limit::kFreeForAllLimit);
+constexpr uint32_t kNetworkCivilizationSlots = (1u << kNetworkHumanOrdinals) - 1;
+constexpr int32_t  kMaxAiCivilizations       = 6;
+constexpr int32_t  kMaxCivilizationPlayers   = 7;
+
+// Native setup sub_82D217C8 keeps one civilization word per player ordinal here,
+// -1 while unset.
+constexpr uint32_t kCivilizationTable    = 0x830ECD28;
+constexpr int32_t  kCivilizationOrdinals = 8;
+
+// The native mask writer scans ordinals below the player count, which is 6 in
+// a stock layout; raise it so ordinals 5 and 6 are scanned too.
+constexpr uint32_t HumanScanCount(uint32_t count)
+{
+    return count >= 1 && count < static_cast<uint32_t>(kNetworkHumanOrdinals) ? static_cast<uint32_t>(kNetworkHumanOrdinals) : count;
+}
 
 // Supported layouts reserve the last slot for Barbarians.
 constexpr uint32_t CivilizationMask(int32_t count, int32_t barbarian)
@@ -40,6 +58,33 @@ constexpr uint32_t CivilizationMask(int32_t count, int32_t barbarian)
     return count >= kPlayerCount && count <= kMaxCivilizationPlayers + 1 && barbarian == count - 1
                ? (1u << barbarian) - 1
                : 0;
+}
+
+// True when a human at a higher ordinal holds the civilization at ordinal. The
+// native duplicate scan covers only lower ordinals.
+constexpr bool MatchesLaterHuman(const std::array<uint32_t, kCivilizationOrdinals>& civilizations, uint32_t humans, int32_t count, int32_t ordinal)
+{
+    if (ordinal < 0 || ordinal >= kCivilizationOrdinals)
+    {
+        return false;
+    }
+    const int32_t end = count < kCivilizationOrdinals ? count : kCivilizationOrdinals;
+    for (int32_t later = ordinal + 1; later < end; ++later)
+    {
+        if ((humans >> later & 1) != 0 && civilizations[later] == civilizations[ordinal])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the native AI draw at ordinal is repeated. Under either restriction
+// halfword the native draw can be forced to one civilization, so a redraw
+// there could never end; those games keep the native result.
+constexpr bool RedrawsForLaterHuman(const std::array<uint32_t, kCivilizationOrdinals>& civilizations, uint32_t humans, int32_t count, int32_t ordinal, uint16_t restrictionA, uint16_t restrictionB)
+{
+    return restrictionA == 0 && restrictionB == 0 && MatchesLaterHuman(civilizations, humans, count, ordinal);
 }
 
 constexpr bool IsOrdinaryAi(int32_t count, int32_t barbarian, uint32_t humans, int32_t player)

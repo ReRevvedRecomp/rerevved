@@ -50,7 +50,7 @@ constexpr uint32_t kCurrentTurnGlobal       = 0x8312B8DC;
 constexpr uint32_t kCurrentYearGlobal       = 0x8312B8E0;
 constexpr uint32_t kActivePlayerGlobal      = 0x8312B8E8;
 constexpr uint32_t kHumanPlayerMaskGlobal   = 0x8312E608;
-constexpr uint32_t kPlayerCount             = 6;
+constexpr uint32_t kPlayerCount             = 8;
 
 struct PublishedSlot
 {
