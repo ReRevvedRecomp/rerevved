@@ -43,6 +43,7 @@ const Schema schemas[] = {
     { "wonder_completion_technology", { "wonder", "technology" } },
     { "city_founding_unit", { "unit", "upgrades" } },
     { "naval_city_attack", {} },
+    { "shore_ship_attack", { "units" } },
     { "naval_air_rank", {} },
     { "naval_air_upgrade", { "class", "slot", "name", "moniker", "description", "icon", "effect", "amount" } },
     { "unit_body", { "identity", "body" } },
@@ -132,6 +133,35 @@ std::string_view upgradeField(const Value& table, const std::string& locator)
         fail(locator, "field upgrades: expected dense array containing one upgrade; supported values: " + SupportedRuleParameterValues("city_founding_unit", "upgrades"));
     }
     return value.entries[0].value.string;
+}
+
+std::vector<std::string_view> unitsField(const Value& table, const std::string& locator)
+{
+    const auto  supported = SupportedRuleParameterValues("shore_ship_attack", "units");
+    const auto& value     = field(table, "units", locator);
+    if (value.type != Type::kTable || value.entries.empty() || value.entries.size() > 12)
+    {
+        fail(locator, "field units: expected dense array of 1 to 12 distinct units; supported values: " + supported);
+    }
+    std::vector<std::string_view> units;
+    for (size_t i = 0; i < value.entries.size(); ++i)
+    {
+        const auto& entry = value.entries[i];
+        if (entry.key.type != Type::kInteger || entry.key.integer != static_cast<int64_t>(i + 1) || entry.value.type != Type::kString)
+        {
+            fail(locator, "field units: expected dense array of 1 to 12 distinct units; supported values: " + supported);
+        }
+        if (!IsContractToken("shore_ship_attack", "units", entry.value.string))
+        {
+            fail(locator, "field units: unsupported value; supported values: " + supported);
+        }
+        if (std::find(units.begin(), units.end(), entry.value.string) != units.end())
+        {
+            fail(locator, "field units: duplicate value " + entry.value.string + "; supported values: " + supported);
+        }
+        units.push_back(entry.value.string);
+    }
+    return units;
 }
 
 int32_t integerField(const Value& table, std::string_view name, const std::string& locator)
@@ -520,6 +550,10 @@ private:
                 {
                     integerField(record, name, locator);
                 }
+                else if (name == "units")
+                {
+                    unitsField(record, locator);
+                }
                 else
                 {
                     const auto value    = name == "upgrades" ? upgradeField(record, locator) : stringField(record, name, locator);
@@ -641,9 +675,15 @@ private:
                     status = BuildNavalCityAttackRule(ids, mapped.emplace<naval_city_attack::Rule>());
                     break;
                 case 12:
+                {
+                    const auto units = unitsField(record, locator);
+                    status           = BuildShoreShipAttackRule(ids, units, mapped.emplace<shore_ship_attack::Rule>());
+                    break;
+                }
+                case 13:
                     status = BuildNavalAirRankRule(ids, mapped.emplace<naval_air_rank::Rule>());
                     break;
-                case 13:
+                case 14:
                 {
                     const UpgradeFields fields{ s("class"), s("icon"), s("effect"), hasAgainst ? s("against") : std::string_view{}, s("name"), s("moniker"), s("description"), n("slot"), n("amount") };
                     const char*         reason = nullptr;
@@ -654,14 +694,14 @@ private:
                     }
                     break;
                 }
-                case 14:
+                case 15:
                     if (!unit_body_names::IsBodyNameValid(s("body")))
                     {
                         fail(locator, "field body: expected letters, digits and underscores followed by .xml, at most 63 characters");
                     }
                     status = BuildUnitBodyRule(ids, s("identity"), s("body"), mapped.emplace<unit_body_names::Rule>());
                     break;
-                case 15:
+                case 16:
                 {
                     const int32_t attack     = n("attack");
                     const int32_t defense    = n("defense");
@@ -678,7 +718,7 @@ private:
                     status = BuildCrossbowArcherUnitRule(ids, attack, defense, production, body, mapped.emplace<crossbow_archer_unit::Rule>());
                     break;
                 }
-                case 16:
+                case 17:
                     status = BuildEraUnitAbility(ids, s("civilization"), s("unlock_era"), s("ability"), mapped.emplace<EraAbilityReplacement>());
                     break;
             }

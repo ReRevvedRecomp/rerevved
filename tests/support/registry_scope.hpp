@@ -12,6 +12,7 @@
 #include "naval_air_rank_rules.h"
 #include "naval_air_upgrade_rules.h"
 #include "naval_city_attack_rules.h"
+#include "shore_ship_attack_rules.h"
 #include "terrain_yield_rules_registry.h"
 #include "unique_era_abilities_registry.h"
 #include "unique_unit_rules_registry.h"
@@ -39,6 +40,7 @@ inline void ResetAllRegistries()
     wonder_effect_rules::ResetForTests();
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
+    shore_ship_attack::ResetForTests();
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();

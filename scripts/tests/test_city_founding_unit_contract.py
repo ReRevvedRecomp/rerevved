@@ -80,6 +80,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
                 "wonder_completion_technology",
                 "city_founding_unit",
                 "naval_city_attack",
+                "shore_ship_attack",
                 "naval_air_rank",
                 "naval_air_upgrade",
                 "unit_body",

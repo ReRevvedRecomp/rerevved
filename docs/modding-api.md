@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all seventeen kinds below.
+allowed. The title advertises all eighteen kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -96,6 +96,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `wonder_completion_technology` | `wonder`, `technology` |
 | `city_founding_unit` | `unit`, `upgrades` (array) |
 | `naval_city_attack` | none |
+| `shore_ship_attack` | `units` (array) |
 | `naval_air_rank` | none |
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
 | `unit_body` | `identity`, `body` |
@@ -127,12 +128,13 @@ combinations:
 | `wonder` | `stonehenge` |
 | `technology` | `religion` for `wonder_completion_technology`; `horseback_riding` for `era_technology_ability` |
 | `unit`, `upgrades` entries | `militia`, `loyalty` respectively |
+| `units` entries | `warrior`, `legion`, `archer`, `riflemen`, `modern_infantry`, `horsemen`, `knights`, `tank`, `phalanx`, `catapult`, `cannon`, `artillery` |
 | `unlock_era` | `ancient` |
 | `ability` | `archers_plus_one_attack` for `era_unit_ability`; `knowledge_of_horseback_riding`, `archers_plus_one_attack` for text |
 | `surface` | `unique_unit`, `era_ability` |
 | `display_form` | `unit` |
 
-All fields are strings except the `upgrades` array and numeric `value`,
+All fields are strings except the `upgrades` and `units` arrays and numeric `value`,
 `percentage_delta`, `amount`, `attack`, `defense`, and `production`. Numbers
 must be finite, exactly integral signed 32-bit values; integral floats are
 accepted.
@@ -362,6 +364,106 @@ decisions are pure functions in
 [naval_city_attack_rules.cpp](../src/naval_city_attack_rules.cpp). A ship
 attacking an enemy city, with the cursor no longer blocked over it, was observed
 in the running title. Use by the AI and the Galley refusal are unverified.
+
+## Shore ship attack rule
+
+The `shore_ship_attack` kind in `rerevved.rules` version 1 lets selected land
+units attack an adjacent enemy ship at sea, from land or while carried aboard a
+ship, at half attack strength. Declare `requires = ["shore_ship_attack"]` in the
+Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.shore-ship-attack",
+    rules = {
+        {
+            id = "shore-ship-attack", kind = "shore_ship_attack",
+            units = { "archer", "catapult", "cannon", "artillery", "riflemen", "modern_infantry" },
+        },
+    },
+}
+```
+
+`units` is a dense array of 1 to 12 distinct tokens. An empty, repeated, or
+unknown entry is rejected at `schema`; the diagnostic names the field and the
+supported values. Each token selects one native unit type: `warrior` 6,
+`legion` 8, `archer` 9, `riflemen` 10, `modern_infantry` 11, `horsemen` 12,
+`knights` 13, `tank` 14, `phalanx` 15, `catapult` 16, `cannon` 17, and
+`artillery` 18. A Unique Unit keeps its base type and follows its base token.
+
+While at least one such rule is published, the behavior is on. Several provider
+and rule identities may coexist, and the selected units are the union of every
+published rule. Identical normalized replay is idempotent; a changed request under
+the same provider and rule ID is a conflict. With no rule, or while Standard
+Rules suspend mod rules, the game is exactly native.
+
+Native `sub_82CF0268` returns 0 for a land unit aimed at a sea tile. The naval
+city attack hooks at its three callers override that result to 1: the
+selected-unit command path (`0x82D2C480`), the AI direction filter (`0x82CC0000`),
+and the cursor classifier (`0x82CF6620`). ReXGlue allows one hook per address,
+so the shore decision runs in those hooks when the naval decision leaves the
+result native. The override applies only when the native result is 0 and all
+of these hold:
+
+- the actor is a live unit of the player its offset names, its type is selected,
+  and its definition flag word has neither bit `0x2` (ship) nor `0x4` (air);
+- the target is one of the eight tiles around the actor, with x wrapping at the
+  map width, since the cursor classifier also asks about distant tiles;
+- the target tile is in range and not on the first or last row, which the
+  native helper refuses; it is Sea and has neither the city flag `0x1` nor
+  `0x8000`;
+- the active player count (word `0x82F700AC`) is 1 to 8, and a read of every
+  record in every active player block finds the live units on the target tile
+  owned by one player other than the actor, at least one of them a ship. A record
+  the native lookup counts outside its owner's block, or an unreadable record,
+  keeps the native result.
+
+The selected-unit override marks the unit the same way the naval rule does, so
+the Move 17 refusal at `0x82D2CDFC` releases the command and the unit never walks
+onto water. The gate is forced only when every word that release writes is writable.
+
+The native attack check `sub_82CF3398(attacker player, slot, defender player,
+slot)` refuses a ship defender to an attacker whose definition has neither bit
+`0x2` nor `0x4`, which blocks the cursor, the command and AI evaluation. A hook at
+its entry (`0x82CF33A4`) records the attacker, and a hook at the ship test
+(`0x82CF3554`, before the displaced `rlwinm r10,r9,0,29,30`) resumes at
+`0x82CF3560` when the attacker is a live selected unit and the defender is a
+live ship of another player on a Sea tile. Adjacency and the target tile are
+left to the gate above.
+
+The resolver multiplies the attacker's core attack by its percent scalar at
+`0x82CDB390` and stores the product as the weighted attack at frame `+156`. A hook
+before that store (`0x82CDB394`, displaced `stw r26,156(r1)`) halves `r26`,
+truncating toward zero. Halving the product rather than the core keeps a core
+of 1 from reaching 0. The hook applies when the frame's attacker (words at
+`+1572` and `+1580`) is a live selected unit and its defender (`+1596` and
+`+1604`) is a live unit of another player on a Sea tile. A passenger counts as
+well as a ship, because the native defender choice can pick a passenger over
+its ship. The hook also appends `Ship Attack -50%` to the attack text at `+336`
+when the line fits in the first 160 bytes. The evaluation modes read the same
+word, and the adjustments the resolver applies afterwards are unchanged.
+
+The native support scan runs only for an attacker on a non-Sea tile, so among
+fights against a ship it would apply to a shore attack alone, and it adds its
+amounts after the halving. A hook at `0x82CDA204`, after both amounts are scaled
+and before the displaced `lwz r26,1572(r1)`, zeroes the attacker amount `r21`
+and the defender amount `r20` under the same frame test, so no fight against a
+unit at sea receives naval support.
+
+After a win, native `sub_82CD7A60` can advance the attacker onto the defeated
+tile. A hook at `0x82CD9904`, before the displaced `lwz r11,144(r1)`, skips the
+advance by resuming at the `li r3,0` return `0x82CD9960`. It applies only while
+the rule is on, the frame word at `+156` is the tile flag plane `0x8312A608`, the
+attacker is neither a ship nor an aircraft, and the target tile index at `+220` is
+a Sea tile of the map. Apart from the halving, combat stays native; the loser dies.
+
+The overrides are dispatched from
+[naval_city_attack_hooks.cpp](../src/naval_city_attack_hooks.cpp); the attack
+check, support, halving and advance hooks are in
+[shore_ship_attack_hooks.toml](../config/shore_ship_attack_hooks.toml) and the
+decisions are pure functions in
+[shore_ship_attack_rules.cpp](../src/shore_ship_attack_rules.cpp). A human attack
+was observed in the running title. Use by the AI is unverified.
 
 ## Naval and air rank rule
 

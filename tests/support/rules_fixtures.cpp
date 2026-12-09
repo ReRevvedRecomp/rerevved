@@ -145,6 +145,7 @@ void reset()
     wonder_effect_rules::ResetForTests();
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
+    shore_ship_attack::ResetForTests();
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();
@@ -196,6 +197,10 @@ std::string snapshot()
     const bool navalEnabled = naval_city_attack::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&navalCount), sizeof(navalCount));
     bytes.append(reinterpret_cast<const char*>(&navalEnabled), sizeof(navalEnabled));
+    const auto shoreCount = shore_ship_attack::RuleCount();
+    const auto shoreMask  = shore_ship_attack::EffectiveUnitMask();
+    bytes.append(reinterpret_cast<const char*>(&shoreCount), sizeof(shoreCount));
+    bytes.append(reinterpret_cast<const char*>(&shoreMask), sizeof(shoreMask));
     const auto rankCount   = naval_air_rank::RuleCount();
     const bool rankEnabled = naval_air_rank::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&rankCount), sizeof(rankCount));

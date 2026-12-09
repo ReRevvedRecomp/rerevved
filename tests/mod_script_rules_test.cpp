@@ -10,6 +10,7 @@
 #include "registry_scope.hpp"
 #include "rules_bundle.h"
 #include "rules_fixtures.hpp"
+#include "shore_ship_attack_rules.h"
 #include "terrain_yield_rules_registry.h"
 #include "unique_era_abilities_registry.h"
 #include "unique_unit_rules_registry.h"
@@ -297,9 +298,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "shore_ship_attack", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability"
     };
-    UNSCOPED_INFO("exactly seventeen bound kinds");
+    UNSCOPED_INFO("exactly eighteen bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {
@@ -958,6 +959,48 @@ void TestNavalCityAttack()
     REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
 }
 
+void TestShoreShipAttack()
+{
+    reset();
+    UNSCOPED_INFO("Lua shore rule defaults off");
+    REQUIRE(!shore_ship_attack::IsEnabled());
+    const std::vector<std::string> declared{ "terrain_yield", "shore_ship_attack" };
+    const auto                     publishSource = [&](const std::string& source)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode(source) });
+    };
+    const std::string source = "return { provider_id='test.shore', rules = { { id='shore-attack', kind='shore_ship_attack', units={'archer','catapult'} } } }";
+    UNSCOPED_INFO("Lua enables shore ship attack for the listed units");
+    REQUIRE((publishSource(source).published && shore_ship_attack::EffectiveUnitMask() == ((1u << 9) | (1u << 16)) && shore_ship_attack::RuleCount() == 1));
+    const auto before = snapshot();
+    UNSCOPED_INFO("Lua shore replay is idempotent");
+    REQUIRE((publishSource(source).published && snapshot() == before && shore_ship_attack::RuleCount() == 1));
+    const auto rejectEdit = [&](const std::string& edit, ModScriptStage stage, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + source + "\nend\nlocal bundle = declarations()\n" + edit + "\nreturn bundle");
+        UNSCOPED_INFO("invalid shore bundle left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == stage && result.message.find(diagnostic) != std::string::npos && snapshot() == before));
+    };
+    const std::string supported = "supported values: warrior, legion, archer, riflemen, modern_infantry, horsemen, knights, tank, phalanx, catapult, cannon, artillery";
+    const std::string shape     = "field units: expected dense array of 1 to 12 distinct units; " + supported;
+    rejectEdit("bundle.rules[1].units = {}", ModScriptStage::kSchema, shape);
+    rejectEdit("bundle.rules[1].units = nil", ModScriptStage::kSchema, "field units: required");
+    rejectEdit("bundle.rules[1].units = 'archer'", ModScriptStage::kSchema, shape);
+    rejectEdit("bundle.rules[1].units = {[2]='archer'}", ModScriptStage::kSchema, shape);
+    rejectEdit("bundle.rules[1].units = {9}", ModScriptStage::kSchema, shape);
+    rejectEdit("bundle.rules[1].units = {'warrior','legion','archer','riflemen','modern_infantry','horsemen','knights','tank','phalanx','catapult','cannon','artillery','warrior'}", ModScriptStage::kSchema, shape);
+    rejectEdit("bundle.rules[1].units = {'archer','spy'}", ModScriptStage::kSchema, "field units: unsupported value; " + supported);
+    rejectEdit("bundle.rules[1].units = {'Archer'}", ModScriptStage::kSchema, "field units: unsupported value; " + supported);
+    rejectEdit("bundle.rules[1].units = {'archer','catapult','archer'}", ModScriptStage::kSchema, "field units: duplicate value archer; " + supported);
+    rejectEdit("bundle.rules[1].unit = 'archer'", ModScriptStage::kSchema, "field unit: unknown field");
+    rejectEdit("bundle.rules[1].kind = 'shore_attack'", ModScriptStage::kSupport, "field kind: unsupported kind shore_attack");
+    rejectEdit("bundle.rules[1].units = {'archer'}", ModScriptStage::kPublish, "conflicting rule identity");
+    const std::vector<std::string> undeclared{ "terrain_yield" };
+    const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
+    UNSCOPED_INFO("shore kind must be declared");
+    REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
+}
+
 void TestNavalAirRank()
 {
     reset();
@@ -1218,6 +1261,7 @@ TEST_CASE("mod_script_rules", "[ctest][mod-script-rules]")
     TestWonderEffectPublication();
     TestCityFoundingUnit();
     TestNavalCityAttack();
+    TestShoreShipAttack();
     TestNavalAirRank();
     TestNavalAirUpgrade();
     TestUnitBody();
@@ -1301,6 +1345,33 @@ TEST_CASE("mod_script_naval_city_attack_follows_loadout_and_suspension", "[ctest
     prepared->Commit();
     REQUIRE_FALSE(naval_city_attack::IsEnabled());
     REQUIRE(naval_city_attack::RuleCount() == 0);
+}
+
+TEST_CASE("mod_script_shore_ship_attack_follows_loadout_and_suspension", "[ctest][mod-script-rules]")
+{
+    const tests::ScopedRegistryReset           registryScope;
+    auto                                       replacementHost = CreateModScriptRulesHost();
+    const auto                                 value           = decode("return { provider_id='test.shore', rules = { { id='shore-attack', kind='shore_ship_attack', units={'archer'} } } }");
+    const std::vector<std::string>             domain{ "shore_ship_attack" };
+    const rex::system::ModScriptPublishRequest request{ "shore", "main.lua", "rerevved.rules", 1, domain, value };
+    ModScriptPublishResult                     result;
+    auto                                       prepared = replacementHost->PrepareReplacement(std::span(&request, 1), result);
+    REQUIRE(prepared);
+    REQUIRE_FALSE(shore_ship_attack::IsEnabled());
+    prepared->Commit();
+    REQUIRE(shore_ship_attack::EffectiveUnitMask() == (1u << 9));
+    // Standard Rules withdraws the rule, so the game is native, and the held rule returns afterward.
+    SuspendModRulesForGame(true);
+    REQUIRE_FALSE(shore_ship_attack::IsEnabled());
+    REQUIRE(shore_ship_attack::RuleCount() == 0);
+    SuspendModRulesForGame(false);
+    REQUIRE(shore_ship_attack::EffectiveUnitMask() == (1u << 9));
+    REQUIRE(shore_ship_attack::RuleCount() == 1);
+    prepared = replacementHost->PrepareReplacement({}, result);
+    REQUIRE(prepared);
+    prepared->Commit();
+    REQUIRE_FALSE(shore_ship_attack::IsEnabled());
+    REQUIRE(shore_ship_attack::RuleCount() == 0);
 }
 
 TEST_CASE("mod_script_naval_air_rank_follows_loadout_and_suspension", "[ctest][mod-script-rules]")

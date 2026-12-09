@@ -173,6 +173,17 @@ struct Registry<naval_city_attack::Rule>
 };
 
 template <>
+struct Registry<shore_ship_attack::Rule>
+{
+    static constexpr Domain  domain        = Domain::ShoreShipAttackRule;
+    static constexpr int32_t internalError = shore_ship_attack::kInternalError;
+    static constexpr auto    normalize     = shore_ship_attack::NormalizeRequest;
+    static constexpr auto    lock          = shore_ship_attack::AcquirePublicationLock;
+    static constexpr auto    build         = shore_ship_attack::BuildCandidate;
+    static constexpr auto    commit        = shore_ship_attack::CommitCandidate;
+};
+
+template <>
 struct Registry<naval_air_rank::Rule>
 {
     static constexpr Domain  domain        = Domain::NavalAirRankRule;
@@ -337,6 +348,10 @@ constexpr Token surfaces[]          = {
 };
 constexpr Token displayForms[] = { { "unit", UNIT_DISPLAY_FORM_UNIT } };
 
+constexpr Token shoreUnits[] = {
+    { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 }
+};
+
 constexpr Token upgradeClasses[] = { { "ship", naval_air_upgrade::kClassShip }, { "plane", naval_air_upgrade::kClassPlane } };
 // The nine native upgrade icon keys, in native index order. Any other valid key is a package key.
 constexpr Token upgradeIcons[] = {
@@ -430,8 +445,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank, then naval and air upgrades, then unit bodies.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, shore attacks, then naval and air rank, then naval and air upgrades, then unit bodies.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<shore_ship_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>> stages;
 
     bool committed = false;
 
@@ -571,6 +586,25 @@ int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out)
     return naval_city_attack::NormalizeRequest(&rule, out);
 }
 
+int32_t BuildShoreShipAttackRule(RuleIdentity ids, std::span<const std::string_view> units, shore_ship_attack::Rule& out) noexcept
+{
+    shore_ship_attack::Rule rule{};
+    if (!initialize(ids, rule))
+    {
+        return shore_ship_attack::kInvalidArgument;
+    }
+    for (const auto unit : units)
+    {
+        int32_t type = 0;
+        if (!mapToken(unit, shoreUnits, type) || (rule.unitMask & (1u << type)) != 0)
+        {
+            return shore_ship_attack::kInvalidArgument;
+        }
+        rule.unitMask |= 1u << type;
+    }
+    return shore_ship_attack::NormalizeRequest(&rule, out);
+}
+
 int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept
 {
     naval_air_rank::Rule rule{};
@@ -642,6 +676,10 @@ int32_t BuildCrossbowArcherUnitRule(RuleIdentity ids, int32_t attack, int32_t de
 
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept
 {
+    if (kind == "shore_ship_attack")
+    {
+        return field == "units" && containsToken(shoreUnits, value);
+    }
     if (kind == "naval_air_upgrade")
     {
         if (field == "class")
@@ -725,6 +763,15 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             values += ", ";
         values += value;
     };
+    if (kind == "shore_ship_attack")
+    {
+        if (field == "units")
+        {
+            for (const auto& token : shoreUnits)
+                append(token.name);
+        }
+        return values;
+    }
     if (kind == "naval_air_upgrade")
     {
         const auto list = [&](const auto& table)
