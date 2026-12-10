@@ -647,13 +647,13 @@ return {
 | `slot` | integer 0 to 5; the unit word at `+0x10` holds the upgrade in bit `9 + slot` |
 | `name`, `moniker`, `description` | printable ASCII of 1 to 24, 1 to 24 and 1 to 100 bytes |
 | `icon` | one of the nine native keys: `blitz`, `infiltration`, `guerilla`, `loyalty`, `engineer`, `leadership`, `march`, `medic`, `scout`. Any other value of 1 to 23 lowercase letters, digits or underscores is a [package icon](#package-icons) key. |
-| `effect` | `attack_percent`, `defense_percent`, `movement` or `naval_support_percent` |
-| `amount` | integer -1000 to 1000 |
+| `effect` | `attack_percent`, `defense_percent`, `movement`, `naval_support_percent` or `capture_percent` |
+| `amount` | integer -1000 to 1000; 1 to 100 for `capture_percent` |
 | `against` | `city`, `ship`, `air`, `land` or `any` |
 
 `against` is required for `attack_percent` and `defense_percent` and rejected
-for `movement` and `naval_support_percent`. `defense_percent` cannot target
-`city`. There is one rule per class and slot; a second rule for the same class
+for `movement`, `naval_support_percent` and `capture_percent`. `defense_percent`
+cannot target `city`. `capture_percent` requires `class = "ship"`. There is one rule per class and slot; a second rule for the same class
 and slot is rejected when the registries commit, and the whole bundle stays
 unpublished. The title stores and exposes these fields in a lock-free snapshot
 (`rerevved::naval_air_upgrade::Current()` and `Active()`).
@@ -693,6 +693,7 @@ Several held rules of one effect add.
 | `attack_percent` | Adds `amount` percentage points to the holder's attack percent while it attacks an opponent that matches `against`. |
 | `defense_percent` | Adds `amount` percentage points to the holder's defense percent while it defends against an attacker that matches `against`. |
 | `naval_support_percent` | Scales the strength numerator of the holder when it is a candidate sea support ship by `100 + amount` percent, for either side of the battle. |
+| `capture_percent` | When the holder attacks an enemy ship at sea, wins and the defender is retired, the holder's player gains one new ship of the defeated ship's type with `amount` percent chance. Several held rules add, capped at 100. |
 
 `against` matches the opponent as follows: `ship` when its definition flags
 include `0x2`, `air` for `0x4`, `land` when neither is set, `any` always, and
@@ -715,8 +716,8 @@ the hook scales the numerator and truncates the product toward zero before the
 native division. The `naval_city_attack` hook at `0x82CDA200` runs after the
 scan and still zeroes the attacker's support against a city.
 
-Every effect hook is in the combat resolver `0x82CD9970` or the shared turn and
-grant code. The resolver stores its mode word at frame `+1588` and first reads
+Every effect hook except the capture pair is in the combat resolver `0x82CD9970`
+or the shared turn and grant code. The resolver stores its mode word at frame `+1588` and first reads
 it after both percent sites and the support scan, so a call that only evaluates
 a battle sees the same numbers as the battle.
 
@@ -732,6 +733,39 @@ but do not influence that estimate. The score and the battle are separate
 computations: the battle's defender percent is added once, at `0x82CDAC18`.
 A negative `defense_percent` lowers the score percent to no less than -99, so a
 penalty cannot make a healthy unit score as no defender.
+
+A capture is attempted after a battle resolved by `0x82CD7A60` in which the
+attacker survives and the defender is retired, when all of these hold: a
+`naval_air_rank` rule and a capture rule are published; the attacker is a ship
+whose unit word holds a capture slot; the defender's definition flags include
+`0x2`; the defender's tile is Sea (terrain byte plane `0x8312B288`, value 0, index
+`40 * x + y`) and has no city flag; the two owners differ and both lie in 0 to 7;
+and the roll passes. The roll is FNV-1a (32 bit, offset basis `0x811C9DC5`, prime
+`0x01000193`) over seven values, in order, each fed as four big-endian bytes: the
+turn word at `0x8312B8DC`, the attacker's player and slot, the defender's player
+and slot, and the defender's tile x and y. The hash modulo 100 must be less than
+the summed percent, so every peer and a reload agree and no host or native
+random number is used.
+
+The decision is recorded at the defender kill, while the defender's record and
+tile are still readable. The ship is created when the handler returns to its
+only caller, so the handler no longer uses unit state: native `0x82D11750(owner,
+-type, x, y)` is called once with the attacker's owner, the negated defender
+type and the attacker's tile, which is where the new ship appears. The creator
+sends a nonnegative ship type through the port placement `0x82CF4C40`, which
+picks a neighboring tile and adds a Militia for a Galley or Galleon; a negative
+type is negated and takes the direct arm at `0x82D11784`. Claims are kept per
+handler frame, so a battle dispatched before the handler returns keeps its own. Result `-1` fails, slot
+zero is valid, and the returned record must keep its owner, type, slot,
+coordinates and object back-pointer. The attacker must still be live, of its
+recorded type, and the defender retired. The new ship has the creator's defaults:
+no rank, no upgrades and no cargo. One line is logged on success and on failure;
+a failure is never retried.
+
+Limits: AI units never choose an upgrade, so only upgrades a human player chose
+capture. The cargo of the defeated ship is lost as in native combat. No message
+is shown. Battles the resolver settles by killing the defender itself, without a
+result record, and defenders lost to other causes are not captured.
 
 A class with no published upgrade keeps the rank rule behavior and stops at
 Veteran. With no rule published, or while Standard Rules suspend mod rules,
@@ -766,6 +800,8 @@ command 22 and granted in `0x82CDDF08`. The hooks are:
 | `0x82D208C4` | `lwzx r10,r31,r22` | r31 unit offset | none | `movement` at the turn refill, after the native March add |
 | `0x82D06DCC` | `addi r11,r31,28` | r3 native defense percent, r25 and r22 candidate defender, r20 attacker type | none | `defense_percent` in the defender choice score |
 | `0x82CF4AB8` | `cmpwi cr6,r30,9` | r30 bit, r29 unit offset | `0x82CF4AC4` | Unit name takes the moniker of the first held published bit |
+| `0x82CD8934` | `bl 0x82D02390` | r3 defender player, r4 defender slot, r22 attacker unit offset, r1 handler frame | none | `capture_percent`: the decision at the defender kill in `0x82CD7A60` |
+| `0x82CDFAF0` | `beq cr6,0x82CE16AC` | r1 caller frame, r13 thread pointer | none | `capture_percent`: the ship is created after the handler returns to `0x82CDDF08`, whatever the handler returned |
 
 The prompt hooks note the class of the unit on the calling thread and the
 return hook clears it. The text and icon hooks answer only while that class is

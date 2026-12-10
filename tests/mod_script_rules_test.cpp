@@ -1135,6 +1135,10 @@ void TestNavalAirUpgrade()
     rejectEdit("bundle.rules[1].against = nil", ModScriptStage::kSchema, "field against: required for a percent effect");
     rejectEdit("bundle.rules[1].against = 'any'; bundle.rules[1].effect = 'movement'", ModScriptStage::kSchema, "field against: not allowed for this effect");
     rejectEdit("bundle.rules[1].effect = 'naval_support_percent'", ModScriptStage::kSchema, "field against: not allowed for this effect");
+    rejectEdit("bundle.rules[1].effect = 'capture_percent'", ModScriptStage::kSchema, "field against: not allowed for this effect");
+    rejectEdit("bundle.rules[1].effect = 'capture_percent'; bundle.rules[1].against = nil; bundle.rules[1].class = 'plane'", ModScriptStage::kSchema, "field class: capture_percent requires ship");
+    rejectEdit("bundle.rules[1].effect = 'capture_percent'; bundle.rules[1].against = nil; bundle.rules[1].amount = 0", ModScriptStage::kSchema, "field amount: expected 1..100 for capture_percent");
+    rejectEdit("bundle.rules[1].effect = 'capture_percent'; bundle.rules[1].against = nil; bundle.rules[1].amount = 101", ModScriptStage::kSchema, "field amount: expected 1..100 for capture_percent");
     rejectEdit("bundle.rules[1].effect = 'defense_percent'", ModScriptStage::kSchema, "field against: defense_percent cannot target a city");
     rejectEdit("bundle.rules[1].slot = 6", ModScriptStage::kSchema, "field slot: expected 0..5");
     rejectEdit("bundle.rules[1].slot = -1", ModScriptStage::kSchema, "field slot: expected 0..5");
@@ -1175,6 +1179,13 @@ void TestNavalAirUpgrade()
     REQUIRE((armor != nullptr && armor->icon == naval_air_upgrade::kIconPackage && std::string(armor->iconKey) == "nau_ship_armor"));
     const auto* scout = naval_air_upgrade::Current()->Find(naval_air_upgrade::kClassShip, 3);
     REQUIRE((scout != nullptr && scout->icon == 8 && scout->iconKey[0] == '\0'));
+    const std::string capture =
+        "return { provider_id='test.capture', rules = { { id='ship-capture', kind='naval_air_upgrade', class='ship', slot=4, name='Prize', "
+        "moniker='Prize', description='A chance to take the sunk ship.', icon='scout', effect='capture_percent', amount=40 } } }";
+    UNSCOPED_INFO("a capture upgrade needs a ship slot and no target");
+    REQUIRE(publishSource(capture).published);
+    const auto* prize = naval_air_upgrade::Current()->Find(naval_air_upgrade::kClassShip, 4);
+    REQUIRE((prize != nullptr && prize->effect == naval_air_upgrade::kEffectCapturePercent && prize->against == naval_air_upgrade::kAgainstNone && prize->amount == 40));
     const std::vector<std::string> undeclared{ "terrain_yield" };
     const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
     UNSCOPED_INFO("upgrade kind must be declared");

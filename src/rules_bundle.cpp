@@ -376,7 +376,8 @@ constexpr Token upgradeEffects[] = {
     { "attack_percent", naval_air_upgrade::kEffectAttackPercent },
     { "defense_percent", naval_air_upgrade::kEffectDefensePercent },
     { "movement", naval_air_upgrade::kEffectMovement },
-    { "naval_support_percent", naval_air_upgrade::kEffectNavalSupportPercent }
+    { "naval_support_percent", naval_air_upgrade::kEffectNavalSupportPercent },
+    { "capture_percent", naval_air_upgrade::kEffectCapturePercent }
 };
 constexpr Token upgradeTargets[] = {
     { "city", naval_air_upgrade::kAgainstCity }, { "ship", naval_air_upgrade::kAgainstShip }, { "air", naval_air_upgrade::kAgainstAir }, { "land", naval_air_upgrade::kAgainstLand }, { "any", naval_air_upgrade::kAgainstAny }

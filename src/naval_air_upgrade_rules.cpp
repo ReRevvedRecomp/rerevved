@@ -29,6 +29,11 @@ constexpr uint32_t kUnitsPerPlayer = 256;
 constexpr uint32_t kPlayerCount    = 8;
 constexpr uint32_t kUnitReadSize   = 0x20;
 constexpr uint32_t kWordOffset     = 0x10;
+constexpr uint32_t kStateOffset    = 0x0C;
+constexpr uint32_t kKilledFlag     = 0x80000000;
+constexpr uint32_t kSlotOffset     = 0x30;
+constexpr uint32_t kObjectOffset   = 0x3C;
+constexpr uint32_t kBackPointer    = 0x84;
 constexpr uint32_t kMovementOffset = 2;
 constexpr uint32_t kXOffset        = 0x1C;
 constexpr uint32_t kYOffset        = 0x1E;
@@ -38,6 +43,8 @@ constexpr uint32_t kDefinitionStride = 148;
 constexpr uint32_t kDefinitionFlags  = 0x50;
 constexpr int32_t  kLastUnitType     = 38;
 constexpr uint32_t kTileFlagPlane    = 0x8312A608;
+constexpr uint32_t kTerrainPlane     = 0x8312B288;
+constexpr uint8_t  kSeaTerrain       = 0;
 constexpr uint32_t kTileStride       = 40;
 constexpr uint32_t kMapWidth         = 0x82F77364;
 constexpr uint32_t kMapHeight        = 0x82F77448;
@@ -271,6 +278,20 @@ const char* InvalidReason(const Rule& rule) noexcept
                 return "against: not allowed for this effect";
             }
             break;
+        case kEffectCapturePercent:
+            if (rule.unitClass != kClassShip)
+            {
+                return "class: capture_percent requires ship";
+            }
+            if (rule.against != kAgainstNone)
+            {
+                return "against: not allowed for this effect";
+            }
+            if (rule.amount < 1 || rule.amount > kMaxCapturePercent)
+            {
+                return "amount: expected 1..100 for capture_percent";
+            }
+            break;
         default:
             return "effect: invalid";
     }
@@ -449,6 +470,7 @@ bool ReadUnit(World& world, uint32_t unitOffset, UnitView& unit)
     unit.word      = u32(record + kWordOffset);
     unit.x         = static_cast<int16_t>((record[kXOffset] << 8) | record[kXOffset + 1]);
     unit.y         = static_cast<int16_t>((record[kYOffset] << 8) | record[kYOffset + 1]);
+    unit.killed    = (u32(record + kStateOffset) & kKilledFlag) != 0;
     return true;
 }
 
@@ -480,6 +502,18 @@ bool UnitOffset(int32_t player, int32_t slot, uint32_t& offset) noexcept
         return false;
     }
     offset = kUnitStride * (kUnitsPerPlayer * static_cast<uint32_t>(player) + static_cast<uint32_t>(slot));
+    return true;
+}
+
+bool UnitIndex(uint32_t offset, int32_t& player, int32_t& slot) noexcept
+{
+    constexpr uint32_t playerStride = kUnitStride * kUnitsPerPlayer;
+    if (offset % kUnitStride != 0 || offset >= playerStride * kPlayerCount)
+    {
+        return false;
+    }
+    player = static_cast<int32_t>(offset / playerStride);
+    slot   = static_cast<int32_t>((offset % playerStride) / kUnitStride);
     return true;
 }
 
@@ -725,6 +759,118 @@ int32_t SupportNumerator(World& world, const Snapshot* snapshot, int32_t player,
         return numerator;
     }
     return clampToInt32(int64_t{ numerator } * std::max<int64_t>(0, kPercentBase + percent) / kPercentBase);
+}
+
+uint32_t CaptureRoll(uint32_t turn, const CaptureClaim& claim, int32_t x, int32_t y) noexcept
+{
+    constexpr uint32_t kOffsetBasis = 0x811C9DC5;
+    constexpr uint32_t kPrime       = 0x01000193;
+    const uint32_t     inputs[]     = { turn,
+                                        static_cast<uint32_t>(claim.attackerPlayer),
+                                        static_cast<uint32_t>(claim.attackerSlot),
+                                        static_cast<uint32_t>(claim.defenderPlayer),
+                                        static_cast<uint32_t>(claim.defenderSlot),
+                                        static_cast<uint32_t>(x),
+                                        static_cast<uint32_t>(y) };
+    uint32_t           hash         = kOffsetBasis;
+    for (const uint32_t input : inputs)
+    {
+        for (int shift = 24; shift >= 0; shift -= 8)
+        {
+            hash = (hash ^ ((input >> shift) & 0xFF)) * kPrime;
+        }
+    }
+    return hash % 100;
+}
+
+int32_t CapturePercent(World& world, const Snapshot* snapshot, int32_t player, int32_t slot)
+{
+    uint32_t offset = 0;
+    UnitView unit{};
+    if (!snapshot || !UnitOffset(player, slot, offset) || !ReadUnit(world, offset, unit) || unit.unitClass != kClassShip)
+    {
+        return 0;
+    }
+    const int64_t percent = sumHeld(snapshot, unit, kEffectCapturePercent, -1, [](const Rule&)
+                                    {
+                                        return true;
+                                    });
+    return static_cast<int32_t>(std::min<int64_t>(percent, kMaxCapturePercent));
+}
+
+// Sea terrain with no city on the tile; any unreadable byte is no sea.
+static bool openSea(World& world, int32_t x, int32_t y)
+{
+    uint32_t width  = 0;
+    uint32_t height = 0;
+    if (!readWord(world, kMapWidth, width) || !readWord(world, kMapHeight, height) || x < 0 || y < 0 || static_cast<uint32_t>(x) >= width || static_cast<uint32_t>(y) >= height)
+    {
+        return false;
+    }
+    const uint32_t index   = kTileStride * static_cast<uint32_t>(x) + static_cast<uint32_t>(y);
+    uint8_t        terrain = 0xFF;
+    uint8_t        tile[2]{};
+    return world.Read(kTerrainPlane + index, &terrain, 1) && terrain == kSeaTerrain && world.Read(kTileFlagPlane + 2 * index, tile, sizeof(tile)) &&
+           (((tile[0] << 8) | tile[1]) & kTileCity) == 0;
+}
+
+bool DecideCapture(World& world, const Snapshot* snapshot, int32_t attackerPlayer, int32_t attackerSlot, int32_t defenderPlayer, int32_t defenderSlot, CaptureClaim& claim)
+{
+    const int32_t percent        = CapturePercent(world, snapshot, attackerPlayer, attackerSlot);
+    uint32_t      attackerOffset = 0;
+    uint32_t      defenderOffset = 0;
+    UnitView      attacker{};
+    UnitView      defender{};
+    uint32_t      flags = 0;
+    uint32_t      turn  = 0;
+    if (percent <= 0 || attackerPlayer == defenderPlayer || !UnitOffset(attackerPlayer, attackerSlot, attackerOffset) || !UnitOffset(defenderPlayer, defenderSlot, defenderOffset) ||
+        !ReadUnit(world, attackerOffset, attacker) || !ReadUnit(world, defenderOffset, defender) || !readDefinitionFlags(world, defender.type, flags) || !(flags & kShipFlag) ||
+        !openSea(world, defender.x, defender.y) || !readWord(world, kTurnWord, turn))
+    {
+        return false;
+    }
+    claim = { attackerPlayer, attackerSlot, attacker.type, defenderPlayer, defenderSlot, defender.type };
+    return CaptureRoll(turn, claim, defender.x, defender.y) < static_cast<uint32_t>(percent);
+}
+
+bool ClaimStands(World& world, const CaptureClaim& claim, int32_t& x, int32_t& y)
+{
+    uint32_t attackerOffset = 0;
+    uint32_t defenderOffset = 0;
+    UnitView attacker{};
+    UnitView defender{};
+    if (!UnitOffset(claim.attackerPlayer, claim.attackerSlot, attackerOffset) || !UnitOffset(claim.defenderPlayer, claim.defenderSlot, defenderOffset) ||
+        !ReadUnit(world, attackerOffset, attacker) || !ReadUnit(world, defenderOffset, defender) || attacker.killed || attacker.type != claim.attackerType ||
+        attacker.unitClass != kClassShip || !defender.killed)
+    {
+        return false;
+    }
+    x = attacker.x;
+    y = attacker.y;
+    return true;
+}
+
+bool CreatedUnitMatches(World& world, int32_t owner, int32_t type, int32_t slot, int32_t x, int32_t y)
+{
+    uint32_t offset = 0;
+    if (!UnitOffset(owner, slot, offset))
+    {
+        return false;
+    }
+    const uint32_t record = kUnitTable + offset;
+    uint8_t        bytes[kObjectOffset + 4]{};
+    if (!world.Read(record, bytes, sizeof(bytes)))
+    {
+        return false;
+    }
+    const auto s16 = [&](uint32_t at)
+    {
+        return static_cast<int16_t>((bytes[at] << 8) | bytes[at + 1]);
+    };
+    const uint32_t object      = u32(bytes + kObjectOffset);
+    uint32_t       backPointer = 0;
+    return bytes[0] == owner && bytes[1] == type && static_cast<uint16_t>(s16(kSlotOffset)) == slot && s16(kXOffset) == x && s16(kYOffset) == y && object >= 0x10000 &&
+           object <= UINT32_MAX - kBackPointer - 4 && readWord(world, object + kBackPointer, backPointer) && backPointer == record;
 }
 
 TextToken ParseTextToken(const char* text, size_t length) noexcept

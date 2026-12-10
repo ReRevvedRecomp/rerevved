@@ -520,6 +520,8 @@ list(APPEND REREVVED_SOURCES
     src/occ_settings.h
     src/occ_hooks.cpp
     src/occ_hooks.h
+    src/guest_unit_creator.cpp
+    src/guest_unit_creator.h
     src/city_founding_unit_rules.cpp
     src/city_founding_unit_rules.h
     src/city_founding_unit_hooks.cpp

@@ -48,12 +48,17 @@ class CityFoundingUnitContractTests(unittest.TestCase):
     def test_bridge_preserves_continuation_and_has_no_enable_cvar(self) -> None:
         source = (ROOT / "src/city_founding_unit_hooks.cpp").read_text(encoding="utf-8")
         self.assertEqual(source.count("REXCVAR_DEFINE_"), 0)
-        self.assertIn("PPCContext call{};", source)
-        self.assertIn("call.r1.u64 = stack_.u32 - 0x70;", source)
-        self.assertRegex(source, r"call\.r13\s*= threadPointer_;")
-        self.assertIn("HostFloatScope", source)
-        self.assertIn("Platform::setcsr(saved)", source)
-        self.assertEqual(source.count("sub_82D11750(call,"), 1)
+        self.assertEqual(source.count("sub_82D11750("), 0)
+        self.assertIn(
+            "guest_unit::Create(stack_, threadPointer_, fpscr_, 0x82D1A314,", source
+        )
+        creator = (ROOT / "src/guest_unit_creator.cpp").read_text(encoding="utf-8")
+        self.assertIn("PPCContext call{};", creator)
+        self.assertIn("call.r1.u64 = stack.u32 - 0x70;", creator)
+        self.assertRegex(creator, r"call\.r13\s*= threadPointer;")
+        self.assertIn("HostFloatScope", creator)
+        self.assertIn("Platform::setcsr(saved)", creator)
+        self.assertEqual(creator.count("sub_82D11750(call,"), 1)
         body = source.split("void ApplyCityFoundingUnit(", 1)[1]
         self.assertNotRegex(
             body,
