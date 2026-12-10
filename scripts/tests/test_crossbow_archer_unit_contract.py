@@ -236,10 +236,10 @@ class CrossbowArcherUnitContractTests(unittest.TestCase):
             '{ "crossbow_archer_unit", { "attack", "defense", "production" } }', schema
         )
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[16],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[17],
             "crossbow_archer_unit",
         )
-        self.assertIn("case 16:", host)
+        self.assertIn("case 17:", host)
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")
         self.assertIn("Registry<crossbow_archer_unit::Rule>", bundle)
         self.assertTrue(

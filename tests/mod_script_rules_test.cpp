@@ -18,6 +18,7 @@
 #include "unit_effect_rules_registry.h"
 #include "unit_movement_rules_registry.h"
 #include "unit_production_cost_rules_registry.h"
+#include "unit_stealth_rules.h"
 #include "wonder_effect_rules_registry.h"
 #include <algorithm>
 #include <array>
@@ -298,9 +299,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "shore_ship_attack", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "shore_ship_attack", "unit_stealth", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability"
     };
-    UNSCOPED_INFO("exactly eighteen bound kinds");
+    UNSCOPED_INFO("exactly nineteen bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {
@@ -1001,6 +1002,56 @@ void TestShoreShipAttack()
     REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
 }
 
+void TestUnitStealth()
+{
+    reset();
+    UNSCOPED_INFO("Lua stealth rule defaults off");
+    REQUIRE(!unit_stealth::IsEnabled());
+    const std::vector<std::string> declared{ "terrain_yield", "unit_stealth" };
+    const auto                     publishSource = [&](const std::string& source)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode(source) });
+    };
+    const std::string source = "return { provider_id='test.stealth', rules = { { id='submarine-stealth', kind='unit_stealth', units={'submarine','battleship'}, detectors={'battleship'}, movement=2 } } }";
+    UNSCOPED_INFO("Lua enables stealth for the listed units");
+    REQUIRE((publishSource(source).published && unit_stealth::EffectiveUnitMask() == ((1u << 19) | (1u << 23)) && unit_stealth::EffectiveDetectorMask() == (1u << 23) && unit_stealth::MovementBonus(19) == 2 && unit_stealth::RuleCount() == 1));
+    const auto before = snapshot();
+    UNSCOPED_INFO("Lua stealth replay is idempotent");
+    REQUIRE((publishSource(source).published && snapshot() == before && unit_stealth::RuleCount() == 1));
+    const auto rejectEdit = [&](const std::string& edit, ModScriptStage stage, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + source + "\nend\nlocal bundle = declarations()\n" + edit + "\nreturn bundle");
+        UNSCOPED_INFO("invalid stealth bundle left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == stage && result.message.find(diagnostic) != std::string::npos && snapshot() == before));
+    };
+    const std::string supported = "supported values: warrior, legion, archer, riflemen, modern_infantry, horsemen, knights, tank, phalanx, catapult, cannon, artillery, submarine, battleship";
+    const std::string units     = "field units: expected dense array of 1 to 14 distinct units; " + supported;
+    const std::string detectors = "field detectors: expected dense array of 0 to 14 distinct units; " + supported;
+    rejectEdit("bundle.rules[1].units = {}", ModScriptStage::kSchema, units);
+    rejectEdit("bundle.rules[1].units = nil", ModScriptStage::kSchema, "field units: required");
+    rejectEdit("bundle.rules[1].units = {'galley'}", ModScriptStage::kSchema, "field units: unsupported value; " + supported);
+    rejectEdit("bundle.rules[1].units = {'submarine','submarine'}", ModScriptStage::kSchema, "field units: duplicate value submarine; " + supported);
+    rejectEdit("bundle.rules[1].detectors = nil", ModScriptStage::kSchema, "field detectors: required");
+    rejectEdit("bundle.rules[1].detectors = 'battleship'", ModScriptStage::kSchema, detectors);
+    rejectEdit("bundle.rules[1].detectors = {[2]='battleship'}", ModScriptStage::kSchema, detectors);
+    rejectEdit("bundle.rules[1].detectors = {'spy'}", ModScriptStage::kSchema, "field detectors: unsupported value; " + supported);
+    rejectEdit("bundle.rules[1].detectors = {'tank','tank'}", ModScriptStage::kSchema, "field detectors: duplicate value tank; " + supported);
+    rejectEdit("bundle.rules[1].movement = nil", ModScriptStage::kSchema, "field movement: required");
+    rejectEdit("bundle.rules[1].movement = 'two'", ModScriptStage::kSchema, "field movement");
+    rejectEdit("bundle.rules[1].movement = 4", ModScriptStage::kSchema, "field movement: expected integer 0 to 3");
+    rejectEdit("bundle.rules[1].movement = -1", ModScriptStage::kSchema, "field movement: expected integer 0 to 3");
+    rejectEdit("bundle.rules[1].unit = 'submarine'", ModScriptStage::kSchema, "field unit: unknown field");
+    rejectEdit("bundle.rules[1].kind = 'unit_stealth_rule'", ModScriptStage::kSupport, "field kind: unsupported kind unit_stealth_rule");
+    rejectEdit("bundle.rules[1].movement = 3", ModScriptStage::kPublish, "conflicting rule identity");
+    const auto emptyDetectors = publishSource("return { provider_id='test.stealth-empty', rules = { { id='empty', kind='unit_stealth', units={'submarine'}, detectors={}, movement=0 } } }");
+    UNSCOPED_INFO("an empty detector list is accepted and the movement stays the largest: " << emptyDetectors.message);
+    REQUIRE((emptyDetectors.published && unit_stealth::RuleCount() == 2 && unit_stealth::EffectiveDetectorMask() == (1u << 23) && unit_stealth::MovementBonus(19) == 2));
+    const std::vector<std::string> undeclared{ "terrain_yield" };
+    const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
+    UNSCOPED_INFO("stealth kind must be declared");
+    REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && unit_stealth::RuleCount() == 2));
+}
+
 void TestNavalAirRank()
 {
     reset();
@@ -1262,6 +1313,7 @@ TEST_CASE("mod_script_rules", "[ctest][mod-script-rules]")
     TestCityFoundingUnit();
     TestNavalCityAttack();
     TestShoreShipAttack();
+    TestUnitStealth();
     TestNavalAirRank();
     TestNavalAirUpgrade();
     TestUnitBody();
@@ -1372,6 +1424,35 @@ TEST_CASE("mod_script_shore_ship_attack_follows_loadout_and_suspension", "[ctest
     prepared->Commit();
     REQUIRE_FALSE(shore_ship_attack::IsEnabled());
     REQUIRE(shore_ship_attack::RuleCount() == 0);
+}
+
+TEST_CASE("mod_script_unit_stealth_follows_loadout_and_suspension", "[ctest][mod-script-rules]")
+{
+    const tests::ScopedRegistryReset           registryScope;
+    auto                                       replacementHost = CreateModScriptRulesHost();
+    const auto                                 value           = decode("return { provider_id='test.stealth', rules = { { id='submarine-stealth', kind='unit_stealth', units={'submarine'}, detectors={}, movement=1 } } }");
+    const std::vector<std::string>             domain{ "unit_stealth" };
+    const rex::system::ModScriptPublishRequest request{ "stealth", "main.lua", "rerevved.rules", 1, domain, value };
+    ModScriptPublishResult                     result;
+    auto                                       prepared = replacementHost->PrepareReplacement(std::span(&request, 1), result);
+    REQUIRE(prepared);
+    REQUIRE_FALSE(unit_stealth::IsEnabled());
+    prepared->Commit();
+    REQUIRE(unit_stealth::EffectiveUnitMask() == (1u << 19));
+    REQUIRE(unit_stealth::MovementBonus(19) == 1);
+    // Standard Rules withdraws the rule, so the game is native, and the held rule returns afterward.
+    SuspendModRulesForGame(true);
+    REQUIRE_FALSE(unit_stealth::IsEnabled());
+    REQUIRE(unit_stealth::RuleCount() == 0);
+    REQUIRE(unit_stealth::MovementBonus(19) == 0);
+    SuspendModRulesForGame(false);
+    REQUIRE(unit_stealth::EffectiveUnitMask() == (1u << 19));
+    REQUIRE(unit_stealth::RuleCount() == 1);
+    prepared = replacementHost->PrepareReplacement({}, result);
+    REQUIRE(prepared);
+    prepared->Commit();
+    REQUIRE_FALSE(unit_stealth::IsEnabled());
+    REQUIRE(unit_stealth::RuleCount() == 0);
 }
 
 TEST_CASE("mod_script_naval_air_rank_follows_loadout_and_suspension", "[ctest][mod-script-rules]")

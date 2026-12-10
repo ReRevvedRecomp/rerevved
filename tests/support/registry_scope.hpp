@@ -21,6 +21,7 @@
 #include "unit_effect_rules_registry.h"
 #include "unit_movement_rules_registry.h"
 #include "unit_production_cost_rules_registry.h"
+#include "unit_stealth_rules.h"
 #include "wonder_effect_rules_registry.h"
 
 namespace rerevved::tests
@@ -41,6 +42,7 @@ inline void ResetAllRegistries()
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
     shore_ship_attack::ResetForTests();
+    unit_stealth::ResetForTests();
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();

@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all eighteen kinds below.
+allowed. The title advertises all nineteen kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -97,6 +97,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `city_founding_unit` | `unit`, `upgrades` (array) |
 | `naval_city_attack` | none |
 | `shore_ship_attack` | `units` (array) |
+| `unit_stealth` | `units` (array), `detectors` (array), `movement` |
 | `naval_air_rank` | none |
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
 | `unit_body` | `identity`, `body` |
@@ -129,15 +130,16 @@ combinations:
 | `technology` | `religion` for `wonder_completion_technology`; `horseback_riding` for `era_technology_ability` |
 | `unit`, `upgrades` entries | `militia`, `loyalty` respectively |
 | `units` entries | `warrior`, `legion`, `archer`, `riflemen`, `modern_infantry`, `horsemen`, `knights`, `tank`, `phalanx`, `catapult`, `cannon`, `artillery` |
+| `unit_stealth` `units`, `detectors` entries | the `units` tokens above, `submarine`, `battleship` |
 | `unlock_era` | `ancient` |
 | `ability` | `archers_plus_one_attack` for `era_unit_ability`; `knowledge_of_horseback_riding`, `archers_plus_one_attack` for text |
 | `surface` | `unique_unit`, `era_ability` |
 | `display_form` | `unit` |
 
-All fields are strings except the `upgrades` and `units` arrays and numeric `value`,
-`percentage_delta`, `amount`, `attack`, `defense`, and `production`. Numbers
-must be finite, exactly integral signed 32-bit values; integral floats are
-accepted.
+All fields are strings except the `upgrades`, `units`, and `detectors` arrays and
+numeric `value`, `percentage_delta`, `amount`, `attack`, `defense`, `production`, and
+`movement`. Numbers must be finite, exactly integral signed 32-bit values;
+integral floats are accepted.
 Numeric strings and fractions are rejected. Percentage deltas are percentage
 points, and native domain validation still applies.
 
@@ -464,6 +466,91 @@ check, support, halving and advance hooks are in
 decisions are pure functions in
 [shore_ship_attack_rules.cpp](../src/shore_ship_attack_rules.cpp). A human attack
 was observed in the running title. Use by the AI is unverified.
+
+## Unit stealth rule
+
+The `unit_stealth` kind in `rerevved.rules` version 1 hides selected unit types
+from the other players and adds base movement to them. Declare
+`requires = ["unit_stealth"]` in the Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.submarine-stealth",
+    rules = {
+        {
+            id = "submarine-stealth", kind = "unit_stealth",
+            units = { "submarine" },
+            detectors = { "battleship" },
+            movement = 1,
+        },
+    },
+}
+```
+
+`units` is a dense array of 1 to 14 distinct tokens and `detectors` a dense array
+of 0 to 14 distinct tokens. An empty `units`, a repeated or unknown entry, a
+missing field, or a `movement` outside 0 to 3 is rejected at `schema`; the
+diagnostic names the field, and for an unknown entry the supported values. The
+tokens are the
+`shore_ship_attack` tokens plus `submarine` 19 and `battleship` 23. A Unique Unit
+keeps its base type and follows its base token. `movement` is added to the base
+movement of every listed unit type.
+
+While at least one such rule is published, the behavior is on. Several provider
+and rule identities may coexist. The hidden types and the detector types are the
+union of every published rule, and the movement for a type is the largest
+`movement` among the rules that list it. Identical normalized replay is
+idempotent; a changed request under the same provider and rule ID is a conflict.
+With no rule, or while Standard Rules suspend mod rules, the game is exactly
+native.
+
+A unit of a listed type is hidden. Player `p` detects a hidden unit `U` of owner
+`o`, `p != o`, when any of these holds, with x wrapping at the map width:
+
+- `p` has a live unit within one tile of `U`;
+- `p` has a live unit of a detector type within two tiles of `U`;
+- a tile within one tile of `U`, including its own, has the city flag `0x1` in
+  the tile flag plane `0x8312A608` and the territory owner byte in plane
+  `0x830E8790` equal to `p`.
+
+A live unit has an owner byte equal to its player block and a clear top bit in the
+state word at `+0xC`. A failed memory read keeps the native result. The masks
+change at the next native visibility rebuild after a rule is published or
+removed.
+
+The visibility rebuild `sub_82D11AD8` stores each unit's visible-to-players
+halfword at unit `+0x18`. Its first pass stores the owner's initial mask from
+`0x830E9060 + 2 * owner`; the second pass adds the tile visibility and both
+store paths reach `0x82D12AD0`. A hook there (displaced
+`lwz r31,112(r1)`, register `r29` is the address of the halfword) runs for a
+live hidden unit and clears bit `p` when the native mask has it, the owner's
+initial mask does not, `p` is not the owner, and `p` does not detect the unit. It
+never sets a bit.
+
+The cursor classifier `sub_82CF5D30` reaches `0x82CF5EE0` for a tile whose
+occupant owner differs from the cursor player and that has a city or a unit. A
+hook there (displaced `lwz r3,-4128(r27)`, registers `r14` tile x, `r21` tile y,
+`r22` cursor player) resumes at the no-visible-enemy return `0x82CF61A0` when the
+tile has no city flag and at least one live unit stands on it, every live unit
+there is hidden, is not the cursor player's, and has bit `r22` clear in its
+`+0x18` halfword. The units on the tile are found by reading every record of
+every active player block (word `0x82F700AC`); a record the native lookup counts
+outside its owner's block keeps the native result.
+
+The movement hook `ApplyUnitMovementBase` at `0x82CF2198` (displaced
+`addi r1,r1,160` on the ordinary return) first applies the unique unit movement
+rules to the native value and then adds the stealth movement of the unit type.
+
+The decisions are pure functions in
+[unit_stealth_rules.cpp](../src/unit_stealth_rules.cpp); the hooks are in
+[unit_stealth_hooks.cpp](../src/unit_stealth_hooks.cpp),
+[unit_stealth_hooks.toml](../config/unit_stealth_hooks.toml) and
+[unit_movement_rules_hooks.cpp](../src/unit_movement_rules_hooks.cpp).
+
+The AI reads the unit table directly and is unaffected. The unit marker, the
+tile unit list and the minimap were not traced and may still show a hidden unit.
+The movement bonus is added only on the ordinary return, like the unique unit
+movement rules.
 
 ## Naval and air rank rule
 

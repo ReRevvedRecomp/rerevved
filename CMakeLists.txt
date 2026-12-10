@@ -529,6 +529,9 @@ list(APPEND REREVVED_SOURCES
     src/naval_city_attack_hooks.cpp
     src/shore_ship_attack_rules.cpp
     src/shore_ship_attack_rules.h
+    src/unit_stealth_rules.cpp
+    src/unit_stealth_rules.h
+    src/unit_stealth_hooks.cpp
     src/naval_air_rank_rules.cpp
     src/naval_air_rank_rules.h
     src/naval_air_rank_hooks.cpp

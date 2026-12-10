@@ -146,6 +146,7 @@ void reset()
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
     shore_ship_attack::ResetForTests();
+    unit_stealth::ResetForTests();
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();
@@ -201,6 +202,17 @@ std::string snapshot()
     const auto shoreMask  = shore_ship_attack::EffectiveUnitMask();
     bytes.append(reinterpret_cast<const char*>(&shoreCount), sizeof(shoreCount));
     bytes.append(reinterpret_cast<const char*>(&shoreMask), sizeof(shoreMask));
+    const auto stealthCount     = unit_stealth::RuleCount();
+    const auto stealthUnits     = unit_stealth::EffectiveUnitMask();
+    const auto stealthDetectors = unit_stealth::EffectiveDetectorMask();
+    bytes.append(reinterpret_cast<const char*>(&stealthCount), sizeof(stealthCount));
+    bytes.append(reinterpret_cast<const char*>(&stealthUnits), sizeof(stealthUnits));
+    bytes.append(reinterpret_cast<const char*>(&stealthDetectors), sizeof(stealthDetectors));
+    for (int32_t type = 0; type < 32; ++type)
+    {
+        const auto movement = unit_stealth::MovementBonus(type);
+        bytes.append(reinterpret_cast<const char*>(&movement), sizeof(movement));
+    }
     const auto rankCount   = naval_air_rank::RuleCount();
     const bool rankEnabled = naval_air_rank::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&rankCount), sizeof(rankCount));

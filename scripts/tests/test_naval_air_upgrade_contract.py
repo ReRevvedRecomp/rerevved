@@ -505,10 +505,10 @@ class NavalAirUpgradeContractTests(unittest.TestCase):
             schema,
         )
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[14],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[15],
             "naval_air_upgrade",
         )
-        self.assertIn("case 14:", host)
+        self.assertIn("case 15:", host)
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")
         self.assertIn("Registry<naval_air_upgrade::Rule>", bundle)
 
