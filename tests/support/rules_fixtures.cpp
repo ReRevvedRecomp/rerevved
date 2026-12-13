@@ -151,6 +151,7 @@ void reset()
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();
     crossbow_archer_unit::ResetForTests();
+    building_veteran::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -225,6 +226,10 @@ std::string snapshot()
     bytes.append(reinterpret_cast<const char*>(&bodyCount), sizeof(bodyCount));
     const auto crossbowCount = crossbow_archer_unit::RuleCount();
     bytes.append(reinterpret_cast<const char*>(&crossbowCount), sizeof(crossbowCount));
+    const auto veteranCount = building_veteran::RuleCount();
+    const auto veteranMasks = building_veteran::EffectiveMasks();
+    bytes.append(reinterpret_cast<const char*>(&veteranCount), sizeof(veteranCount));
+    bytes.append(reinterpret_cast<const char*>(&veteranMasks), sizeof(veteranMasks));
     return bytes;
 }
 

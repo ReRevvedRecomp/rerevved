@@ -245,7 +245,9 @@ class CrossbowArcherUnitContractTests(unittest.TestCase):
         self.assertTrue(
             bundle.split("stages;", 1)[0]
             .rstrip()
-            .endswith("Stage<crossbow_archer_unit::Rule>>")
+            .endswith(
+                "Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>>"
+            )
         )
 
     def test_added_type_keeps_the_dense_catalog_count(self) -> None:

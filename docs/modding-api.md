@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all nineteen kinds below.
+allowed. The title advertises all twenty kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -103,6 +103,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `unit_body` | `identity`, `body` |
 | `crossbow_archer_unit` | `attack`, `defense`, `production`, optional `body` |
 | `era_unit_ability` | `civilization`, `unlock_era`, `ability` |
+| `building_veteran` | `building`, `class` |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -131,6 +132,7 @@ combinations:
 | `unit`, `upgrades` entries | `militia`, `loyalty` respectively |
 | `units` entries | `warrior`, `legion`, `archer`, `riflemen`, `modern_infantry`, `horsemen`, `knights`, `tank`, `phalanx`, `catapult`, `cannon`, `artillery` |
 | `unit_stealth` `units`, `detectors` entries | the `units` tokens above, `submarine`, `battleship` |
+| `building_veteran` `building`, `class` | `harbor`; `ship`, `plane` respectively |
 | `unlock_era` | `ancient` |
 | `ability` | `archers_plus_one_attack` for `era_unit_ability`; `knowledge_of_horseback_riding`, `archers_plus_one_attack` for text |
 | `surface` | `unique_unit`, `era_ability` |
@@ -551,6 +553,78 @@ The AI reads the unit table directly and is unaffected. The unit marker, the
 tile unit list and the minimap were not traced and may still show a hidden unit.
 The movement bonus is added only on the ordinary return, like the unique unit
 movement rules.
+
+## Building veteran rule
+
+The `building_veteran` kind in `rerevved.rules` version 1 makes a ship or aircraft
+that a city finishes producing start at Veteran rank when the city holds a named
+building. It follows the way the native Barracks code sets Veteran rank, for the
+unit class and building the rule names. Declare
+`requires = ["building_veteran"]` in the Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.harbor-veteran",
+    rules = {
+        {
+            id = "harbor-veteran", kind = "building_veteran",
+            building = "harbor", class = "ship",
+        },
+    },
+}
+```
+
+Both fields are required strings. `building` accepts `harbor`. `class` accepts
+`ship` (types 19 to 23) or `plane` (Bomber 25 and Fighter 26). Any other value,
+including `library`, a non-string value or a missing field, is rejected at
+`schema`; the diagnostic names the field and the supported values. The building
+tokens are table rows, so another building is one new row and one building word
+bit.
+
+While at least one such rule is published, the behavior is on. Several provider
+and rule identities may coexist, for example one rule for ships and one for
+planes. The building bits are the union of the rules of each class, so a ship
+rule never affects planes. Identical normalized replay is idempotent; a changed
+request under the same provider and rule ID is a conflict. With no rule, or while
+Standard Rules suspend mod rules, the game is exactly native.
+
+When a city completes a unit whose type is in the rule's class and the city has the
+rule's building, the unit starts at rank 2 if its native starting rank is lower.
+A rank that is already 2 or higher, a land unit, a unit of the other class, ICBM
+(type 27) and every city without the building stay native. The rule does not
+require the `naval_air_rank` rule, which governs rank gained in combat.
+
+The city production completion path reaches the unit creation function
+`sub_82D11750` and then loads the city building word at city `+0x10`. Bit `0x2`
+of that word is the Barracks, item ID 101; the word holds bit `n` for the building
+with item ID `100 + n`, so the Harbor, item ID 113, is bit `0x2000`. A city with
+the Barracks takes the Veteran arm, which loads rank 2. The other arm loads rank
+1, or rank 2 when a second native condition holds. Both arms reach `0x82D15B2C`,
+which stores the rank byte at `+5` of the new unit record with `stbx r10,r30,r29`
+at `0x82D15B48`. The path has no unit type test, so the Barracks gives rank 2 to
+any produced unit.
+
+A hook at `0x82D15B48` (displaced `stbx r10,r30,r29`; `r10` the rank, `r25` the
+produced unit type, `r5` the city building word) raises `r10` to 2 under the
+conditions above. Neither arm writes `r5` between its load and the store. The hook
+is in [building_veteran_hooks.toml](../config/building_veteran_hooks.toml) and
+[building_veteran_hooks.cpp](../src/building_veteran_hooks.cpp); the decision is a
+pure function in [building_veteran_rules.cpp](../src/building_veteran_rules.cpp).
+The creation grant hook at `0x82D15B84` and the native steps after the store see
+the stored rank. At `0x82D15BE8` native code clamps the rank to 2 for a unit whose
+definition flag word (`0x82F700D8 + 148 * type + 0x50`) has bit `0x2` or `0x4`, so
+a ship or aircraft never starts above Veteran on this path.
+
+The Harbor bit comes from the building completion writer `sub_82D02090`, which
+sets the bit `1 << building` in the city word at `+0x10` for the building index
+that the city production code passes as its item ID minus 100, and from the
+building definition table at `0x82F71FD8`, where item ID 113 is the Harbor. This
+is a static read of the generated code and the table. The rule was not observed in
+the running title. Units that do not come from this completion path, such as
+captured or scripted units and units created by other native code, are not
+changed. Whether the AI's production reaches the path is unverified, and
+so is the model animation or rank display of a ship or aircraft that starts at
+Veteran.
 
 ## Naval and air rank rule
 

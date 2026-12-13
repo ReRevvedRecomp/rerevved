@@ -238,6 +238,17 @@ struct Registry<crossbow_archer_unit::Rule>
     static constexpr auto    commit        = crossbow_archer_unit::CommitCandidate;
 };
 
+template <>
+struct Registry<building_veteran::Rule>
+{
+    static constexpr Domain  domain        = Domain::BuildingVeteranRule;
+    static constexpr int32_t internalError = building_veteran::kInternalError;
+    static constexpr auto    normalize     = building_veteran::NormalizeRequest;
+    static constexpr auto    lock          = building_veteran::AcquirePublicationLock;
+    static constexpr auto    build         = building_veteran::BuildCandidate;
+    static constexpr auto    commit        = building_veteran::CommitCandidate;
+};
+
 template <typename T>
 struct Stage
 {
@@ -369,6 +380,10 @@ constexpr Token stealthUnits[] = {
 
 constexpr Token rankClasses[] = { { "ship", naval_air_rank::kClassShip }, { "plane", naval_air_rank::kClassPlane } };
 
+// The value is the bit in the city building word, the building item ID minus 100.
+constexpr Token veteranBuildings[] = { { "harbor", 13 } };
+constexpr Token veteranClasses[]   = { { "ship", building_veteran::kClassShip }, { "plane", building_veteran::kClassPlane } };
+
 constexpr Token upgradeClasses[] = { { "ship", naval_air_upgrade::kClassShip }, { "plane", naval_air_upgrade::kClassPlane } };
 // The nine native upgrade icon keys, in native index order. Any other valid key is a package key.
 constexpr Token upgradeIcons[] = {
@@ -463,8 +478,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, naval attacks, shore attacks, unit stealth, then naval and air rank, then naval and air upgrades, then unit bodies.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<shore_ship_attack::Rule>, Stage<unit_stealth::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, shore attacks, unit stealth, then naval and air rank, then naval and air upgrades, then unit bodies, then building veteran.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<shore_ship_attack::Rule>, Stage<unit_stealth::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>> stages;
 
     bool committed = false;
 
@@ -729,8 +744,24 @@ int32_t BuildCrossbowArcherUnitRule(RuleIdentity ids, int32_t attack, int32_t de
     return crossbow_archer_unit::NormalizeRequest(&rule, out);
 }
 
+int32_t BuildBuildingVeteranRule(RuleIdentity ids, std::string_view building, std::string_view unitClass, building_veteran::Rule& out) noexcept
+{
+    building_veteran::Rule rule{};
+    int32_t                bit = 0;
+    if (!initialize(ids, rule) || !mapToken(building, veteranBuildings, bit) || !mapToken(unitClass, veteranClasses, rule.classMask))
+    {
+        return building_veteran::kInvalidArgument;
+    }
+    rule.buildingMask = 1u << bit;
+    return building_veteran::NormalizeRequest(&rule, out);
+}
+
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept
 {
+    if (kind == "building_veteran")
+    {
+        return (field == "building" && containsToken(veteranBuildings, value)) || (field == "class" && containsToken(veteranClasses, value));
+    }
     if (kind == "shore_ship_attack")
     {
         return field == "units" && containsToken(shoreUnits, value);
@@ -826,6 +857,20 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             values += ", ";
         values += value;
     };
+    if (kind == "building_veteran")
+    {
+        if (field == "building")
+        {
+            for (const auto& token : veteranBuildings)
+                append(token.name);
+        }
+        else if (field == "class")
+        {
+            for (const auto& token : veteranClasses)
+                append(token.name);
+        }
+        return values;
+    }
     if (kind == "shore_ship_attack")
     {
         if (field == "units")

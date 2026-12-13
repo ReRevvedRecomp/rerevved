@@ -50,6 +50,7 @@ const Schema schemas[] = {
     { "unit_body", { "identity", "body" } },
     { "crossbow_archer_unit", { "attack", "defense", "production" } },
     { "era_unit_ability", { "civilization", "unlock_era", "ability" } },
+    { "building_veteran", { "building", "class" } },
 };
 
 struct EffectRequest
@@ -751,6 +752,9 @@ private:
                 }
                 case 18:
                     status = BuildEraUnitAbility(ids, s("civilization"), s("unlock_era"), s("ability"), mapped.emplace<EraAbilityReplacement>());
+                    break;
+                case 19:
+                    status = BuildBuildingVeteranRule(ids, s("building"), s("class"), mapped.emplace<building_veteran::Rule>());
                     break;
             }
             if (status != 0)

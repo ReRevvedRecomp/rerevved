@@ -1,5 +1,6 @@
 #include "allocation_harness.hpp"
 #include "building_effect_rules_registry.h"
+#include "building_veteran_rules.h"
 #include "host_settings.h"
 #include "mod_script_rules.h"
 #include "nation_select_text_registry.h"
@@ -299,9 +300,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "shore_ship_attack", "unit_stealth", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "shore_ship_attack", "unit_stealth", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability", "building_veteran"
     };
-    UNSCOPED_INFO("exactly nineteen bound kinds");
+    UNSCOPED_INFO("exactly twenty bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {
@@ -1264,6 +1265,57 @@ void TestOwnedValues()
     REQUIRE(snapshot() == before);
 }
 
+void TestBuildingVeteran()
+{
+    reset();
+    UNSCOPED_INFO("Lua veteran rule defaults off");
+    REQUIRE(!building_veteran::IsEnabled());
+    const std::vector<std::string> declared{ "terrain_yield", "building_veteran" };
+    const auto                     publishSource = [&](const std::string& source)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode(source) });
+    };
+    const std::string source = "return { provider_id='test.veteran', rules = { { id='harbor-veteran', kind='building_veteran', building='harbor', class='ship' } } }";
+    UNSCOPED_INFO("Lua enables Veteran rank for ships built in a Harbor city");
+    REQUIRE((publishSource(source).published && building_veteran::RuleCount() == 1));
+    const auto masks = building_veteran::EffectiveMasks();
+    REQUIRE((masks.ship == 0x2000 && masks.plane == 0));
+    UNSCOPED_INFO("the published rule raises a ship and leaves a land unit native");
+    REQUIRE(building_veteran::VeteranRank(masks, 22, 0x2000, 1) == 2);
+    REQUIRE(building_veteran::VeteranRank(masks, 5, 0x2000, 1) == 1);
+    const auto before = snapshot();
+    UNSCOPED_INFO("Lua veteran replay is idempotent");
+    REQUIRE((publishSource(source).published && snapshot() == before && building_veteran::RuleCount() == 1));
+    const auto rejectEdit = [&](const std::string& edit, ModScriptStage stage, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + source + "\nend\nlocal bundle = declarations()\n" + edit + "\nreturn bundle");
+        UNSCOPED_INFO("invalid veteran bundle left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == stage && result.message.find(diagnostic) != std::string::npos && snapshot() == before));
+    };
+    const std::string buildings = "supported values: harbor";
+    const std::string classes   = "supported values: ship, plane";
+    rejectEdit("bundle.rules[1].building = nil", ModScriptStage::kSchema, "field building: required");
+    rejectEdit("bundle.rules[1].class = nil", ModScriptStage::kSchema, "field class: required");
+    rejectEdit("bundle.rules[1].building = 'library'", ModScriptStage::kSchema, "field building: unsupported value; " + buildings);
+    rejectEdit("bundle.rules[1].building = 'barracks'", ModScriptStage::kSchema, "field building: unsupported value; " + buildings);
+    rejectEdit("bundle.rules[1].building = 'Harbor'", ModScriptStage::kSchema, "field building: unsupported value; " + buildings);
+    rejectEdit("bundle.rules[1].building = {'harbor'}", ModScriptStage::kSchema, "field building: expected string, got table");
+    rejectEdit("bundle.rules[1].class = 'land'", ModScriptStage::kSchema, "field class: unsupported value; " + classes);
+    rejectEdit("bundle.rules[1].class = {'ship'}", ModScriptStage::kSchema, "field class: expected string, got table");
+    rejectEdit("bundle.rules[1].units = {'tank'}", ModScriptStage::kSchema, "field units: unknown field");
+    rejectEdit("bundle.rules[1].kind = 'building_rank'", ModScriptStage::kSupport, "field kind: unsupported kind building_rank");
+    rejectEdit("bundle.rules[1].class = 'plane'", ModScriptStage::kPublish, "conflicting rule identity");
+    const auto plane = publishSource("return { provider_id='test.veteran-plane', rules = { { id='harbor-plane', kind='building_veteran', building='harbor', class='plane' } } }");
+    UNSCOPED_INFO("a plane rule from another provider coexists with the ship rule: " << plane.message);
+    REQUIRE((plane.published && building_veteran::RuleCount() == 2));
+    const auto both = building_veteran::EffectiveMasks();
+    REQUIRE((both.ship == 0x2000 && both.plane == 0x2000 && building_veteran::VeteranRank(both, 25, 0x2000, 1) == 2));
+    const std::vector<std::string> undeclared{ "terrain_yield" };
+    const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
+    UNSCOPED_INFO("veteran kind must be declared");
+    REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && building_veteran::RuleCount() == 2));
+}
+
 void TestHostAllocation()
 {
     for (size_t package : { 0u, 1u, 4u })
@@ -1368,6 +1420,7 @@ TEST_CASE("mod_script_rules", "[ctest][mod-script-rules]")
     TestUnitBody();
     TestCrossbowArcherUnit();
     TestEraUnitAbility();
+    TestBuildingVeteran();
     TestHostAllocation();
     TestAtomicity();
 }
@@ -1570,6 +1623,33 @@ TEST_CASE("mod_script_naval_air_upgrade_follows_loadout_and_suspension", "[ctest
     prepared->Commit();
     REQUIRE(naval_air_upgrade::Current() == nullptr);
     REQUIRE(naval_air_upgrade::RuleCount() == 0);
+}
+
+TEST_CASE("mod_script_building_veteran_follows_loadout_and_suspension", "[ctest][mod-script-rules]")
+{
+    const tests::ScopedRegistryReset           registryScope;
+    auto                                       replacementHost = CreateModScriptRulesHost();
+    const auto                                 value           = decode("return { provider_id='test.veteran', rules = { { id='harbor-veteran', kind='building_veteran', building='harbor', class='ship' } } }");
+    const std::vector<std::string>             domain{ "building_veteran" };
+    const rex::system::ModScriptPublishRequest request{ "veteran", "main.lua", "rerevved.rules", 1, domain, value };
+    ModScriptPublishResult                     result;
+    auto                                       prepared = replacementHost->PrepareReplacement(std::span(&request, 1), result);
+    REQUIRE(prepared);
+    REQUIRE_FALSE(building_veteran::IsEnabled());
+    prepared->Commit();
+    REQUIRE(building_veteran::EffectiveMasks().ship == 0x2000);
+    // Standard Rules withdraws the rule, so the game is native, and the held rule returns afterward.
+    SuspendModRulesForGame(true);
+    REQUIRE_FALSE(building_veteran::IsEnabled());
+    REQUIRE(building_veteran::RuleCount() == 0);
+    SuspendModRulesForGame(false);
+    REQUIRE(building_veteran::EffectiveMasks().ship == 0x2000);
+    REQUIRE(building_veteran::RuleCount() == 1);
+    prepared = replacementHost->PrepareReplacement({}, result);
+    REQUIRE(prepared);
+    prepared->Commit();
+    REQUIRE_FALSE(building_veteran::IsEnabled());
+    REQUIRE(building_veteran::RuleCount() == 0);
 }
 
 TEST_CASE("mod_script_replacement_cancels_and_rejects_across_domains", "[ctest][mod-script-rules]")

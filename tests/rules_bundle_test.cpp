@@ -1439,6 +1439,108 @@ void TestNavalAirUpgrade()
     REQUIRE((snapshot() == owned && naval_air_upgrade::IsEnabled()));
 }
 
+void TestBuildingVeteran()
+{
+    reset();
+    building_veteran::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    UNSCOPED_INFO("veteran builder maps the Harbor and class tokens");
+    REQUIRE((BuildBuildingVeteranRule({ "test.veteran", "harbor-veteran" }, "harbor", "ship", built) == 0 && built.structSize == sizeof(built)));
+    REQUIRE((built.buildingMask == 0x2000 && built.classMask == building_veteran::kClassShip));
+    for (const int32_t reserved : built.reserved)
+    {
+        UNSCOPED_INFO("veteran builder clears reserved fields");
+        REQUIRE(reserved == 0);
+    }
+    building_veteran::Rule plane{};
+    UNSCOPED_INFO("veteran builder maps the plane class");
+    REQUIRE((BuildBuildingVeteranRule({ "test.veteran", "harbor-plane" }, "harbor", "plane", plane) == 0 && plane.classMask == building_veteran::kClassPlane));
+
+    building_veteran::Rule unchanged = built;
+    const auto             rejects   = [&](std::string_view building, std::string_view unitClass, const char* provider = "test.veteran", const char* id = "harbor-veteran")
+    {
+        return BuildBuildingVeteranRule({ provider, id }, building, unitClass, unchanged) == building_veteran::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0;
+    };
+    UNSCOPED_INFO("veteran builder rejects every other building, class and identity and leaves the output unchanged");
+    REQUIRE((rejects("library", "ship") && rejects("barracks", "ship") && rejects("Harbor", "ship") && rejects("", "ship")));
+    REQUIRE((rejects("harbor", "land") && rejects("harbor", "Ship") && rejects("harbor", "")));
+    REQUIRE((rejects("harbor", "ship", "test.veteran", "") && rejects("harbor", "ship", "Test.veteran")));
+
+    UNSCOPED_INFO("the contract tokens are published for building and class only");
+    REQUIRE((IsContractToken("building_veteran", "building", "harbor") && !IsContractToken("building_veteran", "building", "library") && !IsContractToken("building_veteran", "building", "ship")));
+    REQUIRE((IsContractToken("building_veteran", "class", "ship") && IsContractToken("building_veteran", "class", "plane") && !IsContractToken("building_veteran", "class", "harbor")));
+    REQUIRE(!IsContractToken("building_veteran", "units", "harbor"));
+    REQUIRE((SupportedRuleParameterValues("building_veteran", "building") == "harbor" && SupportedRuleParameterValues("building_veteran", "class") == "ship, plane"));
+    REQUIRE(SupportedRuleParameterValues("building_veteran", "units").empty());
+    UNSCOPED_INFO("the building_yield library token is unchanged");
+    REQUIRE((IsContractToken("building_yield", "building", "library") && !IsContractToken("building_yield", "building", "harbor")));
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before building veteran");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "veteran.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 200; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("veteran preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !building_veteran::IsEnabled()));
+    }
+    UNSCOPED_INFO("mixed veteran bundle eventually publishes");
+    REQUIRE((succeeded && building_veteran::EffectiveMasks().ship == 0x2000 && building_veteran::RuleCount() == 1));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    dirtyTails(replay.rules.back());
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("normalized reversed veteran replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    UNSCOPED_INFO("a plane rule identity coexists and fills the plane mask");
+    REQUIRE((PublishRulesBundle({ { { 1, plane } } }).published && building_veteran::RuleCount() == 2));
+    const auto masks = building_veteran::EffectiveMasks();
+    REQUIRE((masks.ship == 0x2000 && masks.plane == 0x2000));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, plane } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned veteran records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both veteran records cleared and the other kinds kept");
+    REQUIRE((!building_veteran::IsEnabled() && building_veteran::RuleCount() == 0 && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::BuildingVeteranRule && result.nativeResult == building_veteran::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && building_veteran::IsEnabled()));
+
+    auto changed      = built;
+    changed.classMask = building_veteran::kClassPlane;
+    UNSCOPED_INFO("a changed class under the same identity conflicts");
+    const auto conflict = PublishRulesBundle({ { { 5, changed } } });
+    REQUIRE((!conflict.published && conflict.domain == Domain::BuildingVeteranRule && conflict.nativeResult == building_veteran::kConflict && conflict.bundleIndex == 5 && snapshot() == owned));
+}
+
 } // namespace
 
 void TestEraUnitAbility()
@@ -1578,6 +1680,12 @@ TEST_CASE("rules_bundle_naval_air_upgrade", "[ctest][rules-bundle]")
 {
     const rerevved::tests::ScopedRegistryReset registryScope;
     TestNavalAirUpgrade();
+}
+
+TEST_CASE("rules_bundle_building_veteran", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestBuildingVeteran();
 }
 
 TEST_CASE("rules_bundle_replacement_rejects_late_native_collision", "[ctest][rules-bundle]")

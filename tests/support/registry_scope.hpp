@@ -5,6 +5,7 @@
 // fresh process; this keeps one case's registrations from reaching the next.
 
 #include "building_effect_rules_registry.h"
+#include "building_veteran_rules.h"
 #include "city_founding_unit_rules.h"
 #include "crossbow_archer_unit.h"
 #include "main_menu_logo_asset.h"
@@ -47,6 +48,7 @@ inline void ResetAllRegistries()
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();
     crossbow_archer_unit::ResetForTests();
+    building_veteran::ResetForTests();
     main_menu_logo::ResetForTests();
 }
 

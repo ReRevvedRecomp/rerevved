@@ -540,6 +540,9 @@ list(APPEND REREVVED_SOURCES
     src/naval_air_upgrade_rules.cpp
     src/naval_air_upgrade_rules.h
     src/naval_air_upgrade_hooks.cpp
+    src/building_veteran_rules.cpp
+    src/building_veteran_rules.h
+    src/building_veteran_hooks.cpp
     src/game_language.cpp
     src/game_language.h
     src/gotw_practice.cpp
