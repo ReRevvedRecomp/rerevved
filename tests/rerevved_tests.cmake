@@ -59,8 +59,12 @@ add_executable(rerevved_tests
     src/display_aspect.cpp
     src/city_founding_unit_rules.cpp
     src/naval_city_attack_rules.cpp
+    src/shore_ship_attack_rules.cpp
+    src/unit_stealth_rules.cpp
     src/naval_air_rank_rules.cpp
     src/naval_air_upgrade_rules.cpp
+    src/building_veteran_rules.cpp
+    src/building_veteran_hooks.cpp
     src/gotw_hooks.cpp
     src/game_language.cpp
     src/gotw_practice.cpp
@@ -164,8 +168,11 @@ add_executable(rerevved_tests
     tests/display_aspect_test.cpp
     tests/city_founding_unit_rules_test.cpp
     tests/naval_city_attack_rules_test.cpp
+    tests/shore_ship_attack_rules_test.cpp
+    tests/unit_stealth_rules_test.cpp
     tests/naval_air_rank_rules_test.cpp
     tests/naval_air_upgrade_rules_test.cpp
+    tests/building_veteran_rules_test.cpp
     tests/gameplay_fixes_test.cpp
     tests/apollo_discovery_test.cpp
     tests/backfill_government_test.cpp
@@ -346,10 +353,16 @@ add_test(NAME naval_city_attack_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_city_attack_contract.py)
 add_test(NAME crossbow_archer_unit_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_crossbow_archer_unit_contract.py)
+add_test(NAME shore_ship_attack_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_shore_ship_attack_contract.py)
+add_test(NAME unit_stealth_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_unit_stealth_contract.py)
 add_test(NAME naval_air_rank_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_air_rank_contract.py)
 add_test(NAME naval_air_upgrade_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_air_upgrade_contract.py)
+add_test(NAME building_veteran_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_building_veteran_contract.py)
 add_test(NAME resync_record_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_resync_record_contract.py)
 add_test(NAME network_admission_contract COMMAND ${Python3_EXECUTABLE} -B
@@ -357,6 +370,7 @@ add_test(NAME network_admission_contract COMMAND ${Python3_EXECUTABLE} -B
 foreach(_python_contract IN ITEMS
     save_sidecar_contract resource_settings_contract raging_barbarians_contract capital_grace_contract
     occ_contract gotw_contract city_founding_unit_contract naval_city_attack_contract
-    crossbow_archer_unit_contract naval_air_rank_contract naval_air_upgrade_contract resync_record_contract network_admission_contract)
+    crossbow_archer_unit_contract shore_ship_attack_contract unit_stealth_contract naval_air_rank_contract naval_air_upgrade_contract
+    building_veteran_contract resync_record_contract network_admission_contract)
     set_property(TEST ${_python_contract} APPEND PROPERTY LABELS python-contract)
 endforeach()

@@ -1,0 +1,9 @@
+# A produced ship or aircraft starts at Veteran in a city holding a listed building.
+
+# City production completion, before displaced stbx r10,r30,r29 stores the new unit's rank
+# at +5. r10 rank, r25 produced unit type, r5 city building word at +0x10; both native paths
+# into 0x82D15B2C leave r5 as loaded.
+[[midasm_hook]]
+address = 0x82D15B48
+name = "ApplyBuildingVeteranRank"
+registers = ["r10", "r25", "r5"]

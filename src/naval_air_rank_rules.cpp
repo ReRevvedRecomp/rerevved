@@ -9,9 +9,9 @@ namespace rerevved::naval_air_rank
 namespace
 {
 
-std::shared_mutex registryMutex;
-std::vector<Rule> registry;
-std::atomic<bool> published{ false };
+std::shared_mutex     registryMutex;
+std::vector<Rule>     registry;
+std::atomic<uint32_t> publishedClasses{ 0 };
 
 constexpr uint32_t kBlockingFlags = 0x6;
 
@@ -46,7 +46,12 @@ bool keyLess(const Rule& left, const Rule& right)
 
 bool IsEnabled() noexcept
 {
-    return published.load(std::memory_order_acquire);
+    return publishedClasses.load(std::memory_order_acquire) != 0;
+}
+
+uint32_t EnabledClasses() noexcept
+{
+    return publishedClasses.load(std::memory_order_acquire);
 }
 
 size_t RuleCount()
@@ -61,6 +66,10 @@ int32_t NormalizeRequest(const Rule* rule, Rule& normalized) noexcept
     {
         return kInvalidArgument;
     }
+    if (rule->classMask < 0 || rule->classMask > kClassAll)
+    {
+        return kInvalidArgument;
+    }
     for (const int32_t value : rule->reserved)
     {
         if (value != 0)
@@ -70,6 +79,10 @@ int32_t NormalizeRequest(const Rule* rule, Rule& normalized) noexcept
     }
     normalized            = *rule;
     normalized.structSize = sizeof(Rule);
+    if (normalized.classMask == 0)
+    {
+        normalized.classMask = kClassAll;
+    }
     for (auto* id : { normalized.providerId, normalized.ruleId })
     {
         const size_t length = std::strlen(id);
@@ -132,14 +145,19 @@ int32_t BuildCandidate(std::span<const Rule> requests, std::vector<Rule>& candid
 void CommitCandidate(std::vector<Rule>& candidate) noexcept
 {
     registry.swap(candidate);
-    published.store(!registry.empty(), std::memory_order_release);
+    uint32_t classes = 0;
+    for (const auto& rule : registry)
+    {
+        classes |= static_cast<uint32_t>(rule.classMask);
+    }
+    publishedClasses.store(classes, std::memory_order_release);
 }
 
 void ResetForTests()
 {
     std::unique_lock lock(registryMutex);
     registry.clear();
-    published.store(false, std::memory_order_release);
+    publishedClasses.store(0, std::memory_order_release);
 }
 
 bool RankEligibleType(int32_t type) noexcept
@@ -147,18 +165,27 @@ bool RankEligibleType(int32_t type) noexcept
     return (type >= 19 && type <= 23) || type == 25 || type == 26;
 }
 
-uint32_t RankGateFlags(bool enabled, int32_t type, uint32_t nativeFlags) noexcept
+uint32_t ClassMaskOfType(int32_t type) noexcept
 {
-    return enabled && RankEligibleType(type) ? 0 : nativeFlags & kBlockingFlags;
+    if (type >= 19 && type <= 23)
+    {
+        return kClassShip;
+    }
+    return type == 25 || type == 26 ? kClassPlane : 0;
 }
 
-int32_t PromotionClip(bool enabled, int32_t action, int32_t type, int32_t clip) noexcept
+uint32_t RankGateFlags(uint32_t classes, int32_t type, uint32_t nativeFlags) noexcept
+{
+    return (classes & ClassMaskOfType(type)) ? 0 : nativeFlags & kBlockingFlags;
+}
+
+int32_t PromotionClip(uint32_t classes, int32_t action, int32_t type, int32_t clip) noexcept
 {
     constexpr int32_t kVeteranAction = 2;
     constexpr int32_t kPromotionClip = 69;
     constexpr int32_t kDanceClip     = 61;
     constexpr int32_t kFidgetClip    = 2;
-    if (!enabled || action != kVeteranAction || clip != kPromotionClip)
+    if (!(classes & ClassMaskOfType(type)) || action != kVeteranAction || clip != kPromotionClip)
     {
         return clip;
     }

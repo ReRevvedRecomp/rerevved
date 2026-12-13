@@ -109,17 +109,17 @@ class NavalAirRankContractTests(unittest.TestCase):
                 len(re.findall(rf"(?m)^{returns} {hook['name']}\(", source)), 1
             )
         self.assertEqual(source.count("REXCVAR_DEFINE_"), 0)
-        self.assertEqual(source.count("IsEnabled()"), 3)
+        self.assertEqual(source.count("EnabledClasses()"), 3)
 
     def test_kind_is_bound_in_schema_order(self) -> None:
         host = (ROOT / "src/mod_script_rules.cpp").read_text(encoding="utf-8")
         schema = host.split("const Schema schemas[] = {", 1)[1].split("};", 1)[0]
         self.assertIn('{ "naval_air_rank", {} }', schema)
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[12],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[14],
             "naval_air_rank",
         )
-        self.assertIn("case 12:", host)
+        self.assertIn("case 14:", host)
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")
         self.assertIn("Registry<naval_air_rank::Rule>", bundle)
 

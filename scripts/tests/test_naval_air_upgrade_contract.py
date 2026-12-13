@@ -122,6 +122,26 @@ HOOKS = [
         "registers": ["r30", "r29"],
         "jump_address_on_true": 0x82CF4AC4,
     },
+    {
+        "address": 0x82CD8934,
+        "name": "NoteNavalAirUpgradeCapture",
+        "registers": ["r1", "r3", "r4", "r22"],
+    },
+    {
+        "address": 0x82CDFAF0,
+        "name": "ApplyNavalAirUpgradeCapture",
+        "registers": ["r1", "r13", "fpscr"],
+    },
+    {
+        "address": 0x82CD85E4,
+        "name": "GrantNavalAirUpgradeFirstRank",
+        "registers": ["r3", "r16"],
+    },
+    {
+        "address": 0x82CD8BD0,
+        "name": "GrantNavalAirUpgradeSecondRank",
+        "registers": ["r3", "r22"],
+    },
 ]
 
 # Each window is the displaced instruction comment, the hook call, and the
@@ -301,6 +321,46 @@ EXPECTED_WINDOWS = {
         "\t}\n"
         "\tctx.cr6.compare<int32_t>(ctx.r30.s32, 9, ctx.xer);\n"
     ),
+    # The kill of the defender, with the defender player and slot already in r3 and r4.
+    "NoteNavalAirUpgradeCapture": (
+        "\t// mr r4,r31\n"
+        "\tctx.r4.u64 = ctx.r31.u64;\n"
+        "\t// bl 0x82d02390\n"
+        "\tNoteNavalAirUpgradeCapture(ctx.r1, ctx.r3, ctx.r4, ctx.r22);\n"
+        "\tctx.lr = 0x82CD8938;\n"
+        "\tsub_82D02390(ctx, base);\n"
+    ),
+    # After the only call of sub_82CD7A60, ahead of the branch on its result.
+    "ApplyNavalAirUpgradeCapture": (
+        "\tctx.lr = 0x82CDFAEC;\n"
+        "\tsub_82CD7A60(ctx, base);\n"
+        "\t// cmpwi cr6,r3,0\n"
+        "\tEndCustomAchievementCombatResult(ctx.r1, ctx.r3);\n"
+        "\tctx.cr6.compare<int32_t>(ctx.r3.s32, 0, ctx.xer);\n"
+        "\t// beq cr6,0x82ce16ac\n"
+        "\tApplyNavalAirUpgradeCapture(ctx.r1, ctx.r13, ctx.fpscr);\n"
+        "\tif (ctx.cr6.eq) goto loc_82CE16AC;\n"
+    ),
+    # Right after the Elite eligibility call: r3 is its result and r16 and r22 are the
+    # unit record offsets of the two rank blocks, neither written since the function began.
+    "GrantNavalAirUpgradeFirstRank": (
+        "\tctx.lr = 0x82CD85E4;\n"
+        "\tsub_82CEFF98(ctx, base);\n"
+        "\t// cmpwi cr6,r3,0\n"
+        "\tGrantNavalAirUpgradeFirstRank(ctx.r3, ctx.r16);\n"
+        "\tctx.cr6.compare<int32_t>(ctx.r3.s32, 0, ctx.xer);\n"
+        "\t// bne cr6,0x82cd8604\n"
+        "\tif (!ctx.cr6.eq) goto loc_82CD8604;\n"
+    ),
+    "GrantNavalAirUpgradeSecondRank": (
+        "\tctx.lr = 0x82CD8BD0;\n"
+        "\tsub_82CEFF98(ctx, base);\n"
+        "\t// cmpwi cr6,r3,0\n"
+        "\tGrantNavalAirUpgradeSecondRank(ctx.r3, ctx.r22);\n"
+        "\tctx.cr6.compare<int32_t>(ctx.r3.s32, 0, ctx.xer);\n"
+        "\t// bne cr6,0x82cd8bf0\n"
+        "\tif (!ctx.cr6.eq) goto loc_82CD8BF0;\n"
+    ),
 }
 WINDOW_LINES_BEFORE = {
     "ExhaustNavalAirUpgradeEligibility": 3,
@@ -324,6 +384,10 @@ WINDOW_LINES_BEFORE = {
     "ApplyNavalAirUpgradeRefillMovement": 4,
     "ApplyNavalAirUpgradeDefenderChoice": 3,
     "NameNavalAirUpgradeUnit": 1,
+    "NoteNavalAirUpgradeCapture": 3,
+    "ApplyNavalAirUpgradeCapture": 6,
+    "GrantNavalAirUpgradeFirstRank": 3,
+    "GrantNavalAirUpgradeSecondRank": 3,
 }
 WINDOW_LINES_AFTER = {
     "ExhaustNavalAirUpgradeEligibility": 5,
@@ -347,6 +411,10 @@ WINDOW_LINES_AFTER = {
     "ApplyNavalAirUpgradeRefillMovement": 1,
     "ApplyNavalAirUpgradeDefenderChoice": 1,
     "NameNavalAirUpgradeUnit": 5,
+    "NoteNavalAirUpgradeCapture": 2,
+    "ApplyNavalAirUpgradeCapture": 1,
+    "GrantNavalAirUpgradeFirstRank": 3,
+    "GrantNavalAirUpgradeSecondRank": 3,
 }
 
 # The counts are the branches into each label the effect hooks must not be reached through.
@@ -377,8 +445,11 @@ HOOK_OUTPUTS = {
     "ApplyNavalAirUpgradeDefenderChoice": ["r3"],
 }
 
-MODIFIER_CALLS = re.compile(r"^\s*(sub_82CFC0A8|sub_82CFBED0)\(ctx, base\);")
-EXPECTED_MODIFIER_CALLS = {"sub_82CFC0A8": 1, "sub_82CFBED0": 2}
+# sub_82CD7A60 has one caller, so the capture hook after it sees every battle it settles.
+MODIFIER_CALLS = re.compile(
+    r"^\s*(sub_82CFC0A8|sub_82CFBED0|sub_82CD7A60)\(ctx, base\);"
+)
+EXPECTED_MODIFIER_CALLS = {"sub_82CFC0A8": 1, "sub_82CFBED0": 2, "sub_82CD7A60": 1}
 
 
 def overwritten_outputs(window: str, name: str) -> list[str]:
@@ -505,10 +576,10 @@ class NavalAirUpgradeContractTests(unittest.TestCase):
             schema,
         )
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[13],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[15],
             "naval_air_upgrade",
         )
-        self.assertIn("case 13:", host)
+        self.assertIn("case 15:", host)
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")
         self.assertIn("Registry<naval_air_upgrade::Rule>", bundle)
 

@@ -20,8 +20,10 @@ std::atomic<bool> published{ false };
 // Snapshots are never freed while the process runs: a hook may still hold the
 // previous pointer when a commit publishes the next one.
 std::atomic<const Snapshot*>           current{ nullptr };
+std::atomic<const Snapshot*>           currentShips{ nullptr };
+std::atomic<const Snapshot*>           currentPlanes{ nullptr };
 std::vector<std::unique_ptr<Snapshot>> retired;
-std::unique_ptr<Snapshot>              pending;
+std::unique_ptr<Snapshot>              pending[3];
 
 constexpr uint32_t kUnitTable      = 0x830F2BF0;
 constexpr uint32_t kUnitStride     = 0x54;
@@ -29,6 +31,13 @@ constexpr uint32_t kUnitsPerPlayer = 256;
 constexpr uint32_t kPlayerCount    = 8;
 constexpr uint32_t kUnitReadSize   = 0x20;
 constexpr uint32_t kWordOffset     = 0x10;
+constexpr uint32_t kRankOffset     = 5;
+constexpr uint8_t  kEliteRank      = 3;
+constexpr uint32_t kStateOffset    = 0x0C;
+constexpr uint32_t kKilledFlag     = 0x80000000;
+constexpr uint32_t kSlotOffset     = 0x30;
+constexpr uint32_t kObjectOffset   = 0x3C;
+constexpr uint32_t kBackPointer    = 0x84;
 constexpr uint32_t kMovementOffset = 2;
 constexpr uint32_t kXOffset        = 0x1C;
 constexpr uint32_t kYOffset        = 0x1E;
@@ -38,6 +47,8 @@ constexpr uint32_t kDefinitionStride = 148;
 constexpr uint32_t kDefinitionFlags  = 0x50;
 constexpr int32_t  kLastUnitType     = 38;
 constexpr uint32_t kTileFlagPlane    = 0x8312A608;
+constexpr uint32_t kTerrainPlane     = 0x8312B288;
+constexpr uint8_t  kSeaTerrain       = 0;
 constexpr uint32_t kTileStride       = 40;
 constexpr uint32_t kMapWidth         = 0x82F77364;
 constexpr uint32_t kMapHeight        = 0x82F77448;
@@ -138,6 +149,22 @@ bool readWord(World& world, uint32_t address, uint32_t& value)
     return true;
 }
 
+// FNV-1a over each word as four big-endian bytes.
+uint32_t hashWords(std::span<const uint32_t> words) noexcept
+{
+    constexpr uint32_t kOffsetBasis = 0x811C9DC5;
+    constexpr uint32_t kPrime       = 0x01000193;
+    uint32_t           hash         = kOffsetBasis;
+    for (const uint32_t word : words)
+    {
+        for (int shift = 24; shift >= 0; shift -= 8)
+        {
+            hash = (hash ^ ((word >> shift) & 0xFF)) * kPrime;
+        }
+    }
+    return hash;
+}
+
 int32_t clampToInt32(int64_t value) noexcept
 {
     return static_cast<int32_t>(std::clamp<int64_t>(value, INT32_MIN, INT32_MAX));
@@ -176,12 +203,16 @@ bool anyHeld(const Snapshot* snapshot, const UnitView& unit, int32_t effect)
     return false;
 }
 
-std::unique_ptr<Snapshot> makeSnapshot(const std::vector<Rule>& rules)
+std::unique_ptr<Snapshot> makeSnapshot(const std::vector<Rule>& rules, uint32_t classes)
 {
     auto snapshot = std::make_unique<Snapshot>();
     std::memset(snapshot.get(), 0, sizeof(Snapshot));
     for (const auto& rule : rules)
     {
+        if (!(classes & (1u << rule.unitClass)))
+        {
+            continue;
+        }
         snapshot->rules[rule.unitClass][rule.slot] = rule;
         snapshot->slotMask[rule.unitClass] |= 1u << rule.slot;
     }
@@ -271,6 +302,20 @@ const char* InvalidReason(const Rule& rule) noexcept
                 return "against: not allowed for this effect";
             }
             break;
+        case kEffectCapturePercent:
+            if (rule.unitClass != kClassShip)
+            {
+                return "class: capture_percent requires ship";
+            }
+            if (rule.against != kAgainstNone)
+            {
+                return "against: not allowed for this effect";
+            }
+            if (rule.amount < 1 || rule.amount > kMaxCapturePercent)
+            {
+                return "amount: expected 1..100 for capture_percent";
+            }
+            break;
         default:
             return "effect: invalid";
     }
@@ -318,7 +363,10 @@ std::unique_lock<std::shared_mutex> AcquirePublicationLock()
 int32_t BuildCandidate(std::span<const Rule> requests, std::vector<Rule>& candidate, size_t& failingOffset, void (*checkpoint)(), std::span<const Rule> removed, bool exclusive)
 {
     failingOffset = 0;
-    pending.reset();
+    for (auto& snapshot : pending)
+    {
+        snapshot.reset();
+    }
     if (checkpoint)
     {
         checkpoint();
@@ -372,8 +420,13 @@ int32_t BuildCandidate(std::span<const Rule> requests, std::vector<Rule>& candid
         {
             checkpoint();
         }
-        retired.reserve(retired.size() + 1);
-        pending = makeSnapshot(candidate);
+        retired.reserve(retired.size() + 3);
+        auto all    = makeSnapshot(candidate, naval_air_rank::kClassAll);
+        auto ships  = makeSnapshot(candidate, naval_air_rank::kClassShip);
+        auto planes = makeSnapshot(candidate, naval_air_rank::kClassPlane);
+        pending[0]  = std::move(all);
+        pending[1]  = std::move(ships);
+        pending[2]  = std::move(planes);
     }
     return 0;
 }
@@ -382,13 +435,19 @@ void CommitCandidate(std::vector<Rule>& candidate) noexcept
 {
     registry.swap(candidate);
     published.store(!registry.empty(), std::memory_order_release);
-    const Snapshot* next = pending.get();
-    if (pending)
+    const Snapshot* next[3]{};
+    for (size_t i = 0; i < 3; ++i)
     {
-        // BuildCandidate reserved the room, so this cannot allocate.
-        retired.push_back(std::move(pending));
+        next[i] = pending[i].get();
+        if (pending[i])
+        {
+            // BuildCandidate reserved the room, so this cannot allocate.
+            retired.push_back(std::move(pending[i]));
+        }
     }
-    current.store(registry.empty() ? nullptr : next, std::memory_order_release);
+    current.store(registry.empty() ? nullptr : next[0], std::memory_order_release);
+    currentShips.store(registry.empty() ? nullptr : next[1], std::memory_order_release);
+    currentPlanes.store(registry.empty() ? nullptr : next[2], std::memory_order_release);
 }
 
 void ResetForTests()
@@ -397,7 +456,12 @@ void ResetForTests()
     registry.clear();
     published.store(false, std::memory_order_release);
     current.store(nullptr, std::memory_order_release);
-    pending.reset();
+    currentShips.store(nullptr, std::memory_order_release);
+    currentPlanes.store(nullptr, std::memory_order_release);
+    for (auto& snapshot : pending)
+    {
+        snapshot.reset();
+    }
     retired.clear();
     shownClass = -1;
 }
@@ -409,8 +473,11 @@ const Snapshot* Current() noexcept
 
 const Snapshot* Active() noexcept
 {
-    const Snapshot* snapshot = Current();
-    return snapshot && naval_air_rank::IsEnabled() ? snapshot : nullptr;
+    const uint32_t  classes  = naval_air_rank::EnabledClasses();
+    const Snapshot* snapshot = classes == naval_air_rank::kClassAll ? Current() : classes == naval_air_rank::kClassShip ? currentShips.load(std::memory_order_acquire)
+                                                                              : classes == naval_air_rank::kClassPlane  ? currentPlanes.load(std::memory_order_acquire)
+                                                                                                                        : nullptr;
+    return snapshot && (snapshot->SlotMask(kClassShip) | snapshot->SlotMask(kClassPlane)) ? snapshot : nullptr;
 }
 
 int32_t ClassOfType(int32_t type) noexcept
@@ -449,6 +516,7 @@ bool ReadUnit(World& world, uint32_t unitOffset, UnitView& unit)
     unit.word      = u32(record + kWordOffset);
     unit.x         = static_cast<int16_t>((record[kXOffset] << 8) | record[kXOffset + 1]);
     unit.y         = static_cast<int16_t>((record[kYOffset] << 8) | record[kYOffset + 1]);
+    unit.killed    = (u32(record + kStateOffset) & kKilledFlag) != 0;
     return true;
 }
 
@@ -480,6 +548,18 @@ bool UnitOffset(int32_t player, int32_t slot, uint32_t& offset) noexcept
         return false;
     }
     offset = kUnitStride * (kUnitsPerPlayer * static_cast<uint32_t>(player) + static_cast<uint32_t>(slot));
+    return true;
+}
+
+bool UnitIndex(uint32_t offset, int32_t& player, int32_t& slot) noexcept
+{
+    constexpr uint32_t playerStride = kUnitStride * kUnitsPerPlayer;
+    if (offset % kUnitStride != 0 || offset >= playerStride * kPlayerCount)
+    {
+        return false;
+    }
+    player = static_cast<int32_t>(offset / playerStride);
+    slot   = static_cast<int32_t>((offset % playerStride) / kUnitStride);
     return true;
 }
 
@@ -725,6 +805,156 @@ int32_t SupportNumerator(World& world, const Snapshot* snapshot, int32_t player,
         return numerator;
     }
     return clampToInt32(int64_t{ numerator } * std::max<int64_t>(0, kPercentBase + percent) / kPercentBase);
+}
+
+uint32_t CaptureRoll(uint32_t turn, const CaptureClaim& claim, int32_t x, int32_t y) noexcept
+{
+    const uint32_t inputs[] = { turn,
+                                static_cast<uint32_t>(claim.attackerPlayer),
+                                static_cast<uint32_t>(claim.attackerSlot),
+                                static_cast<uint32_t>(claim.defenderPlayer),
+                                static_cast<uint32_t>(claim.defenderSlot),
+                                static_cast<uint32_t>(x),
+                                static_cast<uint32_t>(y) };
+    return hashWords(inputs) % 100;
+}
+
+int32_t AutomaticUpgradeSlot(uint32_t publishedMask, uint32_t unitWord, uint32_t turn, int32_t player, int32_t slot) noexcept
+{
+    constexpr uint32_t kAllSlots = (1u << kSlotCount) - 1;
+    const uint32_t     unheld    = publishedMask & ~(unitWord >> kFirstIndex) & kAllSlots;
+    if (!unheld)
+    {
+        return -1;
+    }
+    const uint32_t inputs[] = { turn, static_cast<uint32_t>(player), static_cast<uint32_t>(slot), unitWord };
+    uint32_t       skip     = hashWords(inputs) % static_cast<uint32_t>(std::popcount(unheld));
+    for (int32_t bit = 0; bit < static_cast<int32_t>(kSlotCount); ++bit)
+    {
+        if ((unheld & (1u << bit)) && skip-- == 0)
+        {
+            return bit;
+        }
+    }
+    return -1;
+}
+
+int32_t GrantAutomaticUpgrade(World& world, const Snapshot* snapshot, uint32_t unitOffset, uint32_t humanMask, uint32_t turn)
+{
+    int32_t  player = 0;
+    int32_t  slot   = 0;
+    UnitView unit{};
+    uint8_t  rank = 0;
+    if (!snapshot || !UnitIndex(unitOffset, player, slot) || ((humanMask >> player) & 1) || !ReadUnit(world, unitOffset, unit) ||
+        !world.Read(kUnitTable + unitOffset + kRankOffset, &rank, 1) || rank != kEliteRank)
+    {
+        return -1;
+    }
+    const int32_t picked = AutomaticUpgradeSlot(snapshot->SlotMask(unit.unitClass), unit.word, turn, player, slot);
+    if (picked < 0)
+    {
+        return -1;
+    }
+    const int32_t  index    = kFirstIndex + picked;
+    const uint32_t word     = unit.word | (1u << index);
+    const uint8_t  bytes[4] = { static_cast<uint8_t>(word >> 24), static_cast<uint8_t>(word >> 16), static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word) };
+    const uint8_t  demoted  = rank - 1;
+    if (!world.Write(kUnitTable + unitOffset + kWordOffset, bytes, sizeof(bytes)) || !world.Write(kUnitTable + unitOffset + kRankOffset, &demoted, 1))
+    {
+        return -1;
+    }
+    ApplyMovementBonus(world, snapshot, unitOffset, index);
+    return index;
+}
+
+int32_t CapturePercent(World& world, const Snapshot* snapshot, int32_t player, int32_t slot)
+{
+    uint32_t offset = 0;
+    UnitView unit{};
+    if (!snapshot || !UnitOffset(player, slot, offset) || !ReadUnit(world, offset, unit) || unit.unitClass != kClassShip)
+    {
+        return 0;
+    }
+    const int64_t percent = sumHeld(snapshot, unit, kEffectCapturePercent, -1, [](const Rule&)
+                                    {
+                                        return true;
+                                    });
+    return static_cast<int32_t>(std::min<int64_t>(percent, kMaxCapturePercent));
+}
+
+// Sea terrain with no city on the tile; any unreadable byte is no sea.
+static bool openSea(World& world, int32_t x, int32_t y)
+{
+    uint32_t width  = 0;
+    uint32_t height = 0;
+    if (!readWord(world, kMapWidth, width) || !readWord(world, kMapHeight, height) || x < 0 || y < 0 || static_cast<uint32_t>(x) >= width || static_cast<uint32_t>(y) >= height)
+    {
+        return false;
+    }
+    const uint32_t index   = kTileStride * static_cast<uint32_t>(x) + static_cast<uint32_t>(y);
+    uint8_t        terrain = 0xFF;
+    uint8_t        tile[2]{};
+    return world.Read(kTerrainPlane + index, &terrain, 1) && terrain == kSeaTerrain && world.Read(kTileFlagPlane + 2 * index, tile, sizeof(tile)) &&
+           (((tile[0] << 8) | tile[1]) & kTileCity) == 0;
+}
+
+bool DecideCapture(World& world, const Snapshot* snapshot, int32_t attackerPlayer, int32_t attackerSlot, int32_t defenderPlayer, int32_t defenderSlot, CaptureClaim& claim)
+{
+    const int32_t percent        = CapturePercent(world, snapshot, attackerPlayer, attackerSlot);
+    uint32_t      attackerOffset = 0;
+    uint32_t      defenderOffset = 0;
+    UnitView      attacker{};
+    UnitView      defender{};
+    uint32_t      flags = 0;
+    uint32_t      turn  = 0;
+    if (percent <= 0 || attackerPlayer == defenderPlayer || !UnitOffset(attackerPlayer, attackerSlot, attackerOffset) || !UnitOffset(defenderPlayer, defenderSlot, defenderOffset) ||
+        !ReadUnit(world, attackerOffset, attacker) || !ReadUnit(world, defenderOffset, defender) || !readDefinitionFlags(world, defender.type, flags) || !(flags & kShipFlag) ||
+        !openSea(world, defender.x, defender.y) || !readWord(world, kTurnWord, turn))
+    {
+        return false;
+    }
+    claim = { attackerPlayer, attackerSlot, attacker.type, defenderPlayer, defenderSlot, defender.type };
+    return CaptureRoll(turn, claim, defender.x, defender.y) < static_cast<uint32_t>(percent);
+}
+
+bool ClaimStands(World& world, const CaptureClaim& claim, int32_t& x, int32_t& y)
+{
+    uint32_t attackerOffset = 0;
+    uint32_t defenderOffset = 0;
+    UnitView attacker{};
+    UnitView defender{};
+    if (!UnitOffset(claim.attackerPlayer, claim.attackerSlot, attackerOffset) || !UnitOffset(claim.defenderPlayer, claim.defenderSlot, defenderOffset) ||
+        !ReadUnit(world, attackerOffset, attacker) || !ReadUnit(world, defenderOffset, defender) || attacker.killed || attacker.type != claim.attackerType ||
+        attacker.unitClass != kClassShip || !defender.killed)
+    {
+        return false;
+    }
+    x = attacker.x;
+    y = attacker.y;
+    return true;
+}
+
+bool CreatedUnitMatches(World& world, int32_t owner, int32_t type, int32_t slot, int32_t x, int32_t y)
+{
+    uint32_t offset = 0;
+    if (!UnitOffset(owner, slot, offset))
+    {
+        return false;
+    }
+    const uint32_t record = kUnitTable + offset;
+    uint8_t        bytes[kObjectOffset + 4]{};
+    if (!world.Read(record, bytes, sizeof(bytes)))
+    {
+        return false;
+    }
+    const auto s16 = [&](uint32_t at)
+    {
+        return static_cast<int16_t>((bytes[at] << 8) | bytes[at + 1]);
+    };
+    const uint32_t object      = u32(bytes + kObjectOffset);
+    uint32_t       backPointer = 0;
+    return bytes[0] == owner && bytes[1] == type && static_cast<uint16_t>(s16(kSlotOffset)) == slot && s16(kXOffset) == x && s16(kYOffset) == y && object >= 0x10000 &&
+           object <= UINT32_MAX - kBackPointer - 4 && readWord(world, object + kBackPointer, backPointer) && backPointer == record;
 }
 
 TextToken ParseTextToken(const char* text, size_t length) noexcept

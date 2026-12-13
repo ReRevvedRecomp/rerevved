@@ -20,6 +20,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -934,13 +935,245 @@ void TestNavalCityAttack()
     REQUIRE((snapshot() == owned && naval_city_attack::IsEnabled()));
 }
 
+void TestShoreShipAttack()
+{
+    reset();
+    shore_ship_attack::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    const std::array<std::string_view, 2> units{ "archer", "catapult" };
+    UNSCOPED_INFO("shore builder initializes request and maps unit tokens to a mask");
+    REQUIRE((BuildShoreShipAttackRule({ "test.shore", "shore-attack" }, units, built) == 0 && built.structSize == sizeof(built)));
+    REQUIRE(built.unitMask == ((1u << 9) | (1u << 16)));
+    for (const int32_t reserved : built.reserved)
+    {
+        UNSCOPED_INFO("shore builder clears reserved fields");
+        REQUIRE(reserved == 0);
+    }
+
+    const std::array<std::pair<std::string_view, int>, 12> tokens{ { { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 } } };
+    uint32_t                                               covered = 0;
+    for (const auto& [name, type] : tokens)
+    {
+        const std::array<std::string_view, 1> one{ name };
+        shore_ship_attack::Rule               single{};
+        UNSCOPED_INFO("token " << name);
+        REQUIRE((BuildShoreShipAttackRule({ "test.shore", "one" }, one, single) == 0 && single.unitMask == (1u << type)));
+        covered |= single.unitMask;
+    }
+    REQUIRE(covered == shore_ship_attack::kSupportedUnitMask);
+
+    shore_ship_attack::Rule unchanged = built;
+    const auto              rejects   = [&](std::span<const std::string_view> list, const char* provider = "test.shore", const char* id = "shore-attack")
+    {
+        return BuildShoreShipAttackRule({ provider, id }, list, unchanged) == shore_ship_attack::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0;
+    };
+    const std::array<std::string_view, 2> repeated{ "archer", "archer" };
+    const std::array<std::string_view, 2> unknown{ "archer", "spy" };
+    const std::array<std::string_view, 1> wrongCase{ "Archer" };
+    UNSCOPED_INFO("shore builder rejects empty, repeated and unknown units and leaves the output unchanged");
+    REQUIRE((rejects({}) && rejects(repeated) && rejects(unknown) && rejects(wrongCase)));
+    UNSCOPED_INFO("shore builder rejects an empty rule ID and an uppercase provider ID");
+    REQUIRE((rejects(units, "test.shore", "") && rejects(units, "Test.shore")));
+
+    UNSCOPED_INFO("the contract tokens are published for the units field only");
+    REQUIRE((IsContractToken("shore_ship_attack", "units", "modern_infantry") && !IsContractToken("shore_ship_attack", "units", "spy") && !IsContractToken("shore_ship_attack", "unit", "archer")));
+    REQUIRE(SupportedRuleParameterValues("shore_ship_attack", "units") == "warrior, legion, archer, riflemen, modern_infantry, horsemen, knights, tank, phalanx, catapult, cannon, artillery");
+    REQUIRE(SupportedRuleParameterValues("shore_ship_attack", "unit").empty());
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before shore ship attack");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "shore.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 200; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("shore preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !shore_ship_attack::IsEnabled()));
+    }
+    UNSCOPED_INFO("mixed shore bundle eventually publishes");
+    REQUIRE((succeeded && shore_ship_attack::EffectiveUnitMask() == built.unitMask && shore_ship_attack::RuleCount() == 1));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    dirtyTails(replay.rules.back());
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("normalized reversed shore replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    auto second = built;
+    std::strcpy(second.ruleId, "shore-attack-2");
+    second.unitMask = 1u << 18;
+    UNSCOPED_INFO("a second shore rule identity coexists and widens the set");
+    REQUIRE((PublishRulesBundle({ { { 1, second } } }).published && shore_ship_attack::RuleCount() == 2 && shore_ship_attack::EffectiveUnitMask() == (built.unitMask | second.unitMask)));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, second } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned shore records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both shore records cleared and the other kinds kept");
+    REQUIRE((!shore_ship_attack::IsEnabled() && shore_ship_attack::RuleCount() == 0 && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::ShoreShipAttackRule && result.nativeResult == shore_ship_attack::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && shore_ship_attack::IsEnabled()));
+
+    auto changed     = built;
+    changed.unitMask = 1u << 6;
+    UNSCOPED_INFO("a changed unit set under the same identity conflicts");
+    const auto conflict = PublishRulesBundle({ { { 5, changed } } });
+    REQUIRE((!conflict.published && conflict.domain == Domain::ShoreShipAttackRule && conflict.nativeResult == shore_ship_attack::kConflict && conflict.bundleIndex == 5 && snapshot() == owned));
+}
+
+void TestUnitStealth()
+{
+    reset();
+    unit_stealth::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    const std::array<std::string_view, 2> units{ "submarine", "battleship" };
+    const std::array<std::string_view, 1> detectors{ "tank" };
+    UNSCOPED_INFO("stealth builder initializes request and maps unit tokens to masks");
+    REQUIRE((BuildUnitStealthRule({ "test.stealth", "stealth" }, units, detectors, 2, built) == 0 && built.structSize == sizeof(built)));
+    REQUIRE((built.unitMask == ((1u << 19) | (1u << 23)) && built.detectorMask == (1u << 14) && built.movement == 2));
+    for (const int32_t reserved : built.reserved)
+    {
+        UNSCOPED_INFO("stealth builder clears reserved fields");
+        REQUIRE(reserved == 0);
+    }
+
+    const std::array<std::pair<std::string_view, int>, 14> tokens{ { { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 }, { "submarine", 19 }, { "battleship", 23 } } };
+    uint32_t                                               covered = 0;
+    for (const auto& [name, type] : tokens)
+    {
+        const std::array<std::string_view, 1> one{ name };
+        unit_stealth::Rule                    single{};
+        UNSCOPED_INFO("token " << name);
+        REQUIRE((BuildUnitStealthRule({ "test.stealth", "one" }, one, one, 0, single) == 0 && single.unitMask == (1u << type) && single.detectorMask == (1u << type)));
+        covered |= single.unitMask;
+    }
+    REQUIRE(covered == unit_stealth::kSupportedUnitMask);
+
+    unit_stealth::Rule unchanged = built;
+    const auto         rejects   = [&](std::span<const std::string_view> list, std::span<const std::string_view> detect, int32_t movement, const char* provider = "test.stealth", const char* id = "stealth")
+    {
+        return BuildUnitStealthRule({ provider, id }, list, detect, movement, unchanged) == unit_stealth::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0;
+    };
+    const std::array<std::string_view, 2> repeated{ "submarine", "submarine" };
+    const std::array<std::string_view, 2> unknown{ "submarine", "spy" };
+    const std::array<std::string_view, 1> wrongCase{ "Submarine" };
+    UNSCOPED_INFO("stealth builder rejects empty, repeated and unknown units and leaves the output unchanged");
+    REQUIRE((rejects({}, {}, 0) && rejects(repeated, {}, 0) && rejects(unknown, {}, 0) && rejects(wrongCase, {}, 0)));
+    UNSCOPED_INFO("stealth builder rejects bad detectors, movement and identities");
+    REQUIRE((rejects(units, repeated, 0) && rejects(units, unknown, 0) && rejects(units, units, -1) && rejects(units, units, 4)));
+    REQUIRE((rejects(units, {}, 0, "test.stealth", "") && rejects(units, {}, 0, "Test.stealth")));
+    unit_stealth::Rule noDetectors{};
+    UNSCOPED_INFO("stealth builder accepts an empty detector list");
+    REQUIRE((BuildUnitStealthRule({ "test.stealth", "stealth" }, units, {}, 3, noDetectors) == 0 && noDetectors.detectorMask == 0 && noDetectors.movement == 3));
+
+    UNSCOPED_INFO("the contract tokens are published for units and detectors only");
+    REQUIRE((IsContractToken("unit_stealth", "units", "battleship") && IsContractToken("unit_stealth", "detectors", "submarine") && !IsContractToken("unit_stealth", "units", "galley") && !IsContractToken("unit_stealth", "unit", "submarine")));
+    REQUIRE(SupportedRuleParameterValues("unit_stealth", "units") == "warrior, legion, archer, riflemen, modern_infantry, horsemen, knights, tank, phalanx, catapult, cannon, artillery, submarine, battleship");
+    REQUIRE(SupportedRuleParameterValues("unit_stealth", "detectors") == SupportedRuleParameterValues("unit_stealth", "units"));
+    REQUIRE(SupportedRuleParameterValues("unit_stealth", "movement").empty());
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before unit stealth");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "stealth.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 200; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("stealth preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !unit_stealth::IsEnabled()));
+    }
+    UNSCOPED_INFO("mixed stealth bundle eventually publishes");
+    REQUIRE((succeeded && unit_stealth::EffectiveUnitMask() == built.unitMask && unit_stealth::MovementBonus(19) == 2 && unit_stealth::RuleCount() == 1));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    dirtyTails(replay.rules.back());
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("normalized reversed stealth replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    auto second = built;
+    std::strcpy(second.ruleId, "stealth-2");
+    second.unitMask     = 1u << 6;
+    second.detectorMask = 0;
+    second.movement     = 1;
+    UNSCOPED_INFO("a second stealth rule identity coexists and widens the set");
+    REQUIRE((PublishRulesBundle({ { { 1, second } } }).published && unit_stealth::RuleCount() == 2 && unit_stealth::EffectiveUnitMask() == (built.unitMask | second.unitMask) && unit_stealth::MovementBonus(6) == 1));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, second } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned stealth records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both stealth records cleared and the other kinds kept");
+    REQUIRE((!unit_stealth::IsEnabled() && unit_stealth::RuleCount() == 0 && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::UnitStealthRule && result.nativeResult == unit_stealth::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && unit_stealth::IsEnabled()));
+
+    auto changed     = built;
+    changed.movement = 0;
+    UNSCOPED_INFO("a changed movement under the same identity conflicts");
+    const auto conflict = PublishRulesBundle({ { { 5, changed } } });
+    REQUIRE((!conflict.published && conflict.domain == Domain::UnitStealthRule && conflict.nativeResult == unit_stealth::kConflict && conflict.bundleIndex == 5 && snapshot() == owned));
+}
+
 void TestNavalAirRank()
 {
     reset();
     naval_air_rank::Rule built;
     std::memset(&built, 0xFF, sizeof(built));
     UNSCOPED_INFO("rank builder initializes request");
-    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, built) == 0 && built.structSize == sizeof(built)));
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, {}, built) == 0 && built.structSize == sizeof(built) && built.classMask == naval_air_rank::kClassAll));
     for (const int32_t reserved : built.reserved)
     {
         UNSCOPED_INFO("rank builder clears reserved fields");
@@ -948,9 +1181,21 @@ void TestNavalAirRank()
     }
     naval_air_rank::Rule unchanged = built;
     UNSCOPED_INFO("rank builder rejects an empty rule ID and leaves the output unchanged");
-    REQUIRE((BuildNavalAirRankRule({ "test.rank", "" }, unchanged) == naval_air_rank::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "" }, {}, unchanged) == naval_air_rank::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
     UNSCOPED_INFO("rank builder rejects an uppercase provider ID");
-    REQUIRE(BuildNavalAirRankRule({ "Test.rank", "rank-gain" }, unchanged) == naval_air_rank::kInvalidArgument);
+    REQUIRE(BuildNavalAirRankRule({ "Test.rank", "rank-gain" }, {}, unchanged) == naval_air_rank::kInvalidArgument);
+    const std::string_view plane[]    = { "plane" };
+    const std::string_view both[]     = { "plane", "ship" };
+    const std::string_view repeated[] = { "ship", "ship" };
+    const std::string_view unknown[]  = { "boat" };
+    UNSCOPED_INFO("rank builder maps class tokens to the class mask");
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, plane, unchanged) == 0 && unchanged.classMask == naval_air_rank::kClassPlane));
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, both, unchanged) == 0 && unchanged.classMask == naval_air_rank::kClassAll));
+    const naval_air_rank::Rule mapped = unchanged;
+    UNSCOPED_INFO("rank builder rejects duplicate and unknown class tokens and leaves the output unchanged");
+    REQUIRE(BuildNavalAirRankRule({ "test.rank", "rank-gain" }, repeated, unchanged) == naval_air_rank::kInvalidArgument);
+    REQUIRE(BuildNavalAirRankRule({ "test.rank", "rank-gain" }, unknown, unchanged) == naval_air_rank::kInvalidArgument);
+    REQUIRE(std::memcmp(&unchanged, &mapped, sizeof(mapped)) == 0);
 
     const auto existing = fixtures();
     UNSCOPED_INFO("existing kinds before naval and air rank");
@@ -1067,6 +1312,21 @@ void TestNavalAirUpgrade()
     fields        = upgradeFields();
     fields.effect = "naval_support_percent";
     rejected(fields, "against: not allowed for this effect");
+    fields        = upgradeFields();
+    fields.effect = "capture_percent";
+    rejected(fields, "against: not allowed for this effect");
+    fields.against = "";
+    fields.amount  = 0;
+    rejected(fields, "amount: expected 1..100 for capture_percent");
+    fields.amount = 101;
+    rejected(fields, "amount: expected 1..100 for capture_percent");
+    fields.amount    = 50;
+    fields.unitClass = "plane";
+    rejected(fields, "class: capture_percent requires ship");
+    fields.unitClass = "ship";
+    naval_air_upgrade::Rule capture{};
+    UNSCOPED_INFO("capture builds for a ship without a target");
+    REQUIRE((BuildNavalAirUpgradeRule({ "test.upgrade", "prize" }, fields, capture) == 0 && capture.effect == naval_air_upgrade::kEffectCapturePercent && capture.against == naval_air_upgrade::kAgainstNone && capture.amount == 50));
     fields      = upgradeFields();
     fields.slot = 6;
     rejected(fields, "slot: expected 0..5");
@@ -1109,7 +1369,7 @@ void TestNavalAirUpgrade()
     UNSCOPED_INFO("the contract tokens are published per kind");
     REQUIRE((IsContractToken("naval_air_upgrade", "class", "plane") && !IsContractToken("naval_air_upgrade", "class", "air") && IsContractToken("naval_air_upgrade", "icon", "scout")));
     REQUIRE((IsContractToken("naval_air_upgrade", "icon", "nau_ship_armor") && !IsContractToken("naval_air_upgrade", "icon", "Scout") && !IsContractToken("naval_air_upgrade", "icon", "") && !IsContractToken("naval_air_upgrade", "icon", "123456789012345678901234")));
-    REQUIRE((IsContractToken("naval_air_upgrade", "effect", "naval_support_percent") && !IsContractToken("naval_air_upgrade", "effect", "creation_loyalty") && IsContractToken("naval_air_upgrade", "against", "any")));
+    REQUIRE((IsContractToken("naval_air_upgrade", "effect", "naval_support_percent") && IsContractToken("naval_air_upgrade", "effect", "capture_percent") && !IsContractToken("naval_air_upgrade", "effect", "creation_loyalty") && IsContractToken("naval_air_upgrade", "against", "any")));
     REQUIRE((!IsContractToken("naval_air_upgrade", "slot", "1") && !IsContractToken("unit_effect", "effect", "movement")));
     REQUIRE(SupportedRuleParameterValues("naval_air_upgrade", "class") == "ship, plane");
     REQUIRE(SupportedRuleParameterValues("naval_air_upgrade", "against") == "city, ship, air, land, any");
@@ -1177,6 +1437,108 @@ void TestNavalAirUpgrade()
     REQUIRE((result.domain == Domain::NavalAirUpgradeRule && result.nativeResult == naval_air_upgrade::kConflict && result.bundleIndex == 1));
     UNSCOPED_INFO("rejected replacement left the retained rule published");
     REQUIRE((snapshot() == owned && naval_air_upgrade::IsEnabled()));
+}
+
+void TestBuildingVeteran()
+{
+    reset();
+    building_veteran::Rule built;
+    std::memset(&built, 0xFF, sizeof(built));
+    UNSCOPED_INFO("veteran builder maps the Harbor and class tokens");
+    REQUIRE((BuildBuildingVeteranRule({ "test.veteran", "harbor-veteran" }, "harbor", "ship", built) == 0 && built.structSize == sizeof(built)));
+    REQUIRE((built.buildingMask == 0x2000 && built.classMask == building_veteran::kClassShip));
+    for (const int32_t reserved : built.reserved)
+    {
+        UNSCOPED_INFO("veteran builder clears reserved fields");
+        REQUIRE(reserved == 0);
+    }
+    building_veteran::Rule plane{};
+    UNSCOPED_INFO("veteran builder maps the plane class");
+    REQUIRE((BuildBuildingVeteranRule({ "test.veteran", "harbor-plane" }, "harbor", "plane", plane) == 0 && plane.classMask == building_veteran::kClassPlane));
+
+    building_veteran::Rule unchanged = built;
+    const auto             rejects   = [&](std::string_view building, std::string_view unitClass, const char* provider = "test.veteran", const char* id = "harbor-veteran")
+    {
+        return BuildBuildingVeteranRule({ provider, id }, building, unitClass, unchanged) == building_veteran::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0;
+    };
+    UNSCOPED_INFO("veteran builder rejects every other building, class and identity and leaves the output unchanged");
+    REQUIRE((rejects("library", "ship") && rejects("barracks", "ship") && rejects("Harbor", "ship") && rejects("", "ship")));
+    REQUIRE((rejects("harbor", "land") && rejects("harbor", "Ship") && rejects("harbor", "")));
+    REQUIRE((rejects("harbor", "ship", "test.veteran", "") && rejects("harbor", "ship", "Test.veteran")));
+
+    UNSCOPED_INFO("the contract tokens are published for building and class only");
+    REQUIRE((IsContractToken("building_veteran", "building", "harbor") && !IsContractToken("building_veteran", "building", "library") && !IsContractToken("building_veteran", "building", "ship")));
+    REQUIRE((IsContractToken("building_veteran", "class", "ship") && IsContractToken("building_veteran", "class", "plane") && !IsContractToken("building_veteran", "class", "harbor")));
+    REQUIRE(!IsContractToken("building_veteran", "units", "harbor"));
+    REQUIRE((SupportedRuleParameterValues("building_veteran", "building") == "harbor" && SupportedRuleParameterValues("building_veteran", "class") == "ship, plane"));
+    REQUIRE(SupportedRuleParameterValues("building_veteran", "units").empty());
+    UNSCOPED_INFO("the building_yield library token is unchanged");
+    REQUIRE((IsContractToken("building_yield", "building", "library") && !IsContractToken("building_yield", "building", "harbor")));
+
+    const auto existing = fixtures();
+    UNSCOPED_INFO("existing kinds before building veteran");
+    REQUIRE(PublishRulesBundle(existing).published);
+    auto mixed = renamed(existing, "veteran.bundle");
+    UNSCOPED_INFO("a second provider's copies of the existing kinds");
+    REQUIRE(PublishRulesBundle(mixed).published);
+    const auto before = snapshot();
+    mixed.rules.push_back({ 77, built });
+    bool succeeded = false;
+    for (int64_t step = 0; step < 200; ++step)
+    {
+        const auto result = [&]
+        {
+            const tests::ScopedPreparationFailure failAt(step);
+            return PublishRulesBundle(mixed);
+        }();
+        if (result.published)
+        {
+            succeeded = true;
+            break;
+        }
+        UNSCOPED_INFO("veteran preparation failure rolled back every kind");
+        REQUIRE((snapshot() == before && !building_veteran::IsEnabled()));
+    }
+    UNSCOPED_INFO("mixed veteran bundle eventually publishes");
+    REQUIRE((succeeded && building_veteran::EffectiveMasks().ship == 0x2000 && building_veteran::RuleCount() == 1));
+    const auto accepted = snapshot();
+    auto       replay   = mixed;
+    dirtyTails(replay.rules.back());
+    std::reverse(replay.rules.begin(), replay.rules.end());
+    UNSCOPED_INFO("normalized reversed veteran replay preserves all kinds");
+    REQUIRE((PublishRulesBundle(replay).published && snapshot() == accepted));
+
+    UNSCOPED_INFO("a plane rule identity coexists and fills the plane mask");
+    REQUIRE((PublishRulesBundle({ { { 1, plane } } }).published && building_veteran::RuleCount() == 2));
+    const auto masks = building_veteran::EffectiveMasks();
+    REQUIRE((masks.ship == 0x2000 && masks.plane == 0x2000));
+
+    // A replacement transaction removes only its own previous records.
+    RulesBundle   previous{ { { 1, built }, { 2, plane } } };
+    RulesBundle   none;
+    PublishResult result;
+    auto          prepared = PrepareRulesBundle(none, previous, result);
+    UNSCOPED_INFO("clearing the owned veteran records");
+    REQUIRE(prepared);
+    prepared->Commit();
+    UNSCOPED_INFO("both veteran records cleared and the other kinds kept");
+    REQUIRE((!building_veteran::IsEnabled() && building_veteran::RuleCount() == 0 && snapshot() == before));
+
+    // A retained native record of the same identity is a conflict for a replacement.
+    RulesBundle native{ { { 1, built } } };
+    REQUIRE(PublishRulesBundle(native).published);
+    const auto owned = snapshot();
+    UNSCOPED_INFO("replacement refuses an identity it does not own");
+    REQUIRE_FALSE(PrepareRulesBundle(native, none, result));
+    REQUIRE((result.domain == Domain::BuildingVeteranRule && result.nativeResult == building_veteran::kConflict && result.bundleIndex == 1));
+    UNSCOPED_INFO("rejected replacement left the retained rule published");
+    REQUIRE((snapshot() == owned && building_veteran::IsEnabled()));
+
+    auto changed      = built;
+    changed.classMask = building_veteran::kClassPlane;
+    UNSCOPED_INFO("a changed class under the same identity conflicts");
+    const auto conflict = PublishRulesBundle({ { { 5, changed } } });
+    REQUIRE((!conflict.published && conflict.domain == Domain::BuildingVeteranRule && conflict.nativeResult == building_veteran::kConflict && conflict.bundleIndex == 5 && snapshot() == owned));
 }
 
 } // namespace
@@ -1296,6 +1658,18 @@ TEST_CASE("rules_bundle_naval_city_attack", "[ctest][rules-bundle]")
     TestNavalCityAttack();
 }
 
+TEST_CASE("rules_bundle_shore_ship_attack", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestShoreShipAttack();
+}
+
+TEST_CASE("rules_bundle_unit_stealth", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestUnitStealth();
+}
+
 TEST_CASE("rules_bundle_naval_air_rank", "[ctest][rules-bundle]")
 {
     const rerevved::tests::ScopedRegistryReset registryScope;
@@ -1306,6 +1680,12 @@ TEST_CASE("rules_bundle_naval_air_upgrade", "[ctest][rules-bundle]")
 {
     const rerevved::tests::ScopedRegistryReset registryScope;
     TestNavalAirUpgrade();
+}
+
+TEST_CASE("rules_bundle_building_veteran", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestBuildingVeteran();
 }
 
 TEST_CASE("rules_bundle_replacement_rejects_late_native_collision", "[ctest][rules-bundle]")

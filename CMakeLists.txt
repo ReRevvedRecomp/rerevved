@@ -520,6 +520,8 @@ list(APPEND REREVVED_SOURCES
     src/occ_settings.h
     src/occ_hooks.cpp
     src/occ_hooks.h
+    src/guest_unit_creator.cpp
+    src/guest_unit_creator.h
     src/city_founding_unit_rules.cpp
     src/city_founding_unit_rules.h
     src/city_founding_unit_hooks.cpp
@@ -527,12 +529,20 @@ list(APPEND REREVVED_SOURCES
     src/naval_city_attack_rules.cpp
     src/naval_city_attack_rules.h
     src/naval_city_attack_hooks.cpp
+    src/shore_ship_attack_rules.cpp
+    src/shore_ship_attack_rules.h
+    src/unit_stealth_rules.cpp
+    src/unit_stealth_rules.h
+    src/unit_stealth_hooks.cpp
     src/naval_air_rank_rules.cpp
     src/naval_air_rank_rules.h
     src/naval_air_rank_hooks.cpp
     src/naval_air_upgrade_rules.cpp
     src/naval_air_upgrade_rules.h
     src/naval_air_upgrade_hooks.cpp
+    src/building_veteran_rules.cpp
+    src/building_veteran_rules.h
+    src/building_veteran_hooks.cpp
     src/game_language.cpp
     src/game_language.h
     src/gotw_practice.cpp

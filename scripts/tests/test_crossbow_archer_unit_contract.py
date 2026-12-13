@@ -236,16 +236,18 @@ class CrossbowArcherUnitContractTests(unittest.TestCase):
             '{ "crossbow_archer_unit", { "attack", "defense", "production" } }', schema
         )
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[15],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[17],
             "crossbow_archer_unit",
         )
-        self.assertIn("case 15:", host)
+        self.assertIn("case 17:", host)
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")
         self.assertIn("Registry<crossbow_archer_unit::Rule>", bundle)
         self.assertTrue(
             bundle.split("stages;", 1)[0]
             .rstrip()
-            .endswith("Stage<crossbow_archer_unit::Rule>>")
+            .endswith(
+                "Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>>"
+            )
         )
 
     def test_added_type_keeps_the_dense_catalog_count(self) -> None:

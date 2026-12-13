@@ -28,6 +28,7 @@ constexpr int32_t kEffectAttackPercent       = 1;
 constexpr int32_t kEffectDefensePercent      = 2;
 constexpr int32_t kEffectMovement            = 3;
 constexpr int32_t kEffectNavalSupportPercent = 4;
+constexpr int32_t kEffectCapturePercent      = 5;
 
 constexpr int32_t kAgainstNone = 0;
 constexpr int32_t kAgainstCity = 1;
@@ -43,6 +44,7 @@ constexpr size_t  kMaxNameLength        = 24;
 constexpr size_t  kMaxMonikerLength     = 24;
 constexpr size_t  kMaxDescriptionLength = 100;
 constexpr int32_t kMaxAmount            = 1000;
+constexpr int32_t kMaxCapturePercent    = 100;
 
 // Upgrade bit 9 + slot of the unit word at +0x10. The native upgrades own bits 0 to 8.
 constexpr int32_t kFirstIndex = 9;
@@ -97,7 +99,8 @@ struct Snapshot
 };
 
 const Snapshot* Current() noexcept;
-// nullptr unless a naval_air_rank rule is published as well: the units never reach Elite without it.
+// The rules of the classes a published naval_air_rank rule covers, or nullptr when there are none:
+// the units never reach Elite without rank.
 const Snapshot* Active() noexcept;
 
 // -1 for every type that keeps native behavior (ICBM and the land units).
@@ -121,11 +124,15 @@ struct UnitView
     uint32_t word;
     int32_t  x;
     int32_t  y;
+    // Bit 31 of record word +0x0C, set by the native unit kill.
+    bool killed;
 };
 
 bool ReadUnit(World& world, uint32_t unitOffset, UnitView& unit);
 
 bool UnitOffset(int32_t player, int32_t slot, uint32_t& offset) noexcept;
+
+bool UnitIndex(uint32_t offset, int32_t& player, int32_t& slot) noexcept;
 
 uint32_t UnitGateFlags(World& world, const Snapshot* snapshot, uint32_t unitOffset, uint32_t nativeFlags);
 
@@ -190,6 +197,40 @@ bool ApplyMovementBonus(World& world, const Snapshot* snapshot, uint32_t unitOff
 
 // Each naval_support_percent rule adds its amount to 100 percent.
 int32_t SupportNumerator(World& world, const Snapshot* snapshot, int32_t player, int32_t slot, int32_t numerator);
+
+// The capture rule's inputs, read before the native kill retires the defender.
+struct CaptureClaim
+{
+    int32_t attackerPlayer;
+    int32_t attackerSlot;
+    int32_t attackerType;
+    int32_t defenderPlayer;
+    int32_t defenderSlot;
+    int32_t defenderType;
+};
+
+constexpr uint32_t kTurnWord = 0x8312B8DC;
+
+// FNV-1a over the turn, both players and slots and the defender's tile, each as four big-endian
+// bytes, modulo 100.
+uint32_t CaptureRoll(uint32_t turn, const CaptureClaim& claim, int32_t x, int32_t y) noexcept;
+
+// Every input is shared state, so each multiplayer peer picks the same slot.
+int32_t AutomaticUpgradeSlot(uint32_t publishedMask, uint32_t unitWord, uint32_t turn, int32_t player, int32_t slot) noexcept;
+
+int32_t GrantAutomaticUpgrade(World& world, const Snapshot* snapshot, uint32_t unitOffset, uint32_t humanMask, uint32_t turn);
+
+// Held capture_percent rules summed, capped at 100.
+int32_t CapturePercent(World& world, const Snapshot* snapshot, int32_t player, int32_t slot);
+
+// True when a surviving ship's capture roll against a defeated sea ship passes. Call before the kill.
+bool DecideCapture(World& world, const Snapshot* snapshot, int32_t attackerPlayer, int32_t attackerSlot, int32_t defenderPlayer, int32_t defenderSlot, CaptureClaim& claim);
+
+// After the battle: the attacker is the same live ship and the defender is retired. Returns the attacker's tile.
+bool ClaimStands(World& world, const CaptureClaim& claim, int32_t& x, int32_t& y);
+
+// The creator's result: owner, type, slot and tile as asked, and the object the record points at points back.
+bool CreatedUnitMatches(World& world, int32_t owner, int32_t type, int32_t slot, int32_t x, int32_t y);
 
 enum class TextToken
 {

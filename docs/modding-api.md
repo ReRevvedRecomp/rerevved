@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all seventeen kinds below.
+allowed. The title advertises all twenty kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -96,11 +96,14 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `wonder_completion_technology` | `wonder`, `technology` |
 | `city_founding_unit` | `unit`, `upgrades` (array) |
 | `naval_city_attack` | none |
-| `naval_air_rank` | none |
+| `shore_ship_attack` | `units` (array) |
+| `unit_stealth` | `units` (array), `detectors` (array), `movement` |
+| `naval_air_rank` | optional `classes` (array) |
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
 | `unit_body` | `identity`, `body` |
 | `crossbow_archer_unit` | `attack`, `defense`, `production`, optional `body` |
 | `era_unit_ability` | `civilization`, `unlock_era`, `ability` |
+| `building_veteran` | `building`, `class` |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -127,15 +130,18 @@ combinations:
 | `wonder` | `stonehenge` |
 | `technology` | `religion` for `wonder_completion_technology`; `horseback_riding` for `era_technology_ability` |
 | `unit`, `upgrades` entries | `militia`, `loyalty` respectively |
+| `units` entries | `warrior`, `legion`, `archer`, `riflemen`, `modern_infantry`, `horsemen`, `knights`, `tank`, `phalanx`, `catapult`, `cannon`, `artillery` |
+| `unit_stealth` `units`, `detectors` entries | the `units` tokens above, `submarine`, `battleship` |
+| `building_veteran` `building`, `class` | `harbor`; `ship`, `plane` respectively |
 | `unlock_era` | `ancient` |
 | `ability` | `archers_plus_one_attack` for `era_unit_ability`; `knowledge_of_horseback_riding`, `archers_plus_one_attack` for text |
 | `surface` | `unique_unit`, `era_ability` |
 | `display_form` | `unit` |
 
-All fields are strings except the `upgrades` array and numeric `value`,
-`percentage_delta`, `amount`, `attack`, `defense`, and `production`. Numbers
-must be finite, exactly integral signed 32-bit values; integral floats are
-accepted.
+All fields are strings except the `upgrades`, `units`, `detectors`, and `classes` arrays and
+numeric `value`, `percentage_delta`, `amount`, `attack`, `defense`, `production`,
+`movement`, and `slot`. Numbers must be finite, exactly integral signed 32-bit values;
+integral floats are accepted.
 Numeric strings and fractions are rejected. Percentage deltas are percentage
 points, and native domain validation still applies.
 
@@ -363,11 +369,271 @@ decisions are pure functions in
 attacking an enemy city, with the cursor no longer blocked over it, was observed
 in the running title. Use by the AI and the Galley refusal are unverified.
 
+## Shore ship attack rule
+
+The `shore_ship_attack` kind in `rerevved.rules` version 1 lets selected land
+units attack an adjacent enemy ship at sea, from land or while carried aboard a
+ship, at half attack strength. Declare `requires = ["shore_ship_attack"]` in the
+Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.shore-ship-attack",
+    rules = {
+        {
+            id = "shore-ship-attack", kind = "shore_ship_attack",
+            units = { "archer", "catapult", "cannon", "artillery", "riflemen", "modern_infantry" },
+        },
+    },
+}
+```
+
+`units` is a dense array of 1 to 12 distinct tokens. An empty, repeated, or
+unknown entry is rejected at `schema`; the diagnostic names the field and the
+supported values. Each token selects one native unit type: `warrior` 6,
+`legion` 8, `archer` 9, `riflemen` 10, `modern_infantry` 11, `horsemen` 12,
+`knights` 13, `tank` 14, `phalanx` 15, `catapult` 16, `cannon` 17, and
+`artillery` 18. A Unique Unit keeps its base type and follows its base token.
+
+While at least one such rule is published, the behavior is on. Several provider
+and rule identities may coexist, and the selected units are the union of every
+published rule. Identical normalized replay is idempotent; a changed request under
+the same provider and rule ID is a conflict. With no rule, or while Standard
+Rules suspend mod rules, the game is exactly native.
+
+Native `sub_82CF0268` returns 0 for a land unit aimed at a sea tile. The naval
+city attack hooks at its three callers override that result to 1: the
+selected-unit command path (`0x82D2C480`), the AI direction filter (`0x82CC0000`),
+and the cursor classifier (`0x82CF6620`). ReXGlue allows one hook per address,
+so the shore decision runs in those hooks when the naval decision leaves the
+result native. The override applies only when the native result is 0 and all
+of these hold:
+
+- the actor is a live unit of the player its offset names, its type is selected,
+  and its definition flag word has neither bit `0x2` (ship) nor `0x4` (air);
+- the target is one of the eight tiles around the actor, with x wrapping at the
+  map width, since the cursor classifier also asks about distant tiles;
+- the target tile is in range and not on the first or last row, which the
+  native helper refuses; it is Sea and has neither the city flag `0x1` nor
+  `0x8000`;
+- the active player count (word `0x82F700AC`) is 1 to 8, and a read of every
+  record in every active player block finds the live units on the target tile
+  owned by one player other than the actor, at least one of them a ship. A record
+  the native lookup counts outside its owner's block, or an unreadable record,
+  keeps the native result.
+
+The selected-unit override marks the unit the same way the naval rule does, so
+the Move 17 refusal at `0x82D2CDFC` releases the command and the unit never walks
+onto water. The gate is forced only when every word that release writes is writable.
+
+The native attack check `sub_82CF3398(attacker player, slot, defender player,
+slot)` refuses a ship defender to an attacker whose definition has neither bit
+`0x2` nor `0x4`, which blocks the cursor, the command and AI evaluation. A hook at
+its entry (`0x82CF33A4`) records the attacker, and a hook at the ship test
+(`0x82CF3554`, before the displaced `rlwinm r10,r9,0,29,30`) resumes at
+`0x82CF3560` when the attacker is a live selected unit and the defender is a
+live ship of another player on a Sea tile. Adjacency and the target tile are
+left to the gate above.
+
+The resolver multiplies the attacker's core attack by its percent scalar at
+`0x82CDB390` and stores the product as the weighted attack at frame `+156`. A hook
+before that store (`0x82CDB394`, displaced `stw r26,156(r1)`) halves `r26`,
+truncating toward zero. Halving the product rather than the core keeps a core
+of 1 from reaching 0. The hook applies when the frame's attacker (words at
+`+1572` and `+1580`) is a live selected unit and its defender (`+1596` and
+`+1604`) is a live unit of another player on a Sea tile. A passenger counts as
+well as a ship, because the native defender choice can pick a passenger over
+its ship. The hook also appends `Ship Attack -50%` to the attack text at `+336`
+when the line fits in the first 160 bytes. The evaluation modes read the same
+word, and the adjustments the resolver applies afterwards are unchanged.
+
+The native support scan runs only for an attacker on a non-Sea tile, so among
+fights against a ship it would apply to a shore attack alone, and it adds its
+amounts after the halving. A hook at `0x82CDA204`, after both amounts are scaled
+and before the displaced `lwz r26,1572(r1)`, zeroes the attacker amount `r21`
+and the defender amount `r20` under the same frame test, so no fight against a
+unit at sea receives naval support.
+
+After a win, native `sub_82CD7A60` can advance the attacker onto the defeated
+tile. A hook at `0x82CD9904`, before the displaced `lwz r11,144(r1)`, skips the
+advance by resuming at the `li r3,0` return `0x82CD9960`. It applies only while
+the rule is on, the frame word at `+156` is the tile flag plane `0x8312A608`, the
+attacker is neither a ship nor an aircraft, and the target tile index at `+220` is
+a Sea tile of the map. Apart from the halving, combat stays native; the loser dies.
+
+The overrides are dispatched from
+[naval_city_attack_hooks.cpp](../src/naval_city_attack_hooks.cpp); the attack
+check, support, halving and advance hooks are in
+[shore_ship_attack_hooks.toml](../config/shore_ship_attack_hooks.toml) and the
+decisions are pure functions in
+[shore_ship_attack_rules.cpp](../src/shore_ship_attack_rules.cpp). A human attack
+was observed in the running title. Use by the AI is unverified.
+
+## Unit stealth rule
+
+The `unit_stealth` kind in `rerevved.rules` version 1 hides selected unit types
+from the other players and adds base movement to them. Declare
+`requires = ["unit_stealth"]` in the Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.submarine-stealth",
+    rules = {
+        {
+            id = "submarine-stealth", kind = "unit_stealth",
+            units = { "submarine" },
+            detectors = { "battleship" },
+            movement = 1,
+        },
+    },
+}
+```
+
+`units` is a dense array of 1 to 14 distinct tokens and `detectors` a dense array
+of 0 to 14 distinct tokens. An empty `units`, a repeated or unknown entry, a
+missing field, or a `movement` outside 0 to 3 is rejected at `schema`; the
+diagnostic names the field, and for an unknown entry the supported values. The
+tokens are the
+`shore_ship_attack` tokens plus `submarine` 19 and `battleship` 23. A Unique Unit
+keeps its base type and follows its base token. `movement` is added to the base
+movement of every listed unit type.
+
+While at least one such rule is published, the behavior is on. Several provider
+and rule identities may coexist. The hidden types and the detector types are the
+union of every published rule, and the movement for a type is the largest
+`movement` among the rules that list it. Identical normalized replay is
+idempotent; a changed request under the same provider and rule ID is a conflict.
+With no rule, or while Standard Rules suspend mod rules, the game is exactly
+native.
+
+A unit of a listed type is hidden. Player `p` detects a hidden unit `U` of owner
+`o`, `p != o`, when any of these holds, with x wrapping at the map width:
+
+- `p` has a live unit within one tile of `U`;
+- `p` has a live unit of a detector type within two tiles of `U`;
+- a tile within one tile of `U`, including its own, has the city flag `0x1` in
+  the tile flag plane `0x8312A608` and the territory owner byte in plane
+  `0x830E8790` equal to `p`.
+
+A live unit has an owner byte equal to its player block and a clear top bit in the
+state word at `+0xC`. A failed memory read keeps the native result. The masks
+change at the next native visibility rebuild after a rule is published or
+removed.
+
+The visibility rebuild `sub_82D11AD8` stores each unit's visible-to-players
+halfword at unit `+0x18`. Its first pass stores the owner's initial mask from
+`0x830E9060 + 2 * owner`; the second pass adds the tile visibility and both
+store paths reach `0x82D12AD0`. A hook there (displaced
+`lwz r31,112(r1)`, register `r29` is the address of the halfword) runs for a
+live hidden unit and clears bit `p` when the native mask has it, the owner's
+initial mask does not, `p` is not the owner, and `p` does not detect the unit. It
+never sets a bit.
+
+The cursor classifier `sub_82CF5D30` reaches `0x82CF5EE0` for a tile whose
+occupant owner differs from the cursor player and that has a city or a unit. A
+hook there (displaced `lwz r3,-4128(r27)`, registers `r14` tile x, `r21` tile y,
+`r22` cursor player) resumes at the no-visible-enemy return `0x82CF61A0` when the
+tile has no city flag and at least one live unit stands on it, every live unit
+there is hidden, is not the cursor player's, and has bit `r22` clear in its
+`+0x18` halfword. The units on the tile are found by reading every record of
+every active player block (word `0x82F700AC`); a record the native lookup counts
+outside its owner's block keeps the native result.
+
+The movement hook `ApplyUnitMovementBase` at `0x82CF2198` (displaced
+`addi r1,r1,160` on the ordinary return) first applies the unique unit movement
+rules to the native value and then adds the stealth movement of the unit type.
+
+The decisions are pure functions in
+[unit_stealth_rules.cpp](../src/unit_stealth_rules.cpp); the hooks are in
+[unit_stealth_hooks.cpp](../src/unit_stealth_hooks.cpp),
+[unit_stealth_hooks.toml](../config/unit_stealth_hooks.toml) and
+[unit_movement_rules_hooks.cpp](../src/unit_movement_rules_hooks.cpp).
+
+The AI reads the unit table directly and is unaffected. The unit marker, the
+tile unit list and the minimap were not traced and may still show a hidden unit.
+The movement bonus is added only on the ordinary return, like the unique unit
+movement rules.
+
+## Building veteran rule
+
+The `building_veteran` kind in `rerevved.rules` version 1 makes a ship or aircraft
+that a city finishes producing start at Veteran rank when the city holds a named
+building. It follows the way the native Barracks code sets Veteran rank, for the
+unit class and building the rule names. Declare
+`requires = ["building_veteran"]` in the Lua payload manifest and return:
+
+```lua
+return {
+    provider_id = "example.harbor-veteran",
+    rules = {
+        {
+            id = "harbor-veteran", kind = "building_veteran",
+            building = "harbor", class = "ship",
+        },
+    },
+}
+```
+
+Both fields are required strings. `building` accepts `harbor`. `class` accepts
+`ship` (types 19 to 23) or `plane` (Bomber 25 and Fighter 26). Any other value,
+including `library`, a non-string value or a missing field, is rejected at
+`schema`; the diagnostic names the field and the supported values. The building
+tokens are table rows, so another building is one new row and one building word
+bit.
+
+While at least one such rule is published, the behavior is on. Several provider
+and rule identities may coexist, for example one rule for ships and one for
+planes. The building bits are the union of the rules of each class, so a ship
+rule never affects planes. Identical normalized replay is idempotent; a changed
+request under the same provider and rule ID is a conflict. With no rule, or while
+Standard Rules suspend mod rules, the game is exactly native.
+
+When a city completes a unit whose type is in the rule's class and the city has the
+rule's building, the unit starts at rank 2 if its native starting rank is lower.
+A rank that is already 2 or higher, a land unit, a unit of the other class, ICBM
+(type 27) and every city without the building stay native. The rule does not
+require the `naval_air_rank` rule, which governs rank gained in combat.
+
+The city production completion path reaches the unit creation function
+`sub_82D11750` and then loads the city building word at city `+0x10`. Bit `0x2`
+of that word is the Barracks, item ID 101; the word holds bit `n` for the building
+with item ID `100 + n`, so the Harbor, item ID 113, is bit `0x2000`. A city with
+the Barracks takes the Veteran arm, which loads rank 2. The other arm loads rank
+1, or rank 2 when a second native condition holds. Both arms reach `0x82D15B2C`,
+which stores the rank byte at `+5` of the new unit record with `stbx r10,r30,r29`
+at `0x82D15B48`. The path has no unit type test, so the Barracks gives rank 2 to
+any produced unit.
+
+A hook at `0x82D15B48` (displaced `stbx r10,r30,r29`; `r10` the rank, `r25` the
+produced unit type, `r5` the city building word) raises `r10` to 2 under the
+conditions above. Neither arm writes `r5` between its load and the store. The hook
+is in [building_veteran_hooks.toml](../config/building_veteran_hooks.toml) and
+[building_veteran_hooks.cpp](../src/building_veteran_hooks.cpp); the decision is a
+pure function in [building_veteran_rules.cpp](../src/building_veteran_rules.cpp).
+The creation grant hook at `0x82D15B84` and the native steps after the store see
+the stored rank. At `0x82D15BE8` native code clamps the rank to 2 for a unit whose
+definition flag word (`0x82F700D8 + 148 * type + 0x50`) has bit `0x2` or `0x4`, so
+a ship or aircraft never starts above Veteran on this path.
+
+The Harbor bit comes from the building completion writer `sub_82D02090`, which
+sets the bit `1 << building` in the city word at `+0x10` for the building index
+that the city production code passes as its item ID minus 100, and from the
+building definition table at `0x82F71FD8`, where item ID 113 is the Harbor. This
+is a static read of the generated code and the table. The rule was not observed in
+the running title. Units that do not come from this completion path, such as
+captured or scripted units and units created by other native code, are not
+changed. Whether the AI's production reaches the path is unverified, and
+so is the model animation or rank display of a ship or aircraft that starts at
+Veteran.
+
 ## Naval and air rank rule
 
 The `naval_air_rank` kind in `rerevved.rules` version 1 lets ships, Bomber and
-Fighter earn Veteran rank from combat. It has no fields beyond `id` and `kind`.
-Declare `requires = ["naval_air_rank"]` in the Lua payload manifest and return:
+Fighter earn Veteran rank from combat. The optional `classes` field is a
+dense array of one or two distinct strings from `"ship"` (types 19 to 23) and
+`"plane"` (Bomber and Fighter). Without it the rule covers both classes. An
+unknown string, an empty array, a duplicate or a value that is not an array is
+rejected. Declare `requires = ["naval_air_rank"]` in the Lua payload manifest and return:
 
 ```lua
 return {
@@ -378,9 +644,11 @@ return {
 }
 ```
 
-While at least one such rule is published, the behavior is on. Several
-provider and rule identities may coexist; identical normalized replay is
-idempotent. With no rule, or while Standard Rules suspend mod rules, the game
+Rank is on for a class while at least one published rule covers it, so rules
+from several providers union their classes. For example,
+`{ id = "ships", kind = "naval_air_rank", classes = { "ship" } }` turns rank on
+for ships and leaves Bomber and Fighter native. Several provider and rule
+identities may coexist; identical normalized replay is idempotent. With no rule, or while Standard Rules suspend mod rules, the game
 is exactly native.
 
 Natively the combat result function computes a rank-gain flag that is 0 for any
@@ -388,7 +656,8 @@ unit whose definition flag word (`0x82F700D8 + 148 * type + 0x50`) has bit `0x2`
 or `0x4`, so those units never gain rank. Two hooks clear that test, one for
 the attacker (`0x82CD8408`, before the displaced `cmpwi cr6,r5,0`) and one for
 the defender (`0x82CD8A78`, before the displaced `cmpwi cr6,r6,0`). The test
-passes only for unit types 19 to 23 (ships), 25 (Bomber) and 26 (Fighter). ICBM
+passes only for unit types 19 to 23 (ships), 25 (Bomber) and 26 (Fighter), and
+only while rank is on for the type's class. ICBM
 (type 27) also has bit `0x4` and stays native, as does every other type. The
 other conditions of the gate stay in force: the Militia exclusion, a nonzero
 attack value and the win-count conditions.
@@ -406,7 +675,7 @@ test and has no timeout when the unit's model lacks that clip. Galleon, Cruiser
 and Battleship carry it and play it natively. Submarine and Galley do not, so a
 hook at the clip choice (`0x82D6252C`, r29 the clip) plays their dance clip 61
 instead. Bomber and Fighter carry neither clip, and the same hook plays their
-fidget clip 2. The rank, the advisor message and the other effects of the arm
+fidget clip 2. The hook acts for a type only while rank is on for its class. The rank, the advisor message and the other effects of the arm
 stay native.
 
 The hooks are in [naval_air_rank_hooks.toml](../config/naval_air_rank_hooks.toml)
@@ -423,9 +692,10 @@ manifests, not observed playing.
 The `naval_air_upgrade` kind in `rerevved.rules` version 1 publishes an Elite
 upgrade that ships (types 19 to 23) or aircraft (Bomber 25, Fighter 26) can
 choose through the native upgrade prompt. It extends the
-[naval and air rank rule](#naval-and-air-rank-rule): the upgrade hooks act only
-while a `naval_air_rank` rule is published as well, because the units never
-reach Elite without it. Declare `requires = ["naval_air_upgrade", "naval_air_rank"]`
+[naval and air rank rule](#naval-and-air-rank-rule): the upgrade rules of a class
+have effect only while a `naval_air_rank` rule covers that class, because the
+units never reach Elite without it. With rank on for ships only, ship upgrade
+rules work and plane upgrade rules do nothing, and the reverse for planes. Declare `requires = ["naval_air_upgrade", "naval_air_rank"]`
 and return, for example:
 
 ```lua
@@ -458,13 +728,13 @@ return {
 | `slot` | integer 0 to 5; the unit word at `+0x10` holds the upgrade in bit `9 + slot` |
 | `name`, `moniker`, `description` | printable ASCII of 1 to 24, 1 to 24 and 1 to 100 bytes |
 | `icon` | one of the nine native keys: `blitz`, `infiltration`, `guerilla`, `loyalty`, `engineer`, `leadership`, `march`, `medic`, `scout`. Any other value of 1 to 23 lowercase letters, digits or underscores is a [package icon](#package-icons) key. |
-| `effect` | `attack_percent`, `defense_percent`, `movement` or `naval_support_percent` |
-| `amount` | integer -1000 to 1000 |
+| `effect` | `attack_percent`, `defense_percent`, `movement`, `naval_support_percent` or `capture_percent` |
+| `amount` | integer -1000 to 1000; 1 to 100 for `capture_percent` |
 | `against` | `city`, `ship`, `air`, `land` or `any` |
 
 `against` is required for `attack_percent` and `defense_percent` and rejected
-for `movement` and `naval_support_percent`. `defense_percent` cannot target
-`city`. There is one rule per class and slot; a second rule for the same class
+for `movement`, `naval_support_percent` and `capture_percent`. `defense_percent`
+cannot target `city`. `capture_percent` requires `class = "ship"`. There is one rule per class and slot; a second rule for the same class
 and slot is rejected when the registries commit, and the whole bundle stays
 unpublished. The title stores and exposes these fields in a lock-free snapshot
 (`rerevved::naval_air_upgrade::Current()` and `Active()`).
@@ -504,6 +774,7 @@ Several held rules of one effect add.
 | `attack_percent` | Adds `amount` percentage points to the holder's attack percent while it attacks an opponent that matches `against`. |
 | `defense_percent` | Adds `amount` percentage points to the holder's defense percent while it defends against an attacker that matches `against`. |
 | `naval_support_percent` | Scales the strength numerator of the holder when it is a candidate sea support ship by `100 + amount` percent, for either side of the battle. |
+| `capture_percent` | When the holder attacks an enemy ship at sea, wins and the defender is retired, the holder's player gains one new ship of the defeated ship's type with `amount` percent chance. Several held rules add, capped at 100. |
 
 `against` matches the opponent as follows: `ship` when its definition flags
 include `0x2`, `air` for `0x4`, `land` when neither is set, `any` always, and
@@ -526,8 +797,8 @@ the hook scales the numerator and truncates the product toward zero before the
 native division. The `naval_city_attack` hook at `0x82CDA200` runs after the
 scan and still zeroes the attacker's support against a city.
 
-Every effect hook is in the combat resolver `0x82CD9970` or the shared turn and
-grant code. The resolver stores its mode word at frame `+1588` and first reads
+Every effect hook except the capture pair is in the combat resolver `0x82CD9970`
+or the shared turn and grant code. The resolver stores its mode word at frame `+1588` and first reads
 it after both percent sites and the support scan, so a call that only evaluates
 a battle sees the same numbers as the battle.
 
@@ -543,6 +814,39 @@ but do not influence that estimate. The score and the battle are separate
 computations: the battle's defender percent is added once, at `0x82CDAC18`.
 A negative `defense_percent` lowers the score percent to no less than -99, so a
 penalty cannot make a healthy unit score as no defender.
+
+A capture is attempted after a battle resolved by `0x82CD7A60` in which the
+attacker survives and the defender is retired, when all of these hold: a
+`naval_air_rank` rule and a capture rule are published; the attacker is a ship
+whose unit word holds a capture slot; the defender's definition flags include
+`0x2`; the defender's tile is Sea (terrain byte plane `0x8312B288`, value 0, index
+`40 * x + y`) and has no city flag; the two owners differ and both lie in 0 to 7;
+and the roll passes. The roll is FNV-1a (32 bit, offset basis `0x811C9DC5`, prime
+`0x01000193`) over seven values, in order, each fed as four big-endian bytes: the
+turn word at `0x8312B8DC`, the attacker's player and slot, the defender's player
+and slot, and the defender's tile x and y. The hash modulo 100 must be less than
+the summed percent, so every peer and a reload agree and no host or native
+random number is used.
+
+The decision is recorded at the defender kill, while the defender's record and
+tile are still readable. The ship is created when the handler returns to its
+only caller, so the handler no longer uses unit state: native `0x82D11750(owner,
+-type, x, y)` is called once with the attacker's owner, the negated defender
+type and the attacker's tile, which is where the new ship appears. The creator
+sends a nonnegative ship type through the port placement `0x82CF4C40`, which
+picks a neighboring tile and adds a Militia for a Galley or Galleon; a negative
+type is negated and takes the direct arm at `0x82D11784`. Claims are kept per
+handler frame, so a battle dispatched before the handler returns keeps its own. Result `-1` fails, slot
+zero is valid, and the returned record must keep its owner, type, slot,
+coordinates and object back-pointer. The attacker must still be live, of its
+recorded type, and the defender retired. The new ship has the creator's defaults:
+no rank, no upgrades and no cargo. One line is logged on success and on failure;
+a failure is never retried.
+
+Limits: only a ship holding a capture upgrade captures; an AI ship receives its
+upgrade by the [automatic pick](#automatic-pick). The cargo of the defeated ship
+is lost as in native combat. No message is shown. Battles the resolver settles by killing the defender itself, without a
+result record, and defenders lost to other causes are not captured.
 
 A class with no published upgrade keeps the rank rule behavior and stops at
 Veteran. With no rule published, or while Standard Rules suspend mod rules,
@@ -577,6 +881,10 @@ command 22 and granted in `0x82CDDF08`. The hooks are:
 | `0x82D208C4` | `lwzx r10,r31,r22` | r31 unit offset | none | `movement` at the turn refill, after the native March add |
 | `0x82D06DCC` | `addi r11,r31,28` | r3 native defense percent, r25 and r22 candidate defender, r20 attacker type | none | `defense_percent` in the defender choice score |
 | `0x82CF4AB8` | `cmpwi cr6,r30,9` | r30 bit, r29 unit offset | `0x82CF4AC4` | Unit name takes the moniker of the first held published bit |
+| `0x82CD8934` | `bl 0x82D02390` | r3 defender player, r4 defender slot, r22 attacker unit offset, r1 handler frame | none | `capture_percent`: the decision at the defender kill in `0x82CD7A60` |
+| `0x82CDFAF0` | `beq cr6,0x82CE16AC` | r1 caller frame, r13 thread pointer | none | `capture_percent`: the ship is created after the handler returns to `0x82CDDF08`, whatever the handler returned |
+| `0x82CD85E4` | `cmpwi cr6,r3,0` | r3 eligibility, r16 unit offset | none | Automatic pick for the unit of the first rank block in `0x82CD7A60` |
+| `0x82CD8BD0` | `cmpwi cr6,r3,0` | r3 eligibility, r22 unit offset | none | Automatic pick for the unit of the second rank block |
 
 The prompt hooks note the class of the unit on the calling thread and the
 return hook clears it. The text and icon hooks answer only while that class is
@@ -609,8 +917,8 @@ action 2 at `0x82CE07A4` for a unit the viewer sees; that is the same Veteran
 animation request the rank rule handles, so the same clip choice applies. The attacker
 and defender Elite arms run only for units of the viewer's player
 (`0x82CD8FD0` and `0x82CD9374`), and the prompt is the only submitter of
-command 22 found in the generated code. An AI unit that reaches rank 3 therefore gets no upgrade choice, as for
-every native type, and no hook is needed for it.
+command 22 found in the generated code. An AI unit that reaches rank 3 therefore gets no
+native upgrade choice, as for every native type.
 
 The percent hooks sit after the native modifier calls return, one instruction
 past the Forest percent hooks of `unit_rules_hooks.toml`, which keep their
@@ -631,6 +939,34 @@ Galley clips are unverified. So are the
 movement byte's sign convention (the clamp to 127 assumes it may be read as
 signed), and whether a unit created already holding a bit gets its movement
 before the first refill.
+
+### Automatic pick
+
+A ship or plane of a player whose bit is clear in the human mask at
+`0x8312E608` receives one upgrade when it reaches Elite. The rank blocks of
+`0x82CD7A60` run for every player, and each calls the eligibility function
+`0x82CEFF98` once the rank is 3. The hooks at `0x82CD85E4` and `0x82CD8BD0`
+follow that call. When it returned nonzero, the unit is at rank 3 and its class
+has a published slot the unit does not hold, the hook applies what the native
+grant at `0x82CE0710` applies, straight to the unit record and without a
+command. Rank 3 becomes 2, bit `9 + slot` of the word at `+0x10` is set, and the
+`movement` effect is added by the code the grant hook at `0x82CE0764` calls.
+Human-owned units, land units, units that hold every published slot, classes
+with nothing published and players outside 0 to 7 are left as they were.
+
+The slot comes from the unheld published slots of the class, in ascending order.
+FNV-1a (the capture roll's offset basis and prime, four big-endian bytes per
+value) over the turn word at `0x8312B8DC`, the player, the unit slot and the
+unit's current upgrade word, modulo their count, indexes that list. Every input
+is shared game state, so each peer of a network game applies the same pick.
+
+The evidence is a static read of the generated code: `r16` and `r22` hold the
+record offset of the unit whose player and slot the eligibility call receives,
+the hooks write only to that record, and `r31` is reloaded from the frame before
+any later use. No AI promotion has been observed in the running title. A local
+player whose human bit is clear would get the pick in place of the prompt,
+because the prompt arm then reads rank 2; whether such a player exists is
+unverified.
 
 ## Building and Wonder effects
 

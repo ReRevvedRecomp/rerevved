@@ -60,21 +60,23 @@ CONTROLLER_DB_NOTICES = ("LICENSE",)
 
 # First-party Lua mods shipped disabled under mods/.
 BUNDLED_MODS = (
+    "air-upgrades",
     "cataphracts-defense",
+    "chinese-archer-attack",
     "chinese-library-gold",
-    "coastal-assault",
+    "crossbow-archers",
     "founding-militia",
     "hills-production",
     "hoplite-loyalty",
     "jaguar-woodsman",
     "keshik-movement",
     "mongol-horseback",
-    "naval-air-upgrades",
+    "naval-warfare",
     "stonehenge-religion",
 )
 MOD_FILES = ("mod.toml", "main.lua")
 # Bundled mods that also ship an icon archive.
-MODS_WITH_ASSETS = ("naval-air-upgrades",)
+MODS_WITH_ASSETS = ("air-upgrades", "naval-warfare")
 MOD_ASSET_DIR = "content"
 MOD_ASSET_FILE = "dlc.fpk"
 

@@ -1,8 +1,11 @@
 #include "naval_air_upgrade_rules.h"
 
+#include "ai_civilizations.h"
+#include "guest_unit_creator.h"
 #include "map_packs.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -276,6 +279,30 @@ void addCombatPercent(PPCRegister& nativeResult, int32_t effect, PPCRegister& ho
     }
 }
 
+// The result handler sub_82CD7A60 runs inside one command dispatch on one thread: the
+// defender kill records the claim and the dispatcher's return from the handler consumes it.
+// A handler can dispatch another battle before it returns, so claims are kept per frame.
+struct PendingCapture
+{
+    uint32_t     handlerFrame;
+    CaptureClaim claim;
+};
+
+thread_local std::array<PendingCapture, 4> pendingCaptures{};
+thread_local size_t                        pendingCaptureCount = 0;
+constexpr uint32_t                         kResultHandlerFrame = 784;
+
+// The guest stack grows down: a claim at or below `frame` belongs to a handler that returned.
+void dropCapturesBelow(uint32_t frame)
+{
+    while (pendingCaptureCount > 0 && pendingCaptures[pendingCaptureCount - 1].handlerFrame <= frame)
+    {
+        --pendingCaptureCount;
+    }
+}
+
+constexpr uint32_t kCaptureReturn = 0x82CDFAF0;
+
 void scaleSupportNumerator(PPCRegister& numerator, PPCRegister& player, PPCRegister& slot)
 {
     const auto* snapshot = Active();
@@ -285,6 +312,22 @@ void scaleSupportNumerator(PPCRegister& numerator, PPCRegister& player, PPCRegis
     }
     GuestWorld world;
     numerator.s64 = SupportNumerator(world, snapshot, player.s32, slot.s32, numerator.s32);
+}
+
+void grantAutomaticUpgrade(PPCRegister& eligible, PPCRegister& unitOffset)
+{
+    const auto* snapshot = Active();
+    if (eligible.s32 == 0 || !snapshot)
+    {
+        return;
+    }
+    GuestWorld world;
+    uint32_t   humans = 0;
+    uint32_t   turn   = 0;
+    if (readU32(world, rerevved::ai_civilizations::kHumanMaskGlobal, humans) && readU32(world, kTurnWord, turn))
+    {
+        GrantAutomaticUpgrade(world, snapshot, unitOffset.u32, humans, turn);
+    }
 }
 
 } // namespace
@@ -607,6 +650,85 @@ void ApplyNavalAirUpgradeDefenderChoice(PPCRegister& modifier, PPCRegister& play
     {
         modifier.s64 = AddDefenderChoicePercent(modifier.s32, percent);
     }
+}
+
+void NoteNavalAirUpgradeCapture(PPCRegister& stack, PPCRegister& defenderPlayer, PPCRegister& defenderSlot, PPCRegister& attackerOffset)
+{
+    dropCapturesBelow(stack.u32);
+    const auto* snapshot       = Active();
+    int32_t     attackerPlayer = 0;
+    int32_t     attackerSlot   = 0;
+    if (!snapshot || !UnitIndex(attackerOffset.u32, attackerPlayer, attackerSlot))
+    {
+        return;
+    }
+    GuestWorld   world;
+    CaptureClaim claim{};
+    if (pendingCaptureCount < pendingCaptures.size() &&
+        DecideCapture(world, snapshot, attackerPlayer, attackerSlot, defenderPlayer.s32, defenderSlot.s32, claim))
+    {
+        pendingCaptures[pendingCaptureCount++] = { stack.u32, claim };
+    }
+}
+
+void ApplyNavalAirUpgradeCapture(PPCRegister& stack, PPCRegister& threadPointer, PPCFPSCRRegister& fpscr)
+{
+    if (pendingCaptureCount == 0 || stack.u32 < kResultHandlerFrame)
+    {
+        return;
+    }
+    const uint32_t handlerFrame = stack.u32 - kResultHandlerFrame;
+    PendingCapture pending{};
+    bool           found = false;
+    for (size_t index = 0; index < pendingCaptureCount; ++index)
+    {
+        if (pendingCaptures[index].handlerFrame == handlerFrame)
+        {
+            pending = pendingCaptures[index];
+            found   = true;
+        }
+    }
+    dropCapturesBelow(handlerFrame);
+    if (!found)
+    {
+        return;
+    }
+    const CaptureClaim& claim = pending.claim;
+    try
+    {
+        GuestWorld world;
+        int32_t    x = 0;
+        int32_t    y = 0;
+        if (!ClaimStands(world, claim, x, y))
+        {
+            return;
+        }
+        // A negated type takes the creator's direct arm; a ship type otherwise goes through the
+        // port placement, which picks a neighboring tile and can add a Militia.
+        const int32_t slot = rerevved::guest_unit::Create(stack, threadPointer, fpscr, kCaptureReturn, claim.attackerPlayer, -claim.defenderType, x, y);
+        if (slot >= 0 && CreatedUnitMatches(world, claim.attackerPlayer, claim.defenderType, slot, x, y))
+        {
+            REXLOG_INFO("Naval and air upgrade capture: player={} ship={} took type={} from player={} at ({}, {}) as slot={}", claim.attackerPlayer, claim.attackerSlot, claim.defenderType, claim.defenderPlayer, x, y, slot);
+        }
+        else
+        {
+            REXLOG_WARN("Naval and air upgrade capture: failed player={} ship={} type={} at ({}, {}) creator_result={}; no retry", claim.attackerPlayer, claim.attackerSlot, claim.defenderType, x, y, slot);
+        }
+    }
+    catch (...)
+    {
+        REXLOG_WARN("Naval and air upgrade capture: interrupted player={} ship={} type={}; no retry", claim.attackerPlayer, claim.attackerSlot, claim.defenderType);
+    }
+}
+
+void GrantNavalAirUpgradeFirstRank(PPCRegister& eligible, PPCRegister& unitOffset)
+{
+    grantAutomaticUpgrade(eligible, unitOffset);
+}
+
+void GrantNavalAirUpgradeSecondRank(PPCRegister& eligible, PPCRegister& unitOffset)
+{
+    grantAutomaticUpgrade(eligible, unitOffset);
 }
 
 // The load event runs the panel pass, then the card movie attaches the units; icons load after.

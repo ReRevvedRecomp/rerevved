@@ -155,7 +155,7 @@ class NavalCityAttackContractTests(unittest.TestCase):
                 len(re.findall(rf"(?m)^{returns} {hook['name']}\(", source)), 1
             )
         self.assertEqual(source.count("REXCVAR_DEFINE_"), 0)
-        self.assertEqual(source.count("IsEnabled()"), 3)
+        self.assertEqual(source.count("naval_city_attack::IsEnabled()"), 3)
         self.assertEqual(source.count("NoteGateForced("), 1)
         self.assertEqual(source.count("ClearGateForced()"), 1)
 

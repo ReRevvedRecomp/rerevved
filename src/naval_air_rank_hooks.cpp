@@ -39,17 +39,18 @@ public:
 
 void ApplyNavalAirRankAttackerGate(PPCRegister& flags, PPCRegister& type)
 {
-    flags.u64 = rerevved::naval_air_rank::RankGateFlags(rerevved::naval_air_rank::IsEnabled(), type.s32, flags.u32);
+    flags.u64 = rerevved::naval_air_rank::RankGateFlags(rerevved::naval_air_rank::EnabledClasses(), type.s32, flags.u32);
 }
 
 void ApplyNavalAirRankDefenderGate(PPCRegister& flags, PPCRegister& type)
 {
-    flags.u64 = rerevved::naval_air_rank::RankGateFlags(rerevved::naval_air_rank::IsEnabled(), type.s32, flags.u32);
+    flags.u64 = rerevved::naval_air_rank::RankGateFlags(rerevved::naval_air_rank::EnabledClasses(), type.s32, flags.u32);
 }
 
 void ApplyNavalAirRankPromotionClip(PPCRegister& clip, PPCRegister& unitOffset, PPCRegister& unitTable)
 {
-    if (!rerevved::naval_air_rank::IsEnabled())
+    const uint32_t classes = rerevved::naval_air_rank::EnabledClasses();
+    if (!classes)
     {
         return;
     }
@@ -61,5 +62,5 @@ void ApplyNavalAirRankPromotionClip(PPCRegister& clip, PPCRegister& unitOffset, 
     {
         return;
     }
-    clip.s64 = rerevved::naval_air_rank::PromotionClip(true, static_cast<int16_t>((action[0] << 8) | action[1]), static_cast<int8_t>(type), clip.s32);
+    clip.s64 = rerevved::naval_air_rank::PromotionClip(classes, static_cast<int16_t>((action[0] << 8) | action[1]), static_cast<int8_t>(type), clip.s32);
 }

@@ -173,6 +173,28 @@ struct Registry<naval_city_attack::Rule>
 };
 
 template <>
+struct Registry<shore_ship_attack::Rule>
+{
+    static constexpr Domain  domain        = Domain::ShoreShipAttackRule;
+    static constexpr int32_t internalError = shore_ship_attack::kInternalError;
+    static constexpr auto    normalize     = shore_ship_attack::NormalizeRequest;
+    static constexpr auto    lock          = shore_ship_attack::AcquirePublicationLock;
+    static constexpr auto    build         = shore_ship_attack::BuildCandidate;
+    static constexpr auto    commit        = shore_ship_attack::CommitCandidate;
+};
+
+template <>
+struct Registry<unit_stealth::Rule>
+{
+    static constexpr Domain  domain        = Domain::UnitStealthRule;
+    static constexpr int32_t internalError = unit_stealth::kInternalError;
+    static constexpr auto    normalize     = unit_stealth::NormalizeRequest;
+    static constexpr auto    lock          = unit_stealth::AcquirePublicationLock;
+    static constexpr auto    build         = unit_stealth::BuildCandidate;
+    static constexpr auto    commit        = unit_stealth::CommitCandidate;
+};
+
+template <>
 struct Registry<naval_air_rank::Rule>
 {
     static constexpr Domain  domain        = Domain::NavalAirRankRule;
@@ -214,6 +236,17 @@ struct Registry<crossbow_archer_unit::Rule>
     static constexpr auto    lock          = crossbow_archer_unit::AcquirePublicationLock;
     static constexpr auto    build         = crossbow_archer_unit::BuildCandidate;
     static constexpr auto    commit        = crossbow_archer_unit::CommitCandidate;
+};
+
+template <>
+struct Registry<building_veteran::Rule>
+{
+    static constexpr Domain  domain        = Domain::BuildingVeteranRule;
+    static constexpr int32_t internalError = building_veteran::kInternalError;
+    static constexpr auto    normalize     = building_veteran::NormalizeRequest;
+    static constexpr auto    lock          = building_veteran::AcquirePublicationLock;
+    static constexpr auto    build         = building_veteran::BuildCandidate;
+    static constexpr auto    commit        = building_veteran::CommitCandidate;
 };
 
 template <typename T>
@@ -337,6 +370,20 @@ constexpr Token surfaces[]          = {
 };
 constexpr Token displayForms[] = { { "unit", UNIT_DISPLAY_FORM_UNIT } };
 
+constexpr Token shoreUnits[] = {
+    { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 }
+};
+
+constexpr Token stealthUnits[] = {
+    { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 }, { "submarine", 19 }, { "battleship", 23 }
+};
+
+constexpr Token rankClasses[] = { { "ship", naval_air_rank::kClassShip }, { "plane", naval_air_rank::kClassPlane } };
+
+// The value is the bit in the city building word, the building item ID minus 100.
+constexpr Token veteranBuildings[] = { { "harbor", 13 } };
+constexpr Token veteranClasses[]   = { { "ship", building_veteran::kClassShip }, { "plane", building_veteran::kClassPlane } };
+
 constexpr Token upgradeClasses[] = { { "ship", naval_air_upgrade::kClassShip }, { "plane", naval_air_upgrade::kClassPlane } };
 // The nine native upgrade icon keys, in native index order. Any other valid key is a package key.
 constexpr Token upgradeIcons[] = {
@@ -346,7 +393,8 @@ constexpr Token upgradeEffects[] = {
     { "attack_percent", naval_air_upgrade::kEffectAttackPercent },
     { "defense_percent", naval_air_upgrade::kEffectDefensePercent },
     { "movement", naval_air_upgrade::kEffectMovement },
-    { "naval_support_percent", naval_air_upgrade::kEffectNavalSupportPercent }
+    { "naval_support_percent", naval_air_upgrade::kEffectNavalSupportPercent },
+    { "capture_percent", naval_air_upgrade::kEffectCapturePercent }
 };
 constexpr Token upgradeTargets[] = {
     { "city", naval_air_upgrade::kAgainstCity }, { "ship", naval_air_upgrade::kAgainstShip }, { "air", naval_air_upgrade::kAgainstAir }, { "land", naval_air_upgrade::kAgainstLand }, { "any", naval_air_upgrade::kAgainstAny }
@@ -430,8 +478,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank, then naval and air upgrades, then unit bodies.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, shore attacks, unit stealth, then naval and air rank, then naval and air upgrades, then unit bodies, then building veteran.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<shore_ship_attack::Rule>, Stage<unit_stealth::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>> stages;
 
     bool committed = false;
 
@@ -571,12 +619,68 @@ int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out)
     return naval_city_attack::NormalizeRequest(&rule, out);
 }
 
-int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept
+int32_t BuildShoreShipAttackRule(RuleIdentity ids, std::span<const std::string_view> units, shore_ship_attack::Rule& out) noexcept
+{
+    shore_ship_attack::Rule rule{};
+    if (!initialize(ids, rule))
+    {
+        return shore_ship_attack::kInvalidArgument;
+    }
+    for (const auto unit : units)
+    {
+        int32_t type = 0;
+        if (!mapToken(unit, shoreUnits, type) || (rule.unitMask & (1u << type)) != 0)
+        {
+            return shore_ship_attack::kInvalidArgument;
+        }
+        rule.unitMask |= 1u << type;
+    }
+    return shore_ship_attack::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildUnitStealthRule(RuleIdentity ids, std::span<const std::string_view> units, std::span<const std::string_view> detectors, int32_t movement, unit_stealth::Rule& out) noexcept
+{
+    unit_stealth::Rule rule{};
+    if (!initialize(ids, rule))
+    {
+        return unit_stealth::kInvalidArgument;
+    }
+    const auto addAll = [](std::span<const std::string_view> names, uint32_t& mask)
+    {
+        for (const auto name : names)
+        {
+            int32_t type = 0;
+            if (!mapToken(name, stealthUnits, type) || (mask & (1u << type)) != 0)
+            {
+                return false;
+            }
+            mask |= 1u << type;
+        }
+        return true;
+    };
+    if (!addAll(units, rule.unitMask) || !addAll(detectors, rule.detectorMask))
+    {
+        return unit_stealth::kInvalidArgument;
+    }
+    rule.movement = movement;
+    return unit_stealth::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildNavalAirRankRule(RuleIdentity ids, std::span<const std::string_view> classes, naval_air_rank::Rule& out) noexcept
 {
     naval_air_rank::Rule rule{};
     if (!initialize(ids, rule))
     {
         return naval_air_rank::kInvalidArgument;
+    }
+    for (const auto name : classes)
+    {
+        int32_t bit = 0;
+        if (!mapToken(name, rankClasses, bit) || (rule.classMask & bit) != 0)
+        {
+            return naval_air_rank::kInvalidArgument;
+        }
+        rule.classMask |= bit;
     }
     return naval_air_rank::NormalizeRequest(&rule, out);
 }
@@ -640,8 +744,36 @@ int32_t BuildCrossbowArcherUnitRule(RuleIdentity ids, int32_t attack, int32_t de
     return crossbow_archer_unit::NormalizeRequest(&rule, out);
 }
 
+int32_t BuildBuildingVeteranRule(RuleIdentity ids, std::string_view building, std::string_view unitClass, building_veteran::Rule& out) noexcept
+{
+    building_veteran::Rule rule{};
+    int32_t                bit = 0;
+    if (!initialize(ids, rule) || !mapToken(building, veteranBuildings, bit) || !mapToken(unitClass, veteranClasses, rule.classMask))
+    {
+        return building_veteran::kInvalidArgument;
+    }
+    rule.buildingMask = 1u << bit;
+    return building_veteran::NormalizeRequest(&rule, out);
+}
+
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept
 {
+    if (kind == "building_veteran")
+    {
+        return (field == "building" && containsToken(veteranBuildings, value)) || (field == "class" && containsToken(veteranClasses, value));
+    }
+    if (kind == "shore_ship_attack")
+    {
+        return field == "units" && containsToken(shoreUnits, value);
+    }
+    if (kind == "unit_stealth")
+    {
+        return (field == "units" || field == "detectors") && containsToken(stealthUnits, value);
+    }
+    if (kind == "naval_air_rank")
+    {
+        return field == "classes" && containsToken(rankClasses, value);
+    }
     if (kind == "naval_air_upgrade")
     {
         if (field == "class")
@@ -725,6 +857,47 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             values += ", ";
         values += value;
     };
+    if (kind == "building_veteran")
+    {
+        if (field == "building")
+        {
+            for (const auto& token : veteranBuildings)
+                append(token.name);
+        }
+        else if (field == "class")
+        {
+            for (const auto& token : veteranClasses)
+                append(token.name);
+        }
+        return values;
+    }
+    if (kind == "shore_ship_attack")
+    {
+        if (field == "units")
+        {
+            for (const auto& token : shoreUnits)
+                append(token.name);
+        }
+        return values;
+    }
+    if (kind == "unit_stealth")
+    {
+        if (field == "units" || field == "detectors")
+        {
+            for (const auto& token : stealthUnits)
+                append(token.name);
+        }
+        return values;
+    }
+    if (kind == "naval_air_rank")
+    {
+        if (field == "classes")
+        {
+            for (const auto& token : rankClasses)
+                append(token.name);
+        }
+        return values;
+    }
     if (kind == "naval_air_upgrade")
     {
         const auto list = [&](const auto& table)

@@ -3,6 +3,7 @@
 #include "registry_scope.hpp"
 
 #include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
 #include <cstring>
@@ -71,10 +72,11 @@ void publishFixture()
     REQUIRE(publishAll(rules) == 0);
 }
 
-void enableRank()
+void enableRank(int32_t classes = 0)
 {
     rerevved::naval_air_rank::Rule request{};
     request.structSize = sizeof(request);
+    request.classMask  = classes;
     std::snprintf(request.providerId, sizeof(request.providerId), "test.rank");
     std::snprintf(request.ruleId, sizeof(request.ruleId), "rank-gain");
     rerevved::naval_air_rank::Rule normalized{};
@@ -168,6 +170,22 @@ public:
         return bytes[0x830F2BF0 + offsetOf(player, slot) + 2];
     }
 
+    void rank(uint32_t player, uint32_t slot, uint8_t value)
+    {
+        bytes[0x830F2BF0 + offsetOf(player, slot) + 5] = value;
+    }
+
+    uint8_t rank(uint32_t player, uint32_t slot)
+    {
+        return bytes[0x830F2BF0 + offsetOf(player, slot) + 5];
+    }
+
+    uint32_t word(uint32_t player, uint32_t slot)
+    {
+        const uint32_t address = 0x830F2BF0 + offsetOf(player, slot) + 0x10;
+        return (uint32_t{ bytes[address] } << 24) | (uint32_t{ bytes[address + 1] } << 16) | (uint32_t{ bytes[address + 2] } << 8) | bytes[address + 3];
+    }
+
     void definition(int32_t type, uint32_t flags)
     {
         put(0x82F700D8 + 148 * static_cast<uint32_t>(type) + 0x50, flags, 4);
@@ -227,7 +245,7 @@ TEST_CASE("naval_air_upgrade_rules", "[ctest][naval-air-upgrade-rules][local-fas
         request.icon = -1;
         rejected(request, "icon");
         rejected(rule("a", kClassShip, 0, 0), "effect");
-        rejected(rule("a", kClassShip, 0, 5), "effect");
+        rejected(rule("a", kClassShip, 0, kEffectCapturePercent + 1), "effect");
         rejected(rule("a", kClassShip, 0, kEffectAttackPercent, 50, 6), "against");
         rejected(rule("a", kClassShip, 0, kEffectMovement, kMaxAmount + 1), "amount");
         rejected(rule("a", kClassShip, 0, kEffectMovement, -kMaxAmount - 1), "amount");
@@ -236,6 +254,16 @@ TEST_CASE("naval_air_upgrade_rules", "[ctest][naval-air-upgrade-rules][local-fas
         rejected(rule("a", kClassShip, 0, kEffectDefensePercent, 50, kAgainstCity), "defense against a city");
         rejected(rule("a", kClassShip, 0, kEffectMovement, 3, kAgainstAny), "movement carries no target");
         rejected(rule("a", kClassShip, 0, kEffectNavalSupportPercent, 50, kAgainstShip), "support carries no target");
+        rejected(rule("a", kClassPlane, 0, kEffectCapturePercent, 50), "capture is a ship effect");
+        rejected(rule("a", kClassShip, 0, kEffectCapturePercent, 50, kAgainstShip), "capture carries no target");
+        rejected(rule("a", kClassShip, 0, kEffectCapturePercent, 0), "capture amount 0");
+        rejected(rule("a", kClassShip, 0, kEffectCapturePercent, -5), "capture amount below 0");
+        rejected(rule("a", kClassShip, 0, kEffectCapturePercent, 101), "capture amount 101");
+        rejected(rule("a", kClassShip, 0, kEffectCapturePercent, kMaxAmount + 1), "capture amount past the range");
+        REQUIRE(InvalidReason(rule("a", kClassShip, 0, kEffectCapturePercent, 1)) == nullptr);
+        REQUIRE(InvalidReason(rule("a", kClassShip, 0, kEffectCapturePercent, 100)) == nullptr);
+        REQUIRE(std::strcmp(InvalidReason(rule("a", kClassPlane, 0, kEffectCapturePercent, 50)), "class: capture_percent requires ship") == 0);
+        REQUIRE(std::strcmp(InvalidReason(rule("a", kClassShip, 0, kEffectCapturePercent, 101)), "amount: expected 1..100 for capture_percent") == 0);
         request            = rule("a", kClassShip, 0);
         request.iconKey[0] = 'x';
         rejected(request, "key on a native icon");
@@ -474,6 +502,49 @@ TEST_CASE("naval_air_upgrade_decisions", "[ctest][naval-air-upgrade-rules]")
         memory.unit(1, 3, 25);
         REQUIRE(UnitGateFlags(memory, Active(), Memory::offsetOf(1, 3), 0x4) == 0x4);
         REQUIRE(UnitClassOf(memory, Active(), 1, 3) == -1);
+    }
+
+    SECTION("rank for one class leaves the other class's upgrade rules without effect")
+    {
+        namespace rank = rerevved::naval_air_rank;
+        memory.unit(1, 1, 20, bit(9));
+        memory.unit(1, 2, 25, bit(10));
+
+        rerevved::tests::ResetAllRegistries();
+        REQUIRE(publishAll(std::array{ rule("ship-a", kClassShip, 0), rule("plane-a", kClassPlane, 1) }) == 0);
+        REQUIRE(Active() == nullptr);
+
+        enableRank(rank::kClassShip);
+        REQUIRE(Active() != nullptr);
+        REQUIRE(Active()->SlotMask(kClassShip) == bit(0));
+        REQUIRE(Active()->SlotMask(kClassPlane) == 0);
+        REQUIRE(Active()->Find(kClassShip, 0) != nullptr);
+        REQUIRE(Active()->Find(kClassPlane, 1) == nullptr);
+        REQUIRE(UpgradeGateFlags(Active(), 19, 0x2) == 0);
+        REQUIRE(UpgradeGateFlags(Active(), 25, 0x4) == 0x4);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 1) == kClassShip);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 2) == -1);
+        REQUIRE(HeldRule(memory, Active(), Memory::offsetOf(1, 1), 9) != nullptr);
+        REQUIRE(HeldRule(memory, Active(), Memory::offsetOf(1, 2), 10) == nullptr);
+        int32_t index = 0;
+        REQUIRE(PickCandidate(memory, Active(), 1, 1, 0, index));
+        REQUIRE_FALSE(PickCandidate(memory, Active(), 1, 2, 0, index));
+
+        rerevved::tests::ResetAllRegistries();
+        REQUIRE(publishAll(std::array{ rule("ship-a", kClassShip, 0), rule("plane-a", kClassPlane, 1) }) == 0);
+        enableRank(rank::kClassPlane);
+        REQUIRE(Active() != nullptr);
+        REQUIRE(Active()->SlotMask(kClassShip) == 0);
+        REQUIRE(Active()->SlotMask(kClassPlane) == bit(1));
+        REQUIRE(UpgradeGateFlags(Active(), 19, 0x2) == 0x2);
+        REQUIRE(UpgradeGateFlags(Active(), 25, 0x4) == 0);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 1) == -1);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 2) == kClassPlane);
+
+        rerevved::tests::ResetAllRegistries();
+        REQUIRE(publishAll(std::array{ rule("ship-a", kClassShip, 0) }) == 0);
+        enableRank(rank::kClassPlane);
+        REQUIRE(Active() == nullptr);
     }
 
     SECTION("the unit record decides the arm flags and bad records fall back")
@@ -913,6 +984,378 @@ TEST_CASE("naval_air_upgrade_support_percent", "[ctest][naval-air-upgrade-rules]
 namespace
 {
 
+constexpr uint32_t kRecordBase = 0x830F2BF0;
+constexpr uint32_t kTerrain    = 0x8312B288;
+
+void publishCapture(std::initializer_list<int32_t> amounts)
+{
+    rerevved::tests::ResetAllRegistries();
+    std::vector<Rule> rules;
+    int32_t           slot = 0;
+    for (const int32_t amount : amounts)
+    {
+        rules.push_back(rule(("capture-" + std::to_string(slot)).c_str(), kClassShip, slot, kEffectCapturePercent, amount));
+        ++slot;
+    }
+    rules.push_back(rule("ship-attack", kClassShip, 5, kEffectAttackPercent, 10, kAgainstAny));
+    REQUIRE(publishAll(rules) == 0);
+    enableRank();
+}
+
+// Player 0 ship 3 at (5, 6) attacks player 1 ship 7 at (3, 4) over open sea.
+Memory seaBattle(uint32_t attackerWord, uint8_t attackerType = 21)
+{
+    Memory memory;
+    memory.unit(0, 3, attackerType, attackerWord);
+    memory.place(0, 3, 5, 6);
+    memory.unit(1, 7, 22);
+    memory.place(1, 7, 3, 4);
+    memory.map(40, 40);
+    memory.definition(22, 0x2);
+    memory.tile(3, 4, 0x8000);
+    memory.put(kTerrain + 40 * 3 + 4, 0, 1);
+    memory.put(kTurnWord, 12, 4);
+    return memory;
+}
+
+void retire(Memory& memory, uint32_t player, uint32_t slot)
+{
+    memory.put(kRecordBase + Memory::offsetOf(player, slot) + 0x0C, 0x80000000, 4);
+}
+
+CaptureClaim seaClaim()
+{
+    return { 0, 3, 21, 1, 7, 22 };
+}
+
+uint32_t turnWithRoll(uint32_t roll)
+{
+    for (uint32_t turn = 0; turn < 100000; ++turn)
+    {
+        if (CaptureRoll(turn, seaClaim(), 3, 4) == roll)
+        {
+            return turn;
+        }
+    }
+    FAIL("no turn rolls " << roll);
+    return 0;
+}
+
+} // namespace
+
+TEST_CASE("naval_air_upgrade_capture_percent", "[ctest][naval-air-upgrade-rules]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+
+    SECTION("held capture rules add and stop at 100")
+    {
+        publishCapture({ 60, 70, 30 });
+        const auto* snapshot = Active();
+        Memory      memory;
+        memory.unit(2, 1, 21, bit(9));
+        memory.unit(2, 2, 21, bit(9) | bit(10));
+        memory.unit(2, 3, 21, bit(11));
+        memory.unit(2, 4, 21, bit(14));
+        memory.unit(2, 5, 21, bit(12));
+        memory.unit(2, 6, 25, bit(9));
+        memory.unit(2, 7, 4, bit(9));
+        REQUIRE(CapturePercent(memory, snapshot, 2, 1) == 60);
+        REQUIRE(CapturePercent(memory, snapshot, 2, 2) == 100);
+        REQUIRE(CapturePercent(memory, snapshot, 2, 3) == 30);
+        REQUIRE(CapturePercent(memory, snapshot, 2, 4) == 0);
+        REQUIRE(CapturePercent(memory, snapshot, 2, 5) == 0);
+        REQUIRE(CapturePercent(memory, snapshot, 2, 6) == 0);
+        REQUIRE(CapturePercent(memory, snapshot, 2, 7) == 0);
+        REQUIRE(CapturePercent(memory, snapshot, 2, 9) == 0);
+        REQUIRE(CapturePercent(memory, snapshot, 9, 1) == 0);
+        REQUIRE(CapturePercent(memory, nullptr, 2, 1) == 0);
+    }
+
+    SECTION("the roll is deterministic, bounded and depends on every input")
+    {
+        const CaptureClaim base = seaClaim();
+        const uint32_t     roll = CaptureRoll(12, base, 3, 4);
+        REQUIRE(CaptureRoll(12, base, 3, 4) == roll);
+        std::set<uint32_t> seen;
+        for (uint32_t turn = 0; turn < 3000; ++turn)
+        {
+            const uint32_t value = CaptureRoll(turn, base, 3, 4);
+            REQUIRE(value < 100);
+            seen.insert(value);
+        }
+        REQUIRE(seen.size() >= 95);
+        std::set<uint32_t> varied;
+        for (int field = 0; field < 7; ++field)
+        {
+            CaptureClaim claim = base;
+            uint32_t     turn  = 12;
+            int32_t      x     = 3;
+            int32_t      y     = 4;
+            for (int step = 1; step <= 8; ++step)
+            {
+                switch (field)
+                {
+                    case 0:
+                        turn = 12 + step;
+                        break;
+                    case 1:
+                        claim.attackerPlayer = base.attackerPlayer + step;
+                        break;
+                    case 2:
+                        claim.attackerSlot = base.attackerSlot + step;
+                        break;
+                    case 3:
+                        claim.defenderPlayer = base.defenderPlayer + step;
+                        break;
+                    case 4:
+                        claim.defenderSlot = base.defenderSlot + step;
+                        break;
+                    case 5:
+                        x = 3 + step;
+                        break;
+                    default:
+                        y = 4 + step;
+                        break;
+                }
+                if (CaptureRoll(turn, claim, x, y) != roll)
+                {
+                    varied.insert(static_cast<uint32_t>(field));
+                    break;
+                }
+            }
+        }
+        REQUIRE(varied.size() == 7);
+    }
+
+    SECTION("the roll must be below the percent")
+    {
+        const auto decide = [](int32_t amount, uint32_t roll)
+        {
+            publishCapture({ amount });
+            auto memory = seaBattle(bit(9));
+            memory.put(kTurnWord, turnWithRoll(roll), 4);
+            CaptureClaim claim{};
+            return DecideCapture(memory, Active(), 0, 3, 1, 7, claim);
+        };
+        REQUIRE(decide(1, 0));
+        REQUIRE_FALSE(decide(1, 1));
+        REQUIRE(decide(50, 49));
+        REQUIRE_FALSE(decide(50, 50));
+        REQUIRE(decide(100, 99));
+        REQUIRE(decide(100, 0));
+    }
+
+    SECTION("summed rules decide the threshold and a sum past 100 always wins")
+    {
+        publishCapture({ 30, 40 });
+        auto memory = seaBattle(bit(9) | bit(10));
+        memory.put(kTurnWord, turnWithRoll(69), 4);
+        CaptureClaim claim{};
+        REQUIRE(DecideCapture(memory, Active(), 0, 3, 1, 7, claim));
+        memory.put(kTurnWord, turnWithRoll(70), 4);
+        REQUIRE_FALSE(DecideCapture(memory, Active(), 0, 3, 1, 7, claim));
+        publishCapture({ 80, 90 });
+        auto capped = seaBattle(bit(9) | bit(10));
+        capped.put(kTurnWord, turnWithRoll(99), 4);
+        REQUIRE(DecideCapture(capped, Active(), 0, 3, 1, 7, claim));
+    }
+
+    SECTION("a passing roll records what the kill is about to retire")
+    {
+        publishCapture({ 100 });
+        auto         memory = seaBattle(bit(9));
+        CaptureClaim claim{};
+        REQUIRE(DecideCapture(memory, Active(), 0, 3, 1, 7, claim));
+        REQUIRE(claim.attackerPlayer == 0);
+        REQUIRE(claim.attackerSlot == 3);
+        REQUIRE(claim.attackerType == 21);
+        REQUIRE(claim.defenderPlayer == 1);
+        REQUIRE(claim.defenderSlot == 7);
+        REQUIRE(claim.defenderType == 22);
+    }
+
+    SECTION("every other condition keeps the defender dead and nothing more")
+    {
+        publishCapture({ 100 });
+        const auto*  snapshot = Active();
+        CaptureClaim claim{};
+        const auto   rejected = [&](Memory& memory, int32_t defenderPlayer = 1, int32_t defenderSlot = 7)
+        {
+            return !DecideCapture(memory, snapshot, 0, 3, defenderPlayer, defenderSlot, claim);
+        };
+        auto baseline = seaBattle(bit(9));
+        REQUIRE_FALSE(rejected(baseline));
+
+        auto unheld = seaBattle(bit(10));
+        REQUIRE(rejected(unheld));
+        auto otherEffect = seaBattle(bit(13));
+        REQUIRE(rejected(otherEffect));
+        auto land = seaBattle(bit(9), 4);
+        REQUIRE(rejected(land));
+        auto plane = seaBattle(bit(9), 25);
+        REQUIRE(rejected(plane));
+        auto landDefender = seaBattle(bit(9));
+        landDefender.definition(22, 0);
+        REQUIRE(rejected(landDefender));
+        auto airDefender = seaBattle(bit(9));
+        airDefender.definition(22, 0x4);
+        REQUIRE(rejected(airDefender));
+        auto coast = seaBattle(bit(9));
+        coast.put(kTerrain + 40 * 3 + 4, 1, 1);
+        REQUIRE(rejected(coast));
+        auto port = seaBattle(bit(9));
+        port.tile(3, 4, kTileCity | 0x8000);
+        REQUIRE(rejected(port));
+        auto noTerrain = seaBattle(bit(9));
+        noTerrain.bytes.erase(kTerrain + 40 * 3 + 4);
+        REQUIRE(rejected(noTerrain));
+        auto noTile = seaBattle(bit(9));
+        noTile.bytes.erase(0x8312A608 + 2 * (40 * 3 + 4));
+        REQUIRE(rejected(noTile));
+        auto noTurn = seaBattle(bit(9));
+        noTurn.bytes.erase(kTurnWord);
+        REQUIRE(rejected(noTurn));
+        auto outside = seaBattle(bit(9));
+        outside.place(1, 7, 40, 4);
+        REQUIRE(rejected(outside));
+        auto ownShip = seaBattle(bit(9));
+        ownShip.unit(0, 8, 22);
+        ownShip.place(0, 8, 3, 4);
+        REQUIRE(rejected(ownShip, 0, 8));
+        auto badPlayer = seaBattle(bit(9));
+        REQUIRE(rejected(badPlayer, 8, 7));
+        REQUIRE(rejected(badPlayer, -1, 7));
+        REQUIRE(rejected(badPlayer, 1, 256));
+        auto stranger = seaBattle(bit(9));
+        stranger.unit(1, 7, 22, 0, 5);
+        REQUIRE(rejected(stranger));
+        auto badAttacker = seaBattle(bit(9));
+        badAttacker.unit(0, 3, 21, bit(9), 5);
+        REQUIRE(rejected(badAttacker));
+    }
+
+    SECTION("without the rank rule or a published capture rule nothing is claimed")
+    {
+        publishCapture({ 100 });
+        auto         memory = seaBattle(bit(9));
+        CaptureClaim claim{};
+        REQUIRE_FALSE(DecideCapture(memory, nullptr, 0, 3, 1, 7, claim));
+        rerevved::tests::ResetAllRegistries();
+        REQUIRE(publish(rule("ship-attack", kClassShip, 0, kEffectAttackPercent, 10, kAgainstAny)) == 0);
+        enableRank();
+        REQUIRE_FALSE(DecideCapture(memory, Active(), 0, 3, 1, 7, claim));
+    }
+}
+
+TEST_CASE("naval_air_upgrade_capture_claim", "[ctest][naval-air-upgrade-rules]")
+{
+    const CaptureClaim claim = seaClaim();
+    int32_t            x     = 0;
+    int32_t            y     = 0;
+
+    SECTION("a live attacker and a retired defender give the attacker's tile")
+    {
+        auto memory = seaBattle(bit(9));
+        retire(memory, 1, 7);
+        REQUIRE(ClaimStands(memory, claim, x, y));
+        REQUIRE(x == 5);
+        REQUIRE(y == 6);
+    }
+
+    SECTION("a retired attacker, a live defender or a changed attacker withdraw the claim")
+    {
+        auto bothDead = seaBattle(bit(9));
+        retire(bothDead, 1, 7);
+        retire(bothDead, 0, 3);
+        REQUIRE_FALSE(ClaimStands(bothDead, claim, x, y));
+        auto defenderLives = seaBattle(bit(9));
+        REQUIRE_FALSE(ClaimStands(defenderLives, claim, x, y));
+        auto retyped = seaBattle(bit(9), 22);
+        retire(retyped, 1, 7);
+        REQUIRE_FALSE(ClaimStands(retyped, claim, x, y));
+        auto notShip = seaBattle(bit(9), 4);
+        retire(notShip, 1, 7);
+        CaptureClaim land = claim;
+        land.attackerType = 4;
+        REQUIRE_FALSE(ClaimStands(notShip, land, x, y));
+        auto replaced = seaBattle(bit(9));
+        retire(replaced, 1, 7);
+        replaced.unit(0, 3, 21, bit(9), 4);
+        REQUIRE_FALSE(ClaimStands(replaced, claim, x, y));
+        auto badSlot = seaBattle(bit(9));
+        retire(badSlot, 1, 7);
+        CaptureClaim outOfRange = claim;
+        outOfRange.defenderSlot = 256;
+        REQUIRE_FALSE(ClaimStands(badSlot, outOfRange, x, y));
+    }
+}
+
+TEST_CASE("naval_air_upgrade_created_unit", "[ctest][naval-air-upgrade-rules]")
+{
+    constexpr uint32_t object = 0x40001000;
+    Memory             memory;
+    memory.unit(0, 9, 22);
+    memory.place(0, 9, 5, 6);
+    const uint32_t record = kRecordBase + Memory::offsetOf(0, 9);
+    memory.put(record + 0x30, 9, 2);
+    memory.put(record + 0x3C, object, 4);
+    memory.put(object + 0x84, record, 4);
+
+    SECTION("owner, type, slot, tile and back pointer agree")
+    {
+        REQUIRE(CreatedUnitMatches(memory, 0, 22, 9, 5, 6));
+        auto zeroSlot = memory;
+        zeroSlot.unit(0, 0, 22);
+        zeroSlot.place(0, 0, 5, 6);
+        zeroSlot.put(kRecordBase + Memory::offsetOf(0, 0) + 0x3C, object, 4);
+        zeroSlot.put(object + 0x84, kRecordBase + Memory::offsetOf(0, 0), 4);
+        REQUIRE(CreatedUnitMatches(zeroSlot, 0, 22, 0, 5, 6));
+    }
+
+    SECTION("any disagreement or unreadable word fails")
+    {
+        REQUIRE_FALSE(CreatedUnitMatches(memory, 1, 22, 9, 5, 6));
+        REQUIRE_FALSE(CreatedUnitMatches(memory, 0, 21, 9, 5, 6));
+        REQUIRE_FALSE(CreatedUnitMatches(memory, 0, 22, 8, 5, 6));
+        REQUIRE_FALSE(CreatedUnitMatches(memory, 0, 22, 9, 4, 6));
+        REQUIRE_FALSE(CreatedUnitMatches(memory, 0, 22, 9, 5, 7));
+        REQUIRE_FALSE(CreatedUnitMatches(memory, 0, 22, 256, 5, 6));
+        REQUIRE_FALSE(CreatedUnitMatches(memory, 8, 22, 9, 5, 6));
+        auto wrongOwner = memory;
+        wrongOwner.unit(0, 9, 22, 0, 3);
+        REQUIRE_FALSE(CreatedUnitMatches(wrongOwner, 0, 22, 9, 5, 6));
+        auto wrongSlot = memory;
+        wrongSlot.put(record + 0x30, 8, 2);
+        REQUIRE_FALSE(CreatedUnitMatches(wrongSlot, 0, 22, 9, 5, 6));
+        auto stale = memory;
+        stale.put(object + 0x84, record + 0x54, 4);
+        REQUIRE_FALSE(CreatedUnitMatches(stale, 0, 22, 9, 5, 6));
+        auto noObject = memory;
+        noObject.put(record + 0x3C, 0, 4);
+        REQUIRE_FALSE(CreatedUnitMatches(noObject, 0, 22, 9, 5, 6));
+        auto unreadable = memory;
+        unreadable.bytes.erase(object + 0x84);
+        REQUIRE_FALSE(CreatedUnitMatches(unreadable, 0, 22, 9, 5, 6));
+    }
+}
+
+TEST_CASE("naval_air_upgrade_unit_index", "[ctest][naval-air-upgrade-rules]")
+{
+    int32_t player = -1;
+    int32_t slot   = -1;
+    REQUIRE(UnitIndex(Memory::offsetOf(0, 0), player, slot));
+    REQUIRE((player == 0 && slot == 0));
+    REQUIRE(UnitIndex(Memory::offsetOf(7, 255), player, slot));
+    REQUIRE((player == 7 && slot == 255));
+    REQUIRE(UnitIndex(Memory::offsetOf(3, 17), player, slot));
+    REQUIRE((player == 3 && slot == 17));
+    REQUIRE_FALSE(UnitIndex(Memory::offsetOf(8, 0), player, slot));
+    REQUIRE_FALSE(UnitIndex(Memory::offsetOf(1, 1) + 1, player, slot));
+}
+
+namespace
+{
+
 struct PromptRun
 {
     std::vector<int32_t> offered;
@@ -1025,5 +1468,107 @@ TEST_CASE("naval_air_upgrade_defender_choice", "[ctest][naval-air-upgrade-rules]
         REQUIRE(DefensePercentAgainstType(memory, nullptr, 0, 0, 21) == 0);
         memory.unit(0, 2, 4, 0xFFFFFFFF);
         REQUIRE(DefensePercentAgainstType(memory, snapshot, 0, 2, 21) == 0);
+    }
+}
+
+TEST_CASE("naval_air_upgrade_automatic_slot", "[ctest][naval-air-upgrade-rules]")
+{
+    constexpr uint32_t published = 0b100101;
+
+    SECTION("only an unheld published slot comes back")
+    {
+        for (uint32_t turn = 0; turn < 64; ++turn)
+        {
+            for (const uint32_t held : { 0u, bit(9), bit(11) | bit(3), bit(9) | bit(14) })
+            {
+                const int32_t picked = AutomaticUpgradeSlot(published, held, turn, 1, 7);
+                REQUIRE(picked >= 0);
+                REQUIRE((published & (1u << picked)) != 0);
+                REQUIRE((held & bit(kFirstIndex + picked)) == 0);
+            }
+        }
+    }
+
+    SECTION("the same inputs give the same slot and the inputs spread it")
+    {
+        REQUIRE(AutomaticUpgradeSlot(published, 0, 12, 2, 5) == AutomaticUpgradeSlot(published, 0, 12, 2, 5));
+        std::set<int32_t> byTurn;
+        std::set<int32_t> byPlayer;
+        std::set<int32_t> bySlot;
+        for (uint32_t index = 0; index < 32; ++index)
+        {
+            byTurn.insert(AutomaticUpgradeSlot(published, 0, index, 2, 5));
+            byPlayer.insert(AutomaticUpgradeSlot(published, 0, 12, static_cast<int32_t>(index % 8), 5));
+            bySlot.insert(AutomaticUpgradeSlot(published, 0, 12, 2, static_cast<int32_t>(index)));
+        }
+        REQUIRE(byTurn == std::set<int32_t>{ 0, 2, 5 });
+        REQUIRE(byPlayer.size() > 1);
+        REQUIRE(bySlot.size() > 1);
+    }
+
+    SECTION("a fully held or unpublished class has no slot")
+    {
+        REQUIRE(AutomaticUpgradeSlot(published, bit(9) | bit(11) | bit(14), 3, 0, 0) == -1);
+        REQUIRE(AutomaticUpgradeSlot(0, 0, 3, 0, 0) == -1);
+        REQUIRE(AutomaticUpgradeSlot(published, 0xFFFFFFFF, 3, 0, 0) == -1);
+    }
+}
+
+TEST_CASE("naval_air_upgrade_automatic_grant", "[ctest][naval-air-upgrade-rules]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    publishFixture();
+    enableRank();
+    const Snapshot*    snapshot = Active();
+    Memory             memory;
+    constexpr uint32_t humans = 0b001;
+    constexpr uint32_t turn   = 41;
+
+    SECTION("an Elite ship of an AI player takes one unheld published slot like the native grant")
+    {
+        memory.unit(2, 9, 21, bit(14) | bit(3));
+        memory.rank(2, 9, 3);
+        memory.movement(2, 9, 10);
+        const int32_t index = GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 9), humans, turn);
+        REQUIRE((index == 9 || index == 11));
+        REQUIRE(memory.rank(2, 9) == 2);
+        REQUIRE(memory.word(2, 9) == (bit(14) | bit(3) | bit(index)));
+        REQUIRE(memory.movement(2, 9) == 13);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 9), humans, turn) == -1);
+        REQUIRE(memory.rank(2, 9) == 2);
+    }
+
+    SECTION("an Elite plane takes its own class slot")
+    {
+        memory.unit(3, 1, 26, 0);
+        memory.rank(3, 1, 3);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(3, 1), humans, turn) == 10);
+        REQUIRE(memory.word(3, 1) == bit(10));
+    }
+
+    SECTION("a human player, a land unit, a lower rank and a full unit stay as they were")
+    {
+        memory.unit(0, 4, 21, 0);
+        memory.rank(0, 4, 3);
+        memory.unit(2, 4, 4, 0);
+        memory.rank(2, 4, 3);
+        memory.unit(2, 5, 21, 0);
+        memory.rank(2, 5, 2);
+        memory.unit(2, 6, 21, bit(9) | bit(11) | bit(14));
+        memory.rank(2, 6, 3);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(0, 4), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 4), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 5), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 6), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, nullptr, Memory::offsetOf(2, 5), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(8, 0), humans, turn) == -1);
+        REQUIRE(memory.rank(0, 4) == 3);
+        REQUIRE(memory.word(0, 4) == 0);
+        REQUIRE(memory.rank(2, 4) == 3);
+        REQUIRE(memory.word(2, 4) == 0);
+        REQUIRE(memory.rank(2, 5) == 2);
+        REQUIRE(memory.word(2, 5) == 0);
+        REQUIRE(memory.rank(2, 6) == 3);
+        REQUIRE(memory.word(2, 6) == (bit(9) | bit(11) | bit(14)));
     }
 }
