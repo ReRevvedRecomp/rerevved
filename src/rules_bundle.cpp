@@ -324,7 +324,7 @@ constexpr Token identities[] = {
     { "jaguar_warrior", UNIT_IDENTITY_JAGUAR_WARRIOR }, { "cataphract", UNIT_IDENTITY_CATAPHRACT }, { "keshik", UNIT_IDENTITY_KESHIK }, { "hoplite", UNIT_IDENTITY_HOPLITE }, { "chu_ko_nu", UNIT_IDENTITY_CHU_KO_NU }
 };
 constexpr Token eras[]              = { { "ancient", UNLOCK_ERA_ANCIENT } };
-constexpr Token abilities[]         = { { "knowledge_of_horseback_riding", ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING } };
+constexpr Token abilities[]         = { { "knowledge_of_horseback_riding", ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING }, { "archers_plus_one_attack", ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK } };
 constexpr Token components[]        = { { "production", TERRAIN_YIELD_PRODUCTION } };
 constexpr Token terrainOperations[] = { { "add", TERRAIN_YIELD_ADD } };
 constexpr Token scalarOperations[]  = { { "add", UNIQUE_UNIT_SCALAR_ADD } };
@@ -371,6 +371,7 @@ constexpr ParameterMapping parameterMappings[] = {
     { "building_yield", { { "civilization", "china" }, { "building", "library" }, { "yield", "gold" } }, BUILDING_EFFECT_CHINESE_LIBRARY_FIXED_GOLD },
     { "wonder_completion_technology", { { "wonder", "stonehenge" }, { "technology", "religion" } }, WONDER_EFFECT_STONEHENGE_RELIGION },
     { "era_technology_ability", { { "technology", "horseback_riding" } }, ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING },
+    { "era_unit_ability", { { "ability", "archers_plus_one_attack" } }, ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK },
 };
 
 template <size_t N>
@@ -752,7 +753,7 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             }
         }
     }
-    if (values.empty() && kind == "era_technology_ability")
+    if (values.empty() && (kind == "era_technology_ability" || kind == "era_unit_ability"))
     {
         if (field == "civilization")
         {
@@ -845,6 +846,20 @@ int32_t BuildEraTechnologyAbility(RuleIdentity ids, std::string_view civilizatio
 {
     EraAbilityReplacement rule{};
     rule.replacementAbility = MapRuleParameters("era_technology_ability", { { "technology", technology } });
+    if (!initialize(ids, rule) || !mapToken(civilization, civilizations, rule.civilization) ||
+        !mapToken(unlockEra, eras, rule.unlockEra) ||
+        rule.replacementAbility == 0)
+    {
+        return ERA_ABILITIES_ERR_INVALID_ARGUMENT;
+    }
+
+    return unique_era_abilities::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildEraUnitAbility(RuleIdentity ids, std::string_view civilization, std::string_view unlockEra, std::string_view ability, EraAbilityReplacement& out) noexcept
+{
+    EraAbilityReplacement rule{};
+    rule.replacementAbility = MapRuleParameters("era_unit_ability", { { "ability", ability } });
     if (!initialize(ids, rule) || !mapToken(civilization, civilizations, rule.civilization) ||
         !mapToken(unlockEra, eras, rule.unlockEra) ||
         rule.replacementAbility == 0)

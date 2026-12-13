@@ -127,8 +127,8 @@ bool isRetailAbilityValid(EraAbilityId ability)
 bool isReplacementAbilityValid(EraAbilityId ability)
 {
     return isRetailAbilityValid(ability) ||
-           ability ==
-               ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING;
+           ability == ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING ||
+           ability == ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK;
 }
 
 bool targetMatches(const EraAbilityReplacement& rule,

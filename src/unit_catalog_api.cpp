@@ -161,7 +161,6 @@ bool isCivilizationIdValid(CivilizationId civilization)
     return civilization >= 0 && civilization < CIVILIZATION_COUNT;
 }
 
-// The dense catalog range, which has a static definition.
 bool isUnitTypeIdValid(UnitTypeId unitType)
 {
     return unitType >= 0 && unitType < UNIT_TYPE_COUNT;

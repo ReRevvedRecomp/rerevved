@@ -153,8 +153,8 @@ only `README.txt`.
 A mod may carry game files in one archive, `mods/<id>/content/dlc.fpk`. After
 the mods' scripts are checked and before the guest starts, the title registers
 the archive of every mod whose script was accepted, as title-owned content
-named `rr_mod_<id>`, and the game then finds its entries by name. The archive
-is read once: enabling, disabling or changing such a mod takes effect on the
+named `rr_mod_<id>`. The game then finds its entries by name. The archive is
+read once, so enabling, disabling or changing such a mod takes effect on the
 next launch, although its Lua rules apply at once.
 [Package icons](modding-api.md#package-icons) lists when an archive is refused.
 
@@ -1278,13 +1278,12 @@ update that takes effect logs `UnitMovement:` once.
 ## Unit body name
 
 A Lua rule of kind [`unit_body`](modding-api.md#unit-bodies-and-mod-archives)
-names the body manifest of one unit identity. A Crossbow Archer whose identity
-no rule names takes the `body` of the
+names the body manifest of one unit identity; the name format is defined
+there. A Crossbow Archer whose identity no rule names takes the `body` of the
 [`crossbow_archer_unit`](modding-api.md#crossbow-archer-unit) rule. With no rule
-every unit keeps the game's own body. A name must be ASCII letters, digits and
-underscores followed by `.xml`, at most 63 characters. The hook applies a name
-only when a mod archive registered at startup holds that manifest; otherwise the
-unit keeps its body and the log says so once.
+every unit keeps the game's own body. The hook applies a
+name only when a mod archive registered at startup holds that manifest.
+Otherwise the unit keeps its body and the log says so once.
 
 | Address | Hook | Effect |
 |---|---|---|
@@ -1293,7 +1292,7 @@ unit keeps its body and the log says so once.
 The unit record holds the player in signed byte 0 and the unit type in byte 1.
 The player's civilization is the word at `0x830ECD28 + player * 4`, and the
 [unit catalog](../api/unit_catalog.h) resolves the identity. The guest copy is
-one allocation per distinct name that lives for the session, with its length in the word
+one allocation per distinct name, kept for the session, with its length in the word
 below its text.
 
 The hook site and the record layout come from the generated code of
@@ -1390,10 +1389,36 @@ shape with "UPGRADE_" and loads its package icons from mod archives the same way
 `UNIT_TYPE_COUNT` stays 29, so every static definition table and range check keeps its
 size. The catalog resolves identities for type 38: China resolves to `chu_ko_nu`, and
 the Chinese Archer is the Crossbow Archer identity again. Definitions for type 38 are
-not static, so `GetUnitDefinition` refuses it. A `unit_body` rule with identity
-`chu_ko_nu` therefore selects type 38.
+not static, so `GetUnitDefinition` refuses it.
 
 The sale valuation snapshot in `unit_sale_value` covers all 39 definitions.
+
+## Archers attack ability
+
+`ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK` (`0x10001`) is a title-owned Unique Era
+Ability that an [`era_unit_ability`](modding-api.md#lua-rules-contract-1) rule
+publishes through the same replacement registry as other abilities. It needs no
+new hook. The cumulative lookup `0x82CF0CB0` calls `ApplyUniqueEraAbilityCell` at
+`0x82CF0D6C` for each cell, so a rule for China's Ancient cell replaces its
+native UEA 36 and the +1 population goes with it.
+
+**Activation.** The lookup returns false for the player in `0x82F700B0`. Otherwise
+it reads the player's era from the array at `0x830ECD08`, clamps it to 0 through
+3, and tests the cells of the civilization row (`0x830ECD28`) from Ancient through
+that era. `IsAbilityActiveForPlayer` repeats those reads and clamp, applies the
+same published replacement and One City Challenge override as the hook, and
+reports whether any cell holds the synthetic ability. A conflicting replacement
+falls back to the native cell and so is not active.
+
+**Effect.** `ApplyUniqueUnitBaseAttack` at `0x82CF225C` in `EffectiveUnitAttackLookup`
+(`0x82CF2230`) already composes Unique Unit base attack in `r27` for player `r28`
+and type `r29`. After that composition it adds one when the type is 9 or 38, the
+value is positive, and the owner has the ability. The native zero test on `r27`
+that follows still ends the function for a non-combat unit. Each read of the
+effective attack passes the hook once, so the bonus applies once. The Unit Catalog
+definitions are static and never pass the hook. Selectors that read the definition record
+directly, such as the AI selector `0x82CB3DC0` and the city defender selector
+`0x82CFE828`, see the unmodified value, as they do for Unique Unit attack.
 
 ## Gameplay Resources
 

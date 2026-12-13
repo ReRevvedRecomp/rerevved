@@ -84,6 +84,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
                 "naval_air_upgrade",
                 "unit_body",
                 "crossbow_archer_unit",
+                "era_unit_ability",
             ],
         )
         self.assertIn('{ "city_founding_unit", { "unit", "upgrades" } }', schema)

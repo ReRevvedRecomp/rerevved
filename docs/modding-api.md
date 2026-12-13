@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all sixteen kinds below.
+allowed. The title advertises all seventeen kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -100,6 +100,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
 | `unit_body` | `identity`, `body` |
 | `crossbow_archer_unit` | `attack`, `defense`, `production`, optional `body` |
+| `era_unit_ability` | `civilization`, `unlock_era`, `ability` |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -127,13 +128,14 @@ combinations:
 | `technology` | `religion` for `wonder_completion_technology`; `horseback_riding` for `era_technology_ability` |
 | `unit`, `upgrades` entries | `militia`, `loyalty` respectively |
 | `unlock_era` | `ancient` |
-| Text `ability` | `knowledge_of_horseback_riding` |
+| `ability` | `archers_plus_one_attack` for `era_unit_ability`; `knowledge_of_horseback_riding`, `archers_plus_one_attack` for text |
 | `surface` | `unique_unit`, `era_ability` |
 | `display_form` | `unit` |
 
 All fields are strings except the `upgrades` array and numeric `value`,
-`percentage_delta`, `amount`, `attack`, `defense`, and `production`. Numbers must be finite, exactly integral
-signed 32-bit values; integral floats are accepted.
+`percentage_delta`, `amount`, `attack`, `defense`, and `production`. Numbers
+must be finite, exactly integral signed 32-bit values; integral floats are
+accepted.
 Numeric strings and fractions are rejected. Percentage deltas are percentage
 points, and native domain validation still applies.
 
@@ -149,6 +151,17 @@ fields; the Wonder request uses native amount 0.
 `era_technology_ability` replaces the selected civilization's era ability with
 the native ability that grants Horseback Riding. Its Nation Select text uses
 surface `era_ability` and `ability = "knowledge_of_horseback_riding"`.
+`era_unit_ability` replaces the selected civilization's era ability with the
+title-owned ability that adds 1 attack to Archers and Crossbow Archers. Its
+Nation Select text uses surface `era_ability` and
+`ability = "archers_plus_one_attack"`. A rule for China's Ancient cell removes
+the native +1 population for new cities, because that cell no longer holds it.
+The bonus needs the owner's era to reach the cell, applies once however many
+cells hold it, and never applies to the barbarian player, to other unit types
+or to a base attack of zero. It adds to the base attack after any
+`unique_unit_scalar` rule, so a Crossbow Archer with a base attack of 3 reads
+4. Replays follow the same rules as `era_technology_ability`. Unit Catalog
+definitions stay static and do not include the bonus.
 `city_founding_unit` requires exactly `upgrades = {"loyalty"}` and grants one
 Militia on an admitted founding. These parameter values are the complete
 supported set; unsupported values report the field and its supported values.

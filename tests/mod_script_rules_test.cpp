@@ -297,9 +297,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability"
     };
-    UNSCOPED_INFO("exactly sixteen bound kinds");
+    UNSCOPED_INFO("exactly seventeen bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {
@@ -822,6 +822,67 @@ void TestCrossbowArcherUnit()
     REQUIRE(crossbow_archer_unit::PublishedStats()->production == 635);
 }
 
+void TestEraUnitAbility()
+{
+    reset();
+    const std::vector<std::string> declared{ "era_unit_ability", "nation_select_text" };
+    const auto                     publishSource = [&](const std::string& source)
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode(source) });
+    };
+    const std::string source =
+        "return { provider_id='test.archers', rules={ "
+        "{ id='china-ancient-archers', kind='era_unit_ability', civilization='chinese', unlock_era='ancient', ability='archers_plus_one_attack' }, "
+        "{ id='china-ancient-archers-text', kind='nation_select_text', surface='era_ability', civilization='chinese', unlock_era='ancient', ability='archers_plus_one_attack', text='Archers +1 Attack' } } }";
+
+    UNSCOPED_INFO("China's native Ancient cell is untouched without a rule");
+    EraAbilityCellEvaluation cell{};
+    REQUIRE(unique_era_abilities::TryEvaluate(CIVILIZATION_CHINESE, UNLOCK_ERA_ANCIENT, ERA_ABILITY_NEW_CITIES_PLUS_ONE_POPULATION, cell));
+    REQUIRE((cell.effectiveAbility == ERA_ABILITY_NEW_CITIES_PLUS_ONE_POPULATION && cell.replacementCount == 0));
+
+    UNSCOPED_INFO("Lua publishes the replacement and its Nation Select text");
+    REQUIRE(publishSource(source).published);
+    REQUIRE(unique_era_abilities::TryEvaluate(CIVILIZATION_CHINESE, UNLOCK_ERA_ANCIENT, ERA_ABILITY_NEW_CITIES_PLUS_ONE_POPULATION, cell));
+    REQUIRE((cell.effectiveAbility == ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK && cell.replacementCount == 1 && (cell.statusFlags & ERA_ABILITY_EVALUATION_REPLACED) != 0));
+    NationSelectTextEvaluation text{};
+    REQUIRE(nation_select_text::TryEvaluateEraText(CIVILIZATION_CHINESE, UNLOCK_ERA_ANCIENT, ERA_ABILITY_NEW_CITIES_PLUS_ONE_POPULATION, text));
+    REQUIRE(std::string(text.text) == "Archers +1 Attack");
+    UNSCOPED_INFO("other civilizations and eras keep their native cells");
+    REQUIRE(unique_era_abilities::TryEvaluate(CIVILIZATION_ROMAN, UNLOCK_ERA_ANCIENT, ERA_ABILITY_ROADS_HALF_COST, cell));
+    REQUIRE(cell.effectiveAbility == ERA_ABILITY_ROADS_HALF_COST);
+    REQUIRE(unique_era_abilities::TryEvaluate(CIVILIZATION_CHINESE, UNLOCK_ERA_MEDIEVAL, ERA_ABILITY_LITERACY, cell));
+    REQUIRE(cell.effectiveAbility == ERA_ABILITY_LITERACY);
+
+    const auto before = snapshot();
+    UNSCOPED_INFO("identical replay is idempotent");
+    REQUIRE((publishSource(source).published && snapshot() == before));
+
+    const auto rejectEdit = [&](const std::string& edit, ModScriptStage stage, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + source + "\nend\nlocal bundle = declarations()\n" + edit + "\nreturn bundle");
+        UNSCOPED_INFO("invalid era unit ability bundle left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == stage && result.message.find(diagnostic) != std::string::npos && snapshot() == before));
+    };
+    rejectEdit("bundle.rules[1].ability = 'knowledge_of_horseback_riding'", ModScriptStage::kSchema, "field ability: unsupported value; supported values: archers_plus_one_attack");
+    rejectEdit("bundle.rules[1].ability = 'archers'", ModScriptStage::kSchema, "field ability: unsupported value");
+    rejectEdit("bundle.rules[1].technology = 'horseback_riding'", ModScriptStage::kSchema, "field technology: unknown field");
+    rejectEdit("bundle.rules[1].unlock_era = 'medieval'", ModScriptStage::kSchema, "field unlock_era");
+    rejectEdit("bundle.rules[1].civilization = 'china'", ModScriptStage::kSchema, "field civilization");
+    rejectEdit("bundle.rules[1].ability = nil", ModScriptStage::kSchema, "ability");
+    UNSCOPED_INFO("the kind must be declared");
+    const std::vector<std::string> undeclared{ "nation_select_text" };
+    const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
+    REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
+
+    reset();
+    for (const char* civilization : { "aztec", "roman", "greek", "mongolian", "chinese" })
+    {
+        const auto result = publishSource(std::string("return { provider_id='test.civs', rules={ { id='archers-") + civilization + "', kind='era_unit_ability', civilization='" + std::string(civilization) + "', unlock_era='ancient', ability='archers_plus_one_attack' } } }");
+        UNSCOPED_INFO(civilization << ": " << result.message);
+        REQUIRE(result.published);
+    }
+}
+
 void TestCityFoundingUnit()
 {
     reset();
@@ -1161,6 +1222,7 @@ TEST_CASE("mod_script_rules", "[ctest][mod-script-rules]")
     TestNavalAirUpgrade();
     TestUnitBody();
     TestCrossbowArcherUnit();
+    TestEraUnitAbility();
     TestHostAllocation();
     TestAtomicity();
 }

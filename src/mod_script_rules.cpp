@@ -47,6 +47,7 @@ const Schema schemas[] = {
     { "naval_air_upgrade", { "class", "slot", "name", "moniker", "description", "icon", "effect", "amount" } },
     { "unit_body", { "identity", "body" } },
     { "crossbow_archer_unit", { "attack", "defense", "production" } },
+    { "era_unit_ability", { "civilization", "unlock_era", "ability" } },
 };
 
 struct EffectRequest
@@ -677,6 +678,9 @@ private:
                     status = BuildCrossbowArcherUnitRule(ids, attack, defense, production, body, mapped.emplace<crossbow_archer_unit::Rule>());
                     break;
                 }
+                case 16:
+                    status = BuildEraUnitAbility(ids, s("civilization"), s("unlock_era"), s("ability"), mapped.emplace<EraAbilityReplacement>());
+                    break;
             }
             if (status != 0)
             {
