@@ -91,7 +91,7 @@ std::optional<Point> Adjacent(Point source, int32_t width, int32_t height, int32
 
 bool LiveActor(const Actor& actor, int32_t player, int32_t barbarian) noexcept
 {
-    return Player(player) && player == barbarian && actor.owner == player && actor.type >= 0 && actor.type <= 37 && (actor.flags & 0x80000000u) == 0;
+    return Player(player) && player == barbarian && actor.owner == player && actor.type >= 0 && actor.type <= 38 && (actor.flags & 0x80000000u) == 0;
 }
 
 bool ProtectedCity(const City& city, int32_t barbarian, std::optional<Point> target) noexcept

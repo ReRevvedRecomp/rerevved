@@ -205,6 +205,17 @@ struct Registry<unit_body_names::Rule>
     static constexpr auto    commit        = unit_body_names::CommitCandidate;
 };
 
+template <>
+struct Registry<crossbow_archer_unit::Rule>
+{
+    static constexpr Domain  domain        = Domain::CrossbowArcherUnitRule;
+    static constexpr int32_t internalError = crossbow_archer_unit::kInternalError;
+    static constexpr auto    normalize     = crossbow_archer_unit::NormalizeRequest;
+    static constexpr auto    lock          = crossbow_archer_unit::AcquirePublicationLock;
+    static constexpr auto    build         = crossbow_archer_unit::BuildCandidate;
+    static constexpr auto    commit        = crossbow_archer_unit::CommitCandidate;
+};
+
 template <typename T>
 struct Stage
 {
@@ -419,7 +430,7 @@ struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
     // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank, then naval and air upgrades, then unit bodies.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>> stages;
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>> stages;
 
     bool committed = false;
 
@@ -613,6 +624,19 @@ int32_t BuildUnitBodyRule(RuleIdentity ids, std::string_view identity, std::stri
         return unit_body_names::kInvalidArgument;
     }
     return unit_body_names::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildCrossbowArcherUnitRule(RuleIdentity ids, int32_t attack, int32_t defense, int32_t production, std::string_view body, crossbow_archer_unit::Rule& out) noexcept
+{
+    crossbow_archer_unit::Rule rule{};
+    if (!initialize(ids, rule) || (!body.empty() && !copyString(body, rule.body)))
+    {
+        return crossbow_archer_unit::kInvalidArgument;
+    }
+    rule.attack     = attack;
+    rule.defense    = defense;
+    rule.production = production;
+    return crossbow_archer_unit::NormalizeRequest(&rule, out);
 }
 
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept

@@ -67,7 +67,7 @@ struct IdentityFixture
     int32_t identity;
 };
 
-constexpr std::array<IdentityFixture, 27> kIdentities = {
+constexpr std::array<IdentityFixture, 28> kIdentities = {
     {
         { CIVILIZATION_AZTEC,
           UNIT_TYPE_WARRIOR,
@@ -89,6 +89,9 @@ constexpr std::array<IdentityFixture, 27> kIdentities = {
           UNIT_IDENTITY_CROSSBOW_ARCHER },
         { CIVILIZATION_CHINESE,
           UNIT_TYPE_ARCHER,
+          UNIT_IDENTITY_CROSSBOW_ARCHER },
+        { CIVILIZATION_CHINESE,
+          UNIT_TYPE_CROSSBOW_ARCHER,
           UNIT_IDENTITY_CHU_KO_NU },
         { CIVILIZATION_FRENCH,
           UNIT_TYPE_CATAPULT,
@@ -153,7 +156,7 @@ constexpr std::array<IdentityFixture, 27> kIdentities = {
     }
 };
 
-static_assert(kIdentities.size() == 27);
+static_assert(kIdentities.size() == 28);
 
 constexpr std::array<int32_t, CIVILIZATION_COUNT>
     kCivilizationIds = {
@@ -439,6 +442,23 @@ void TestResolverMatrix()
 
     UNSCOPED_INFO("resolver has 54 non-base outputs");
     CHECK(nonBaseCount == 54);
+
+    // The added Crossbow Archer lies outside the dense range and has no static definition.
+    for (int32_t civilization = 0; civilization < CIVILIZATION_COUNT; ++civilization)
+    {
+        UnitIdentity result{};
+        UNSCOPED_INFO("added type identity resolves");
+        CHECK(ResolveUnitIdentity(civilization, UNIT_TYPE_CROSSBOW_ARCHER, UNIT_DISPLAY_FORM_UNIT, &result, sizeof(result)) == UNIT_CATALOG_OK);
+        UNSCOPED_INFO("added type identity is Chu Ko Nu only for China");
+        CHECK(result.identity == (civilization == CIVILIZATION_CHINESE ? UNIT_IDENTITY_CHU_KO_NU : UNIT_IDENTITY_BASE));
+        CHECK(result.baseUnitType == UNIT_TYPE_CROSSBOW_ARCHER);
+    }
+    UnitDefinition definition{};
+    UnitIdentity   invalidResult{};
+    UNSCOPED_INFO("added type has no static definition");
+    CHECK(GetUnitDefinition(UNIT_TYPE_CROSSBOW_ARCHER, &definition, sizeof(definition)) == UNIT_CATALOG_ERR_INVALID_ARGUMENT);
+    UNSCOPED_INFO("the type after the added type is invalid");
+    CHECK(ResolveUnitIdentity(CIVILIZATION_CHINESE, UNIT_TYPE_CROSSBOW_ARCHER + 1, UNIT_DISPLAY_FORM_UNIT, &invalidResult, sizeof(invalidResult)) == UNIT_CATALOG_ERR_INVALID_ARGUMENT);
 }
 
 void TestDefinitionBufferContract()

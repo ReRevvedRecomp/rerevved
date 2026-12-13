@@ -83,6 +83,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
                 "naval_air_rank",
                 "naval_air_upgrade",
                 "unit_body",
+                "crossbow_archer_unit",
             ],
         )
         self.assertIn('{ "city_founding_unit", { "unit", "upgrades" } }', schema)
@@ -93,7 +94,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
         )[0]
         self.assertTrue(
             stages.endswith(
-                "Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>>"
+                "Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>>"
             )
         )
 

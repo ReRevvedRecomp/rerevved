@@ -419,7 +419,7 @@ TEST_CASE("naval_city_attack_gate_decision", "[ctest][naval-city-attack-rules]")
         Observe(scan, 2, { 3, 6, 0, 7, 5 }, 2, 7, 5);
         REQUIRE(Classify(scan) == Occupancy::Mixed);
         scan = {};
-        Observe(scan, 2, { 2, 38, 0, 7, 5 }, 2, 7, 5);
+        Observe(scan, 2, { 2, 39, 0, 7, 5 }, 2, 7, 5);
         REQUIRE(Classify(scan) == Occupancy::Mixed);
         scan = {};
         Observe(scan, 0, { 0, 6, 0x7FFFFFFF, 7, 5 }, 2, 7, 5);
@@ -441,9 +441,10 @@ TEST_CASE("naval_city_attack_gate_decision", "[ctest][naval-city-attack-rules]")
         const UnitRecord unit{ 2, 6, 0x00000000, 7, 5 };
         REQUIRE(IsLiveOccupant(unit, 2, 7, 5));
         REQUIRE(IsLiveOccupant({ 2, 37, 0x7FFFFFFF, 7, 5 }, 2, 7, 5));
+        REQUIRE(IsLiveOccupant({ 2, 38, 0, 7, 5 }, 2, 7, 5));
         REQUIRE_FALSE(IsLiveOccupant({ 3, 6, 0, 7, 5 }, 2, 7, 5));
         REQUIRE_FALSE(IsLiveOccupant({ -1, 6, 0, 7, 5 }, -1, 7, 5));
-        REQUIRE_FALSE(IsLiveOccupant({ 2, 38, 0, 7, 5 }, 2, 7, 5));
+        REQUIRE_FALSE(IsLiveOccupant({ 2, 39, 0, 7, 5 }, 2, 7, 5));
         REQUIRE_FALSE(IsLiveOccupant({ 2, -1, 0, 7, 5 }, 2, 7, 5));
         REQUIRE_FALSE(IsLiveOccupant({ 2, 6, 0x80000000, 7, 5 }, 2, 7, 5));
         REQUIRE_FALSE(IsLiveOccupant({ 2, 6, 0, 8, 5 }, 2, 7, 5));
@@ -628,7 +629,7 @@ TEST_CASE("naval_city_attack_guest_gate", "[ctest][naval-city-attack-rules]")
         REQUIRE(GateResult(memory, 0x54 * 256 * 8, 7, 5, 0) == 0);
         memory.unit(1, 3, 2, 21, 0, 6, 5);
         REQUIRE(GateResult(memory, kShipOffset, 7, 5, 0) == 0);
-        memory.unit(1, 3, 1, 38, 0, 6, 5);
+        memory.unit(1, 3, 1, 39, 0, 6, 5);
         REQUIRE(GateResult(memory, kShipOffset, 7, 5, 0) == 0);
     }
 

@@ -13,6 +13,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 
+#include "crossbow_archer_unit.h"
 #include "display_aspect_hooks.h"
 #include "gameplay_session_settings.h"
 #include "gameplay_state.h"
@@ -187,6 +188,7 @@ bool readGuestWordAt(uint32_t base, uint32_t offset, uint32_t& value)
 
 void PublishGameplayState()
 {
+    rerevved::crossbow_archer_unit::ApplyPendingRecord();
     rerevved::gameplay::PublishFrameSnapshot();
 }
 

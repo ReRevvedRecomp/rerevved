@@ -77,7 +77,7 @@ struct Snapshot
     uint32_t                   player = 0;
     uint32_t                   slot   = 0;
     std::array<Record, 256>    records{};
-    std::array<Definition, 38> definitions{};
+    std::array<Definition, 39> definitions{};
     int32_t                    sum                               = 0;
     int32_t                    weighted                          = 0;
     int32_t                    multiplier                        = 0;

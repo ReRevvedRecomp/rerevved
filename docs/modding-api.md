@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all fifteen kinds below.
+allowed. The title advertises all sixteen kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -99,6 +99,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `naval_air_rank` | none |
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
 | `unit_body` | `identity`, `body` |
+| `crossbow_archer_unit` | `attack`, `defense`, `production`, optional `body` |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -131,7 +132,7 @@ combinations:
 | `display_form` | `unit` |
 
 All fields are strings except the `upgrades` array and numeric `value`,
-`percentage_delta`, and `amount`. Numbers must be finite, exactly integral
+`percentage_delta`, `amount`, `attack`, `defense`, and `production`. Numbers must be finite, exactly integral
 signed 32-bit values; integral floats are accepted.
 Numeric strings and fractions are rejected. Percentage deltas are percentage
 points, and native domain validation still applies.
@@ -151,6 +152,38 @@ surface `era_ability` and `ability = "knowledge_of_horseback_riding"`.
 `city_founding_unit` requires exactly `upgrades = {"loyalty"}` and grants one
 Militia on an admitted founding. These parameter values are the complete
 supported set; unsupported values report the field and its supported values.
+
+### Crossbow Archer unit
+
+The title always adds unit type 38, the Crossbow Archer, to the game's unit
+definitions. It cannot be built until a rule publishes it. `crossbow_archer_unit`
+makes it buildable for every civilization and sets its strength and cost:
+
+| Field | Meaning |
+|---|---|
+| `attack`, `defense` | Base strength, 0 to 127 |
+| `production` | Production cost, a multiple of 5 from 5 to 635 |
+| `body` | Optional body manifest, in the [`unit_body`](#unit-bodies-and-mod-archives) name format |
+
+The unit is an Archer with these values and, when `body` names a manifest in a
+registered mod archive, that body for every civilization. It needs Engineering, which also
+retires the Archer, and Mass Production retires it along with the Riflemen.
+Only one rule may publish the unit; an identical republish is accepted and any
+other rule conflicts. Without the rule the Archer is
+unchanged and nothing can build type 38.
+
+China's type 38 is named "Chu Ko Nu"; other civilizations show "Crossbow
+Archer". A `unit_body` rule with `identity = "chu_ko_nu"` gives China's unit
+a body of its own in place of `body`. While a rule publishes the unit, the
+leader screen lists the Chu Ko Nu among China's unique units. The kinds that
+edit unit statistics have no token for type 38, and the `chu_ko_nu` identity
+selects type 38 rather than the Archer.
+
+Type 38 shows the Archer's icon unless a mod archive holds
+`unit_crossbow_archer.dds`, an image in the format of the
+[package icons](#package-icons). Every Crossbow Archer and Chu Ko Nu icon then
+shows it.
+The [runtime notes](rexglue-runtime.md#crossbow-archer-unit) record the hooks.
 
 ### Unit bodies and mod archives
 

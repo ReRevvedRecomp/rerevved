@@ -148,6 +148,7 @@ void reset()
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();
+    crossbow_archer_unit::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -205,14 +206,8 @@ std::string snapshot()
     bytes.append(reinterpret_cast<const char*>(&upgradeEnabled), sizeof(upgradeEnabled));
     const auto bodyCount = unit_body_names::RuleCount();
     bytes.append(reinterpret_cast<const char*>(&bodyCount), sizeof(bodyCount));
-    for (CivilizationId civilization = 0; civilization < CIVILIZATION_COUNT; ++civilization)
-    {
-        for (UnitTypeId unitType = 0; unitType < UNIT_TYPE_COUNT; ++unitType)
-        {
-            bytes += unit_body_names::SelectBodyName(civilization, unitType);
-            bytes.push_back(' ');
-        }
-    }
+    const auto crossbowCount = crossbow_archer_unit::RuleCount();
+    bytes.append(reinterpret_cast<const char*>(&crossbowCount), sizeof(crossbowCount));
     return bytes;
 }
 

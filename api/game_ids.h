@@ -76,7 +76,16 @@ enum
     UNIT_TYPE_FIGHTER             = 26,
     UNIT_TYPE_ICBM                = 27,
     UNIT_TYPE_SPY                 = 28,
-    UNIT_TYPE_COUNT               = 29,
+    // Dense catalog IDs 0..UNIT_TYPE_COUNT-1; the count stays 29 so existing
+    // arrays and range checks keep their meaning.
+    UNIT_TYPE_COUNT = 29,
+};
+
+enum
+{
+    // Added at game start in definition record 38. It lies outside the dense
+    // range above and is accepted only where a section says so.
+    UNIT_TYPE_CROSSBOW_ARCHER = 38,
 };
 
 enum

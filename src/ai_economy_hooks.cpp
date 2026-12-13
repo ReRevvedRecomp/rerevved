@@ -151,7 +151,7 @@ void ApplyResearchCostPercent(PPCRegister& technology, PPCRegister& player, PPCR
 void ApplyAiUnitProductionCostPercent(PPCRegister& cityOffset, PPCRegister& unitType, PPCRegister& scalar)
 {
     const auto policy = rerevved::ai_economy::ForGame();
-    if (policy.productionBonusPercent == 0 || unitType.s32 < 0 || unitType.s32 > 28 || scalar.s32 <= 0)
+    if (policy.productionBonusPercent == 0 || unitType.s32 < 0 || (unitType.s32 > 28 && unitType.s32 != 38) || scalar.s32 <= 0)
     {
         return;
     }

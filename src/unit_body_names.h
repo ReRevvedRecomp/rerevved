@@ -35,6 +35,7 @@ constexpr int32_t kInternalError   = -13;
 bool IsBodyNameValid(std::string_view name);
 
 // Returns the body manifest a rule names for the unit, or an empty string to keep the game's own.
+// A Crossbow Archer without a rule for its identity takes the crossbow_archer_unit body.
 std::string SelectBodyName(CivilizationId civilization, UnitTypeId unitType);
 
 size_t                              RuleCount();

@@ -210,8 +210,14 @@ TEST_CASE("ai_economy_production_hooks", "[ctest][ai-economy]")
     scalar.u64 = kOriginal;
     ApplyAiUnitProductionCostPercent(city, unit, scalar);
     CHECK(scalar.u64 == kOriginal);
-    unit.s64 = 6;
-    city.s64 = 128 * 0xBC;
+    world.Byte(0x82F700D8 + 38 * 0x94 + 0x44, 1);
+    unit.s64   = 38;
+    scalar.s64 = 3;
+    ApplyAiUnitProductionCostPercent(city, unit, scalar);
+    CHECK(scalar.s64 == 2);
+    scalar.u64 = kOriginal;
+    unit.s64   = 6;
+    city.s64   = 128 * 0xBC;
     ApplyAiUnitProductionCostPercent(city, unit, scalar);
     CHECK(scalar.u64 == kOriginal);
 

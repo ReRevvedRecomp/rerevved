@@ -297,9 +297,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade", "unit_body"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit"
     };
-    UNSCOPED_INFO("exactly fifteen bound kinds");
+    UNSCOPED_INFO("exactly sixteen bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {
@@ -757,10 +757,10 @@ void TestUnitBody()
         return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode("return { provider_id='test.body', rules={ { id='body', kind='unit_body', identity='chu_ko_nu', body='" + body + "' } } }") });
     };
     UNSCOPED_INFO("no rule keeps the game's body");
-    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_ARCHER).empty());
+    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_CROSSBOW_ARCHER).empty());
     UNSCOPED_INFO("Lua names the Chu-Ko-Nu body");
     REQUIRE(publish("chu_ko_nu.xml").published);
-    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_ARCHER) == "chu_ko_nu.xml");
+    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_CROSSBOW_ARCHER) == "chu_ko_nu.xml");
     UNSCOPED_INFO("replay is idempotent, and a changed body under the same rule ID fails");
     REQUIRE(publish("chu_ko_nu.xml").published);
     REQUIRE_FALSE(publish("other_body.xml").published);
@@ -771,7 +771,55 @@ void TestUnitBody()
         REQUIRE_FALSE(result.published);
         REQUIRE(result.message.find("field body") != std::string::npos);
     }
-    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_ARCHER) == "chu_ko_nu.xml");
+    REQUIRE(unit_body_names::SelectBodyName(CIVILIZATION_CHINESE, UNIT_TYPE_CROSSBOW_ARCHER) == "chu_ko_nu.xml");
+}
+
+void TestCrossbowArcherUnit()
+{
+    reset();
+    const std::vector<std::string> declared{ "crossbow_archer_unit" };
+    const auto                     publish = [&](const std::string& fields, const std::string& id = "unit")
+    {
+        return host->Publish({ "package", "main.lua", "rerevved.rules", 1, declared, decode("return { provider_id='test.crossbow', rules={ { id='" + id + "', kind='crossbow_archer_unit', " + fields + " } } }") });
+    };
+    UNSCOPED_INFO("no rule leaves the unit unpublished");
+    REQUIRE(!crossbow_archer_unit::PublishedStats());
+    UNSCOPED_INFO("Lua publishes the unit with its stats");
+    REQUIRE(publish("attack=4, defense=2, production=40").published);
+    const auto stats = crossbow_archer_unit::PublishedStats();
+    REQUIRE((stats && stats->attack == 4 && stats->defense == 2 && stats->production == 40));
+    UNSCOPED_INFO("replay is idempotent, a different stat or rule ID conflicts, and the published unit stays");
+    REQUIRE(publish("attack=4, defense=2, production=40").published);
+    REQUIRE_FALSE(publish("attack=5, defense=2, production=40").published);
+    REQUIRE_FALSE(publish("attack=4, defense=2, production=40", "second").published);
+    REQUIRE((crossbow_archer_unit::RuleCount() == 1 && crossbow_archer_unit::PublishedStats()->attack == 4));
+    REQUIRE(crossbow_archer_unit::PublishedBody().empty());
+    reset();
+    UNSCOPED_INFO("an optional body names the manifest every Crossbow Archer loads");
+    REQUIRE(publish("attack=4, defense=2, production=40, body='crossbow_archer.xml'").published);
+    REQUIRE(crossbow_archer_unit::PublishedBody() == "crossbow_archer.xml");
+    reset();
+    const auto badBody = publish("attack=4, defense=2, production=40, body='crossbow archer.xml'");
+    REQUIRE_FALSE(badBody.published);
+    REQUIRE(badBody.message.find("field body") != std::string::npos);
+    reset();
+    UNSCOPED_INFO("out-of-range and missing fields are refused with the field named");
+    for (const auto& [fields, field] : std::vector<std::pair<std::string, std::string>>{ { "attack=128, defense=2, production=40", "field attack" },
+                                                                                         { "attack=-1, defense=2, production=40", "field attack" },
+                                                                                         { "attack=4, defense=128, production=40", "field defense" },
+                                                                                         { "attack=4, defense=2, production=0", "field production" },
+                                                                                         { "attack=4, defense=2, production=42", "field production" },
+                                                                                         { "attack=4, defense=2, production=640", "field production" },
+                                                                                         { "attack=4, defense=2", "production" } })
+    {
+        const auto result = publish(fields);
+        INFO(fields);
+        REQUIRE_FALSE(result.published);
+        REQUIRE(result.message.find(field) != std::string::npos);
+    }
+    UNSCOPED_INFO("the largest values are accepted");
+    REQUIRE(publish("attack=127, defense=127, production=635").published);
+    REQUIRE(crossbow_archer_unit::PublishedStats()->production == 635);
 }
 
 void TestCityFoundingUnit()
@@ -1112,6 +1160,7 @@ TEST_CASE("mod_script_rules", "[ctest][mod-script-rules]")
     TestNavalAirRank();
     TestNavalAirUpgrade();
     TestUnitBody();
+    TestCrossbowArcherUnit();
     TestHostAllocation();
     TestAtomicity();
 }

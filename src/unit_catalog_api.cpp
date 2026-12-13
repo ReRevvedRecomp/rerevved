@@ -65,7 +65,7 @@ struct UnitIdentityEntry
     UnitIdentityId identity;
 };
 
-constexpr std::array<UnitIdentityEntry, 27> kUnitIdentities = {
+constexpr std::array<UnitIdentityEntry, 28> kUnitIdentities = {
     {
         { CIVILIZATION_AZTEC,
           UNIT_TYPE_WARRIOR,
@@ -87,6 +87,9 @@ constexpr std::array<UnitIdentityEntry, 27> kUnitIdentities = {
           UNIT_IDENTITY_CROSSBOW_ARCHER },
         { CIVILIZATION_CHINESE,
           UNIT_TYPE_ARCHER,
+          UNIT_IDENTITY_CROSSBOW_ARCHER },
+        { CIVILIZATION_CHINESE,
+          UNIT_TYPE_CROSSBOW_ARCHER,
           UNIT_IDENTITY_CHU_KO_NU },
         { CIVILIZATION_FRENCH,
           UNIT_TYPE_CATAPULT,
@@ -151,16 +154,23 @@ constexpr std::array<UnitIdentityEntry, 27> kUnitIdentities = {
     }
 };
 
-static_assert(kUnitIdentities.size() == 27);
+static_assert(kUnitIdentities.size() == 28);
 
 bool isCivilizationIdValid(CivilizationId civilization)
 {
     return civilization >= 0 && civilization < CIVILIZATION_COUNT;
 }
 
+// The dense catalog range, which has a static definition.
 bool isUnitTypeIdValid(UnitTypeId unitType)
 {
     return unitType >= 0 && unitType < UNIT_TYPE_COUNT;
+}
+
+// A type that can carry an identity: the dense range and the added Crossbow Archer.
+bool isIdentityUnitTypeIdValid(UnitTypeId unitType)
+{
+    return isUnitTypeIdValid(unitType) || unitType == UNIT_TYPE_CROSSBOW_ARCHER;
 }
 
 bool isDisplayFormValid(UnitDisplayForm displayForm)
@@ -207,7 +217,7 @@ bool TryResolveUnitIdentity(CivilizationId  civilization,
                             UnitIdentityId& identity)
 {
     if (!isCivilizationIdValid(civilization) ||
-        !isUnitTypeIdValid(unitType))
+        !isIdentityUnitTypeIdValid(unitType))
     {
         return false;
     }
@@ -305,7 +315,7 @@ extern "C" int32_t ResolveUnitIdentity(
         return UNIT_CATALOG_ERR_BUFFER_TOO_SMALL;
     }
     if (!rerevved::unit_catalog::isCivilizationIdValid(civilization) ||
-        !rerevved::unit_catalog::isUnitTypeIdValid(baseUnitType) ||
+        !rerevved::unit_catalog::isIdentityUnitTypeIdValid(baseUnitType) ||
         !rerevved::unit_catalog::isDisplayFormValid(displayForm))
     {
         return UNIT_CATALOG_ERR_INVALID_ARGUMENT;

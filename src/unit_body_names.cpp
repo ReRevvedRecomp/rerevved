@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "crossbow_archer_unit.h"
 #include "unit_catalog_api.h"
 
 namespace rerevved::unit_body_names
@@ -66,20 +67,22 @@ bool IsBodyNameValid(std::string_view name)
 std::string SelectBodyName(CivilizationId civilization, UnitTypeId unitType)
 {
     UnitIdentityId identity = UNIT_IDENTITY_BASE;
-    if (!unit_catalog::TryResolveUnitIdentity(civilization, unitType, identity) ||
-        identity == UNIT_IDENTITY_BASE)
+    if (!unit_catalog::TryResolveUnitIdentity(civilization, unitType, identity))
     {
         return {};
     }
-    std::shared_lock lock(registryMutex);
-    for (const auto& rule : registry)
+    if (identity != UNIT_IDENTITY_BASE)
     {
-        if (rule.identity == identity)
+        std::shared_lock lock(registryMutex);
+        for (const auto& rule : registry)
         {
-            return rule.body;
+            if (rule.identity == identity)
+            {
+                return rule.body;
+            }
         }
     }
-    return {};
+    return unitType == UNIT_TYPE_CROSSBOW_ARCHER ? crossbow_archer_unit::PublishedBody() : std::string();
 }
 
 size_t RuleCount()

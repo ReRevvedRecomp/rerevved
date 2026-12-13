@@ -1278,11 +1278,13 @@ update that takes effect logs `UnitMovement:` once.
 ## Unit body name
 
 A Lua rule of kind [`unit_body`](modding-api.md#unit-bodies-and-mod-archives)
-names the body manifest of one unit identity. With no rule every unit keeps
-the game's own body. A name must be ASCII letters, digits and underscores
-followed by `.xml`, at most 63 characters. The hook applies a name only when a
-mod archive registered at startup holds that manifest; otherwise the unit
-keeps its body and the log says so once.
+names the body manifest of one unit identity. A Crossbow Archer whose identity
+no rule names takes the `body` of the
+[`crossbow_archer_unit`](modding-api.md#crossbow-archer-unit) rule. With no rule
+every unit keeps the game's own body. A name must be ASCII letters, digits and
+underscores followed by `.xml`, at most 63 characters. The hook applies a name
+only when a mod archive registered at startup holds that manifest; otherwise the
+unit keeps its body and the log says so once.
 
 | Address | Hook | Effect |
 |---|---|---|
@@ -1303,6 +1305,95 @@ carried no rifle. With a `unit_body` rule and a mod archive holding a renamed
 manifest and model, and no map pack enabled, a Chinese Archer was again
 observed as a Rifleman without a rifle. The game loads `Legion.xml` when a
 named manifest is absent.
+
+## Crossbow Archer unit
+
+The title adds unit type 38, the Crossbow Archer, to the 38 retail definitions. It
+is always installed and cannot be built without a
+[`crossbow_archer_unit`](modding-api.md#crossbow-archer-unit) rule. The hooks are in
+[crossbow_archer_unit_hooks.toml](../config/crossbow_archer_unit_hooks.toml).
+
+**Record and count.** The definition table starts at `0x82F700D8` with stride `0x94`.
+Its count word `0x830E45D0` is stored from `r10` at `0x82D25194`, in the game-start
+initializer `0x82D25170`. `ApplyCrossbowArcherUnitCount` runs after the `li r10,38` at
+`0x82D25184`, writes record 38 at `0x82F716D0`, and sets `r10` to 39. Those bytes hold
+unused special-upgrade text that nothing reads; the next 0x100-byte text records keep
+their own text. The record is a copy of the Archer record at `0x82F7060C`. The name and
+art token stay "Archer" because the icon builder `0x821BB120` maps the record name to
+an icon and an unmatched name gives a missing icon. A published rule sets attack at
+`+0x40`, defense at `+0x41` and the cost factor at `+0x44`, which is production divided
+by 5, and sets the required technology at `+0x4A` to Engineering (16). It is hidden by
+Mass Production (34), Modern Infantry's technology, at `+0x4C` and `+0x4E` is 0. With
+no rule `+0x4A` is 0, "never", which no build list admits. The Archer's own `+0x4C` becomes 16 while the unit is published and
+returns to the retail 15 otherwise. If a write fails the count stays 38, the scans and
+unit loops below stay native, and the log says so once. A rule commit, including an
+in-game apply, records the new stats; the guest thread rewrites the record on its next
+frame, from the per-frame hook `PublishGameplayState` at `0x82C7DF58`, and retries a
+failed rewrite each frame.
+
+**Scans.** Five definition scans compute an end address with an `addi` and would stop at
+record 37. After each, `ExtendCrossbowArcherScanEnd` adds `0x94` to the end register:
+`0x82CD01A8` (`r9`), `0x82CFE8CC` (`r11`), `0x82D0A6E0` (`r9`), `0x82D1596C` (`r8`),
+`0x82E137F4` (`r11`). The two pair loops at `0x82CD01A8` and `0x82D1596C` have stride
+`0x128`, so they gain one extra iteration that reads record 38 and a junk record 39; each
+iteration only tests the record's own fields.
+
+**Unit loops.** The unit list of `TechnologyAcquire` at `0x82D09BA4` stops with
+`cmpwi cr6,r28,38`; `MatchCrossbowArcherBelowBound` sets `lt` when `r28` is 38 so the
+list includes the unit. The two nation-select unique-unit name loops end with
+`cmplwi cr6,rN,38` at `0x82D72FD8` (`r30`) and `0x82D783C8` (`r27`).
+`VisitCrossbowArcherUniqueUnit` sets `lt` for type 38 there without the installed check,
+because the leader screen runs before a game start installs the record and the loops
+read only names. Each loop stores the previewed civilization as player 7's,
+calls the selector and lists a type whose identity differs, tested by `cmplw cr6,r3,rN`
+at `0x82D72F18` and `0x82D782E4`. Type 38 always differs, so `ListChuKoNuUniqueUnit`
+runs after each test and lists type 38 only for identity 24, the Chu Ko Nu, while a rule
+publishes the unit.
+
+**Great Persons.** Thirteen `cmpwi cr6,rN,31` sites separate Great Persons from ordinary
+units: `0x82DE7B5C`, `0x82DE7CC8`, `0x82DEA660`, `0x821BC84C`, `0x82DEE198`,
+`0x82DFC964`, `0x82E009F8`, `0x82E0C164`, `0x82CF6FEC`, `0x82D14CF0`, `0x82DEB3C4`,
+`0x82DEB68C` and `0x82DEBDB8`. `MatchCrossbowArcherBelowBound` makes type 38 compare below
+31, so it takes the ordinary-unit path.
+
+**Type counts.** The per-player counts at `0x830E4628` have 9 rows of 38 words, the last
+row holding totals. The rebuild in `0x82D11AD8` clears them at the `bl` to the memset at
+`0x82D129E8` and increments them at `0x82D12DF4`. A type-38 index would reach the next
+row, so `CountCrossbowArcherUnit` counts type 38 in a title-side array of 9 rows and
+jumps to the `beq` at `0x82D12E0C`, where `r6` and `r9` are dead.
+`ClearCrossbowArcherCounts` clears the array with the memset. The readers
+`0x82CE67CC`, `0x82CE6878`, `0x82CE6C38` and `0x82D275E4` load a count with a type held in
+a register. After each load, `ServeCrossbowArcherCount` replaces the value when the type
+is 38 with the side count of the row `offset / 0x98 - 1`. A row outside 0 to 8 reads 0.
+
+**Name and icon.** The unit name selector `0x82CEF160` returns the identity that indexes
+`unitnames_enu.txt`, whose `;Units` and `;Armies` lists have 64 entries each. Every
+retail consumer calls the selector first. It returns the type unchanged outside 6 to 26.
+`SelectCrossbowArcherIdentity` runs before the range test at `0x82CEF170` and returns
+identity 43, "Crossbow Archer", for type 38, or identity 24 for China. Identity 24 is
+"not used" in both lists and the selector never returns it for a real unit. The names
+load in `0x82CFD210` into 128 12-byte entries at the array pointed to by `0x8314F188`.
+The title wraps that function and, after the original returns, assigns "Chu Ko Nu" to
+entry 24 and the army entry 88, which keeps the suffix of the Crossbow Archer army
+text. The strings are assigned with the game's own string routine `0x821B2AD8`, so no
+game file changes. The only reader of the record name, `0x82CEEA90`, feeds a developer
+overlay and is not shown to a player.
+
+The icon builder `0x821BB120` sets its output to "UNIT_" and, for an ordinary unit,
+matches the record name; "Archer" selects the key "archer". Every key joins the append
+at `0x821BBC98`, with the type in `r31` and the key in `r4`. `ApplyCrossbowArcherIcon`
+runs there and, for type 38, replaces the key with "crossbow_archer" when a mod archive
+registered `unit_crossbow_archer.dds`. The upgrade icon builder `0x821BCB88` has the same
+shape with "UPGRADE_" and loads its package icons from mod archives the same way.
+
+**Catalog.** `UNIT_TYPE_CROSSBOW_ARCHER` is 38 and lies outside the dense catalog range.
+`UNIT_TYPE_COUNT` stays 29, so every static definition table and range check keeps its
+size. The catalog resolves identities for type 38: China resolves to `chu_ko_nu`, and
+the Chinese Archer is the Crossbow Archer identity again. Definitions for type 38 are
+not static, so `GetUnitDefinition` refuses it. A `unit_body` rule with identity
+`chu_ko_nu` therefore selects type 38.
+
+The sale valuation snapshot in `unit_sale_value` covers all 39 definitions.
 
 ## Gameplay Resources
 

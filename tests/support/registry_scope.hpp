@@ -6,6 +6,7 @@
 
 #include "building_effect_rules_registry.h"
 #include "city_founding_unit_rules.h"
+#include "crossbow_archer_unit.h"
 #include "main_menu_logo_asset.h"
 #include "nation_select_text_registry.h"
 #include "naval_air_rank_rules.h"
@@ -41,6 +42,7 @@ inline void ResetAllRegistries()
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
     unit_body_names::ResetForTests();
+    crossbow_archer_unit::ResetForTests();
     main_menu_logo::ResetForTests();
 }
 

@@ -1,3 +1,4 @@
+#include "crossbow_archer_unit.h"
 #include "map_packs.h"
 #include "unit_body_names.h"
 
@@ -102,7 +103,8 @@ uint32_t guestName(const std::string& name)
 
 void ApplyUnitBodyName(PPCRegister& record, PPCRegister& name)
 {
-    if (rerevved::unit_body_names::RuleCount() == 0 || !isGuestReadableRange(record.u32, 2))
+    if ((rerevved::unit_body_names::RuleCount() == 0 && rerevved::crossbow_archer_unit::RuleCount() == 0) ||
+        !isGuestReadableRange(record.u32, 2))
     {
         return;
     }
