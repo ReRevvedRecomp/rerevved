@@ -170,6 +170,22 @@ public:
         return bytes[0x830F2BF0 + offsetOf(player, slot) + 2];
     }
 
+    void rank(uint32_t player, uint32_t slot, uint8_t value)
+    {
+        bytes[0x830F2BF0 + offsetOf(player, slot) + 5] = value;
+    }
+
+    uint8_t rank(uint32_t player, uint32_t slot)
+    {
+        return bytes[0x830F2BF0 + offsetOf(player, slot) + 5];
+    }
+
+    uint32_t word(uint32_t player, uint32_t slot)
+    {
+        const uint32_t address = 0x830F2BF0 + offsetOf(player, slot) + 0x10;
+        return (uint32_t{ bytes[address] } << 24) | (uint32_t{ bytes[address + 1] } << 16) | (uint32_t{ bytes[address + 2] } << 8) | bytes[address + 3];
+    }
+
     void definition(int32_t type, uint32_t flags)
     {
         put(0x82F700D8 + 148 * static_cast<uint32_t>(type) + 0x50, flags, 4);
@@ -1452,5 +1468,107 @@ TEST_CASE("naval_air_upgrade_defender_choice", "[ctest][naval-air-upgrade-rules]
         REQUIRE(DefensePercentAgainstType(memory, nullptr, 0, 0, 21) == 0);
         memory.unit(0, 2, 4, 0xFFFFFFFF);
         REQUIRE(DefensePercentAgainstType(memory, snapshot, 0, 2, 21) == 0);
+    }
+}
+
+TEST_CASE("naval_air_upgrade_automatic_slot", "[ctest][naval-air-upgrade-rules]")
+{
+    constexpr uint32_t published = 0b100101;
+
+    SECTION("only an unheld published slot comes back")
+    {
+        for (uint32_t turn = 0; turn < 64; ++turn)
+        {
+            for (const uint32_t held : { 0u, bit(9), bit(11) | bit(3), bit(9) | bit(14) })
+            {
+                const int32_t picked = AutomaticUpgradeSlot(published, held, turn, 1, 7);
+                REQUIRE(picked >= 0);
+                REQUIRE((published & (1u << picked)) != 0);
+                REQUIRE((held & bit(kFirstIndex + picked)) == 0);
+            }
+        }
+    }
+
+    SECTION("the same inputs give the same slot and the inputs spread it")
+    {
+        REQUIRE(AutomaticUpgradeSlot(published, 0, 12, 2, 5) == AutomaticUpgradeSlot(published, 0, 12, 2, 5));
+        std::set<int32_t> byTurn;
+        std::set<int32_t> byPlayer;
+        std::set<int32_t> bySlot;
+        for (uint32_t index = 0; index < 32; ++index)
+        {
+            byTurn.insert(AutomaticUpgradeSlot(published, 0, index, 2, 5));
+            byPlayer.insert(AutomaticUpgradeSlot(published, 0, 12, static_cast<int32_t>(index % 8), 5));
+            bySlot.insert(AutomaticUpgradeSlot(published, 0, 12, 2, static_cast<int32_t>(index)));
+        }
+        REQUIRE(byTurn == std::set<int32_t>{ 0, 2, 5 });
+        REQUIRE(byPlayer.size() > 1);
+        REQUIRE(bySlot.size() > 1);
+    }
+
+    SECTION("a fully held or unpublished class has no slot")
+    {
+        REQUIRE(AutomaticUpgradeSlot(published, bit(9) | bit(11) | bit(14), 3, 0, 0) == -1);
+        REQUIRE(AutomaticUpgradeSlot(0, 0, 3, 0, 0) == -1);
+        REQUIRE(AutomaticUpgradeSlot(published, 0xFFFFFFFF, 3, 0, 0) == -1);
+    }
+}
+
+TEST_CASE("naval_air_upgrade_automatic_grant", "[ctest][naval-air-upgrade-rules]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    publishFixture();
+    enableRank();
+    const Snapshot*    snapshot = Active();
+    Memory             memory;
+    constexpr uint32_t humans = 0b001;
+    constexpr uint32_t turn   = 41;
+
+    SECTION("an Elite ship of an AI player takes one unheld published slot like the native grant")
+    {
+        memory.unit(2, 9, 21, bit(14) | bit(3));
+        memory.rank(2, 9, 3);
+        memory.movement(2, 9, 10);
+        const int32_t index = GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 9), humans, turn);
+        REQUIRE((index == 9 || index == 11));
+        REQUIRE(memory.rank(2, 9) == 2);
+        REQUIRE(memory.word(2, 9) == (bit(14) | bit(3) | bit(index)));
+        REQUIRE(memory.movement(2, 9) == 13);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 9), humans, turn) == -1);
+        REQUIRE(memory.rank(2, 9) == 2);
+    }
+
+    SECTION("an Elite plane takes its own class slot")
+    {
+        memory.unit(3, 1, 26, 0);
+        memory.rank(3, 1, 3);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(3, 1), humans, turn) == 10);
+        REQUIRE(memory.word(3, 1) == bit(10));
+    }
+
+    SECTION("a human player, a land unit, a lower rank and a full unit stay as they were")
+    {
+        memory.unit(0, 4, 21, 0);
+        memory.rank(0, 4, 3);
+        memory.unit(2, 4, 4, 0);
+        memory.rank(2, 4, 3);
+        memory.unit(2, 5, 21, 0);
+        memory.rank(2, 5, 2);
+        memory.unit(2, 6, 21, bit(9) | bit(11) | bit(14));
+        memory.rank(2, 6, 3);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(0, 4), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 4), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 5), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(2, 6), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, nullptr, Memory::offsetOf(2, 5), humans, turn) == -1);
+        REQUIRE(GrantAutomaticUpgrade(memory, snapshot, Memory::offsetOf(8, 0), humans, turn) == -1);
+        REQUIRE(memory.rank(0, 4) == 3);
+        REQUIRE(memory.word(0, 4) == 0);
+        REQUIRE(memory.rank(2, 4) == 3);
+        REQUIRE(memory.word(2, 4) == 0);
+        REQUIRE(memory.rank(2, 5) == 2);
+        REQUIRE(memory.word(2, 5) == 0);
+        REQUIRE(memory.rank(2, 6) == 3);
+        REQUIRE(memory.word(2, 6) == (bit(9) | bit(11) | bit(14)));
     }
 }

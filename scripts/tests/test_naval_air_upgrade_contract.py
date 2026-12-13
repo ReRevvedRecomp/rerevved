@@ -132,6 +132,16 @@ HOOKS = [
         "name": "ApplyNavalAirUpgradeCapture",
         "registers": ["r1", "r13", "fpscr"],
     },
+    {
+        "address": 0x82CD85E4,
+        "name": "GrantNavalAirUpgradeFirstRank",
+        "registers": ["r3", "r16"],
+    },
+    {
+        "address": 0x82CD8BD0,
+        "name": "GrantNavalAirUpgradeSecondRank",
+        "registers": ["r3", "r22"],
+    },
 ]
 
 # Each window is the displaced instruction comment, the hook call, and the
@@ -331,6 +341,26 @@ EXPECTED_WINDOWS = {
         "\tApplyNavalAirUpgradeCapture(ctx.r1, ctx.r13, ctx.fpscr);\n"
         "\tif (ctx.cr6.eq) goto loc_82CE16AC;\n"
     ),
+    # Right after the Elite eligibility call: r3 is its result and r16 and r22 are the
+    # unit record offsets of the two rank blocks, neither written since the function began.
+    "GrantNavalAirUpgradeFirstRank": (
+        "\tctx.lr = 0x82CD85E4;\n"
+        "\tsub_82CEFF98(ctx, base);\n"
+        "\t// cmpwi cr6,r3,0\n"
+        "\tGrantNavalAirUpgradeFirstRank(ctx.r3, ctx.r16);\n"
+        "\tctx.cr6.compare<int32_t>(ctx.r3.s32, 0, ctx.xer);\n"
+        "\t// bne cr6,0x82cd8604\n"
+        "\tif (!ctx.cr6.eq) goto loc_82CD8604;\n"
+    ),
+    "GrantNavalAirUpgradeSecondRank": (
+        "\tctx.lr = 0x82CD8BD0;\n"
+        "\tsub_82CEFF98(ctx, base);\n"
+        "\t// cmpwi cr6,r3,0\n"
+        "\tGrantNavalAirUpgradeSecondRank(ctx.r3, ctx.r22);\n"
+        "\tctx.cr6.compare<int32_t>(ctx.r3.s32, 0, ctx.xer);\n"
+        "\t// bne cr6,0x82cd8bf0\n"
+        "\tif (!ctx.cr6.eq) goto loc_82CD8BF0;\n"
+    ),
 }
 WINDOW_LINES_BEFORE = {
     "ExhaustNavalAirUpgradeEligibility": 3,
@@ -356,6 +386,8 @@ WINDOW_LINES_BEFORE = {
     "NameNavalAirUpgradeUnit": 1,
     "NoteNavalAirUpgradeCapture": 3,
     "ApplyNavalAirUpgradeCapture": 6,
+    "GrantNavalAirUpgradeFirstRank": 3,
+    "GrantNavalAirUpgradeSecondRank": 3,
 }
 WINDOW_LINES_AFTER = {
     "ExhaustNavalAirUpgradeEligibility": 5,
@@ -381,6 +413,8 @@ WINDOW_LINES_AFTER = {
     "NameNavalAirUpgradeUnit": 5,
     "NoteNavalAirUpgradeCapture": 2,
     "ApplyNavalAirUpgradeCapture": 1,
+    "GrantNavalAirUpgradeFirstRank": 3,
+    "GrantNavalAirUpgradeSecondRank": 3,
 }
 
 # The counts are the branches into each label the effect hooks must not be reached through.

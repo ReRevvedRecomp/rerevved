@@ -215,6 +215,11 @@ constexpr uint32_t kTurnWord = 0x8312B8DC;
 // bytes, modulo 100.
 uint32_t CaptureRoll(uint32_t turn, const CaptureClaim& claim, int32_t x, int32_t y) noexcept;
 
+// Every input is shared state, so each multiplayer peer picks the same slot.
+int32_t AutomaticUpgradeSlot(uint32_t publishedMask, uint32_t unitWord, uint32_t turn, int32_t player, int32_t slot) noexcept;
+
+int32_t GrantAutomaticUpgrade(World& world, const Snapshot* snapshot, uint32_t unitOffset, uint32_t humanMask, uint32_t turn);
+
 // Held capture_percent rules summed, capped at 100.
 int32_t CapturePercent(World& world, const Snapshot* snapshot, int32_t player, int32_t slot);
 

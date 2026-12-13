@@ -769,9 +769,9 @@ recorded type, and the defender retired. The new ship has the creator's defaults
 no rank, no upgrades and no cargo. One line is logged on success and on failure;
 a failure is never retried.
 
-Limits: AI units never choose an upgrade, so only upgrades a human player chose
-capture. The cargo of the defeated ship is lost as in native combat. No message
-is shown. Battles the resolver settles by killing the defender itself, without a
+Limits: only a ship holding a capture upgrade captures; an AI ship receives its
+upgrade by the [automatic pick](#automatic-pick). The cargo of the defeated ship
+is lost as in native combat. No message is shown. Battles the resolver settles by killing the defender itself, without a
 result record, and defenders lost to other causes are not captured.
 
 A class with no published upgrade keeps the rank rule behavior and stops at
@@ -809,6 +809,8 @@ command 22 and granted in `0x82CDDF08`. The hooks are:
 | `0x82CF4AB8` | `cmpwi cr6,r30,9` | r30 bit, r29 unit offset | `0x82CF4AC4` | Unit name takes the moniker of the first held published bit |
 | `0x82CD8934` | `bl 0x82D02390` | r3 defender player, r4 defender slot, r22 attacker unit offset, r1 handler frame | none | `capture_percent`: the decision at the defender kill in `0x82CD7A60` |
 | `0x82CDFAF0` | `beq cr6,0x82CE16AC` | r1 caller frame, r13 thread pointer | none | `capture_percent`: the ship is created after the handler returns to `0x82CDDF08`, whatever the handler returned |
+| `0x82CD85E4` | `cmpwi cr6,r3,0` | r3 eligibility, r16 unit offset | none | Automatic pick for the unit of the first rank block in `0x82CD7A60` |
+| `0x82CD8BD0` | `cmpwi cr6,r3,0` | r3 eligibility, r22 unit offset | none | Automatic pick for the unit of the second rank block |
 
 The prompt hooks note the class of the unit on the calling thread and the
 return hook clears it. The text and icon hooks answer only while that class is
@@ -841,8 +843,8 @@ action 2 at `0x82CE07A4` for a unit the viewer sees; that is the same Veteran
 animation request the rank rule handles, so the same clip choice applies. The attacker
 and defender Elite arms run only for units of the viewer's player
 (`0x82CD8FD0` and `0x82CD9374`), and the prompt is the only submitter of
-command 22 found in the generated code. An AI unit that reaches rank 3 therefore gets no upgrade choice, as for
-every native type, and no hook is needed for it.
+command 22 found in the generated code. An AI unit that reaches rank 3 therefore gets no
+native upgrade choice, as for every native type.
 
 The percent hooks sit after the native modifier calls return, one instruction
 past the Forest percent hooks of `unit_rules_hooks.toml`, which keep their
@@ -863,6 +865,34 @@ Galley clips are unverified. So are the
 movement byte's sign convention (the clamp to 127 assumes it may be read as
 signed), and whether a unit created already holding a bit gets its movement
 before the first refill.
+
+### Automatic pick
+
+A ship or plane of a player whose bit is clear in the human mask at
+`0x8312E608` receives one upgrade when it reaches Elite. The rank blocks of
+`0x82CD7A60` run for every player, and each calls the eligibility function
+`0x82CEFF98` once the rank is 3. The hooks at `0x82CD85E4` and `0x82CD8BD0`
+follow that call. When it returned nonzero, the unit is at rank 3 and its class
+has a published slot the unit does not hold, the hook applies what the native
+grant at `0x82CE0710` applies, straight to the unit record and without a
+command. Rank 3 becomes 2, bit `9 + slot` of the word at `+0x10` is set, and the
+`movement` effect is added by the code the grant hook at `0x82CE0764` calls.
+Human-owned units, land units, units that hold every published slot, classes
+with nothing published and players outside 0 to 7 are left as they were.
+
+The slot comes from the unheld published slots of the class, in ascending order.
+FNV-1a (the capture roll's offset basis and prime, four big-endian bytes per
+value) over the turn word at `0x8312B8DC`, the player, the unit slot and the
+unit's current upgrade word, modulo their count, indexes that list. Every input
+is shared game state, so each peer of a network game applies the same pick.
+
+The evidence is a static read of the generated code: `r16` and `r22` hold the
+record offset of the unit whose player and slot the eligibility call receives,
+the hooks write only to that record, and `r31` is reloaded from the frame before
+any later use. No AI promotion has been observed in the running title. A local
+player whose human bit is clear would get the pick in place of the prompt,
+because the prompt arm then reads rank 2; whether such a player exists is
+unverified.
 
 ## Building and Wonder effects
 

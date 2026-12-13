@@ -31,6 +31,8 @@ constexpr uint32_t kUnitsPerPlayer = 256;
 constexpr uint32_t kPlayerCount    = 8;
 constexpr uint32_t kUnitReadSize   = 0x20;
 constexpr uint32_t kWordOffset     = 0x10;
+constexpr uint32_t kRankOffset     = 5;
+constexpr uint8_t  kEliteRank      = 3;
 constexpr uint32_t kStateOffset    = 0x0C;
 constexpr uint32_t kKilledFlag     = 0x80000000;
 constexpr uint32_t kSlotOffset     = 0x30;
@@ -145,6 +147,22 @@ bool readWord(World& world, uint32_t address, uint32_t& value)
     }
     value = u32(bytes);
     return true;
+}
+
+// FNV-1a over each word as four big-endian bytes.
+uint32_t hashWords(std::span<const uint32_t> words) noexcept
+{
+    constexpr uint32_t kOffsetBasis = 0x811C9DC5;
+    constexpr uint32_t kPrime       = 0x01000193;
+    uint32_t           hash         = kOffsetBasis;
+    for (const uint32_t word : words)
+    {
+        for (int shift = 24; shift >= 0; shift -= 8)
+        {
+            hash = (hash ^ ((word >> shift) & 0xFF)) * kPrime;
+        }
+    }
+    return hash;
 }
 
 int32_t clampToInt32(int64_t value) noexcept
@@ -791,24 +809,62 @@ int32_t SupportNumerator(World& world, const Snapshot* snapshot, int32_t player,
 
 uint32_t CaptureRoll(uint32_t turn, const CaptureClaim& claim, int32_t x, int32_t y) noexcept
 {
-    constexpr uint32_t kOffsetBasis = 0x811C9DC5;
-    constexpr uint32_t kPrime       = 0x01000193;
-    const uint32_t     inputs[]     = { turn,
-                                        static_cast<uint32_t>(claim.attackerPlayer),
-                                        static_cast<uint32_t>(claim.attackerSlot),
-                                        static_cast<uint32_t>(claim.defenderPlayer),
-                                        static_cast<uint32_t>(claim.defenderSlot),
-                                        static_cast<uint32_t>(x),
-                                        static_cast<uint32_t>(y) };
-    uint32_t           hash         = kOffsetBasis;
-    for (const uint32_t input : inputs)
+    const uint32_t inputs[] = { turn,
+                                static_cast<uint32_t>(claim.attackerPlayer),
+                                static_cast<uint32_t>(claim.attackerSlot),
+                                static_cast<uint32_t>(claim.defenderPlayer),
+                                static_cast<uint32_t>(claim.defenderSlot),
+                                static_cast<uint32_t>(x),
+                                static_cast<uint32_t>(y) };
+    return hashWords(inputs) % 100;
+}
+
+int32_t AutomaticUpgradeSlot(uint32_t publishedMask, uint32_t unitWord, uint32_t turn, int32_t player, int32_t slot) noexcept
+{
+    constexpr uint32_t kAllSlots = (1u << kSlotCount) - 1;
+    const uint32_t     unheld    = publishedMask & ~(unitWord >> kFirstIndex) & kAllSlots;
+    if (!unheld)
     {
-        for (int shift = 24; shift >= 0; shift -= 8)
+        return -1;
+    }
+    const uint32_t inputs[] = { turn, static_cast<uint32_t>(player), static_cast<uint32_t>(slot), unitWord };
+    uint32_t       skip     = hashWords(inputs) % static_cast<uint32_t>(std::popcount(unheld));
+    for (int32_t bit = 0; bit < static_cast<int32_t>(kSlotCount); ++bit)
+    {
+        if ((unheld & (1u << bit)) && skip-- == 0)
         {
-            hash = (hash ^ ((input >> shift) & 0xFF)) * kPrime;
+            return bit;
         }
     }
-    return hash % 100;
+    return -1;
+}
+
+int32_t GrantAutomaticUpgrade(World& world, const Snapshot* snapshot, uint32_t unitOffset, uint32_t humanMask, uint32_t turn)
+{
+    int32_t  player = 0;
+    int32_t  slot   = 0;
+    UnitView unit{};
+    uint8_t  rank = 0;
+    if (!snapshot || !UnitIndex(unitOffset, player, slot) || ((humanMask >> player) & 1) || !ReadUnit(world, unitOffset, unit) ||
+        !world.Read(kUnitTable + unitOffset + kRankOffset, &rank, 1) || rank != kEliteRank)
+    {
+        return -1;
+    }
+    const int32_t picked = AutomaticUpgradeSlot(snapshot->SlotMask(unit.unitClass), unit.word, turn, player, slot);
+    if (picked < 0)
+    {
+        return -1;
+    }
+    const int32_t  index    = kFirstIndex + picked;
+    const uint32_t word     = unit.word | (1u << index);
+    const uint8_t  bytes[4] = { static_cast<uint8_t>(word >> 24), static_cast<uint8_t>(word >> 16), static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word) };
+    const uint8_t  demoted  = rank - 1;
+    if (!world.Write(kUnitTable + unitOffset + kWordOffset, bytes, sizeof(bytes)) || !world.Write(kUnitTable + unitOffset + kRankOffset, &demoted, 1))
+    {
+        return -1;
+    }
+    ApplyMovementBonus(world, snapshot, unitOffset, index);
+    return index;
 }
 
 int32_t CapturePercent(World& world, const Snapshot* snapshot, int32_t player, int32_t slot)

@@ -1,5 +1,6 @@
 #include "naval_air_upgrade_rules.h"
 
+#include "ai_civilizations.h"
 #include "guest_unit_creator.h"
 #include "map_packs.h"
 
@@ -311,6 +312,22 @@ void scaleSupportNumerator(PPCRegister& numerator, PPCRegister& player, PPCRegis
     }
     GuestWorld world;
     numerator.s64 = SupportNumerator(world, snapshot, player.s32, slot.s32, numerator.s32);
+}
+
+void grantAutomaticUpgrade(PPCRegister& eligible, PPCRegister& unitOffset)
+{
+    const auto* snapshot = Active();
+    if (eligible.s32 == 0 || !snapshot)
+    {
+        return;
+    }
+    GuestWorld world;
+    uint32_t   humans = 0;
+    uint32_t   turn   = 0;
+    if (readU32(world, rerevved::ai_civilizations::kHumanMaskGlobal, humans) && readU32(world, kTurnWord, turn))
+    {
+        GrantAutomaticUpgrade(world, snapshot, unitOffset.u32, humans, turn);
+    }
 }
 
 } // namespace
@@ -702,6 +719,16 @@ void ApplyNavalAirUpgradeCapture(PPCRegister& stack, PPCRegister& threadPointer,
     {
         REXLOG_WARN("Naval and air upgrade capture: interrupted player={} ship={} type={}; no retry", claim.attackerPlayer, claim.attackerSlot, claim.defenderType);
     }
+}
+
+void GrantNavalAirUpgradeFirstRank(PPCRegister& eligible, PPCRegister& unitOffset)
+{
+    grantAutomaticUpgrade(eligible, unitOffset);
+}
+
+void GrantNavalAirUpgradeSecondRank(PPCRegister& eligible, PPCRegister& unitOffset)
+{
+    grantAutomaticUpgrade(eligible, unitOffset);
 }
 
 // The load event runs the panel pass, then the card movie attaches the units; icons load after.
