@@ -1,5 +1,6 @@
 #include "building_effect_rules_registry.h"
 #include "city_founding_unit_rules.h"
+#include "crossbow_archer_unit.h"
 #include "mod_script_rules.h"
 #include "nation_select_text_registry.h"
 #include "naval_air_rank_rules.h"
@@ -7,6 +8,7 @@
 #include "naval_city_attack_rules.h"
 #include "registry_scope.hpp"
 #include "rules_fixtures.hpp"
+#include "shore_ship_attack_rules.h"
 #include "terrain_yield_rules_registry.h"
 #include "unique_era_abilities_registry.h"
 #include "unique_unit_rules_registry.h"
@@ -14,6 +16,7 @@
 #include "unit_effect_rules_registry.h"
 #include "unit_movement_rules_registry.h"
 #include "unit_production_cost_rules_registry.h"
+#include "unit_stealth_rules.h"
 #include "wonder_effect_rules_registry.h"
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -48,17 +51,19 @@ struct ExpectedMod
 };
 
 // scripts/package.py BUNDLED_MODS in catalog order, sorted by folder name.
-const std::array<ExpectedMod, 11> expectedMods = { {
+const std::array<ExpectedMod, 13> expectedMods = { {
+    { "air-upgrades", { "naval_air_rank", "naval_air_upgrade" }, 7 },
     { "cataphracts-defense", { "unique_unit_scalar", "nation_select_text" }, 2 },
+    { "chinese-archer-attack", { "era_unit_ability", "nation_select_text" }, 2 },
     { "chinese-library-gold", { "building_yield" }, 1 },
-    { "coastal-assault", { "naval_city_attack" }, 1 },
+    { "crossbow-archers", { "crossbow_archer_unit" }, 1 },
     { "founding-militia", { "city_founding_unit" }, 1 },
     { "hills-production", { "terrain_yield" }, 1 },
     { "hoplite-loyalty", { "unit_effect", "unit_production_cost", "nation_select_text" }, 3 },
     { "jaguar-woodsman", { "unit_combat", "nation_select_text" }, 3 },
     { "keshik-movement", { "unit_movement", "nation_select_text" }, 2 },
     { "mongol-horseback", { "era_technology_ability", "nation_select_text" }, 2 },
-    { "naval-air-upgrades", { "naval_air_rank", "naval_air_upgrade" }, 13 },
+    { "naval-warfare", { "naval_city_attack", "shore_ship_attack", "unit_stealth", "building_veteran", "naval_air_rank", "naval_air_upgrade" }, 11 },
     { "stonehenge-religion", { "wonder_completion_technology" }, 1 },
 } };
 
@@ -202,8 +207,8 @@ TEST_CASE("bundled_mods", "[ctest][bundled-mods]")
     expectRegistered("unit_movement", registeredCount(GetUnitMovementRuleCount), 1);
     expectRegistered("unit_effect", registeredCount(GetUnitEffectRuleCount), 1);
     expectRegistered("unit_production_cost", registeredCount(GetUnitProductionCostRuleCount), 1);
-    expectRegistered("era_technology_ability", registeredCount(GetEraAbilityRuleCount), 1);
-    expectRegistered("nation_select_text", registeredCount(GetNationSelectTextRuleCount), 5);
+    expectRegistered("era_technology_ability", registeredCount(GetEraAbilityRuleCount), 2);
+    expectRegistered("nation_select_text", registeredCount(GetNationSelectTextRuleCount), 6);
     int32_t amount = 0;
     UNSCOPED_INFO("Building yield rule");
     REQUIRE((building_effect_rules::RuleCount() == 1 && building_effect_rules::TryGetEffectiveAmount(amount) && amount == 1));
@@ -212,7 +217,15 @@ TEST_CASE("bundled_mods", "[ctest][bundled-mods]")
     UNSCOPED_INFO("Founding rule");
     REQUIRE((city_founding_unit::RuleCount() == 1 && city_founding_unit::IsEnabled()));
     UNSCOPED_INFO("Naval rules");
-    REQUIRE((naval_city_attack::RuleCount() == 1 && naval_air_rank::RuleCount() == 1 && naval_air_upgrade::RuleCount() == 12));
+    REQUIRE((naval_city_attack::RuleCount() == 1 && naval_air_rank::RuleCount() == 2 && naval_air_rank::EnabledClasses() == 3 && naval_air_upgrade::RuleCount() == 12));
+    UNSCOPED_INFO("Building veteran rule");
+    REQUIRE((building_veteran::RuleCount() == 1 && building_veteran::IsEnabled()));
+    UNSCOPED_INFO("Shore rule");
+    REQUIRE((shore_ship_attack::RuleCount() == 1 && shore_ship_attack::IsEnabled()));
+    UNSCOPED_INFO("Stealth rule");
+    REQUIRE((unit_stealth::RuleCount() == 1 && unit_stealth::MovementBonus(19) == 1));
+    UNSCOPED_INFO("Crossbow Archer rule");
+    REQUIRE((crossbow_archer_unit::RuleCount() == 1 && crossbow_archer_unit::PublishedStats().has_value()));
     expectHillsBonus(1);
 
     // Preparing the same loadout again changes nothing.
@@ -247,6 +260,14 @@ TEST_CASE("bundled_mods", "[ctest][bundled-mods]")
     REQUIRE((city_founding_unit::RuleCount() == 0 && !city_founding_unit::IsEnabled()));
     UNSCOPED_INFO("Naval rules removed");
     REQUIRE((naval_city_attack::RuleCount() == 0 && naval_air_rank::RuleCount() == 0 && naval_air_upgrade::RuleCount() == 0));
+    UNSCOPED_INFO("Building veteran rule removed");
+    REQUIRE((building_veteran::RuleCount() == 0 && !building_veteran::IsEnabled()));
+    UNSCOPED_INFO("Shore rule removed");
+    REQUIRE((shore_ship_attack::RuleCount() == 0 && !shore_ship_attack::IsEnabled()));
+    UNSCOPED_INFO("Stealth rule removed");
+    REQUIRE((unit_stealth::RuleCount() == 0 && !unit_stealth::IsEnabled()));
+    UNSCOPED_INFO("Crossbow Archer rule removed");
+    REQUIRE((crossbow_archer_unit::RuleCount() == 0 && !crossbow_archer_unit::PublishedStats().has_value()));
     UNSCOPED_INFO("unload restores the pre-load registry state");
     REQUIRE(snapshot() == baseline);
 }

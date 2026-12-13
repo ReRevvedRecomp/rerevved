@@ -774,8 +774,8 @@ class PackageTests(unittest.TestCase):
                 package.release_files(stage)
 
     def test_bundled_mods_are_validated(self):
-        first = BUNDLED_MODS[0]
         with_assets = MODS_WITH_ASSETS[0]
+        first = next(mod for mod in BUNDLED_MODS if mod not in MODS_WITH_ASSETS)
         exact = "must contain exactly the bundled mods"
         unexpected = "unexpected entry in bundled mod"
         cases = {
@@ -808,7 +808,7 @@ class PackageTests(unittest.TestCase):
             ),
             "identity": (
                 lambda mods: (mods / first / "mod.toml").write_text(
-                    (mods / BUNDLED_MODS[1] / "mod.toml").read_text(encoding="ascii"),
+                    (mods / with_assets / "mod.toml").read_text(encoding="ascii"),
                     encoding="ascii",
                 ),
                 "is not a Lua rules package",
