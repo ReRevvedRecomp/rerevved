@@ -505,7 +505,7 @@ class NavalAirUpgradeContractTests(unittest.TestCase):
             schema,
         )
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-1],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[13],
             "naval_air_upgrade",
         )
         self.assertIn("case 13:", host)

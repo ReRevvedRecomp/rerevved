@@ -500,6 +500,36 @@ void TestHorsebackRidingReplacement()
              technology.s32 == 4));
 }
 
+void TestArchersAttackAbility()
+{
+    rerevved::unique_era_abilities::ResetForTests();
+    auto rule = makeRule("aeshur.china-archers",
+                         "china-ancient-archers",
+                         CIVILIZATION_CHINESE,
+                         UNLOCK_ERA_ANCIENT,
+                         ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK);
+    UNSCOPED_INFO("title-owned Archers ability rejected");
+    REQUIRE(RegisterEraAbilityReplacement(&rule) == ERA_ABILITIES_OK);
+    UNSCOPED_INFO("identical replay is idempotent");
+    REQUIRE(RegisterEraAbilityReplacement(&rule) == ERA_ABILITIES_OK);
+    uint32_t count = 0;
+    REQUIRE((GetEraAbilityRuleCount(&count) == ERA_ABILITIES_OK && count == 1));
+    const auto replaced = evaluate(CIVILIZATION_CHINESE,
+                                   UNLOCK_ERA_ANCIENT,
+                                   ERA_ABILITY_NEW_CITIES_PLUS_ONE_POPULATION);
+    UNSCOPED_INFO("China's Ancient cell did not become the synthetic ability");
+    REQUIRE((replaced.effectiveAbility == ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK &&
+             replaced.nativeAbility == ERA_ABILITY_NEW_CITIES_PLUS_ONE_POPULATION));
+    UNSCOPED_INFO("another cell changed");
+    REQUIRE(evaluate(CIVILIZATION_CHINESE, UNLOCK_ERA_MEDIEVAL, ERA_ABILITY_LITERACY)
+                .effectiveAbility == ERA_ABILITY_LITERACY);
+
+    rerevved::unique_era_abilities::ResetForTests();
+    rule.replacementAbility = ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK + 1;
+    UNSCOPED_INFO("an unassigned synthetic ID was accepted");
+    REQUIRE(RegisterEraAbilityReplacement(&rule) == ERA_ABILITIES_ERR_INVALID_ARGUMENT);
+}
+
 void TestQueryErrors()
 {
     rerevved::unique_era_abilities::ResetForTests();
@@ -556,6 +586,7 @@ TEST_CASE("unique_era_abilities_contract", "[ctest][unique-era-abilities][local-
     TestCompositionAndConflict();
     TestDuplicateEffectiveAbilityAndBridge();
     TestHorsebackRidingReplacement();
+    TestArchersAttackAbility();
     TestQueryErrors();
 }
 

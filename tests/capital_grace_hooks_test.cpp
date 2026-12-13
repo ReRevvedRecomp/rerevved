@@ -368,7 +368,7 @@ TEST_CASE("capital_grace_invalid_input_and_capability_stay_native", "[ctest][cap
     }
     SECTION("invalid initialized type")
     {
-        world.Base()[kUnit + 1] = 38;
+        world.Base()[kUnit + 1] = 39;
     }
     SECTION("read-only actor cannot be partially retired")
     {

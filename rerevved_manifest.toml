@@ -15,6 +15,7 @@ includes = [
     "config/display_aspect_hooks.toml",
     "config/unit_rules_hooks.toml",
     "config/naval_city_attack_hooks.toml",
+    "config/crossbow_archer_unit_hooks.toml",
     "config/naval_air_rank_hooks.toml",
     "config/naval_air_upgrade_hooks.toml",
     "config/civilization_rules_hooks.toml",

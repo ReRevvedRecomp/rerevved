@@ -138,6 +138,9 @@ add_executable(rerevved_tests
     src/unique_era_abilities.cpp
     src/unique_era_abilities_hooks.cpp
     src/unique_unit_rules.cpp
+    src/unique_unit_rules_hooks.cpp
+    src/unit_body_names.cpp
+    src/crossbow_archer_unit.cpp
     src/unit_catalog_api.cpp
     src/unit_combat_rules.cpp
     src/unit_effect_rules.cpp
@@ -236,6 +239,9 @@ add_executable(rerevved_tests
     tests/terrain_yield_rules_test.cpp
     tests/unique_era_abilities_test.cpp
     tests/unique_unit_rules_test.cpp
+    tests/archers_attack_ability_test.cpp
+    tests/unit_body_names_test.cpp
+    tests/crossbow_archer_unit_test.cpp
     tests/unit_catalog_api_test.cpp
     tests/unit_combat_rules_test.cpp
     tests/unit_effect_rules_test.cpp
@@ -338,6 +344,8 @@ add_test(NAME city_founding_unit_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_city_founding_unit_contract.py)
 add_test(NAME naval_city_attack_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_city_attack_contract.py)
+add_test(NAME crossbow_archer_unit_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_crossbow_archer_unit_contract.py)
 add_test(NAME naval_air_rank_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_air_rank_contract.py)
 add_test(NAME naval_air_upgrade_contract COMMAND ${Python3_EXECUTABLE} -B
@@ -349,6 +357,6 @@ add_test(NAME network_admission_contract COMMAND ${Python3_EXECUTABLE} -B
 foreach(_python_contract IN ITEMS
     save_sidecar_contract resource_settings_contract raging_barbarians_contract capital_grace_contract
     occ_contract gotw_contract city_founding_unit_contract naval_city_attack_contract
-    naval_air_rank_contract naval_air_upgrade_contract resync_record_contract network_admission_contract)
+    crossbow_archer_unit_contract naval_air_rank_contract naval_air_upgrade_contract resync_record_contract network_admission_contract)
     set_property(TEST ${_python_contract} APPEND PROPERTY LABELS python-contract)
 endforeach()

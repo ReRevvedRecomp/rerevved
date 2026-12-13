@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all fourteen kinds below.
+allowed. The title advertises all seventeen kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -98,6 +98,9 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `naval_city_attack` | none |
 | `naval_air_rank` | none |
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
+| `unit_body` | `identity`, `body` |
+| `crossbow_archer_unit` | `attack`, `defense`, `production`, optional `body` |
+| `era_unit_ability` | `civilization`, `unlock_era`, `ability` |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -111,27 +114,28 @@ combinations:
 
 | Field | Tokens |
 |---|---|
-| `civilization` | `china` for `building_yield`; `aztec`, `roman`, `greek`, `mongolian` for other kinds |
-| `base_unit_type` | `warrior`, `knights`, `horsemen`, `phalanx` |
-| `identity` | `jaguar_warrior`, `cataphract`, `keshik`, `hoplite` |
+| `civilization` | `china` for `building_yield`; `aztec`, `roman`, `greek`, `mongolian`, `chinese` for other kinds |
+| `base_unit_type` | `warrior`, `knights`, `horsemen`, `phalanx`, `archer` |
+| `identity` | `jaguar_warrior`, `cataphract`, `keshik`, `hoplite`, `chu_ko_nu` |
 | `terrain` | `hill`, `forest`; combat accepts only `forest` |
 | `component` | `production` |
 | `operation` | `add` |
 | Combat `property` | `attack`, `defense` |
-| Scalar `property` | `base_defense` |
+| Scalar `property` | `base_attack`, `base_defense` |
 | Unit `effect` | `creation_loyalty` |
 | `building`, `yield` | `library`, `gold` respectively |
 | `wonder` | `stonehenge` |
 | `technology` | `religion` for `wonder_completion_technology`; `horseback_riding` for `era_technology_ability` |
 | `unit`, `upgrades` entries | `militia`, `loyalty` respectively |
 | `unlock_era` | `ancient` |
-| Text `ability` | `knowledge_of_horseback_riding` |
+| `ability` | `archers_plus_one_attack` for `era_unit_ability`; `knowledge_of_horseback_riding`, `archers_plus_one_attack` for text |
 | `surface` | `unique_unit`, `era_ability` |
 | `display_form` | `unit` |
 
 All fields are strings except the `upgrades` array and numeric `value`,
-`percentage_delta`, and `amount`. Numbers must be finite, exactly integral
-signed 32-bit values; integral floats are accepted.
+`percentage_delta`, `amount`, `attack`, `defense`, and `production`. Numbers
+must be finite, exactly integral signed 32-bit values; integral floats are
+accepted.
 Numeric strings and fractions are rejected. Percentage deltas are percentage
 points, and native domain validation still applies.
 
@@ -147,9 +151,70 @@ fields; the Wonder request uses native amount 0.
 `era_technology_ability` replaces the selected civilization's era ability with
 the native ability that grants Horseback Riding. Its Nation Select text uses
 surface `era_ability` and `ability = "knowledge_of_horseback_riding"`.
+`era_unit_ability` replaces the selected civilization's era ability with the
+title-owned ability that adds 1 attack to Archers and Crossbow Archers. Its
+Nation Select text uses surface `era_ability` and
+`ability = "archers_plus_one_attack"`. A rule for China's Ancient cell removes
+the native +1 population for new cities, because that cell no longer holds it.
+The bonus needs the owner's era to reach the cell, applies once however many
+cells hold it, and never applies to the barbarian player, to other unit types
+or to a base attack of zero. It adds to the base attack after any
+`unique_unit_scalar` rule, so a Crossbow Archer with a base attack of 3 reads
+4. Replays follow the same rules as `era_technology_ability`. Unit Catalog
+definitions stay static and do not include the bonus.
 `city_founding_unit` requires exactly `upgrades = {"loyalty"}` and grants one
 Militia on an admitted founding. These parameter values are the complete
 supported set; unsupported values report the field and its supported values.
+
+### Crossbow Archer unit
+
+The title always adds unit type 38, the Crossbow Archer, to the game's unit
+definitions. It cannot be built until a rule publishes it. `crossbow_archer_unit`
+makes it buildable for every civilization and sets its strength and cost:
+
+| Field | Meaning |
+|---|---|
+| `attack`, `defense` | Base strength, 0 to 127 |
+| `production` | Production cost, a multiple of 5 from 5 to 635 |
+| `body` | Optional body manifest, in the [`unit_body`](#unit-bodies-and-mod-archives) name format |
+
+The unit is an Archer with these values and, when `body` names a manifest in a
+registered mod archive, that body for every civilization. It needs Engineering, which also
+retires the Archer, and Mass Production retires it along with the Riflemen.
+Only one rule may publish the unit; an identical republish is accepted and any
+other rule conflicts. Without the rule the Archer is
+unchanged and nothing can build type 38.
+
+China's type 38 is named "Chu Ko Nu"; other civilizations show "Crossbow
+Archer". A `unit_body` rule with `identity = "chu_ko_nu"` gives China's unit
+a body of its own in place of `body`. While a rule publishes the unit, the
+leader screen lists the Chu Ko Nu among China's unique units. The kinds that
+edit unit statistics have no token for type 38, and the `chu_ko_nu` identity
+selects type 38 rather than the Archer.
+
+Type 38 shows the Archer's icon unless a mod archive holds
+`unit_crossbow_archer.dds`, an image in the format of the
+[package icons](#package-icons). Every Crossbow Archer and Chu Ko Nu icon then
+shows it.
+The [runtime notes](rexglue-runtime.md#crossbow-archer-unit) record the hooks.
+
+### Unit bodies and mod archives
+
+`unit_body` names the body manifest the game loads for one unit identity, such
+as `identity = "chu_ko_nu"` with `body = "chu_ko_nu.xml"`. `body` is ASCII
+letters, digits and underscores followed by `.xml`, at most 63 characters.
+Two rules naming different bodies for one identity conflict.
+
+The manifest and the files it names travel in the mod's own archive,
+`mods/<id>/content/dlc.fpk`, a version 6 FPK. The game finds archive entries
+by bare name, so each entry needs a name no game file and no other package
+uses. The title registers the archive at startup, and applies a `unit_body`
+rule only when a registered mod archive holds the named manifest. A mod
+whose archive was not registered at startup therefore changes the body on
+the next launch.
+[Package icons](#package-icons) lists when an archive is refused.
+The [runtime notes](rexglue-runtime.md#unit-body-name) record the hook and
+what was observed.
 
 Provider and rule IDs are 1 to 63 ASCII bytes, start with a lowercase letter
 or digit, and then contain only lowercase letters, digits, `.`, `_`, or `-`.

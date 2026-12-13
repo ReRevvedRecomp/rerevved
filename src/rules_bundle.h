@@ -1,9 +1,11 @@
 #pragma once
 
 #include "city_founding_unit_rules.h"
+#include "crossbow_archer_unit.h"
 #include "naval_air_rank_rules.h"
 #include "naval_air_upgrade_rules.h"
 #include "naval_city_attack_rules.h"
+#include "unit_body_names.h"
 
 #include <building_effect_rules.h>
 #include <cstddef>
@@ -27,7 +29,7 @@
 namespace rerevved::rules_bundle
 {
 
-using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule, naval_city_attack::Rule, naval_air_rank::Rule, naval_air_upgrade::Rule>;
+using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule, naval_city_attack::Rule, naval_air_rank::Rule, naval_air_upgrade::Rule, unit_body_names::Rule, crossbow_archer_unit::Rule>;
 
 struct IndexedRequest
 {
@@ -54,7 +56,9 @@ enum class Domain
     CityFoundingUnitRule,
     NavalCityAttackRule,
     NavalAirRankRule,
-    NavalAirUpgradeRule
+    NavalAirUpgradeRule,
+    UnitBodyRule,
+    CrossbowArcherUnitRule
 };
 
 struct PublishResult
@@ -143,11 +147,14 @@ int32_t BuildUnitMovementRule(RuleIdentity ids, UnitSelectors unit, int32_t valu
 int32_t BuildUnitEffectRule(RuleIdentity ids, UnitSelectors unit, std::string_view effect, UnitEffectRule& out) noexcept;
 int32_t BuildUnitProductionCostRule(RuleIdentity ids, UnitSelectors unit, int32_t percentageDelta, UnitProductionCostRule& out) noexcept;
 int32_t BuildEraTechnologyAbility(RuleIdentity ids, std::string_view civilization, std::string_view unlockEra, std::string_view technology, EraAbilityReplacement& out) noexcept;
+int32_t BuildEraUnitAbility(RuleIdentity ids, std::string_view civilization, std::string_view unlockEra, std::string_view ability, EraAbilityReplacement& out) noexcept;
 int32_t BuildNationSelectTextRule(RuleIdentity ids, TextSelectors selectors, std::string_view text, NationSelectTextRule& out) noexcept;
 int32_t BuildCityFoundingUnitRule(RuleIdentity ids, bool enable, city_founding_unit::Rule& out) noexcept;
 int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out) noexcept;
 int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept;
 // On failure `reason`, when given, is "field: reason".
 int32_t BuildNavalAirUpgradeRule(RuleIdentity ids, const UpgradeFields& fields, naval_air_upgrade::Rule& out, const char** reason = nullptr) noexcept;
+int32_t BuildUnitBodyRule(RuleIdentity ids, std::string_view identity, std::string_view body, unit_body_names::Rule& out) noexcept;
+int32_t BuildCrossbowArcherUnitRule(RuleIdentity ids, int32_t attack, int32_t defense, int32_t production, std::string_view body, crossbow_archer_unit::Rule& out) noexcept;
 
 } // namespace rerevved::rules_bundle

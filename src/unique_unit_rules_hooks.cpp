@@ -1,6 +1,8 @@
+#include "unique_era_abilities_registry.h"
 #include "unique_unit_rules_registry.h"
 
 #include <cstdint>
+#include <limits>
 
 #include <rex/ppc.h>
 #include <rex/runtime.h>
@@ -89,6 +91,17 @@ void ApplyUniqueUnitBaseAttack(PPCRegister& player,
                    unitType,
                    value,
                    UNIQUE_UNIT_SCALAR_BASE_ATTACK);
+
+    // The Archers ability adds one after any identity rule, once per read. Zero
+    // stays zero: the native reader treats it as non-combat.
+    if ((unitType.s32 == UNIT_TYPE_ARCHER ||
+         unitType.s32 == UNIT_TYPE_CROSSBOW_ARCHER) &&
+        value.s32 > 0 && value.s32 < std::numeric_limits<int32_t>::max() &&
+        rerevved::unique_era_abilities::IsAbilityActiveForPlayer(
+            player.s32, ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK))
+    {
+        value.s64 = int64_t{ value.s32 } + 1;
+    }
 }
 
 void ApplyUniqueUnitBaseDefense(PPCRegister& player,

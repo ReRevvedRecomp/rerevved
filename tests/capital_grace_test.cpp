@@ -92,6 +92,8 @@ TEST_CASE("capital_grace_fresh_retirement_and_busy_separation", "[ctest][capital
     CHECK_FALSE(grace::LiveActor(actor, 5, 4));
     CHECK_FALSE(grace::LiveActor({ 255, 3, 0, { 10, 10 }, 2 }, 5, 5));
     CHECK_FALSE(grace::LiveActor({ 5, 3, 0x80000000, { 10, 10 }, 2 }, 5, 5));
+    CHECK(grace::LiveActor({ 5, 38, 0, { 10, 10 }, 2 }, 5, 5));
+    CHECK_FALSE(grace::LiveActor({ 5, 39, 0, { 10, 10 }, 2 }, 5, 5));
     auto plan = grace::PlanRetirement(0x200, 5, 9, 5, 9, 9);
     CHECK(plan.actor);
     CHECK(plan.selection);

@@ -16,6 +16,10 @@ bool TryEvaluate(CivilizationId            civilization,
                  EraAbilityId              nativeAbility,
                  EraAbilityCellEvaluation& evaluation);
 
+// Mirrors the native cumulative lookup: true when a cell from Ancient through the
+// player's era (clamped to 0..3) holds the ability after replacement.
+bool IsAbilityActiveForPlayer(int32_t player, EraAbilityId ability);
+
 int32_t                             NormalizeRequest(const EraAbilityReplacement* rule, EraAbilityReplacement& normalized) noexcept;
 std::unique_lock<std::shared_mutex> AcquirePublicationLock();
 // The caller holds the publication lock and passes normalized requests.

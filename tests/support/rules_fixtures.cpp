@@ -147,6 +147,8 @@ void reset()
     naval_city_attack::ResetForTests();
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
+    unit_body_names::ResetForTests();
+    crossbow_archer_unit::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -202,6 +204,10 @@ std::string snapshot()
     const bool upgradeEnabled = naval_air_upgrade::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&upgradeCount), sizeof(upgradeCount));
     bytes.append(reinterpret_cast<const char*>(&upgradeEnabled), sizeof(upgradeEnabled));
+    const auto bodyCount = unit_body_names::RuleCount();
+    bytes.append(reinterpret_cast<const char*>(&bodyCount), sizeof(bodyCount));
+    const auto crossbowCount = crossbow_archer_unit::RuleCount();
+    bytes.append(reinterpret_cast<const char*>(&crossbowCount), sizeof(crossbowCount));
     return bytes;
 }
 

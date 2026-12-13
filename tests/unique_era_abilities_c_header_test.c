@@ -5,7 +5,8 @@
 int rerevved_unique_era_abilities_c_header_check(void)
 {
     if (ERA_ABILITIES_ABI_VERSION != 3u ||
-        ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING != 0x10000)
+        ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING != 0x10000 ||
+        ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK != 0x10001)
     {
         return 1;
     }

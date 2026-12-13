@@ -274,6 +274,12 @@ set(REREVVED_SOURCES
     src/unit_effect_rules.cpp
     src/unit_effect_rules_hooks.cpp
     src/unit_effect_rules_registry.h
+    src/unit_body_names.cpp
+    src/unit_body_names.h
+    src/unit_body_names_hooks.cpp
+    src/crossbow_archer_unit.cpp
+    src/crossbow_archer_unit.h
+    src/crossbow_archer_unit_hooks.cpp
     src/terrain_yield_rules.cpp
     src/terrain_yield_rules_hooks.cpp
     src/terrain_yield_rules_registry.h

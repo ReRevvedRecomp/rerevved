@@ -96,6 +96,7 @@ HOOK_SOURCES = [
     ROOT / "src" / "unit_production_cost_rules_hooks.cpp",
     ROOT / "src" / "unit_combat_rules_hooks.cpp",
     ROOT / "src" / "unit_effect_rules_hooks.cpp",
+    ROOT / "src" / "unit_body_names_hooks.cpp",
     ROOT / "src" / "terrain_yield_rules_hooks.cpp",
     ROOT / "src" / "building_effect_rules_hooks.cpp",
     ROOT / "src" / "wonder_effect_rules_hooks.cpp",
@@ -1066,6 +1067,11 @@ EXPECTED_HOOKS = [
         "address": 0x82D15B84,
         "name": "ApplyUnitEffectCreationGrants",
         "registers": ["r26", "r28", "r30"],
+    },
+    {
+        "address": 0x82D801F4,
+        "name": "ApplyUnitBodyName",
+        "registers": ["r30", "r31"],
     },
     {
         "address": 0x82D1B758,
@@ -3372,6 +3378,30 @@ class HookContractTests(unittest.TestCase):
         # The culture hook follows its label, so the branch and fallthrough
         # paths both scale once.
         self.assertIn("goto loc_82D152E8;", function)
+
+    def test_generated_unit_body_name_hook_precedes_group_load_when_available(
+        self,
+    ) -> None:
+        paths, generated = generated_text()
+        if not paths:
+            self.skipTest("generated sources are not available")
+
+        prototype = "extern void ApplyUnitBodyName(PPCRegister& r30, PPCRegister& r31);"
+        placement = (
+            "loc_82D801F4:\n"
+            "\t// lwz r11,0(r27)\n"
+            "\tApplyUnitBodyName(ctx.r30, ctx.r31);\n"
+            "\tctx.r11.u64 = REX_LOAD_U32(ctx.r27.u32 + 0);\n"
+            "\t// mr r4,r31\n"
+        )
+        if prototype not in generated:
+            self.skipTest("generated unit body name hook is not available")
+        self.assertEqual(generated.count(prototype), 1)
+        self.assertEqual(generated.count(placement), 1)
+
+        function = generated.split("DEFINE_REX_FUNC(sub_82D7FE40)", 1)[1]
+        function = function.split("DEFINE_REX_FUNC", 1)[0]
+        self.assertEqual(function.count("ApplyUnitBodyName"), 1)
 
     def test_generated_unit_effect_hook_preserves_native_creation_gate_when_available(
         self,

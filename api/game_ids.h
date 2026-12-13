@@ -76,7 +76,14 @@ enum
     UNIT_TYPE_FIGHTER             = 26,
     UNIT_TYPE_ICBM                = 27,
     UNIT_TYPE_SPY                 = 28,
-    UNIT_TYPE_COUNT               = 29,
+    // Dense catalog IDs 0..UNIT_TYPE_COUNT-1; the count stays 29 so existing arrays keep their size.
+    UNIT_TYPE_COUNT = 29,
+};
+
+enum
+{
+    // Added at game start in definition record 38, outside the dense range.
+    UNIT_TYPE_CROSSBOW_ARCHER = 38,
 };
 
 enum
@@ -108,7 +115,9 @@ enum
     UNIT_IDENTITY_TRIREME          = 24,
     UNIT_IDENTITY_CATAPHRACT       = 25,
     UNIT_IDENTITY_KESHIK           = 26,
-    UNIT_IDENTITY_COUNT            = 27,
+    // The Chinese Archer. The game shows the Spanish Archer's name for it: Crossbow Archer.
+    UNIT_IDENTITY_CHU_KO_NU = 27,
+    UNIT_IDENTITY_COUNT     = 28,
 };
 
 enum

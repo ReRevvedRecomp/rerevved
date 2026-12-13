@@ -21,6 +21,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace rerevved;
 using namespace rerevved::rules_bundle;
@@ -609,6 +610,24 @@ void TestBuilders()
     REQUIRE(BuildUnitCombatRule({ "p", "r" }, { "roman", "warrior", "jaguar_warrior" }, "forest", "attack", 25, combat) != 0);
     UNSCOPED_INFO("wrong property domain");
     REQUIRE(BuildUnitCombatRule({ "p", "r" }, { "aztec", "warrior", "jaguar_warrior" }, "forest", "base_defense", 25, combat) != 0);
+    UnitMovementRule movement{};
+    UNSCOPED_INFO("Greek Hoplite selectors");
+    REQUIRE((BuildUnitMovementRule({ "p", "r" }, { "greek", "phalanx", "hoplite" }, 1, movement) == 0 &&
+             movement.civilization == CIVILIZATION_GREEK && movement.baseUnitType == UNIT_TYPE_PHALANX && movement.identity == UNIT_IDENTITY_HOPLITE));
+    for (const UnitSelectors& mismatch : { UnitSelectors{ "roman", "phalanx", "hoplite" }, UnitSelectors{ "greek", "archer", "hoplite" }, UnitSelectors{ "greek", "phalanx", "cataphract" }, UnitSelectors{ "chinese", "archer", "chu_ko_nu" }, UnitSelectors{ "6", "9", "6" } })
+    {
+        UNSCOPED_INFO("Hoplite outside its Greek Phalanx tuple, and Chu-Ko-Nu outside the Crossbow Archer type");
+        REQUIRE(BuildUnitMovementRule({ "p", "r" }, mismatch, 1, movement) != 0);
+    }
+    UNSCOPED_INFO("the unit-keyed kinds have no token for the added type");
+    REQUIRE(BuildUnitMovementRule({ "p", "r" }, { "chinese", "crossbow_archer", "chu_ko_nu" }, 1, movement) != 0);
+    UniqueUnitScalarRule scalar{};
+    REQUIRE(BuildUniqueUnitScalarRule({ "p", "r" }, { "chinese", "crossbow_archer", "chu_ko_nu" }, "base_attack", "add", 1, scalar) != 0);
+    UNSCOPED_INFO("base attack scalar");
+    REQUIRE((BuildUniqueUnitScalarRule({ "p", "r" }, { "greek", "phalanx", "hoplite" }, "base_attack", "add", 1, scalar) == 0 &&
+             scalar.property == UNIQUE_UNIT_SCALAR_BASE_ATTACK && scalar.operation == UNIQUE_UNIT_SCALAR_ADD && scalar.value == 1));
+    UNSCOPED_INFO("combat property in the scalar domain");
+    REQUIRE(BuildUniqueUnitScalarRule({ "p", "r" }, { "greek", "phalanx", "hoplite" }, "attack", "add", 1, scalar) != 0);
     NationSelectTextRule text{};
     const TextSelectors  unit{ "unique_unit", "greek", {}, {}, "phalanx", "hoplite", "unit" };
     UNSCOPED_INFO("maximum text");
@@ -1162,6 +1181,55 @@ void TestNavalAirUpgrade()
 
 } // namespace
 
+void TestEraUnitAbility()
+{
+    const RuleIdentity    ids{ "provider", "rule" };
+    EraAbilityReplacement built{};
+    for (const char* civilization : { "aztec", "roman", "greek", "mongolian", "chinese" })
+    {
+        UNSCOPED_INFO(civilization);
+        REQUIRE(BuildEraUnitAbility(ids, civilization, "ancient", "archers_plus_one_attack", built) == 0);
+        REQUIRE((built.replacementAbility == ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK && built.unlockEra == UNLOCK_ERA_ANCIENT));
+    }
+    UNSCOPED_INFO("China's Ancient cell maps to the synthetic ability");
+    REQUIRE((BuildEraUnitAbility(ids, "chinese", "ancient", "archers_plus_one_attack", built) == 0 &&
+             built.civilization == CIVILIZATION_CHINESE && built.replacementAbility == 0x10001));
+    const auto original = built;
+    for (const auto& [civilization, era, ability] : std::vector<std::array<std::string_view, 3>>{
+             { "china", "ancient", "archers_plus_one_attack" },
+             { "chinese", "medieval", "archers_plus_one_attack" },
+             { "chinese", "ancient", "knowledge_of_horseback_riding" },
+             { "chinese", "ancient", "horseback_riding" },
+             { "chinese", "ancient", "" } })
+    {
+        UNSCOPED_INFO(civilization << " " << era << " " << ability);
+        REQUIRE(BuildEraUnitAbility(ids, civilization, era, ability, built) == ERA_ABILITIES_ERR_INVALID_ARGUMENT);
+        REQUIRE(std::memcmp(&built, &original, sizeof(built)) == 0);
+    }
+    UNSCOPED_INFO("the Horseback kind rejects the unit ability");
+    REQUIRE(BuildEraTechnologyAbility(ids, "chinese", "ancient", "archers_plus_one_attack", built) == ERA_ABILITIES_ERR_INVALID_ARGUMENT);
+    UNSCOPED_INFO("the kind accepts only its own ability token, while text accepts both");
+    REQUIRE(IsContractToken("era_unit_ability", "ability", "archers_plus_one_attack"));
+    REQUIRE_FALSE(IsContractToken("era_unit_ability", "ability", "knowledge_of_horseback_riding"));
+    REQUIRE(IsContractToken("nation_select_text", "ability", "archers_plus_one_attack"));
+    REQUIRE(IsContractToken("nation_select_text", "ability", "knowledge_of_horseback_riding"));
+    REQUIRE(SupportedRuleParameterValues("era_unit_ability", "ability") == "archers_plus_one_attack");
+    REQUIRE(SupportedRuleParameterValues("era_unit_ability", "civilization") == SupportedRuleParameterValues("era_technology_ability", "civilization"));
+    REQUIRE(SupportedRuleParameterValues("era_unit_ability", "civilization").find("chinese") != std::string::npos);
+    NationSelectTextRule text{};
+    REQUIRE(BuildNationSelectTextRule(ids, { "era_ability", "chinese", "ancient", "archers_plus_one_attack", {}, {}, {} }, "Archers +1 Attack", text) == 0);
+    REQUIRE((text.civilization == CIVILIZATION_CHINESE && text.unlockEra == UNLOCK_ERA_ANCIENT && text.ability == ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK));
+    UNSCOPED_INFO("a published replacement and its text compose");
+    RulesBundle bundle;
+    bundle.rules.push_back({ 1, original });
+    bundle.rules.push_back({ 2, text });
+    REQUIRE(PublishRulesBundle(bundle).published);
+    REQUIRE(PublishRulesBundle(bundle).published);
+    EraAbilityCellEvaluation cell{};
+    REQUIRE(unique_era_abilities::TryEvaluate(CIVILIZATION_CHINESE, UNLOCK_ERA_ANCIENT, ERA_ABILITY_NEW_CITIES_PLUS_ONE_POPULATION, cell));
+    REQUIRE((cell.effectiveAbility == ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK && cell.replacementCount == 1));
+}
+
 TEST_CASE("rules_bundle_parity", "[ctest][rules-bundle]")
 {
     const rerevved::tests::ScopedRegistryReset registryScope;
@@ -1172,6 +1240,12 @@ TEST_CASE("rules_bundle_builders", "[ctest][rules-bundle]")
 {
     const rerevved::tests::ScopedRegistryReset registryScope;
     TestBuilders();
+}
+
+TEST_CASE("rules_bundle_era_unit_ability", "[ctest][rules-bundle]")
+{
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    TestEraUnitAbility();
 }
 
 TEST_CASE("rules_bundle_rollback", "[ctest][rules-bundle]")

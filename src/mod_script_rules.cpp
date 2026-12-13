@@ -45,6 +45,9 @@ const Schema schemas[] = {
     { "naval_city_attack", {} },
     { "naval_air_rank", {} },
     { "naval_air_upgrade", { "class", "slot", "name", "moniker", "description", "icon", "effect", "amount" } },
+    { "unit_body", { "identity", "body" } },
+    { "crossbow_archer_unit", { "attack", "defense", "production" } },
+    { "era_unit_ability", { "civilization", "unlock_era", "ability" } },
 };
 
 struct EffectRequest
@@ -498,12 +501,13 @@ private:
                     fail(locator, "field surface: invalid token");
                 }
             }
-            // Only a percent effect names its target, so `against` is optional.
-            const bool upgradeKind = kind == "naval_air_upgrade";
+            // Only a percent effect names its target, so `against` is optional; so is a Crossbow Archer `body`.
+            const bool upgradeKind  = kind == "naval_air_upgrade";
+            const bool crossbowKind = kind == "crossbow_archer_unit";
             for (const auto& item : record.entries)
             {
                 const auto& name = item.key.string;
-                if (name != "id" && name != "kind" && !(upgradeKind && name == "against") &&
+                if (name != "id" && name != "kind" && !(upgradeKind && name == "against") && !(crossbowKind && name == "body") &&
                     std::find(schema->fields.begin(), schema->fields.end(), name) == schema->fields.end() &&
                     std::find(textFields.begin(), textFields.end(), name) == textFields.end())
                 {
@@ -512,14 +516,14 @@ private:
             }
             const auto validate = [&](std::string_view name)
             {
-                if (name == "value" || name == "percentage_delta" || name == "amount" || name == "slot")
+                if (name == "value" || name == "percentage_delta" || name == "amount" || name == "slot" || name == "attack" || name == "defense" || name == "production")
                 {
                     integerField(record, name, locator);
                 }
                 else
                 {
                     const auto value    = name == "upgrades" ? upgradeField(record, locator) : stringField(record, name, locator);
-                    const bool freeText = name == "text" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
+                    const bool freeText = name == "text" || name == "body" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
                     if (!freeText && !IsContractToken(kind, name, value))
                     {
                         const auto supported = SupportedRuleParameterValues(kind, name);
@@ -537,6 +541,12 @@ private:
                                                                });
             if (hasAgainst)
                 validate("against");
+            const bool hasBody = crossbowKind && std::any_of(record.entries.begin(), record.entries.end(), [](const auto& item)
+                                                             {
+                                                                 return item.key.string == "body";
+                                                             });
+            if (hasBody)
+                validate("body");
             const auto s = [&](std::string_view name)
             {
                 return stringField(record, name, locator);
@@ -644,6 +654,33 @@ private:
                     }
                     break;
                 }
+                case 14:
+                    if (!unit_body_names::IsBodyNameValid(s("body")))
+                    {
+                        fail(locator, "field body: expected letters, digits and underscores followed by .xml, at most 63 characters");
+                    }
+                    status = BuildUnitBodyRule(ids, s("identity"), s("body"), mapped.emplace<unit_body_names::Rule>());
+                    break;
+                case 15:
+                {
+                    const int32_t attack     = n("attack");
+                    const int32_t defense    = n("defense");
+                    const int32_t production = n("production");
+                    if (attack < 0 || attack > crossbow_archer_unit::kMaximumStrength)
+                        fail(locator, "field attack: expected 0 to 127");
+                    if (defense < 0 || defense > crossbow_archer_unit::kMaximumStrength)
+                        fail(locator, "field defense: expected 0 to 127");
+                    if (production < crossbow_archer_unit::kMinimumProduction || production > crossbow_archer_unit::kMaximumProduction || production % crossbow_archer_unit::kProductionStep != 0)
+                        fail(locator, "field production: expected a multiple of 5 from 5 to 635");
+                    const std::string_view body = hasBody ? s("body") : std::string_view{};
+                    if (hasBody && !unit_body_names::IsBodyNameValid(body))
+                        fail(locator, "field body: expected letters, digits and underscores followed by .xml, at most 63 characters");
+                    status = BuildCrossbowArcherUnitRule(ids, attack, defense, production, body, mapped.emplace<crossbow_archer_unit::Rule>());
+                    break;
+                }
+                case 16:
+                    status = BuildEraUnitAbility(ids, s("civilization"), s("unlock_era"), s("ability"), mapped.emplace<EraAbilityReplacement>());
+                    break;
             }
             if (status != 0)
             {

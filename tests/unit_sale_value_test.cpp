@@ -47,7 +47,7 @@ uint32_t getWord(const uint8_t* in)
 struct Fixture final : sale::Memory
 {
     std::array<uint8_t, 84 * 256> units{};
-    std::array<uint8_t, 148 * 38> definitions{};
+    std::array<uint8_t, 148 * 39> definitions{};
     std::array<uint8_t, 8>        keys{};
     std::array<uint8_t, 4>        saved{};
     PPCContext                    context{};
@@ -325,7 +325,7 @@ TEST_CASE("unit sale preserves native membership and marker predicates", "[ctest
             f.Unit(7, 7, 255, 5);
             f.definitions[7 * 148 + 0x44] = 127;
             f.Unit(8, 255, 255, 5, 255);
-            f.Unit(9, 38, 255, 5, 2, 0x80000000);
+            f.Unit(9, 39, 255, 5, 2, 0x80000000);
             f.Unit(10, 255, 255, -1);
             f.units[6 * 84 + 5] = 255;
             putWord(f.units.data() + 10 * 84 + 0x50, 5);
@@ -601,7 +601,7 @@ TEST_CASE("unit sale falls back for nested self and unsupported cargo", "[ctest]
 {
     for (const bool credit : { false, true })
     {
-        for (const int type : { 21, 38, 255 })
+        for (const int type : { 21, 39, 255 })
         {
             CAPTURE(credit, type);
             Fixture f;
