@@ -1173,7 +1173,7 @@ void TestNavalAirRank()
     naval_air_rank::Rule built;
     std::memset(&built, 0xFF, sizeof(built));
     UNSCOPED_INFO("rank builder initializes request");
-    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, built) == 0 && built.structSize == sizeof(built)));
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, {}, built) == 0 && built.structSize == sizeof(built) && built.classMask == naval_air_rank::kClassAll));
     for (const int32_t reserved : built.reserved)
     {
         UNSCOPED_INFO("rank builder clears reserved fields");
@@ -1181,9 +1181,21 @@ void TestNavalAirRank()
     }
     naval_air_rank::Rule unchanged = built;
     UNSCOPED_INFO("rank builder rejects an empty rule ID and leaves the output unchanged");
-    REQUIRE((BuildNavalAirRankRule({ "test.rank", "" }, unchanged) == naval_air_rank::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "" }, {}, unchanged) == naval_air_rank::kInvalidArgument && std::memcmp(&unchanged, &built, sizeof(built)) == 0));
     UNSCOPED_INFO("rank builder rejects an uppercase provider ID");
-    REQUIRE(BuildNavalAirRankRule({ "Test.rank", "rank-gain" }, unchanged) == naval_air_rank::kInvalidArgument);
+    REQUIRE(BuildNavalAirRankRule({ "Test.rank", "rank-gain" }, {}, unchanged) == naval_air_rank::kInvalidArgument);
+    const std::string_view plane[]    = { "plane" };
+    const std::string_view both[]     = { "plane", "ship" };
+    const std::string_view repeated[] = { "ship", "ship" };
+    const std::string_view unknown[]  = { "boat" };
+    UNSCOPED_INFO("rank builder maps class tokens to the class mask");
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, plane, unchanged) == 0 && unchanged.classMask == naval_air_rank::kClassPlane));
+    REQUIRE((BuildNavalAirRankRule({ "test.rank", "rank-gain" }, both, unchanged) == 0 && unchanged.classMask == naval_air_rank::kClassAll));
+    const naval_air_rank::Rule mapped = unchanged;
+    UNSCOPED_INFO("rank builder rejects duplicate and unknown class tokens and leaves the output unchanged");
+    REQUIRE(BuildNavalAirRankRule({ "test.rank", "rank-gain" }, repeated, unchanged) == naval_air_rank::kInvalidArgument);
+    REQUIRE(BuildNavalAirRankRule({ "test.rank", "rank-gain" }, unknown, unchanged) == naval_air_rank::kInvalidArgument);
+    REQUIRE(std::memcmp(&unchanged, &mapped, sizeof(mapped)) == 0);
 
     const auto existing = fixtures();
     UNSCOPED_INFO("existing kinds before naval and air rank");

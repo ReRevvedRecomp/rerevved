@@ -109,7 +109,7 @@ class NavalAirRankContractTests(unittest.TestCase):
                 len(re.findall(rf"(?m)^{returns} {hook['name']}\(", source)), 1
             )
         self.assertEqual(source.count("REXCVAR_DEFINE_"), 0)
-        self.assertEqual(source.count("IsEnabled()"), 3)
+        self.assertEqual(source.count("EnabledClasses()"), 3)
 
     def test_kind_is_bound_in_schema_order(self) -> None:
         host = (ROOT / "src/mod_script_rules.cpp").read_text(encoding="utf-8")

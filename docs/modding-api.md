@@ -98,7 +98,7 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `naval_city_attack` | none |
 | `shore_ship_attack` | `units` (array) |
 | `unit_stealth` | `units` (array), `detectors` (array), `movement` |
-| `naval_air_rank` | none |
+| `naval_air_rank` | optional `classes` (array) |
 | `naval_air_upgrade` | `class`, `slot`, `name`, `moniker`, `description`, `icon`, `effect`, `amount`; optional `against` |
 | `unit_body` | `identity`, `body` |
 | `crossbow_archer_unit` | `attack`, `defense`, `production`, optional `body` |
@@ -136,9 +136,9 @@ combinations:
 | `surface` | `unique_unit`, `era_ability` |
 | `display_form` | `unit` |
 
-All fields are strings except the `upgrades`, `units`, and `detectors` arrays and
-numeric `value`, `percentage_delta`, `amount`, `attack`, `defense`, `production`, and
-`movement`. Numbers must be finite, exactly integral signed 32-bit values;
+All fields are strings except the `upgrades`, `units`, `detectors`, and `classes` arrays and
+numeric `value`, `percentage_delta`, `amount`, `attack`, `defense`, `production`,
+`movement`, and `slot`. Numbers must be finite, exactly integral signed 32-bit values;
 integral floats are accepted.
 Numeric strings and fractions are rejected. Percentage deltas are percentage
 points, and native domain validation still applies.
@@ -555,8 +555,11 @@ movement rules.
 ## Naval and air rank rule
 
 The `naval_air_rank` kind in `rerevved.rules` version 1 lets ships, Bomber and
-Fighter earn Veteran rank from combat. It has no fields beyond `id` and `kind`.
-Declare `requires = ["naval_air_rank"]` in the Lua payload manifest and return:
+Fighter earn Veteran rank from combat. The optional `classes` field is a
+dense array of one or two distinct strings from `"ship"` (types 19 to 23) and
+`"plane"` (Bomber and Fighter). Without it the rule covers both classes. An
+unknown string, an empty array, a duplicate or a value that is not an array is
+rejected. Declare `requires = ["naval_air_rank"]` in the Lua payload manifest and return:
 
 ```lua
 return {
@@ -567,9 +570,11 @@ return {
 }
 ```
 
-While at least one such rule is published, the behavior is on. Several
-provider and rule identities may coexist; identical normalized replay is
-idempotent. With no rule, or while Standard Rules suspend mod rules, the game
+Rank is on for a class while at least one published rule covers it, so rules
+from several providers union their classes. For example,
+`{ id = "ships", kind = "naval_air_rank", classes = { "ship" } }` turns rank on
+for ships and leaves Bomber and Fighter native. Several provider and rule
+identities may coexist; identical normalized replay is idempotent. With no rule, or while Standard Rules suspend mod rules, the game
 is exactly native.
 
 Natively the combat result function computes a rank-gain flag that is 0 for any
@@ -577,7 +582,8 @@ unit whose definition flag word (`0x82F700D8 + 148 * type + 0x50`) has bit `0x2`
 or `0x4`, so those units never gain rank. Two hooks clear that test, one for
 the attacker (`0x82CD8408`, before the displaced `cmpwi cr6,r5,0`) and one for
 the defender (`0x82CD8A78`, before the displaced `cmpwi cr6,r6,0`). The test
-passes only for unit types 19 to 23 (ships), 25 (Bomber) and 26 (Fighter). ICBM
+passes only for unit types 19 to 23 (ships), 25 (Bomber) and 26 (Fighter), and
+only while rank is on for the type's class. ICBM
 (type 27) also has bit `0x4` and stays native, as does every other type. The
 other conditions of the gate stay in force: the Militia exclusion, a nonzero
 attack value and the win-count conditions.
@@ -595,7 +601,7 @@ test and has no timeout when the unit's model lacks that clip. Galleon, Cruiser
 and Battleship carry it and play it natively. Submarine and Galley do not, so a
 hook at the clip choice (`0x82D6252C`, r29 the clip) plays their dance clip 61
 instead. Bomber and Fighter carry neither clip, and the same hook plays their
-fidget clip 2. The rank, the advisor message and the other effects of the arm
+fidget clip 2. The hook acts for a type only while rank is on for its class. The rank, the advisor message and the other effects of the arm
 stay native.
 
 The hooks are in [naval_air_rank_hooks.toml](../config/naval_air_rank_hooks.toml)
@@ -612,9 +618,10 @@ manifests, not observed playing.
 The `naval_air_upgrade` kind in `rerevved.rules` version 1 publishes an Elite
 upgrade that ships (types 19 to 23) or aircraft (Bomber 25, Fighter 26) can
 choose through the native upgrade prompt. It extends the
-[naval and air rank rule](#naval-and-air-rank-rule): the upgrade hooks act only
-while a `naval_air_rank` rule is published as well, because the units never
-reach Elite without it. Declare `requires = ["naval_air_upgrade", "naval_air_rank"]`
+[naval and air rank rule](#naval-and-air-rank-rule): the upgrade rules of a class
+have effect only while a `naval_air_rank` rule covers that class, because the
+units never reach Elite without it. With rank on for ships only, ship upgrade
+rules work and plane upgrade rules do nothing, and the reverse for planes. Declare `requires = ["naval_air_upgrade", "naval_air_rank"]`
 and return, for example:
 
 ```lua

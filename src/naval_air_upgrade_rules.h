@@ -99,7 +99,8 @@ struct Snapshot
 };
 
 const Snapshot* Current() noexcept;
-// nullptr unless a naval_air_rank rule is published as well: the units never reach Elite without it.
+// The rules of the classes a published naval_air_rank rule covers, or nullptr when there are none:
+// the units never reach Elite without rank.
 const Snapshot* Active() noexcept;
 
 // -1 for every type that keeps native behavior (ICBM and the land units).

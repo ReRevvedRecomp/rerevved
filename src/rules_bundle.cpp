@@ -367,6 +367,8 @@ constexpr Token stealthUnits[] = {
     { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 }, { "submarine", 19 }, { "battleship", 23 }
 };
 
+constexpr Token rankClasses[] = { { "ship", naval_air_rank::kClassShip }, { "plane", naval_air_rank::kClassPlane } };
+
 constexpr Token upgradeClasses[] = { { "ship", naval_air_upgrade::kClassShip }, { "plane", naval_air_upgrade::kClassPlane } };
 // The nine native upgrade icon keys, in native index order. Any other valid key is a package key.
 constexpr Token upgradeIcons[] = {
@@ -649,12 +651,21 @@ int32_t BuildUnitStealthRule(RuleIdentity ids, std::span<const std::string_view>
     return unit_stealth::NormalizeRequest(&rule, out);
 }
 
-int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept
+int32_t BuildNavalAirRankRule(RuleIdentity ids, std::span<const std::string_view> classes, naval_air_rank::Rule& out) noexcept
 {
     naval_air_rank::Rule rule{};
     if (!initialize(ids, rule))
     {
         return naval_air_rank::kInvalidArgument;
+    }
+    for (const auto name : classes)
+    {
+        int32_t bit = 0;
+        if (!mapToken(name, rankClasses, bit) || (rule.classMask & bit) != 0)
+        {
+            return naval_air_rank::kInvalidArgument;
+        }
+        rule.classMask |= bit;
     }
     return naval_air_rank::NormalizeRequest(&rule, out);
 }
@@ -727,6 +738,10 @@ bool IsContractToken(std::string_view kind, std::string_view field, std::string_
     if (kind == "unit_stealth")
     {
         return (field == "units" || field == "detectors") && containsToken(stealthUnits, value);
+    }
+    if (kind == "naval_air_rank")
+    {
+        return field == "classes" && containsToken(rankClasses, value);
     }
     if (kind == "naval_air_upgrade")
     {
@@ -825,6 +840,15 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
         if (field == "units" || field == "detectors")
         {
             for (const auto& token : stealthUnits)
+                append(token.name);
+        }
+        return values;
+    }
+    if (kind == "naval_air_rank")
+    {
+        if (field == "classes")
+        {
+            for (const auto& token : rankClasses)
                 append(token.name);
         }
         return values;

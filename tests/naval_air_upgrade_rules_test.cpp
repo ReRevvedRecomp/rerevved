@@ -3,6 +3,7 @@
 #include "registry_scope.hpp"
 
 #include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
 #include <cstring>
@@ -71,10 +72,11 @@ void publishFixture()
     REQUIRE(publishAll(rules) == 0);
 }
 
-void enableRank()
+void enableRank(int32_t classes = 0)
 {
     rerevved::naval_air_rank::Rule request{};
     request.structSize = sizeof(request);
+    request.classMask  = classes;
     std::snprintf(request.providerId, sizeof(request.providerId), "test.rank");
     std::snprintf(request.ruleId, sizeof(request.ruleId), "rank-gain");
     rerevved::naval_air_rank::Rule normalized{};
@@ -484,6 +486,49 @@ TEST_CASE("naval_air_upgrade_decisions", "[ctest][naval-air-upgrade-rules]")
         memory.unit(1, 3, 25);
         REQUIRE(UnitGateFlags(memory, Active(), Memory::offsetOf(1, 3), 0x4) == 0x4);
         REQUIRE(UnitClassOf(memory, Active(), 1, 3) == -1);
+    }
+
+    SECTION("rank for one class leaves the other class's upgrade rules without effect")
+    {
+        namespace rank = rerevved::naval_air_rank;
+        memory.unit(1, 1, 20, bit(9));
+        memory.unit(1, 2, 25, bit(10));
+
+        rerevved::tests::ResetAllRegistries();
+        REQUIRE(publishAll(std::array{ rule("ship-a", kClassShip, 0), rule("plane-a", kClassPlane, 1) }) == 0);
+        REQUIRE(Active() == nullptr);
+
+        enableRank(rank::kClassShip);
+        REQUIRE(Active() != nullptr);
+        REQUIRE(Active()->SlotMask(kClassShip) == bit(0));
+        REQUIRE(Active()->SlotMask(kClassPlane) == 0);
+        REQUIRE(Active()->Find(kClassShip, 0) != nullptr);
+        REQUIRE(Active()->Find(kClassPlane, 1) == nullptr);
+        REQUIRE(UpgradeGateFlags(Active(), 19, 0x2) == 0);
+        REQUIRE(UpgradeGateFlags(Active(), 25, 0x4) == 0x4);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 1) == kClassShip);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 2) == -1);
+        REQUIRE(HeldRule(memory, Active(), Memory::offsetOf(1, 1), 9) != nullptr);
+        REQUIRE(HeldRule(memory, Active(), Memory::offsetOf(1, 2), 10) == nullptr);
+        int32_t index = 0;
+        REQUIRE(PickCandidate(memory, Active(), 1, 1, 0, index));
+        REQUIRE_FALSE(PickCandidate(memory, Active(), 1, 2, 0, index));
+
+        rerevved::tests::ResetAllRegistries();
+        REQUIRE(publishAll(std::array{ rule("ship-a", kClassShip, 0), rule("plane-a", kClassPlane, 1) }) == 0);
+        enableRank(rank::kClassPlane);
+        REQUIRE(Active() != nullptr);
+        REQUIRE(Active()->SlotMask(kClassShip) == 0);
+        REQUIRE(Active()->SlotMask(kClassPlane) == bit(1));
+        REQUIRE(UpgradeGateFlags(Active(), 19, 0x2) == 0x2);
+        REQUIRE(UpgradeGateFlags(Active(), 25, 0x4) == 0);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 1) == -1);
+        REQUIRE(UnitClassOf(memory, Active(), 1, 2) == kClassPlane);
+
+        rerevved::tests::ResetAllRegistries();
+        REQUIRE(publishAll(std::array{ rule("ship-a", kClassShip, 0) }) == 0);
+        enableRank(rank::kClassPlane);
+        REQUIRE(Active() == nullptr);
     }
 
     SECTION("the unit record decides the arm flags and bad records fall back")

@@ -1088,6 +1088,44 @@ void TestNavalAirRank()
     const auto                     missing = host->Publish({ "package", "main.lua", "rerevved.rules", 1, undeclared, decode(source) });
     UNSCOPED_INFO("rank kind must be declared");
     REQUIRE((!missing.published && missing.stage == ModScriptStage::kSchema && snapshot() == before));
+
+    reset();
+    UNSCOPED_INFO("a rank rule without classes covers both classes");
+    REQUIRE((publishSource(source).published && naval_air_rank::EnabledClasses() == naval_air_rank::kClassAll));
+    reset();
+    const std::string shipSource = "return { provider_id='test.rank', rules = { { id='ship-rank', kind='naval_air_rank', classes={'ship'} } } }";
+    UNSCOPED_INFO("Lua enables rank for the listed class only");
+    REQUIRE(publishSource(shipSource).published);
+    const auto classes = naval_air_rank::EnabledClasses();
+    REQUIRE(classes == naval_air_rank::kClassShip);
+    REQUIRE(naval_air_rank::RankGateFlags(classes, 21, 0x1A) == 0);
+    REQUIRE(naval_air_rank::RankGateFlags(classes, 25, 0xC) == 0x4);
+    const auto shipBefore = snapshot();
+    UNSCOPED_INFO("Lua classes replay is idempotent");
+    REQUIRE((publishSource(shipSource).published && snapshot() == shipBefore && naval_air_rank::RuleCount() == 1));
+    const std::string planeSource = "return { provider_id='test.rank', rules = { { id='plane-rank', kind='naval_air_rank', classes={'plane'} } } }";
+    UNSCOPED_INFO("rank rules from separate packages union their classes");
+    REQUIRE(publishSource(planeSource).published);
+    REQUIRE(naval_air_rank::EnabledClasses() == naval_air_rank::kClassAll);
+    reset();
+    REQUIRE(publishSource(shipSource).published);
+    const auto classesBefore = snapshot();
+    const auto rejectClasses = [&](const std::string& value, std::string_view diagnostic)
+    {
+        const auto result = publishSource("local function declarations()\n" + shipSource + "\nend\nlocal bundle = declarations()\nbundle.rules[1].classes = " + value + "\nreturn bundle");
+        UNSCOPED_INFO("invalid classes left all registries intact: " << result.message);
+        REQUIRE((!result.published && result.stage == ModScriptStage::kSchema && result.message.find(diagnostic) != std::string::npos && snapshot() == classesBefore));
+    };
+    const std::string supportedClasses = "supported values: ship, plane";
+    const std::string classesShape     = "field classes: expected dense array of 1 to 2 distinct classes; " + supportedClasses;
+    rejectClasses("{}", classesShape);
+    rejectClasses("'ship'", classesShape);
+    rejectClasses("{[2]='ship'}", classesShape);
+    rejectClasses("{'ship','plane','ship'}", classesShape);
+    rejectClasses("{7}", classesShape);
+    rejectClasses("{'boat'}", "field classes: unsupported value; " + supportedClasses);
+    rejectClasses("{'Ship'}", "field classes: unsupported value; " + supportedClasses);
+    rejectClasses("{'ship','ship'}", "field classes: duplicate value ship; " + supportedClasses);
 }
 
 void TestNavalAirUpgrade()

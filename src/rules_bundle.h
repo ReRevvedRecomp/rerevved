@@ -158,7 +158,8 @@ int32_t BuildCityFoundingUnitRule(RuleIdentity ids, bool enable, city_founding_u
 int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out) noexcept;
 int32_t BuildShoreShipAttackRule(RuleIdentity ids, std::span<const std::string_view> units, shore_ship_attack::Rule& out) noexcept;
 int32_t BuildUnitStealthRule(RuleIdentity ids, std::span<const std::string_view> units, std::span<const std::string_view> detectors, int32_t movement, unit_stealth::Rule& out) noexcept;
-int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept;
+// An empty `classes` selects both classes.
+int32_t BuildNavalAirRankRule(RuleIdentity ids, std::span<const std::string_view> classes, naval_air_rank::Rule& out) noexcept;
 // On failure `reason`, when given, is "field: reason".
 int32_t BuildNavalAirUpgradeRule(RuleIdentity ids, const UpgradeFields& fields, naval_air_upgrade::Rule& out, const char** reason = nullptr) noexcept;
 int32_t BuildUnitBodyRule(RuleIdentity ids, std::string_view identity, std::string_view body, unit_body_names::Rule& out) noexcept;

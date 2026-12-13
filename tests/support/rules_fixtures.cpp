@@ -214,9 +214,9 @@ std::string snapshot()
         bytes.append(reinterpret_cast<const char*>(&movement), sizeof(movement));
     }
     const auto rankCount   = naval_air_rank::RuleCount();
-    const bool rankEnabled = naval_air_rank::IsEnabled();
+    const auto rankClasses = naval_air_rank::EnabledClasses();
     bytes.append(reinterpret_cast<const char*>(&rankCount), sizeof(rankCount));
-    bytes.append(reinterpret_cast<const char*>(&rankEnabled), sizeof(rankEnabled));
+    bytes.append(reinterpret_cast<const char*>(&rankClasses), sizeof(rankClasses));
     const auto upgradeCount   = naval_air_upgrade::RuleCount();
     const bool upgradeEnabled = naval_air_upgrade::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&upgradeCount), sizeof(upgradeCount));

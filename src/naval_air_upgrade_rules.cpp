@@ -20,8 +20,10 @@ std::atomic<bool> published{ false };
 // Snapshots are never freed while the process runs: a hook may still hold the
 // previous pointer when a commit publishes the next one.
 std::atomic<const Snapshot*>           current{ nullptr };
+std::atomic<const Snapshot*>           currentShips{ nullptr };
+std::atomic<const Snapshot*>           currentPlanes{ nullptr };
 std::vector<std::unique_ptr<Snapshot>> retired;
-std::unique_ptr<Snapshot>              pending;
+std::unique_ptr<Snapshot>              pending[3];
 
 constexpr uint32_t kUnitTable      = 0x830F2BF0;
 constexpr uint32_t kUnitStride     = 0x54;
@@ -183,12 +185,16 @@ bool anyHeld(const Snapshot* snapshot, const UnitView& unit, int32_t effect)
     return false;
 }
 
-std::unique_ptr<Snapshot> makeSnapshot(const std::vector<Rule>& rules)
+std::unique_ptr<Snapshot> makeSnapshot(const std::vector<Rule>& rules, uint32_t classes)
 {
     auto snapshot = std::make_unique<Snapshot>();
     std::memset(snapshot.get(), 0, sizeof(Snapshot));
     for (const auto& rule : rules)
     {
+        if (!(classes & (1u << rule.unitClass)))
+        {
+            continue;
+        }
         snapshot->rules[rule.unitClass][rule.slot] = rule;
         snapshot->slotMask[rule.unitClass] |= 1u << rule.slot;
     }
@@ -339,7 +345,10 @@ std::unique_lock<std::shared_mutex> AcquirePublicationLock()
 int32_t BuildCandidate(std::span<const Rule> requests, std::vector<Rule>& candidate, size_t& failingOffset, void (*checkpoint)(), std::span<const Rule> removed, bool exclusive)
 {
     failingOffset = 0;
-    pending.reset();
+    for (auto& snapshot : pending)
+    {
+        snapshot.reset();
+    }
     if (checkpoint)
     {
         checkpoint();
@@ -393,8 +402,13 @@ int32_t BuildCandidate(std::span<const Rule> requests, std::vector<Rule>& candid
         {
             checkpoint();
         }
-        retired.reserve(retired.size() + 1);
-        pending = makeSnapshot(candidate);
+        retired.reserve(retired.size() + 3);
+        auto all    = makeSnapshot(candidate, naval_air_rank::kClassAll);
+        auto ships  = makeSnapshot(candidate, naval_air_rank::kClassShip);
+        auto planes = makeSnapshot(candidate, naval_air_rank::kClassPlane);
+        pending[0]  = std::move(all);
+        pending[1]  = std::move(ships);
+        pending[2]  = std::move(planes);
     }
     return 0;
 }
@@ -403,13 +417,19 @@ void CommitCandidate(std::vector<Rule>& candidate) noexcept
 {
     registry.swap(candidate);
     published.store(!registry.empty(), std::memory_order_release);
-    const Snapshot* next = pending.get();
-    if (pending)
+    const Snapshot* next[3]{};
+    for (size_t i = 0; i < 3; ++i)
     {
-        // BuildCandidate reserved the room, so this cannot allocate.
-        retired.push_back(std::move(pending));
+        next[i] = pending[i].get();
+        if (pending[i])
+        {
+            // BuildCandidate reserved the room, so this cannot allocate.
+            retired.push_back(std::move(pending[i]));
+        }
     }
-    current.store(registry.empty() ? nullptr : next, std::memory_order_release);
+    current.store(registry.empty() ? nullptr : next[0], std::memory_order_release);
+    currentShips.store(registry.empty() ? nullptr : next[1], std::memory_order_release);
+    currentPlanes.store(registry.empty() ? nullptr : next[2], std::memory_order_release);
 }
 
 void ResetForTests()
@@ -418,7 +438,12 @@ void ResetForTests()
     registry.clear();
     published.store(false, std::memory_order_release);
     current.store(nullptr, std::memory_order_release);
-    pending.reset();
+    currentShips.store(nullptr, std::memory_order_release);
+    currentPlanes.store(nullptr, std::memory_order_release);
+    for (auto& snapshot : pending)
+    {
+        snapshot.reset();
+    }
     retired.clear();
     shownClass = -1;
 }
@@ -430,8 +455,11 @@ const Snapshot* Current() noexcept
 
 const Snapshot* Active() noexcept
 {
-    const Snapshot* snapshot = Current();
-    return snapshot && naval_air_rank::IsEnabled() ? snapshot : nullptr;
+    const uint32_t  classes  = naval_air_rank::EnabledClasses();
+    const Snapshot* snapshot = classes == naval_air_rank::kClassAll ? Current() : classes == naval_air_rank::kClassShip ? currentShips.load(std::memory_order_acquire)
+                                                                              : classes == naval_air_rank::kClassPlane  ? currentPlanes.load(std::memory_order_acquire)
+                                                                                                                        : nullptr;
+    return snapshot && (snapshot->SlotMask(kClassShip) | snapshot->SlotMask(kClassPlane)) ? snapshot : nullptr;
 }
 
 int32_t ClassOfType(int32_t type) noexcept

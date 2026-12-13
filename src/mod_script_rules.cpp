@@ -140,7 +140,7 @@ std::vector<std::string_view> unitListField(const Value& table, std::string_view
 {
     const auto  supported = SupportedRuleParameterValues(kind, name);
     const auto  label     = "field " + std::string(name);
-    const auto  shape     = label + ": expected dense array of " + std::to_string(minimum) + " to " + std::to_string(maximum) + " distinct units; supported values: " + supported;
+    const auto  shape     = label + ": expected dense array of " + std::to_string(minimum) + " to " + std::to_string(maximum) + " distinct " + std::string(name == "classes" ? "classes" : "units") + "; supported values: " + supported;
     const auto& value     = field(table, name, locator);
     if (value.type != Type::kTable || value.entries.size() < minimum || value.entries.size() > maximum)
     {
@@ -537,10 +537,11 @@ private:
             // Only a percent effect names its target, so `against` is optional; so is a Crossbow Archer `body`.
             const bool upgradeKind  = kind == "naval_air_upgrade";
             const bool crossbowKind = kind == "crossbow_archer_unit";
+            const bool rankKind     = kind == "naval_air_rank";
             for (const auto& item : record.entries)
             {
                 const auto& name = item.key.string;
-                if (name != "id" && name != "kind" && !(upgradeKind && name == "against") && !(crossbowKind && name == "body") &&
+                if (name != "id" && name != "kind" && !(upgradeKind && name == "against") && !(crossbowKind && name == "body") && !(rankKind && name == "classes") &&
                     std::find(schema->fields.begin(), schema->fields.end(), name) == schema->fields.end() &&
                     std::find(textFields.begin(), textFields.end(), name) == textFields.end())
                 {
@@ -549,7 +550,9 @@ private:
             }
             const auto unitList = [&](std::string_view name)
             {
-                return unitListField(record, kind, name, name == "detectors" ? 0 : 1, kind == "unit_stealth" ? 14 : 12, locator);
+                return unitListField(record, kind, name, name == "detectors" ? 0 : 1, rankKind ? 2 : kind == "unit_stealth" ? 14
+                                                                                                                            : 12,
+                                     locator);
             };
             const auto validate = [&](std::string_view name)
             {
@@ -557,7 +560,7 @@ private:
                 {
                     integerField(record, name, locator);
                 }
-                else if (name == "units" || name == "detectors")
+                else if (name == "units" || name == "detectors" || name == "classes")
                 {
                     unitList(name);
                 }
@@ -588,6 +591,12 @@ private:
                                                              });
             if (hasBody)
                 validate("body");
+            const bool hasClasses = rankKind && std::any_of(record.entries.begin(), record.entries.end(), [](const auto& item)
+                                                            {
+                                                                return item.key.string == "classes";
+                                                            });
+            if (hasClasses)
+                validate("classes");
             const auto s = [&](std::string_view name)
             {
                 return stringField(record, name, locator);
@@ -700,8 +709,11 @@ private:
                     break;
                 }
                 case 14:
-                    status = BuildNavalAirRankRule(ids, mapped.emplace<naval_air_rank::Rule>());
+                {
+                    const auto classes = hasClasses ? unitList("classes") : std::vector<std::string_view>{};
+                    status             = BuildNavalAirRankRule(ids, classes, mapped.emplace<naval_air_rank::Rule>());
                     break;
+                }
                 case 15:
                 {
                     const UpgradeFields fields{ s("class"), s("icon"), s("effect"), hasAgainst ? s("against") : std::string_view{}, s("name"), s("moniker"), s("description"), n("slot"), n("amount") };
