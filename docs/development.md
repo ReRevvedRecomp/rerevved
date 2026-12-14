@@ -189,7 +189,8 @@ captures and proofs of draw cost, movie references and shader literal captures)
 stay out of the default registration and run directly by exact name or
 `"[renderer-research]"`. To schedule them through CTest, with the same device
 lock, timeouts and a `renderer-research` label, configure with
-`-DREREVVED_REGISTER_RESEARCH_TESTS=ON`. The `[release-smoke]` cases and
+`-DREREVVED_REGISTER_RESEARCH_TESTS=ON`, which also compiles the six
+research benchmark sources. The `[release-smoke]` cases and
 `native_app_hidden` carry the `release-smoke` label, so
 `ctest -L release-smoke -j 2` runs the native release smoke set.
 `native_app_hidden` runs the separate `rerevved_native_app_smoke` executable,

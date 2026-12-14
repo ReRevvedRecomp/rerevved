@@ -181,3 +181,46 @@ TEST_CASE("pause_menu_host_actions_are_optional", "[ctest][pause-menu]")
 
     CHECK(quits == 1);
 }
+
+TEST_CASE("pause_menu_quit_thread_diagnostic", "[ctest][pause-menu]")
+{
+    constexpr uint32_t device  = 0x40000000;
+    constexpr uint32_t section = device + pm::kDeviceCriticalSectionOffset;
+    constexpr uint32_t self    = 0x70001000;
+
+    const auto reader = [&](uint32_t owner, int32_t recursion)
+    {
+        return [=](uint32_t address) -> std::optional<uint32_t>
+        {
+            if (address == section + pm::kCriticalSectionOwner)
+                return owner;
+            if (address == section + pm::kCriticalSectionRecursion)
+                return static_cast<uint32_t>(recursion);
+            return std::nullopt;
+        };
+    };
+
+    pm::QuitThreadObservation observation;
+    observation.guestThread     = self;
+    observation.hookDepthTotal  = 2;
+    observation.hookDepthStable = true;
+
+    pm::ObserveDeviceCriticalSection(reader(self, 1), device, observation);
+    CHECK(observation.csOwner == *observation.guestThread);
+    CHECK(pm::FormatQuitThreadReceipt(observation) ==
+          "Native exit menu thread: guest_thread=70001000 device_cs_owner=70001000 device_cs_recursion=1 "
+          "ring_lease_held=unknown hook_depth_total=2 hook_depth_stable=1");
+
+    pm::ObserveDeviceCriticalSection(reader(0x70002000, 3), device, observation);
+    CHECK(observation.csOwner != *observation.guestThread);
+    CHECK(pm::FormatQuitThreadReceipt(observation).find("device_cs_owner=70002000 device_cs_recursion=3") != std::string::npos);
+
+    pm::ObserveDeviceCriticalSection(reader(0, 0), device, observation);
+    CHECK(pm::FormatQuitThreadReceipt(observation).find("device_cs_owner=none device_cs_recursion=0") != std::string::npos);
+
+    pm::ObserveDeviceCriticalSection(reader(self, 1), 0, observation);
+    observation.guestThread.reset();
+    CHECK(pm::FormatQuitThreadReceipt(observation) ==
+          "Native exit menu thread: guest_thread=unknown device_cs_owner=unreadable device_cs_recursion=unreadable "
+          "ring_lease_held=unknown hook_depth_total=2 hook_depth_stable=1");
+}

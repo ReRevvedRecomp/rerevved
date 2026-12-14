@@ -148,3 +148,9 @@ registers = ["r30"]
 address = 0x826ABF94
 name = "EndDeferredSwap"
 registers = ["r30"]
+
+# The first instruction after the worker leaves G+0x3A60, which every pass through
+# 0x826ABF5C reaches.
+[[midasm_hook]]
+address = 0x826ABF9C
+name = "LeaveDeferredSwapSection"

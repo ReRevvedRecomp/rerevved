@@ -10,26 +10,38 @@ namespace rerevved::gpu::guest_d3d
 inline constexpr std::uint32_t kIndexedBufferTilingOffset = 0x2ABC;
 inline constexpr std::uint8_t  kIndexedBufferTilingMask   = 0x21;
 inline constexpr std::uint8_t  kIndexedBufferTiledByte    = 0x21;
+// The tiled-record byte with the Z prepass bit 0x40. The root's tiled branch tests only bit 0x01 of
+// this byte, so the root runs as for 0x21; only 0x826ADD88 and 0x826AC8C8 read 0x40, behind the dirty words.
+inline constexpr std::uint8_t kIndexedBufferTiledPrepassByte = 0x61;
 
 constexpr bool IndexedBufferTilingAdmits(std::uint8_t tilingByte) noexcept
 {
     return (tilingByte & kIndexedBufferTilingMask) == 0;
 }
 
-// Reads one big-endian guest word as a host value; false when unreadable.
 using IndexedBufferWordReader = bool (*)(const std::uint8_t* base, std::uint32_t address, std::uint32_t& value);
 
 enum class IndexedBufferGate : std::uint8_t
 {
-    Admit,       // tiling byte clear: the untiled path
-    TilingSet,   // another set tiling byte: the tile-record branch may run
-    TiledRecord, // the tiling byte is exactly kIndexedBufferTiledByte
-    Unreadable,  // the tiling word could not be read
+    Admit,
+    TilingSet,
+    TiledRecord,
+    TiledPrepassRecord,
+    Unreadable,
 };
 
-// The single admission test for an IndexedBuffer root, read by the consuming
-// path and by the developer effect probe, so both agree on which roots are
-// untiled and which are the tiled-record ones.
-IndexedBufferGate IndexedBufferConsumeGate(IndexedBufferWordReader read, const std::uint8_t* base, std::uint32_t graphics) noexcept;
+inline IndexedBufferGate IndexedBufferGateFromWord(std::uint32_t word, std::uint8_t* tilingByte = nullptr) noexcept
+{
+    const auto tiling = static_cast<std::uint8_t>(word >> 24);
+    if (tilingByte)
+        *tilingByte = tiling;
+    if (tiling == kIndexedBufferTiledByte)
+        return IndexedBufferGate::TiledRecord;
+    if (tiling == kIndexedBufferTiledPrepassByte)
+        return IndexedBufferGate::TiledPrepassRecord;
+    return IndexedBufferTilingAdmits(tiling) ? IndexedBufferGate::Admit : IndexedBufferGate::TilingSet;
+}
+
+IndexedBufferGate IndexedBufferConsumeGate(IndexedBufferWordReader read, const std::uint8_t* base, std::uint32_t graphics, std::uint8_t* tilingByte = nullptr) noexcept;
 
 } // namespace rerevved::gpu::guest_d3d

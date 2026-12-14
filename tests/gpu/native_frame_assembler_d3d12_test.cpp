@@ -72,7 +72,7 @@ NativeGameplayShaderInterface solidShader(const std::filesystem::path& capture)
 struct RendererProducer final : INativeFrameProducer
 {
     NativeRendererD3D12&                                    renderer;
-    ID3D12Fence*                                            fence = nullptr;
+    std::shared_ptr<NativeGpuTimeline>                      timeline;
     std::vector<std::shared_future<NativeDrawReplayResult>> terminals, terminalRecordings, prefixRecordings;
     std::size_t                                             prefixes        = 0;
     bool                                                    inspectSurfaces = false;
@@ -85,15 +85,10 @@ struct RendererProducer final : INativeFrameProducer
 
     explicit RendererProducer(NativeRendererD3D12& value)
     : renderer(value)
-    , fence(value.AcquireStreamFence())
+    , timeline(value.AcquireStreamTimeline())
     {
         UNSCOPED_INFO("the started stream exposes its fence");
-        REQUIRE(fence != nullptr);
-    }
-
-    ~RendererProducer() override
-    {
-        fence->Release();
+        REQUIRE(timeline != nullptr);
     }
 
     bool QueueFrame(NativeRenderFrame frame, std::shared_future<NativeDrawReplayResult>& completion, std::string& error) override
@@ -134,13 +129,13 @@ struct RendererProducer final : INativeFrameProducer
 
     std::uint64_t CompletedFence() const override
     {
-        return fence->GetCompletedValue();
+        return timeline->Completed();
     }
 
     // As the app session waits: on the stream fence's completion event.
     std::uint64_t WaitFence(std::uint64_t value, std::chrono::steady_clock::time_point deadline) const override
     {
-        return WaitStreamFence(fence, value, deadline);
+        return timeline->Wait(value, deadline);
     }
 };
 
@@ -899,14 +894,14 @@ std::array<std::vector<std::uint8_t>, 2> saturatedRun(bool hold, bool eager = fa
     UNSCOPED_INFO("the shared device");
     REQUIRE(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&shared))));
     std::uint64_t leases  = 0;
-    const auto    publish = [&leases](ID3D12Resource*, ID3D12Fence*, std::uint64_t)
+    const auto    publish = [&leases](NativeOutputHandle, NativeOutputCompletion)
     {
         auto lease = std::make_shared<NativeOutputLease>(++leases);
         lease->Cancel();
         return lease;
     };
     UNSCOPED_INFO("saturated stream: " + error);
-    REQUIRE(stream.StartTitleDrawStream(error, shared.Get(), publish));
+    REQUIRE(stream.StartTitleDrawStream(error, D3D12GraphicsDevice(shared.Get()), publish));
     {
         auto*                queue = rerevved::gpu::detail::NativeRenderFrameTestAccess::Queue(stream);
         ComPtr<ID3D12Device> device;
@@ -1802,14 +1797,14 @@ void checkOrderedSurfaceVersions(bool graph = false, bool staged = false)
     NativeRendererD3D12  stream;
     ComPtr<ID3D12Device> shared;
     REQUIRE(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&shared))));
-    const auto publish = [&offers](ID3D12Resource*, ID3D12Fence*, std::uint64_t)
+    const auto publish = [&offers](NativeOutputHandle, NativeOutputCompletion)
     {
         auto lease = std::make_shared<NativeOutputLease>(++offers);
         lease->Cancel();
         return lease;
     };
     UNSCOPED_INFO("the ordered surface stream: " + error);
-    REQUIRE(stream.StartTitleDrawStream(error, shared.Get(), publish));
+    REQUIRE(stream.StartTitleDrawStream(error, D3D12GraphicsDevice(shared.Get()), publish));
     if (staged && !stream.CastableGuestWordTextures())
     {
         stream.Shutdown();
@@ -2665,7 +2660,7 @@ void checkOrderedGraphTiling()
     NativeRendererD3D12  stream;
     ComPtr<ID3D12Device> shared;
     REQUIRE(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&shared))));
-    REQUIRE(stream.StartTitleDrawStream(error, shared.Get(), [&](ID3D12Resource*, ID3D12Fence*, std::uint64_t)
+    REQUIRE(stream.StartTitleDrawStream(error, D3D12GraphicsDevice(shared.Get()), [&](NativeOutputHandle, NativeOutputCompletion)
                                         {
                                             auto lease = std::make_shared<NativeOutputLease>(++offers);
                                             lease->Cancel();

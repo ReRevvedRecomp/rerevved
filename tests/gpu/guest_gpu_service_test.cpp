@@ -3,10 +3,14 @@
 #include "gpu/completion/guest_progress_hooks.h"
 #include "gpu/guest_d3d/clear_consume.h"
 #include "gpu/guest_d3d/clear_derive.h"
+#include "gpu/guest_d3d/drain_census.h"
 #include "gpu/guest_d3d/guest_render_capture.h"
 #include "gpu/guest_d3d/native_frame_assembler.h"
+#include "gpu/guest_d3d/original_census.h"
 #include "gpu/guest_d3d/resolve_consume.h"
 #include "gpu/guest_d3d/resolve_derive.h"
+#include "gpu/guest_d3d/resource_mirror_hooks.h"
+#include "gpu/guest_d3d/resource_mirror_registry.h"
 #include "gpu/guest_d3d/ring_stubs.h"
 #include "gpu/guest_gpu_service.h"
 #include "gpu/guest_memory_watch.h"
@@ -48,6 +52,7 @@
 
 DEV_CVAR_DECLARE(bool, native_clear_derive_check);
 DEV_CVAR_DECLARE(bool, native_clear_effect_check);
+DEV_CVAR_DECLARE(bool, native_original_census);
 REXCVAR_DECLARE(bool, native_consume_clear);
 REXCVAR_DECLARE(bool, native_consume_clear_tiled);
 REXCVAR_DECLARE(bool, native_consume_resolve);
@@ -1793,6 +1798,68 @@ void testWatchedMirrorWriters()
     REQUIRE(heap->Release(guest, nullptr));
 }
 
+// native_drain_census through the SDK: the registry's invalidation callback files a guest store
+// fault on a watched mirrored range as notice_lb, and a host write or a watched free as neither.
+// The free wrapper 0x8280DEC8 links only into the title, so its observer runs here around the
+// heap release its Original reaches.
+void testDrainCensusSdkPaths()
+{
+    namespace d3d                  = rerevved::gpu::guest_d3d;
+    constexpr uint32_t kSize       = 0x10000;
+    constexpr uint32_t kAllocation = rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit;
+    constexpr uint32_t kWritable   = rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite;
+    rex::Runtime       runtime(std::filesystem::path{});
+    setupRuntime(runtime);
+    auto*    memory = runtime.memory();
+    auto*    heap   = memory->LookupHeap(kPhysicalHeapBase);
+    uint32_t guest  = 0;
+    UNSCOPED_INFO("the mirrored range is allocated");
+    REQUIRE((heap && heap->Alloc(kSize, 0x10000, kAllocation, kWritable, false, &guest)));
+    const uint32_t physical = memory->GetPhysicalAddress(guest);
+
+    auto                           mirrors = std::make_shared<d3d::GuestResourceMirrors>(d3d::GuestResourceMirrors::Config{});
+    d3d::GuestResourceRegistration made;
+    made.kind      = d3d::GuestResourceKind::VertexBuffer;
+    made.header    = 0x50000000;
+    made.words     = { physical | 3, kSize << 2 };
+    made.ranges[0] = { physical, kSize };
+    mirrors->Register(made);
+    d3d::PublishGuestResourceMirrors(mirrors);
+    void* notice = memory->RegisterPhysicalMemoryInvalidationCallback(&d3d::GuestResourceMirrors::WriteNotice, mirrors.get());
+    d3d::EnableDrainCensus(true);
+    const auto watch = [&]
+    {
+        UNSCOPED_INFO("the mirrored range is watched");
+        REQUIRE(rerevved::gpu::WatchGuestPhysicalWrites(*memory, physical, kSize));
+    };
+
+    watch();
+    *memory->TranslateVirtual<volatile uint8_t*>(guest + 0x100) = 1;
+    watch();
+    memory->NotifyPhysicalWrite(physical + 0x200, 1);
+    watch();
+    {
+        PPCContext ctx{};
+        ctx.r3.u64                           = guest;
+        [[maybe_unused]] const auto observed = d3d::ObserveResourceMirror<0x8280DEC8>(ctx);
+        UNSCOPED_INFO("the mirrored range is released");
+        REQUIRE(heap->Release(guest, nullptr));
+    }
+    const auto window = d3d::TakeDrainCensus();
+    d3d::EnableDrainCensus(false);
+    memory->UnregisterPhysicalMemoryInvalidationCallback(notice);
+    d3d::PublishGuestResourceMirrors(nullptr);
+
+    const auto events = [&](d3d::DrainCensusClass cls)
+    {
+        return window.classes[std::size_t(cls)][0].events + window.classes[std::size_t(cls)][1].events;
+    };
+    UNSCOPED_INFO("the store fault is the one notice_lb; the host write and the watched free are other invalidations");
+    REQUIRE((events(d3d::DrainCensusClass::NoticeLb) == 1 && window.noticeOther == 2));
+    UNSCOPED_INFO("the free is filed once, at the wrapper's entry");
+    REQUIRE(events(d3d::DrainCensusClass::Free) == 1);
+}
+
 } // namespace
 
 // Close precedes swap recording; one failed frame stops both draw modes once.
@@ -3043,6 +3110,19 @@ void checkConsumeResolveReplay(bool nullPool, bool tiled = false, uint32_t flags
     REXCVAR_SET(native_consume_resolve_tiled, false);
 }
 
+#if REREVVED_DEVELOPER
+// The census of one entry since the previous take: consumed calls and lost leases.
+void requireCensus(rerevved::gpu::guest_d3d::CensusEntry entry, uint64_t consumed, uint64_t lease, uint64_t refused)
+{
+    using namespace rerevved::gpu::guest_d3d;
+    const auto census = TakeCensusCounts();
+    const auto i      = static_cast<std::size_t>(entry);
+    UNSCOPED_INFO("census: " + FormatCensusCounts(census));
+    REQUIRE((census.consumed[i] == consumed && census.original[i][static_cast<std::size_t>(CensusCause::Lease)] == lease &&
+             census.original[i][static_cast<std::size_t>(CensusCause::Refused)] == refused && census.fault[i] == 0));
+}
+#endif
+
 void testConsumeResolveReplay()
 {
     checkConsumeResolveReplay(false);
@@ -3657,6 +3737,8 @@ void testConsumeResolveNeedsPublishedStubs()
 {
     using namespace rerevved::gpu::guest_d3d;
     ConsumeRig rig;
+    DEV_CVAR_SET(native_original_census, true);
+    DEV_DO(TakeCensusCounts());
     REXCVAR_SET(native_consume_resolve, true);
     constexpr uint32_t kInnerSp = 0x6FFFF000;
     ringStubsActive.store(false);
@@ -3694,6 +3776,7 @@ void testConsumeResolveNeedsPublishedStubs()
     rig.Finish(ConsumeRig::kSp);
     UNSCOPED_INFO("the call after an unpublished one is consumed, not nested");
     REQUIRE(rig.Enter(kInnerSp, false));
+    DEV_DO(requireCensus(CensusEntry::Resolve, 1, 1, 0));
     DEV_DO(TakeResolveConsumeCounts());
     rig.service.Shutdown();
 }
@@ -4429,10 +4512,13 @@ void testConsumeClearFallbacks()
 
     // A call the entry observer did not stack: no placeholder.
     rig.ResetPool();
+    DEV_CVAR_SET(native_original_census, true);
+    DEV_DO(TakeCensusCounts());
     UNSCOPED_INFO("a call without an entry observation keeps Original");
     REQUIRE(!rerevved::gpu::completion::detail::ConsumeGuestClear(ctx, false));
     UNSCOPED_INFO("entry state counted");
     REQUIRE(ClearConsumeRig::OnlyFallback(ClearFallback::EntryState));
+    DEV_DO(requireCensus(CensusEntry::Clear, 0, 0, 1));
     UNSCOPED_INFO("fallback service must stop");
     REQUIRE(rig.service.Shutdown());
 }
@@ -4506,6 +4592,8 @@ void testConsumeClearNeedsPublishedStubs()
 {
     using namespace rerevved::gpu::guest_d3d;
     ClearConsumeRig rig;
+    DEV_CVAR_SET(native_original_census, true);
+    DEV_DO(TakeCensusCounts());
     REXCVAR_SET(native_consume_clear, true);
     constexpr uint32_t kInnerOffset = 0x1000;
     const uint32_t     outer        = rig.fixture->sp;
@@ -4544,6 +4632,7 @@ void testConsumeClearNeedsPublishedStubs()
     rig.Finish(outer);
     UNSCOPED_INFO("the call after an unpublished one is consumed, not nested");
     REQUIRE(rig.Enter(outer - kInnerOffset, false));
+    DEV_DO(requireCensus(CensusEntry::Clear, 1, 1, 0));
     DEV_DO(TakeClearConsumeCounts());
     rig.service.Shutdown();
 }
@@ -4788,4 +4877,45 @@ TEST_CASE("guest_gpu_service", "[ctest][guest-gpu-service][run_serial]")
     testClearExitProbeHooks(true, true);
 #endif
     testConsumeClearTiledFallbacks();
+}
+
+TEST_CASE("native_drain_census_sdk", "[ctest][guest-gpu-service][run_serial]")
+{
+    testDrainCensusSdkPaths();
+}
+
+TEST_CASE("guest_gpu_exit_receipt", "[ctest][guest-gpu-service]")
+{
+    using rerevved::gpu::ExitSnapshot;
+    ExitSnapshot snapshot;
+    snapshot.result                      = ExitSnapshot::Result::Unparked;
+    snapshot.outstanding.tally.spans     = 2;
+    snapshot.outstanding.tally.callbacks = 1;
+    snapshot.outstanding.tally.resolves  = 3;
+    snapshot.outstanding.tally.held      = 4;
+    snapshot.outstanding.tally.replays   = 5;
+    snapshot.outstanding.tally.images    = 6;
+    snapshot.outstanding.blocking        = "awaiting host fence";
+    snapshot.hookDepthTotal              = 7;
+    snapshot.hookDepthStable             = true;
+    CHECK(rerevved::gpu::FormatExitDrainReceipt(snapshot) ==
+          "Native exit drain: result=unparked phase=snapshot ms=0 parked=0 spans=2 callbacks=1 resolves=3 held=4 replays=5 images=6 "
+          "hook_depth_total=7 hook_depth_stable=1 blocking=awaiting host fence");
+
+    ExitSnapshot busy;
+    busy.result = ExitSnapshot::Result::Busy;
+    busy.reason = "ledger busy";
+    CHECK(rerevved::gpu::FormatExitDrainReceipt(busy) ==
+          "Native exit drain: result=busy phase=snapshot ms=0 parked=0 spans=0 callbacks=0 resolves=0 held=0 replays=0 images=0 "
+          "hook_depth_total=-1 hook_depth_stable=0 blocking=ledger busy");
+
+    ExitSnapshot skipped;
+    skipped.reason = "exception";
+    CHECK(rerevved::gpu::FormatExitDrainReceipt(skipped) ==
+          "Native exit drain: result=skipped phase=snapshot ms=0 parked=0 spans=0 callbacks=0 resolves=0 held=0 replays=0 images=0 "
+          "hook_depth_total=-1 hook_depth_stable=0 blocking=exception");
+
+    // A service that never started has no completion worker, so it reads as skipped.
+    const rerevved::gpu::GuestVideoServices idle;
+    CHECK(idle.TakeExitSnapshot().result == ExitSnapshot::Result::Skipped);
 }

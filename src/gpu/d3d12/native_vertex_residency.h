@@ -12,11 +12,28 @@
 namespace rerevved::gpu::vertex_residency
 {
 
-// Residency stores metadata only; the renderer owns GPU buffers, copies,
-// barriers, submissions, fences, and failures.
-
 using VertexOwner     = std::shared_ptr<const std::vector<std::uint8_t>>;
 using WeakVertexOwner = std::weak_ptr<const std::vector<std::uint8_t>>;
+
+struct VectorAccess
+{
+    static constexpr std::uint64_t kObjectBytes = sizeof(std::vector<std::uint8_t>);
+
+    static const std::uint8_t* Data(const std::vector<std::uint8_t>& owner) noexcept
+    {
+        return owner.data();
+    }
+
+    static std::size_t Size(const std::vector<std::uint8_t>& owner) noexcept
+    {
+        return owner.size();
+    }
+
+    static std::size_t Capacity(const std::vector<std::uint8_t>& owner) noexcept
+    {
+        return owner.capacity();
+    }
+};
 
 inline constexpr std::uint32_t kNone      = ~std::uint32_t(0);
 inline constexpr std::uint64_t kNever     = ~std::uint64_t(0);
@@ -30,7 +47,6 @@ enum class Mode : std::uint8_t
     Exact
 };
 
-// Why a draw used the ordinary upload, in kReasonNames order.
 enum class Reason : std::uint8_t
 {
     OutsideFrame,
@@ -51,18 +67,12 @@ inline constexpr std::array<const char*, kReasonCount> kReasonNames{ "outside_fr
 
 struct Limits
 {
-    std::uint64_t chunkBytes = 16ULL << 20;
-    std::uint32_t chunkCount = 4;
-    std::uint32_t maxEntries = 4096;
-    std::uint32_t buckets    = 8192;
-    // Command batches that may record at once.
-    std::uint32_t batches = 2;
-    // Exact mode's CPU snapshot ceiling.
-    std::uint64_t snapshotBytes = 64ULL << 20;
-    // A full table may reclaim a chunk of recent use if it holds fewer live
-    // bytes than this and no command list or fence needs it.
-    std::uint64_t hotChunkBytes = 4ULL << 20;
-    // Test hooks: replace the key hash, and fail snapshot allocation.
+    std::uint64_t chunkBytes                                                                       = 16ULL << 20;
+    std::uint32_t chunkCount                                                                       = 4;
+    std::uint32_t maxEntries                                                                       = 4096;
+    std::uint32_t buckets                                                                          = 8192;
+    std::uint32_t batches                                                                          = 2;
+    std::uint64_t hotChunkBytes                                                                    = 4ULL << 20;
     std::uint64_t (*hash)(const void* object, std::uint64_t offset, std::uint64_t length) noexcept = nullptr;
     bool (*allocationFails)() noexcept                                                             = nullptr;
 };
@@ -79,16 +89,20 @@ inline std::uint64_t HashKey(const void* object, std::uint64_t offset, std::uint
     return hash;
 }
 
-struct Request
+template <class Owner>
+struct BasicRequest
 {
-    // Null for inline or unknown vertex bytes.
-    const VertexOwner* owner  = nullptr;
-    std::uint64_t      offset = 0, length = 0;
-    // The device generation the caller records for.
+    const Owner*  owner  = nullptr;
+    std::uint64_t offset = 0, length = 0;
     std::uint64_t generation = 0;
-    std::uint32_t batch      = 0;
+    // How the stored bytes represent the owner's (index format and byte
+    // order); requests share a span only when it is equal.
+    std::uint32_t variant   = 0;
+    std::uint32_t batch     = 0;
     bool          frameDraw = false, frameBatch = false;
 };
+
+using Request = BasicRequest<VertexOwner>;
 
 struct Placement
 {
@@ -108,7 +122,7 @@ struct Decision
 
     Kind          kind   = Kind::Off;
     Reason        reason = Reason::Owner;
-    Placement     where; // the resident span of a hit, or the span a miss reserved
+    Placement     where;
     std::uint64_t length = 0;
     std::uint32_t record = kNone, serial = 0;
 };
@@ -129,15 +143,17 @@ struct ChunkInfo
 
 struct Counters
 {
-    // Whole-chunk logical evictions, owners that expired, clears that removed
-    // keys, and retired chunks reused.
     std::uint64_t evictions = 0, expiries = 0, clears = 0, chunkReuses = 0;
 };
 
-class VertexResidency
+template <class Owner, class Access>
+class BasicResidency
 {
 public:
-    explicit VertexResidency(Mode mode, const Limits& limits = {})
+    using Request   = BasicRequest<Owner>;
+    using WeakOwner = std::weak_ptr<typename Owner::element_type>;
+
+    explicit BasicResidency(Mode mode, const Limits& limits = {})
     : mode_(mode)
     , limits_(Clamp(limits))
     {
@@ -152,8 +168,8 @@ public:
         RebuildFreeList();
     }
 
-    VertexResidency(const VertexResidency&)            = delete;
-    VertexResidency& operator=(const VertexResidency&) = delete;
+    BasicResidency(const BasicResidency&)            = delete;
+    BasicResidency& operator=(const BasicResidency&) = delete;
 
     Mode mode() const noexcept
     {
@@ -165,36 +181,31 @@ public:
         return limits_;
     }
 
-    // The bytes of CPU metadata, counting each expired owner's control block
-    // until its record is released. Exact snapshots are separate.
     std::uint64_t MetadataBytes() const noexcept
     {
         if (mode_ == Mode::Off)
             return 0;
-        constexpr std::uint64_t controlBlock = sizeof(std::vector<std::uint8_t>) + 4 * sizeof(void*);
+        constexpr std::uint64_t controlBlock = Access::kObjectBytes + 4 * sizeof(void*);
         return std::uint64_t(limits_.maxEntries) * (sizeof(Record) + controlBlock) + std::uint64_t(limits_.buckets) * sizeof(std::uint32_t) + limits_.chunkCount * sizeof(ChunkSlot) + limits_.batches * (sizeof(Batch) + limits_.chunkCount * sizeof(std::uint32_t));
     }
 
     std::uint64_t SnapshotCeilingBytes() const noexcept
     {
-        return mode_ == Mode::Exact ? limits_.snapshotBytes : 0;
+        // A snapshot copies one record's span, so exact snapshots total at most the chunks' bytes.
+        return mode_ == Mode::Exact ? limits_.chunkBytes * limits_.chunkCount : 0;
     }
 
-    // The fixed chunk footprint, whatever the chunks hold.
     std::uint64_t FootprintBytes() const noexcept
     {
         return mode_ == Mode::Off ? 0 : std::uint64_t(limits_.chunkCount) * limits_.chunkBytes;
     }
 
-    // Changes the device generation and drops everything resident.
     void SetGeneration(std::uint64_t generation)
     {
         ResetAll();
         generation_ = generation;
     }
 
-    // Changes only the generation that keys compare with, so a test can show
-    // that the key guard holds without any clear.
     void SetGenerationForTesting(std::uint64_t generation) noexcept
     {
         generation_ = generation;
@@ -205,9 +216,6 @@ public:
         return generation_;
     }
 
-    // A recording packet starts or ends. A start allows reuse again and ends
-    // the previous packet's reuse hold; both sweep owners that expired and
-    // reap retired chunks the fence has passed.
     void BeginPacket(std::uint64_t completed)
     {
         if (mode_ == Mode::Off)
@@ -237,8 +245,6 @@ public:
         return swap_;
     }
 
-    // Looks the span up, or reserves a destination for it. `completed` is
-    // called only for a miss and returns the queue's completed fence value.
     template <class Completed>
     Decision Plan(const Request& request, Completed&& completed)
     {
@@ -257,7 +263,7 @@ public:
             return fall(Reason::Owner);
         if (request.generation != generation_)
             return fall(Reason::Generation);
-        const auto size = (*request.owner)->size();
+        const auto size = Access::Size(**request.owner);
         if (!request.length || request.offset > size || request.length > size - request.offset)
             return fall(Reason::Bounds);
         if (request.batch >= batches_.size() || !batches_[request.batch].open)
@@ -270,8 +276,8 @@ public:
         if (found != kNone)
         {
             Record&     record  = records_[found];
-            const auto* current = (*request.owner)->data();
-            if (record.data != current || record.size != size || record.capacity != (*request.owner)->capacity() ||
+            const auto* current = Access::Data(**request.owner);
+            if (record.data != current || record.size != size || record.capacity != Access::Capacity(**request.owner) ||
                 (mode_ == Mode::Exact && std::memcmp(record.snapshot.get(), current + request.offset, request.length) != 0))
             {
                 Unlink(found);
@@ -301,7 +307,8 @@ public:
         std::unique_ptr<std::uint8_t[]> snapshot;
         if (mode_ == Mode::Exact)
         {
-            if (request.length > limits_.snapshotBytes || snapshotUsed_ > limits_.snapshotBytes - request.length)
+            // One request's own length, before its copy is allocated; the snapshots a record holds end with the record.
+            if (request.length > limits_.chunkBytes)
                 return fall(Reason::Cap);
             try
             {
@@ -325,15 +332,16 @@ public:
         record.state       = Record::State::Reserved;
         record.owner       = *request.owner;
         record.object      = request.owner->get();
-        record.data        = (*request.owner)->data();
+        record.data        = Access::Data(**request.owner);
         record.size        = size;
-        record.capacity    = (*request.owner)->capacity();
+        record.capacity    = Access::Capacity(**request.owner);
         record.offset      = request.offset;
         record.length      = request.length;
         record.span        = span;
         record.hash        = hash;
         record.bucket      = std::uint32_t(hash % limits_.buckets);
         record.generation  = generation_;
+        record.variant     = request.variant;
         record.chunk       = where.chunk;
         record.chunkOffset = where.offset;
         if (snapshot)
@@ -358,8 +366,6 @@ public:
         return (batches_[batch].vertexMask >> chunk) & 1;
     }
 
-    // The copy and its barriers are recorded in `batch`'s list: pin the
-    // chunk and publish the entry for ordered use.
     bool Commit(const Decision& decision, std::uint32_t batch)
     {
         if (decision.kind != Decision::Kind::Miss || decision.record >= records_.size())
@@ -382,7 +388,6 @@ public:
         return true;
     }
 
-    // The copy was never recorded: release the reservation.
     void Abandon(const Decision& decision)
     {
         if (decision.kind != Decision::Kind::Miss || decision.record >= records_.size())
@@ -396,9 +401,6 @@ public:
         Free(decision.record);
     }
 
-    // A command list starts recording. A list that was reset without having
-    // been submitted is discarded: its pins end and the entries it
-    // initialized leave the table.
     void BeginBatch(std::uint32_t batch)
     {
         if (mode_ == Mode::Off || batch >= batches_.size())
@@ -412,7 +414,6 @@ public:
         list.vertexMask = 0;
     }
 
-    // The list executed and its signal at `fence` succeeded.
     void SubmitBatch(std::uint32_t batch, std::uint64_t fence)
     {
         if (mode_ == Mode::Off || batch >= batches_.size())
@@ -434,8 +435,6 @@ public:
         batches_[batch].open = false;
     }
 
-    // Removes every live key. Chunks that held keys retire; each is reused
-    // only after its pins end and its last-use fence completes.
     void ClearLive()
     {
         if (mode_ == Mode::Off)
@@ -455,7 +454,6 @@ public:
             ++counters_.clears;
     }
 
-    // A failed recording packet: no key survives and reuse stays off for it.
     void FailPacket()
     {
         ClearLive();
@@ -521,8 +519,6 @@ public:
             }
     }
 
-    // Removes the keys of owners that expired. Their spans stay in their
-    // chunks until the chunk is reclaimed.
     void SweepExpired()
     {
         if (mode_ == Mode::Off || !entries_)
@@ -535,7 +531,6 @@ public:
             }
     }
 
-    // Live keys, their payload bytes, and the chunk bytes retired chunks hold.
     std::uint64_t Entries() const noexcept
     {
         return entries_;
@@ -551,6 +546,11 @@ public:
         return snapshotUsed_;
     }
 
+    void SeamSnapshotBytes(std::uint64_t bytes) noexcept
+    {
+        snapshotUsed_ += bytes;
+    }
+
     std::uint64_t RetiredBytes() const noexcept
     {
         std::uint64_t retired = 0;
@@ -559,7 +559,6 @@ public:
         return retired;
     }
 
-    // Command batch references not yet submitted or discarded.
     std::uint64_t PendingPins() const noexcept
     {
         std::uint64_t pins = 0;
@@ -602,14 +601,13 @@ private:
             Live
         };
 
-        State               state = State::Free;
-        WeakVertexOwner     owner;
-        const void*         object = nullptr;
-        const std::uint8_t* data   = nullptr;
-        std::size_t         size = 0, capacity = 0;
-        std::uint64_t       offset = 0, length = 0, span = 0, hash = 0, generation = 0, chunkOffset = 0;
-        std::uint32_t       bucket = 0, chunk = 0, next = kNone, serial = 0;
-        // The list that recorded the copy, and which instance of it.
+        State                           state = State::Free;
+        WeakOwner                       owner;
+        const void*                     object = nullptr;
+        const std::uint8_t*             data   = nullptr;
+        std::size_t                     size = 0, capacity = 0;
+        std::uint64_t                   offset = 0, length = 0, span = 0, hash = 0, generation = 0, chunkOffset = 0;
+        std::uint32_t                   bucket = 0, chunk = 0, next = kNone, serial = 0, variant = 0;
         std::uint32_t                   initBatch = 0, initSerial = 0;
         std::unique_ptr<std::uint8_t[]> snapshot;
     };
@@ -622,9 +620,8 @@ private:
 
     struct Batch
     {
-        bool          open = false, submitted = false;
-        std::uint32_t serial = 0;
-        // Chunks this list references, and each chunk's reuse serial then.
+        bool                       open = false, submitted = false;
+        std::uint32_t              serial  = 0;
         std::uint64_t              pinMask = 0;
         std::vector<std::uint32_t> pinSerial;
         // Chunks this list has used or written, so tracked in the vertex
@@ -640,13 +637,13 @@ private:
         return limits;
     }
 
-    static bool EmptyControlBlock(const VertexOwner& owner) noexcept
+    static bool EmptyControlBlock(const Owner& owner) noexcept
     {
-        const WeakVertexOwner none;
+        const WeakOwner none;
         return !owner.owner_before(none) && !none.owner_before(owner);
     }
 
-    static bool SameOwner(const WeakVertexOwner& stored, const VertexOwner& owner) noexcept
+    static bool SameOwner(const WeakOwner& stored, const Owner& owner) noexcept
     {
         return !stored.owner_before(owner) && !owner.owner_before(stored);
     }
@@ -663,8 +660,6 @@ private:
             records_[index].next = index + 1 < records_.size() ? index + 1 : kNone;
     }
 
-    // Returns the live record of the request's key, dropping owners that
-    // expired along its chain.
     std::uint32_t Find(const Request& request, std::uint64_t hash)
     {
         for (auto index = buckets_[hash % limits_.buckets]; index != kNone;)
@@ -686,6 +681,7 @@ private:
     {
         return record.hash == hash &&
                record.generation == request.generation &&
+               record.variant == request.variant &&
                record.object == request.owner->get() &&
                record.offset == request.offset &&
                record.length == request.length &&
@@ -718,8 +714,6 @@ private:
         ++chunks_[chunk].pins;
     }
 
-    // Ends a list's references. A reference of an older chunk generation
-    // is gone with that generation.
     void StampPins(std::uint32_t batch, std::uint64_t fence)
     {
         Batch& list = batches_[batch];
@@ -811,9 +805,6 @@ private:
         active_            = index;
     }
 
-    // Take aligned space from filling then empty chunks. If full, evict oldest
-    // nonrecent chunks whole; recent chunks need few live bytes and no pending
-    // need before reclamation. Never wait.
     bool Allocate(std::uint64_t span, std::uint64_t completed, Placement& where, Reason& why)
     {
         if (span > limits_.chunkBytes)
@@ -878,5 +869,7 @@ private:
     bool                       packetReuseDisabled_ = false;
     Counters                   counters_;
 };
+
+using VertexResidency = BasicResidency<VertexOwner, VectorAccess>;
 
 } // namespace rerevved::gpu::vertex_residency

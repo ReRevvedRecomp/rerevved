@@ -438,6 +438,16 @@ EXPECTED_HOOKS = [
         "registers": ["r31"],
     },
     {
+        "address": 0x826AC068,
+        "name": "ObserveTilingRootDelivered",
+        "registers": ["r5", "r31"],
+    },
+    {
+        "address": 0x826ABCE0,
+        "name": "ObserveTilingRootSelected",
+        "registers": ["r4", "r5", "r30", "r31"],
+    },
+    {
         "address": 0x8268CFDC,
         "name": "RecordDeviceSuspend",
         "registers": ["r1"],
@@ -463,6 +473,10 @@ EXPECTED_HOOKS = [
         "address": 0x826ABF94,
         "name": "EndDeferredSwap",
         "registers": ["r30"],
+    },
+    {
+        "address": 0x826ABF9C,
+        "name": "LeaveDeferredSwapSection",
     },
     {
         "address": 0x826A6460,
@@ -997,6 +1011,11 @@ EXPECTED_HOOKS = [
         "registers": ["r30"],
     },
     {
+        "address": 0x82CF10F8,
+        "name": "CaptureGrowthThresholdBaseline",
+        "registers": ["r31"],
+    },
+    {
         "address": 0x82D17A9C,
         "name": "FixRushCostApply",
         "registers": [
@@ -1441,8 +1460,8 @@ class HookContractTests(unittest.TestCase):
             census_hook,
         )
         self.assertIn(
-            "SetPredicationConsumeRequested() &&",
-            census_hook[predication_consume - 200 : predication_consume],
+            "SetPredicationConsumeRequested()",
+            census_hook[predication_consume - 500 : predication_consume],
         )
         self.assertIn(
             "RingStubsReady(ctx.r3.u32)",
@@ -1532,13 +1551,36 @@ class HookContractTests(unittest.TestCase):
                 if hook == "Route":
                     self.assertEqual(route.get(address), "New")
                     self.assertEqual(bodies, [])
+                elif hook == "RouteLeaf":
+                    # Intentionally unhooked unless REREVVED_HOOK_LEAF_SETTERS.
+                    self.assertEqual(route.get(address), "Leaf")
+                    self.assertEqual(bodies, [])
                 elif hook == "Raw":
                     self.assertNotEqual(route.get(address), "New")
                     self.assertEqual(bodies, [[address]])
                 else:
-                    self.assertEqual(hook, "Census")
+                    self.assertIn(hook, ("Census", "CensusLeaf"))
                     self.assertNotIn(address, route)
                     self.assertEqual(bodies, [])
+
+        # The leaf marks: off by default, and the macros only delegate to the
+        # ordinary hook macros when the option is on.
+        self.assertIn(
+            "option(REREVVED_HOOK_LEAF_SETTERS",
+            (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"),
+        )
+        self.assertRegex(
+            (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"),
+            r'option\(REREVVED_HOOK_LEAF_SETTERS "[^"]*" OFF\)',
+        )
+        self.assertEqual(
+            macro(census_path, "GUEST_API_HOOK_CensusLeaf").strip(),
+            "GUEST_API_HOOK_Census(address)",
+        )
+        self.assertEqual(
+            macro(route_path, "ROUTE_HOOK_Leaf").strip(), "ROUTE_HOOK_New(address)"
+        )
+        self.assertNotIn("REX_HOOK_RAW", macro(census_path, "GUEST_API_HOOK_RouteLeaf"))
 
     def test_gamma_observers_preserve_original_setter_when_available(self) -> None:
         paths = chunk_paths()
@@ -1670,7 +1712,7 @@ class HookContractTests(unittest.TestCase):
             for hook in config["midasm_hook"]
             if hook["name"].startswith("ObserveTiling")
         ]
-        self.assertEqual(len(names), 16)
+        self.assertEqual(len(names), 18)
         for name in names:
             match = re.search(
                 r"^void " + name + r"\(([^)]*)\)\n\{\n(.*?)\n\}\n",
@@ -1680,6 +1722,20 @@ class HookContractTests(unittest.TestCase):
             self.assertIsNotNone(match, name)
             # Shared hooks may forward to both probes, but only observe.
             calls = match.group(2).splitlines()
+            if name == "ObserveTilingInterpreterExit":
+                # The replay worker's frame scope ends here in every build, as the
+                # last statement: the hook's own deferral parks the thread after it.
+                calls = [line for line in calls if not line.lstrip().startswith("//")]
+                self.assertEqual(
+                    calls[0],
+                    "    [[maybe_unused]] const rerevved::gpu::guest_d3d::"
+                    "HookStopDeferral hookStop;",
+                )
+                self.assertEqual(
+                    calls[-1],
+                    "    rerevved::gpu::guest_d3d::FrameStopScope::Release();",
+                )
+                calls = calls[1:-1]
             # The shipping build keeps the hook and drops the whole body.
             self.assertEqual(calls[0], "#if REREVVED_DEVELOPER", name)
             self.assertEqual(calls[-1], "#endif", name)
@@ -1848,6 +1904,11 @@ class HookContractTests(unittest.TestCase):
             "\t// stw r9,11008(r31)\n\tObserveTilingWatchdogReset(ctx.r31);\n"
             "\tREX_STORE_U32(ctx.r31.u32 + 11008, ctx.r9.u32);\n",
             "loc_826A5BD4:\n\t// lis r11,-32247\n\tObserveTilingWatchdogZero(ctx.r31);\n",
+            # The queued root, before the count publishes it.
+            "\t// stwx r5,r10,r31\n\tObserveTilingRootDelivered(ctx.r5, ctx.r31);\n",
+            # The worker's chosen cursor, a branch target.
+            "loc_826ABCE0:\n\t// lis r27,-16384\n"
+            "\tObserveTilingRootSelected(ctx.r4, ctx.r5, ctx.r30, ctx.r31);\n",
         ):
             self.assertEqual(generated.count(expected), 1, expected)
         # The entries of the publisher and the watchdog, before the first instruction.
@@ -2222,6 +2283,170 @@ class HookContractTests(unittest.TestCase):
         ):
             self.assertEqual(generated.count(expected), 1, expected)
 
+    def test_counted_graphics_hooks_defer_a_guest_stop(self) -> None:
+        # A stop request must not park or end a guest thread inside a hook the
+        # census or the ledger counts, in either build.
+        source = HOOK_SOURCES[0].read_text(encoding="utf-8")
+        deferral = "[[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;"
+        holders = (
+            "ObserveNativeDevicePublication ObserveNativeTexturePublication "
+            "ObserveNativeResolveProviderIdentity "
+            "ObserveNativeExplicitBufferFactoryStore RecordGuestClearTarget "
+            "RecordGuestClearReturn RecordGuestResolveWords RecordPresentFlipRequest "
+            "RecordPresentFlipWait CloseGuestRingEpochWrites "
+            "RecordCoherBarrier82697E28 RecordCoherBarrier82698118 "
+            "RecordCoherBarrier8269BB94 RecordCoherBarrier8269BC54 "
+            "RecordDisplayWait826A44E0 RecordDisplayWait826A45C8 "
+            "RecordCoherBarrier826ACD84 RecordGpuTimestamp "
+            "RecordUnmodeledProgress826A9CA8 RecordUnmodeledProgress826AB268 "
+            "RecordTiledSegment BeginTiledList RecordDeferredKick RecordDirectSubmit "
+            "RecordReplaySubmit826AB890 RecordReplaySubmit826AB990 MarkReplayWorker "
+            "RecordDeviceSuspend RecordDeviceResume RecordDeviceAcquire "
+            "RecordDeviceRelease BeginDeferredSwap EndDeferredSwap TraceResolveReturn "
+            "ObserveDecodedSwapInterval ObserveRendererSwapSource TraceVdSwapReturn"
+        ).split()
+        for name in holders:
+            match = re.search(
+                rf"^void {name}\([^)]*\)\s*\{{\n(.*?)\n\}}\n", source, re.M | re.S
+            )
+            self.assertIsNotNone(match, name)
+            lines = [
+                " ".join(line.split())
+                for line in match.group(1).splitlines()
+                if not line.strip().startswith("//")
+            ]
+            if name in ("RecordDeviceSuspend", "RecordDeviceResume"):
+                # Their Leave follows them: the park counter is declared first, so it
+                # is released after the deferral and stays raised on a thread that
+                # parks there.
+                self.assertEqual(
+                    lines[0],
+                    "[[maybe_unused]] const rerevved::gpu::guest_d3d::"
+                    "DeviceSectionHook inSection;",
+                    name,
+                )
+                lines = lines[1:]
+            self.assertEqual(lines[0], deferral, name)
+        # The worker's list scope opens at its entry hook and closes at its exit; its
+        # device section opens at the deferred-swap hooks and closes after the
+        # critical section is left.
+        self.assertIn("FrameStopScope::Enter();", source)
+        self.assertIn("FrameStopScope::Release();", source)
+        self.assertEqual(source.count("FrameStopScope::EnterSection();"), 2)
+        match = re.search(
+            r"^void LeaveDeferredSwapSection\(\)\s*\{\n(.*?)\n\}\n", source, re.M | re.S
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(
+            [" ".join(line.split()) for line in match.group(1).splitlines()],
+            [deferral, "rerevved::gpu::guest_d3d::FrameStopScope::LeaveSection();"],
+        )
+        progress = tomllib.loads(
+            (ROOT / "config/native_progress_hooks.toml").read_text(encoding="utf-8")
+        )["midasm_hook"]
+        leave = [h for h in progress if h["name"] == "LeaveDeferredSwapSection"]
+        self.assertEqual([h["address"] for h in leave], [0x826ABF9C])
+        # The generic per-thread frame scope is gone: the producer stops at its own
+        # boundary, and only the replay worker body marks its thread a consumer.
+        scope = (ROOT / "src/gpu/guest_d3d/hook_stop_scope.h").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("FrameBoundary", scope)
+        self.assertNotIn("EndsFrame", scope)
+        self.assertRegex(
+            scope,
+            r"IsReplayWorkerBody\(std::uint32_t address\) noexcept\s*\{\s*"
+            r"return address == 0x826ABEA8;",
+        )
+        mark = re.search(
+            r"^void MarkReplayWorker\(\)\n\{\n(.*?)\n\}\n", source, re.M | re.S
+        )
+        self.assertIsNotNone(mark)
+        self.assertIn("CloseGate::MarkConsumerThread();", mark.group(1))
+        # The producer's gate sits at the frame driver entry, after the gameplay snapshot,
+        # and nowhere else in the hook file.
+        frame = re.search(
+            r"^void PublishGameplayState\(\)\n\{\n(.*?)\n\}\n", source, re.M | re.S
+        )
+        self.assertIsNotNone(frame)
+        calls = [
+            line.strip()
+            for line in frame.group(1).splitlines()
+            if not line.strip().startswith("//")
+        ]
+        self.assertEqual(
+            calls,
+            [
+                "rerevved::crossbow_archer_unit::ApplyPendingRecord();",
+                "rerevved::gameplay::PublishFrameSnapshot();",
+                "rerevved::gpu::guest_d3d::ParkProducerAtBoundary();",
+            ],
+        )
+        self.assertEqual(source.count("ParkProducerAtBoundary();"), 1)
+        gameplay = tomllib.loads(
+            (ROOT / "config/gameplay_hooks.toml").read_text(encoding="utf-8")
+        )["midasm_hook"]
+        frame_hook = [h for h in gameplay if h["name"] == "PublishGameplayState"]
+        self.assertEqual([h["address"] for h in frame_hook], [0x82C7DF58])
+        # Both confirmed quit sites commit the close first and stop the producer after
+        # the quit request left.
+        menu = (ROOT / "src/pause_menu_hooks.cpp").read_text(encoding="utf-8")
+        self.assertEqual(menu.count("rerevved::close_deadline::Commit();"), 2)
+        self.assertNotIn("close_deadline::Arm();", menu)
+        self.assertEqual(
+            len(re.findall(r"pm::RequestQuit\(\);\s*parkAtQuit\(\);", menu)),
+            2,
+        )
+        # Every counted graphics hook wrapper opens with the depth guard, which holds
+        # the deferral and is destroyed after everything the hook records.
+        for name in (
+            "draw_hooks",
+            "resource_mirror_hooks",
+            "ring_stub_hooks",
+            "tiling_dependency_hooks",
+            "vs_readback_probe_hooks",
+            "window_writer_hooks",
+            "guest_api_hooks",
+            "route_hooks",
+        ):
+            text = (ROOT / f"src/gpu/guest_d3d/{name}.cpp").read_text(encoding="utf-8")
+            hooks = re.findall(r"REX_HOOK_RAW\(", text)
+            guarded = re.findall(
+                r"REX_HOOK_RAW\([^)]*\)[\s\\]*\{[\s\\]*"
+                r"\[\[maybe_unused\]\] const [\w:]*HookDepthGuard hookDepth\(",
+                text,
+            )
+            self.assertTrue(hooks, name)
+            self.assertEqual(len(guarded), len(hooks), name)
+        present = (ROOT / "src/gpu/guest_d3d/present_hook.cpp").read_text(
+            encoding="utf-8"
+        )
+        self.assertRegex(
+            present,
+            r"bool ReplaceVdSwapCall\([^)]*\)\s*\{\s*"
+            r"\[\[maybe_unused\]\] const guest::HookDepthGuard hookDepth\(",
+        )
+
+        census = (ROOT / "src/gpu/guest_d3d/original_census.h").read_text(
+            encoding="utf-8"
+        )
+        # Both variants of the guard hold a deferral, as its first member; the
+        # worker body wrapper holds none.
+        self.assertGreaterEqual(census.count("HookStopHold stop;"), 2)
+        self.assertRegex(
+            census,
+            r"if \(family == HookFamily::WorkerBody\)\s*return;\s*"
+            r"deferral\.emplace\(\);\s*\}",
+        )
+        self.assertNotIn("FrameStopScope::Enter", census)
+        routes = (ROOT / "src/gpu/guest_d3d/route_hooks.cpp").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("FrameBoundary", routes)
+        self.assertIn("NoteThreadBody(0x##address);", routes)
+        service = (ROOT / "src/gpu/guest_gpu_service.cpp").read_text(encoding="utf-8")
+        self.assertGreaterEqual(service.count("HookStopDeferral hookStop;"), 2)
+
     def test_display_waits_record_barriers(self) -> None:
         source = HOOK_SOURCES[0].read_text(encoding="utf-8")
         progress = (
@@ -2231,6 +2456,8 @@ class HookContractTests(unittest.TestCase):
             self.assertRegex(
                 source,
                 rf"void RecordDisplayWait{site}\(\)\s*\{{\s*"
+                r"(?:\[\[maybe_unused\]\] const rerevved::gpu::guest_d3d::"
+                r"HookStopDeferral hookStop;\s*)?"
                 rf"rerevved::gpu::completion::detail::RecordDisplayWait\(0x{site}\);\s*\}}",
             )
         body = progress.split("void RecordDisplayWait(", 1)[1].split("\n}\n", 1)[0]
@@ -2426,6 +2653,7 @@ class HookContractTests(unittest.TestCase):
                 "sub_826AC218",
                 "sub_826AB740",
                 "sub_8269B118",
+                "sub_8269B0E0",
             },
         )
         route = ROUTE_TRACE_TABLE.read_text(encoding="utf-8")
@@ -2553,7 +2781,9 @@ class HookContractTests(unittest.TestCase):
         self.assertEqual(scale.count("quantum.u64 ="), 1)
         self.assertNotIn("quantum.", snap)
         movement = hooks[
-            hooks.index("unitMovementLogged") : hooks.index("// Before cmpwi cr6,r9,10")
+            hooks.index("unitMovementLogged") : hooks.index(
+                "void ApplyDominationMinimumTurns"
+            )
         ]
         for forbidden in ("writeGuest", "store_and_swap", "REX_STORE"):
             self.assertNotIn(forbidden, movement)
@@ -5451,6 +5681,7 @@ DEVELOPER_CVARS = (
 # and the vertex shader code probe and watch, with the cvar each one defines.
 PROBE_SOURCES = (
     "src/gpu/guest_d3d/completion_probe.cpp",
+    "src/gpu/guest_d3d/original_census.cpp",
     "src/gpu/guest_d3d/original_residue_probe.cpp",
     "src/gpu/guest_d3d/tiling_probe.cpp",
     "src/gpu/guest_d3d/vs_code_probe.cpp",
@@ -5460,6 +5691,7 @@ PROBE_SOURCES = (
 )
 PROBE_CVARS = (
     "native_completion_probe",
+    "native_original_census",
     "native_original_residue_probe",
     "native_tiling_quiesce_check",
     "native_vs_code_watch",
@@ -5467,6 +5699,7 @@ PROBE_CVARS = (
 )
 PROBE_TEST_SOURCES = (
     "tests/gpu/completion_probe_test.cpp",
+    "tests/gpu/original_census_test.cpp",
     "tests/gpu/original_residue_probe_test.cpp",
     "tests/gpu/tiling_probe_test.cpp",
     "tests/gpu/vs_readback_probe_test.cpp",
@@ -5768,6 +6001,7 @@ class RingAndVideoReplacementBoundaryTests(unittest.TestCase):
     HOOKS = ROOT / "src/gpu/guest_d3d"
     REPLACEMENT_CVARS = (
         "native_ring_consume_publish",
+        "native_tiling_begin_consume",
         "native_consume_tiling_restore",
         "native_tiling_restore_exit_check",
         "native_video_scaler_stub",

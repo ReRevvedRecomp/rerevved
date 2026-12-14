@@ -38,15 +38,19 @@
     "file": "loop-constants.patch",
     "sha256": "d5e7093a7fd307263e559fdab0aed63ab244209d1475091d6321a322400deedf"
   },
+  "container_patch": {
+    "file": "container-mode.patch",
+    "sha256": "a2deaa3e89a19d2319c13e0957fb62b798a41b7e5eab84d207fab1e457dcc8cb"
+  },
   "shared_header": {
     "file": "shader_common.h",
-    "sha256": "10fa7936c825b0b4a294678f05c20e73f2a90ca6b85a1ea252220c6a5d2ee357"
+    "sha256": "365da667f8124369049d6a4bb7e338db613d2c96b545583f6ebca7ad818b21df"
   },
   "frozen_adapter": {
     "emitter_sha256": "05a99249ab612a02584b1cdc2942bbf0b19272eaba356d2cde86e7412955a171"
   },
   "adapter_input": {
     "file": "raw_adapter.cpp",
-    "sha256": "f145fdd0e4d0b61c343c36b7d37a5bd8337192bd2db27109085950312f627c97"
+    "sha256": "565ea6eaf2fc646a7d03524926e612b214acb8a710913f0fc21b4993f7210edf"
   }
 }

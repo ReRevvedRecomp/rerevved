@@ -81,7 +81,7 @@ class OriginalResidueProbeContractTests(unittest.TestCase):
         self.assertEqual(publish.count("return;"), 1)
         self.assertRegex(
             publish,
-            r"consumePublish\([^;]+\) == guest::ConsumeOutcome::Consumed\)\s+return;",
+            r"outcome = guest::consumePublish\([^;]+\);\s+if \(outcome != guest::ConsumeOutcome::Original\)\s*\{[^}]*return;",
         )
         self.assertLess(publish.index("return;"), publish.index("__imp__sub_8269C400"))
         submit = body(hooks, "REX_HOOK_RAW(sub_8269BD98)", "REX_HOOK_RAW")

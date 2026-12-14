@@ -115,6 +115,36 @@ Packaging also writes three JSON files, all ASCII:
   `docs/release-notes/<version>.md` exists, its text as `notes`. CI uploads it
   with the archive, and the release workflow publishes it beside the archives.
 
+### Checking a native Windows layout
+
+`package.py` packages only Xenos player builds. `--variant native` always exits
+at the player-build gate: `native_player_selection_accepted` in
+`scripts/package.py` returns false because `src/app.cpp` selects the native
+renderer only in developer builds, which the packager rejects.
+
+`check_package_inventory.py --platform windows --variant native
+<archive-or-extracted-directory>` validates an existing Windows x64 native
+layout, either `rerevved-v<version>-windows-x64-native.zip` or an extracted
+directory. Only the native variant accepts a directory. The default variant is
+`xenos`. The native inventory is the Xenos inventory without `rexgpu-xenos.dll`,
+plus `native-shaders/`, the shader pack the native renderer loads from beside
+the executable. It excludes links, junctions and the Xenos plugin, whatever its
+case, trailing dots or spaces, or directory. The check covers the pack
+contract only:
+
+- Layout: `pack.toml`, `stages/<id>/stage.toml`,
+  `objects/<sha256>.{ucode.be.bin,dxil,spv}` and `<name>/family.toml`. Ids and
+  names follow the loader's id rule (lowercase letters, digits, `.`, `_`, `-`;
+  at most 64 characters; no `..`) and also exclude a trailing dot and the
+  Windows device names, which Windows cannot extract faithfully.
+  `objects/family.toml` and `stages/family.toml` are family paths.
+- Every file is non-empty and within the loader's size limit (1 MiB metadata,
+  4 MiB objects). Every object's bytes hash to its file name. `pack.toml` is
+  present and parses as UTF-8 TOML.
+
+The game validates pack identity, shader manifests and references at startup,
+so a layout that passes the script can still be refused there.
+
 ## Pin the launcher
 
 The optional Windows launcher is built and released from its own repository.

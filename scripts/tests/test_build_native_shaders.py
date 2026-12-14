@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import re
 import struct
 import subprocess
 import tempfile
@@ -348,6 +349,301 @@ class NativeShaderInputsTests(unittest.TestCase):
         for unsupported in (block.replace("sin(r0.x)", "sin(r0.z)"), block * 2):
             with self.assertRaisesRegex(ValueError, "unexpected translated"):
                 SHADERS.specialize_spirv_vertex(unsupported, selected_hash)
+
+    def world_z_vertex(self, before="", after="", block=None, wrap=None):
+        block = SHADERS.WORLD_Z_BEFORE + "\n" if block is None else block
+        body = before + block + after
+        if wrap:
+            body = wrap[0] + body + wrap[1]
+        return self.interface_source("vs").replace("{\n}\n", "{\n" + body + "}\n")
+
+    def refusal(self, text, stage="vs"):
+        with self.assertRaises(SHADERS.SpirvRefused) as caught:
+            SHADERS.spirv_container_text(text, stage)
+        return caught.exception.reason, caught.exception.detail
+
+    def test_corpus_world_z_rewrite_needs_a_dead_r3_x(self):
+        adapted = SHADERS.spirv_container_text(self.world_z_vertex(), "vs")
+        self.assertIn("float worldZCosB", adapted)
+        self.assertIn("r3.x = r3.y * r1.w;", adapted)
+        self.assertNotIn(SHADERS.WORLD_Z_BEFORE, adapted)
+        plain = self.interface_source("vs")
+        self.assertNotIn("worldZCosB", SHADERS.spirv_container_text(plain, "vs"))
+        # A later write that does not read r3.x kills it.
+        dead = "\tr3.y = r1.x;\n\tr3.xz = r2.xy * c(0).xy;\n"
+        self.assertIn(
+            "worldZCosB",
+            SHADERS.spirv_container_text(self.world_z_vertex(after=dead), "vs"),
+        )
+        # The same operation on another operand register is the same construct.
+        other = SHADERS.WORLD_Z_BEFORE.replace("r1.w", "r2.z") + "\n"
+        self.assertIn(
+            "r3.x = r3.y * r2.z;",
+            SHADERS.spirv_container_text(self.world_z_vertex(block=other), "vs"),
+        )
+        for later in (
+            "\tr0.x = r3.x;\n",
+            "\tr0.xyz = r3.xyz;\n",
+            "\tr3 = fetchWrite(r3, v, 0);\n",
+            "\tr3.x = r3.x + 1.0;\n",
+            "\tr3.y = r3.x;\n",
+            "\tif (p0)\n\t{\n\t\tr3.x = 1.0;\n\t}\n\tr0.x = r3.x;\n",
+            "\tr3.x = r3.y ? r3.x : 1.0;\n",
+        ):
+            reason, _ = self.refusal(self.world_z_vertex(after=later))
+            self.assertEqual(reason, "spirv_world_z_live", later)
+        # The first mention must be on every path from the block.
+        branched = "\t}\n\telse\n\t{\n\t\tr3.x = 1.0;\n\t}\n\tr0.x = r3.x;\n"
+        reason, detail = self.refusal(
+            self.world_z_vertex(after=branched, wrap=("\tif (p0)\n\t{\n", ""))
+        )
+        self.assertEqual(
+            (reason, detail), ("spirv_world_z_live", "first_mention_in_nested_block")
+        )
+        looped = self.world_z_vertex(wrap=("\twhile (p1)\n\t{\n", "\t}\n"))
+        self.assertEqual(
+            self.refusal(looped), ("spirv_world_z_live", "block_in_loop_or_switch")
+        )
+        scoped = self.world_z_vertex(
+            after="\tr0.x = 1.0;\n", wrap=("\tif (p0)\n\t{\n", "\t}\n")
+        )
+        self.assertIn("worldZCosB", SHADERS.spirv_container_text(scoped, "vs"))
+
+    def test_corpus_world_z_matching_is_structural(self):
+        loose = (
+            SHADERS.WORLD_Z_BEFORE.replace("\t\t", "    ").replace(" = ", "  =  ")
+            + "\n"
+        )
+        self.assertIn(
+            "worldZCosB",
+            SHADERS.spirv_container_text(self.world_z_vertex(block=loose), "vs"),
+        )
+        # The product is there but the block around it is not the known one.
+        other = SHADERS.WORLD_Z_BEFORE.replace("sin(r0.x)", "sin(r0.z)") + "\n"
+        self.assertEqual(
+            self.refusal(self.world_z_vertex(block=other))[0],
+            "spirv_world_z_unrecognized",
+        )
+        twice = self.world_z_vertex(before=SHADERS.WORLD_Z_BEFORE + "\n")
+        self.assertEqual(self.refusal(twice)[0], "spirv_world_z_repeated")
+
+    @staticmethod
+    def run_shader_block(text, registers):
+        """Evaluate a straight-line block of the translator's statements.
+
+        Registers are four-component lists; values are tuples broadcast like
+        HLSL vectors. Returns the final register file and the locals.
+        """
+        import math
+
+        class Vec(tuple):
+            def __mul__(self, other):
+                size = max(len(self), len(other))
+                a = tuple(self) * (size // len(self))
+                b = tuple(other) * (size // len(other))
+                return Vec(x * y for x, y in zip(a, b))
+
+            def __neg__(self):
+                return Vec(-x for x in self)
+
+        state = {name: list(values) for name, values in registers.items()}
+        state["ps"] = [0.0] * 4
+        local = {}
+
+        def read(name, swizzle):
+            return Vec(state[name]["xyzw".index(c)] for c in swizzle)
+
+        scope = {
+            "g": read,
+            "fcos": lambda v: Vec(math.cos(x) for x in v),
+            "fsin": lambda v: Vec(math.sin(x) for x in v),
+            "F3": lambda a, b, c: Vec((a[0], b[0], c[0])),
+            "loc": lambda name: local[name],
+        }
+        for statement in text.split(";"):
+            statement = statement.strip()
+            if not statement:
+                continue
+            target, expression = (part.strip() for part in statement.split(" = ", 1))
+            for name in local:
+                expression = re.sub(rf"\b{name}\b", f'loc("{name}")', expression)
+            expression = re.sub(r"\b(r\d)\.([xyzw]+)\b", r'g("\1","\2")', expression)
+            expression = re.sub(r"\bps\b", 'g("ps","x")', expression)
+            expression = expression.replace("cos(", "fcos(").replace("sin(", "fsin(")
+            expression = expression.replace("float3(", "F3(")
+            value = eval(expression, {"__builtins__": {}}, scope)
+            if target.startswith("float "):
+                local[target.split()[1]] = value
+                continue
+            name, _, swizzle = target.partition(".")
+            swizzle = swizzle or "x"
+            for index, component in enumerate(swizzle):
+                state[name]["xyzw".index(component)] = value[index % len(value)]
+        return state
+
+    def test_corpus_world_z_rewrite_agrees_numerically_with_the_original(self):
+        import math
+        import random
+
+        rng = random.Random(7)
+        for operand in ("r1.w", "r2.z", "r2.w"):
+            original = SHADERS.WORLD_Z_BEFORE.replace("r1.w", operand)
+            rewritten = SHADERS.spirv_world_z(original + "\n")
+            self.assertIn("worldZCosB", rewritten)
+            for _ in range(5):
+                registers = {
+                    f"r{n}": [rng.uniform(-3.0, 3.0) for _ in range(4)]
+                    for n in range(4)
+                }
+                before = self.run_shader_block(original, registers)
+                after = self.run_shader_block(rewritten, registers)
+                for name in before:
+                    for index in range(4):
+                        a, b = before[name][index], after[name][index]
+                        if (name, index) == ("r3", 0):
+                            continue  # the one register the proof requires dead
+                        if (name, index) == ("r0", 2):
+                            # World Z is reassociated: equal up to rounding.
+                            self.assertTrue(math.isclose(a, b, rel_tol=1e-12), (a, b))
+                        else:
+                            self.assertEqual(a, b, (name, index))
+                self.assertNotEqual(before["r3"][0], after["r3"][0])
+        # An r3.x operand would change r3.w, which is why it is refused.
+        hazard = SHADERS.WORLD_Z_BEFORE.replace("r1.w", "r3.x")
+        forced = SHADERS.WORLD_Z_AFTER.lstrip().replace("r1.w", "r3.x")
+        registers = {f"r{n}": [0.4 + n, 0.9, 1.3, 0.6] for n in range(4)}
+        self.assertNotEqual(
+            self.run_shader_block(hazard, registers)["r3"][3],
+            self.run_shader_block(forced, registers)["r3"][3],
+        )
+
+    def test_corpus_world_z_refuses_what_it_cannot_prove(self):
+        block = SHADERS.WORLD_Z_BEFORE + "\n"
+        for operand in ("r3.x", "r3.y", "r0.z", "r0.x"):
+            text = self.world_z_vertex(block=block.replace("r1.w", operand))
+            self.assertEqual(
+                self.refusal(text),
+                ("spirv_world_z_live", "operand_register_is_written"),
+            )
+        for wrap, reason in (
+            (
+                ("\tfor (int i = 0; i < 2; ++i)\n\t{\n", "\t}\n"),
+                "block_in_loop_or_switch",
+            ),
+            (("\tfor (;;)\n\t{\n", "\t}\n"), "block_in_loop_or_switch"),
+            (("\twhile (p1)\n\t{\n", "\t}\n"), "block_in_loop_or_switch"),
+            (("\tdo\n\t{\n", "\t} while (p1);\n"), "block_in_loop_or_switch"),
+            (
+                ("\tswitch (v)\n\t{\n\tcase 0u:\n", "\tbreak;\n\t}\n"),
+                "block_in_loop_or_switch",
+            ),
+            (
+                ("\tif (p0)\n\t{\n\twhile (p1)\n\t{\n", "\t}\n\t}\n"),
+                "block_in_loop_or_switch",
+            ),
+            (("\tmystery (p0)\n\t{\n", "\t}\n"), "enclosing_scope_unclassified"),
+        ):
+            self.assertEqual(
+                self.refusal(self.world_z_vertex(wrap=wrap)),
+                ("spirv_world_z_live", reason),
+                wrap,
+            )
+        scoped = self.world_z_vertex(wrap=("\tif (p0)\n\t{\n", "\t}\n"))
+        self.assertIn("worldZCosB", SHADERS.spirv_container_text(scoped, "vs"))
+        bare = self.world_z_vertex(wrap=("\t{\n", "\t}\n"))
+        self.assertIn("worldZCosB", SHADERS.spirv_container_text(bare, "vs"))
+        # A comment holding a brace does not change the scope.
+        commented = self.world_z_vertex(before="\t// while (x) {\n")
+        self.assertIn("worldZCosB", SHADERS.spirv_container_text(commented, "vs"))
+        for jump in ("break", "continue", "goto done"):
+            after = f"\tif (p0) {jump};\n\tr3.x = 1.0;\n\tr0.x = r3.x;\n"
+            self.assertEqual(
+                self.refusal(self.world_z_vertex(after=after)),
+                ("spirv_world_z_live", "jump_before_overwrite"),
+            )
+        # A return ends the path, so it does not bypass the overwrite.
+        early = "\tif (p0) return;\n\tr3.x = 1.0;\n\tr0.x = r3.x;\n"
+        self.assertIn(
+            "worldZCosB",
+            SHADERS.spirv_container_text(self.world_z_vertex(after=early), "vs"),
+        )
+
+    def test_corpus_world_z_overwrite_must_be_a_plain_statement(self):
+        for after in (
+            # A for step runs zero times; the read after it sees the old value.
+            "\tfor (i = 0; i < n; r3.x = 1.0)\n\t{\n\t}\n\tr0.x = r3.x;\n",
+            "\tfor (; p0; r3.x = 1.0) r1.x = 0.0;\n\tr0.x = r3.x;\n",
+            "\twhile (r3.x = 1.0) r1.x = 0.0;\n\tr0.x = r3.x;\n",
+            "\tif (p0) r3.x = 1.0;\n\tr0.x = r3.x;\n",
+            "\tif (p0)\n\t{\n\t\tr3.x = 1.0;\n\t}\n\tr0.x = r3.x;\n",
+        ):
+            self.assertEqual(
+                self.refusal(self.world_z_vertex(after=after))[0],
+                "spirv_world_z_live",
+                after,
+            )
+        plain = "\tr1.y = 2.0;\n\tr3.x = r1.y;\n\tr0.x = r3.x;\n"
+        self.assertIn(
+            "worldZCosB",
+            SHADERS.spirv_container_text(self.world_z_vertex(after=plain), "vs"),
+        )
+
+    def test_corpus_world_z_refuses_preprocessor_effects(self):
+        live = "spirv_world_z_live"
+        for text in (
+            self.world_z_vertex(after="#if 0\n\tr3.x = 1.0;\n#endif\n"),
+            self.world_z_vertex(before='#define LATER "}"\n'),
+            self.world_z_vertex(after="#pragma once\n"),
+        ):
+            self.assertEqual(self.refusal(text), (live, "preprocessor"))
+        for define in ("#define READ r0.x = r3.x\n", "#define CLOSE }\n"):
+            text = define + self.world_z_vertex()
+            self.assertEqual(self.refusal(text), (live, "preprocessor"))
+            continued = "#define A 1 \\\n  + 2 \\\n  + r3\n" + self.world_z_vertex()
+            self.assertEqual(self.refusal(continued), (live, "preprocessor"))
+        # Defines of the shared header the assembler prepends are not examined.
+        header = "#define SHARED { r3.x }\n"
+        text = header + self.world_z_vertex()
+        with self.assertRaises(SHADERS.SpirvRefused):
+            SHADERS.spirv_container_text(text, "vs")
+        self.assertIn(
+            "worldZCosB",
+            SHADERS.spirv_container_text(text, "vs", header_length=len(header)),
+        )
+        harmless = "#define SCALE 2.0\n" + self.world_z_vertex()
+        self.assertIn("worldZCosB", SHADERS.spirv_container_text(harmless, "vs"))
+
+    def test_corpus_world_z_never_rewrites_part_of_a_stage(self):
+        block = SHADERS.WORLD_Z_BEFORE + "\n"
+        unknown = block.replace("sin(r0.x)", "sin(r0.z)")
+        mixed = self.world_z_vertex(after=unknown)
+        self.assertEqual(self.refusal(mixed)[0], "spirv_world_z_unrecognized")
+        spaced = self.world_z_vertex(block=block.replace("r1.w", "r2 . z"))
+        self.assertEqual(self.refusal(spaced)[0], "spirv_world_z_unrecognized")
+        both = self.world_z_vertex(after=block)
+        self.assertEqual(self.refusal(both)[0], "spirv_world_z_repeated")
+
+    def test_corpus_face_input_is_edited_or_refused_never_skipped(self):
+        for declaration in (
+            "\tin uint iFace : SV_IsFrontFace,\n",
+            "    in   uint iFace:SV_IsFrontFace ,\n",
+        ):
+            pixel = self.interface_source("ps").replace(
+                "void main(\n", "void main(\n" + declaration
+            )
+            adapted = SHADERS.spirv_face_input(pixel)
+            self.assertIn("in bool iFace : SV_IsFrontFace", adapted)
+            self.assertNotIn("uint iFace", adapted)
+        ps = self.interface_source("ps")
+        self.assertEqual(SHADERS.spirv_container_text(ps, "ps").count("iFace"), 0)
+        for odd in (
+            "\tin float iFace : SV_IsFrontFace,\n",
+            "\tin uint a : SV_IsFrontFace,\n\tin uint b : SV_IsFrontFace,\n",
+        ):
+            pixel = ps.replace("void main(\n", "void main(\n" + odd)
+            self.assertEqual(
+                self.refusal(pixel, "ps")[0], "spirv_face_input_unrecognized"
+            )
 
     def test_wrapper_compiler_keeps_pinned_dll_argument(self):
         tools = {
@@ -1404,3 +1700,295 @@ class NativeShaderDualOutputTests(unittest.TestCase):
             )
             self.assertFalse((output / "generation.json").exists())
             self.assertFalse((output / "spirv").exists())
+
+
+class ContainerRecipeTests(unittest.TestCase):
+    HEADER = (
+        Path(__file__).resolve().parents[1] / "native-shader-adapter/shader_common.h"
+    )
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+        def asset(name, data):
+            (self.root / name).write_bytes(data)
+            return {"file": name, "sha256": hashlib.sha256(data).hexdigest()}
+
+        self.header = asset("common.h", self.HEADER.read_bytes())
+        self.recipe = {
+            "schema_version": 2,
+            "output": "generated",
+            "shared_header": self.header,
+            "tools": {
+                name: asset(name + suffix, b"pinned tool")
+                for name, suffix in [
+                    ("adapter", ".exe"),
+                    ("dxc", ".exe"),
+                    ("dxcompiler", ".dll"),
+                    ("dxil", ".dll"),
+                ]
+            },
+            "containers": [
+                {
+                    "stage": stage,
+                    "hash": "0123456789ABCDEF",
+                    "container": asset(stage + ".bin", stage.encode()),
+                }
+                for stage in ("vs", "ps")
+            ],
+        }
+        self.metadata = {
+            "vs": {
+                "stage": "vs",
+                "textures": [{"slot": 4, "dimension": "2d"}],
+                "vertex_texture_fetch": True,
+            },
+            "ps": {
+                "stage": "ps",
+                "textures": [
+                    {"slot": 3, "dimension": "2d"},
+                    {"slot": 9, "dimension": "cube"},
+                ],
+                "inputs": [0, 1, 3],
+                "vertex_texture_fetch": False,
+            },
+        }
+        self.commands = []
+
+    def write(self):
+        self.path = self.root / "recipe.json"
+        self.path.write_text(json.dumps(self.recipe), encoding="ascii")
+
+    def fake_run(self, args, **kwargs):
+        self.commands.append(args)
+        if "--container" in args:
+            stage = Path(args[2]).stem
+            inputs = "".join(
+                f"\tin float4 iTexCoord{i} : TEXCOORD{i},\n" for i in range(4)
+            )
+            footer = inputs + (
+                "\tDEFINE_SHARED_CONSTANTS();\n"
+                "\tout float4 oTexCoord15 : TEXCOORD15)\n{\n"
+                "\toPos.xy += g_HalfPixelOffset * oPos.w;\n"
+                "\treturn;\n\toPos.xy += g_HalfPixelOffset * oPos.w;\n}\n"
+            )
+            Path(args[3]).write_bytes(Path(args[4]).read_bytes() + footer.encode())
+            Path(args[5]).write_text(json.dumps(self.metadata[stage]), encoding="ascii")
+        elif "-Fo" in args:
+            Path(args[args.index("-Fo") + 1]).write_bytes(b"dxil")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def generate(self, **changes):
+        self.recipe.update(changes)
+        self.write()
+        with patch.object(SHADERS.subprocess, "run", side_effect=self.fake_run):
+            SHADERS.generate(self.path)
+        return self.root / self.recipe["output"]
+
+    def test_check_runs_no_tools_and_creates_nothing(self):
+        self.write()
+        with patch.object(SHADERS.subprocess, "run") as run:
+            SHADERS.generate(self.path, check=True)
+        run.assert_not_called()
+        self.assertFalse((self.root / "generated").exists())
+
+    def test_stages_share_one_slot_mapping_without_collisions(self):
+        # The vertex stage reads slot 4 and the pixel stage slots 3 and 9. Per
+        # stage ranks would give descriptor 0 to both slot 4 and slot 3.
+        output = self.generate()
+        bindings = json.loads((output / "generation.json").read_text())[
+            "texture_bindings"
+        ]
+        self.assertEqual(
+            bindings,
+            [
+                {"slot": 3, "descriptor_index": 0, "dimension": "2d"},
+                {"slot": 4, "descriptor_index": 1, "dimension": "2d"},
+                {"slot": 9, "descriptor_index": 2, "dimension": "cube"},
+            ],
+        )
+        pixel = (output / "ps_0123456789ABCDEF.hlsl").read_text()
+        vertex = (output / "vs_0123456789ABCDEF.hlsl").read_text()
+        for text in (pixel, vertex):
+            self.assertIn("g_Texture2DDescriptorHeap[3]", text)
+            self.assertIn("g_TextureCubeDescriptorHeap[3]", text)
+            self.assertIn("g_Texture3DDescriptorHeap[1]", text)
+            self.assertIn("g_SamplerDescriptorHeap[3]", text)
+            self.assertIn("#define s3_Texture2DDescriptorIndex 0\n", text)
+            self.assertIn("#define s4_Texture2DDescriptorIndex 1\n", text)
+            self.assertIn("#define s9_TextureCubeDescriptorIndex 2\n", text)
+            self.assertIn("#define s9_SamplerDescriptorIndex 2\n", text)
+        level_zero = "texCoord + offset / getTexture2DDimensions(texture), 0.0)"
+        self.assertNotIn(level_zero, pixel)
+        self.assertIn(level_zero, vertex)
+
+    def test_one_slot_with_different_stage_dimensions_is_refused(self):
+        self.metadata["ps"]["textures"].append({"slot": 4, "dimension": "cube"})
+        self.write()
+        with patch.object(SHADERS.subprocess, "run", side_effect=self.fake_run):
+            with self.assertRaisesRegex(
+                ValueError, "conflicting texture dimensions for slot 4"
+            ):
+                SHADERS.generate(self.path)
+        self.assertFalse(list((self.root / "generated").glob("*.dxil")))
+
+    def test_1d_slot_binds_through_the_2d_descriptor_space(self):
+        self.metadata["ps"]["textures"].append({"slot": 5, "dimension": "1d"})
+        output = self.generate()
+        bindings = json.loads((output / "generation.json").read_text())[
+            "texture_bindings"
+        ]
+        self.assertEqual(
+            bindings[2], {"slot": 5, "descriptor_index": 2, "dimension": "1d"}
+        )
+        for stage in ("ps", "vs"):
+            text = (output / f"{stage}_0123456789ABCDEF.hlsl").read_text()
+            self.assertIn("g_Texture2DDescriptorHeap[4]", text)
+            self.assertIn("#define s5_Texture2DDescriptorIndex 2\n", text)
+            self.assertIn("#define s5_SamplerDescriptorIndex 2\n", text)
+            self.assertNotIn("Texture1D", text)
+
+    def test_one_slot_as_1d_and_2d_is_refused(self):
+        self.metadata["ps"]["textures"].append({"slot": 4, "dimension": "1d"})
+        self.write()
+        with patch.object(SHADERS.subprocess, "run", side_effect=self.fake_run):
+            with self.assertRaisesRegex(
+                ValueError, "conflicting texture dimensions for slot 4"
+            ):
+                SHADERS.generate(self.path)
+
+    def test_centroid_variant_marks_only_selected_declared_inputs(self):
+        output = self.generate(centroid_inputs=[1, 3])
+        pixel = (output / "ps_0123456789ABCDEF.executable.hlsl").read_text()
+        for index, mode in ((0, ""), (1, "centroid "), (2, ""), (3, "centroid ")):
+            self.assertIn(
+                f"\t{mode}in float4 iTexCoord{index} : TEXCOORD{index},", pixel
+            )
+        # The vertex stage and the plain source never carry the variant.
+        vertex = (output / "vs_0123456789ABCDEF.executable.hlsl").read_text()
+        self.assertNotIn("centroid", vertex)
+        self.assertNotIn("centroid", (output / "ps_0123456789ABCDEF.hlsl").read_text())
+        generation = json.loads((output / "generation.json").read_text())
+        records = {item["stage"]: item for item in generation["shaders"]}
+        self.assertEqual(records["ps"]["centroid_inputs"], [1, 3])
+        self.assertNotIn("centroid_inputs", records["vs"])
+
+    def test_default_variant_has_no_centroid_inputs(self):
+        output = self.generate()
+        pixel = (output / "ps_0123456789ABCDEF.executable.hlsl").read_text()
+        self.assertNotIn("centroid", pixel)
+        generation = json.loads((output / "generation.json").read_text())
+        records = {item["stage"]: item for item in generation["shaders"]}
+        self.assertEqual(records["ps"]["centroid_inputs"], [])
+
+    def test_centroid_variant_validation(self):
+        base = dict(self.recipe)
+        cases = [
+            ("undeclared", [2], "not declared"),
+            ("duplicate", [1, 1], "invalid centroid"),
+            ("type", ["1"], "invalid centroid"),
+        ]
+        for name, selected, message in cases:
+            with self.subTest(case=name):
+                self.recipe = {**base, "output": name, "centroid_inputs": selected}
+                self.write()
+                with patch.object(SHADERS.subprocess, "run", side_effect=self.fake_run):
+                    with self.assertRaisesRegex(ValueError, message):
+                        SHADERS.generate(self.path)
+                self.assertFalse(list((self.root / name).glob("*.dxil")))
+        with self.subTest(case="no pixel container"):
+            self.recipe = {
+                **base,
+                "output": "vertex-only",
+                "containers": [base["containers"][0]],
+                "centroid_inputs": [1],
+            }
+            self.write()
+            with patch.object(SHADERS.subprocess, "run", side_effect=self.fake_run):
+                with self.assertRaisesRegex(ValueError, "require a pixel container"):
+                    SHADERS.generate(self.path)
+
+    def test_records_pin_inputs_and_artifacts(self):
+        output = self.generate()
+        generation = json.loads((output / "generation.json").read_text())
+        self.assertTrue(generation["container_mode"])
+        for record in generation["shaders"]:
+            stage = record["stage"]
+            self.assertEqual(
+                record["container_sha256"], hashlib.sha256(stage.encode()).hexdigest()
+            )
+            self.assertEqual(
+                record["metadata_sha256"],
+                SHADERS.digest(output / f"{stage}_0123456789ABCDEF.metadata.json"),
+            )
+            self.assertEqual(record["dxil_sha256"], hashlib.sha256(b"dxil").hexdigest())
+        adapter = [args for args in self.commands if "--container" in args]
+        self.assertEqual(len(adapter), 2)
+        self.assertEqual(adapter[0][1], "--container")
+
+    def test_screen_space_variant_edits_every_epilogue_site(self):
+        output = self.generate(screen_space_position=True)
+        text = (output / "vs_0123456789ABCDEF.executable.hlsl").read_text()
+        self.assertEqual(text.count("float2(1.0 / 640.0, -1.0 / 360.0)"), 2)
+        ps = (output / "ps_0123456789ABCDEF.executable.hlsl").read_text()
+        self.assertNotIn("640.0", ps)
+
+    def test_user_clip_plane_adds_one_distance_per_epilogue_site(self):
+        output = self.generate(user_clip_plane=True)
+        text = (output / "vs_0123456789ABCDEF.executable.hlsl").read_text()
+        self.assertEqual(text.count("oClipDistance0 = dot(oPos, g_UserClipPlane0);"), 2)
+        self.assertEqual(text.count("float4 g_UserClipPlane0 : packoffset(c29);"), 1)
+        self.assertEqual(text.count("out float oClipDistance0 : SV_ClipDistance0"), 1)
+
+    def test_unexpected_interface_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "unexpected translated interface"):
+            SHADERS.container_executable_text("void main() {}", "vs", True, False)
+
+    def test_recipe_validation(self):
+        vertex = self.recipe["containers"][0]
+        cases = [
+            ("repeat", {"containers": [vertex, vertex]}, "repeats"),
+            ("format", {"output_format": "spirv"}, "DXIL only"),
+            (
+                "variants",
+                {"screen_space_position": True, "user_clip_plane": True},
+                "exclusive",
+            ),
+            ("empty", {"containers": []}, "one or two"),
+        ]
+        base = dict(self.recipe)
+        for name, changes, message in cases:
+            with self.subTest(case=name):
+                self.recipe = {**base, "output": name, **changes}
+                self.write()
+                with self.assertRaisesRegex(ValueError, message):
+                    SHADERS.generate(self.path)
+                self.assertFalse((self.root / name).exists())
+        self.recipe = {**base, "schema_version": 3}
+        self.write()
+        with self.assertRaisesRegex(ValueError, "unsupported shader recipe schema"):
+            SHADERS.generate(self.path)
+
+    def test_stage_mismatch_and_changed_inputs_are_refused(self):
+        self.metadata["vs"]["stage"] = "ps"
+        self.recipe["output"] = "mismatch"
+        self.write()
+        with patch.object(SHADERS.subprocess, "run", side_effect=self.fake_run):
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                SHADERS.generate(self.path)
+        (self.root / "vs.bin").write_bytes(b"changed")
+        self.recipe["output"] = "changed"
+        self.write()
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            SHADERS.generate(self.path)
+        self.assertFalse((self.root / "changed").exists())
+
+    def test_existing_output_is_preserved(self):
+        (self.root / "generated").mkdir()
+        (self.root / "generated/marker").write_bytes(b"keep")
+        self.write()
+        with self.assertRaisesRegex(ValueError, "fresh directory"):
+            SHADERS.generate(self.path)
+        self.assertEqual((self.root / "generated/marker").read_bytes(), b"keep")

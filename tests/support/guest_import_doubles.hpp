@@ -24,10 +24,11 @@
 //   - __imp__sub_825107A0,
 //   - __imp__sub_826A2FF0, 826A3000, 826A3568, 826A39F8, 826A7040, 826A7138
 //     and 826AD150 (the raw draw entries),
-//   - __imp__sub_8269B118, 8269BD98, 8269C400, 826A9BA0, 826AB740, 826AC0A8
+//   - __imp__sub_8269B0E0, 8269B118, 8269BD98, 8269C400, 826A9BA0, 826AB740, 826AC0A8
 //     and 826AC218 (the ring stub and tiling Originals),
-//   - the guest helper functions sub_8269B508, 8269B550, 8269B818, 8269C170
-//     and 8269C270, which the ring stub route test scripts.
+//   - __imp__sub_8268CF60 and 826A9810 (the tiling dependency hooks),
+//   - the guest helper functions sub_8269B508, 8269B550, 8269B818, 8269C170,
+//     8269C270, 8269C3E0, 826AAEC0, 826AB160 and 826AB360, which the ring stub route test scripts.
 //   - __imp__sub_82CF0CB0 (the civilization bonus lookup).
 //   - __imp__sub_82E25EA8 and 82E25860 (the city view refresh and its wonder
 //     entry creator).

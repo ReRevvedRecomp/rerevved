@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,8 +23,6 @@ class GpuGuestOutputTicket;
 namespace rerevved::gpu
 {
 
-// Xenos texture fetch constants occupy 32 slots. Recipes pack used bindings
-// into descriptor order; the shader translation owns the guest-slot mapping.
 inline constexpr std::size_t kNativeDrawReplayTextureSlots = 32;
 
 enum class NativeDrawReplayBlendFactor : std::uint8_t
@@ -104,6 +104,8 @@ enum class NativeDrawReplayTextureDimension : std::uint8_t
 {
     Texture2D,
     TextureCube,
+    // Only a corpus stage's slot records it; no replay texture has this dimension.
+    Texture1D,
 };
 
 struct NativeDrawReplayTextureLayout
@@ -204,7 +206,6 @@ struct NativeDrawReplayTexture
     }
 };
 
-// General caller-owned payloads are copied into a fresh const allocation.
 bool CopyNativeDrawReplayTextureVersion(NativeDrawReplayTexture& texture, std::string& error);
 bool PackNativeDrawReplayTextureVersion(const NativeDrawReplayTextureLayout&           layout,
                                         std::span<const std::span<const std::uint8_t>> subresources,
@@ -216,9 +217,8 @@ struct NativeDrawReplaySampler
     bool minLinear = false;
     bool magLinear = false;
     bool mipLinear = false;
-    // Xenos AnisoFilter enum: disabled=0, max1to1=1 through max16to1=5.
-    // The value is retained even when it is max1to1: disabled and anisotropic
-    // 1x use different host filter modes.
+    // Xenos AnisoFilter enum: disabled=0, max1to1=1 through max16to1=5. The value is retained even when max1to1,
+    // as disabled and anisotropic 1x use different host filter modes.
     std::uint8_t anisotropy = 0;
     // D3D texture address modes: wrap, mirror, clamp, border, mirror-once.
     std::array<std::uint32_t, 3> address = { 3, 3, 3 };
@@ -298,13 +298,11 @@ enum class NativeDrawReplayTargetFormat : std::uint8_t
     Rg16Snorm,
 };
 
-// One additional color target of a multiple-render-target draw.
 struct NativeDrawReplayExtraTarget
 {
     NativeDrawReplayTargetFormat format = NativeDrawReplayTargetFormat::Rgba8;
-    // RB_BLENDCONTROLk and RB_COLOR_MASK nibble k of the guest draw.
-    NativeDrawReplayBlendState blend;
-    friend bool                operator==(const NativeDrawReplayExtraTarget&, const NativeDrawReplayExtraTarget&) = default;
+    NativeDrawReplayBlendState   blend;
+    friend bool                  operator==(const NativeDrawReplayExtraTarget&, const NativeDrawReplayExtraTarget&) = default;
 };
 
 class NativeGameplayShaderValidationCache;
@@ -340,19 +338,17 @@ private:
 
 struct NativeDrawReplayPipelineStateKey
 {
-    // Sample mask/count, input/root layout, target, cull and depth comparison.
     std::array<std::uint32_t, 7> scalars{};
     // Blend, rasterizer, depth and stencil fields exclude dynamic references;
     // the last marks a depth-only pipeline, which has no pixel shader.
     std::array<std::uint8_t, 26> flags{};
     // Extra target count, then per extra target its format and blend fields.
-    // All zero for a single-target draw, so those keys are unchanged.
+    // All zero for a single-target draw, so those keys are unchanged; bit 7 of
+    // the count byte marks masked unbound slots.
     std::array<std::uint8_t, 34> extraTargets{};
     bool                         operator==(const NativeDrawReplayPipelineStateKey&) const = default;
 };
 
-// Immutable triangle-list indices that recipes share, with their largest
-// index found once at construction, so validation need not scan them again.
 class NativeDrawReplayIndices
 {
 public:
@@ -388,7 +384,6 @@ struct NativeDrawReplayRecipe
 {
     std::uint32_t         schemaVersion = 1;
     std::filesystem::path sourcePath;
-    // The caller supplies a fresh output path before replay.
     std::filesystem::path outputPath;
 
     std::vector<std::uint8_t> vertexShaderDxil;
@@ -425,11 +420,10 @@ struct NativeDrawReplayRecipe
     NativeDrawReplayBlendState                                         blend;
     std::array<NativeDrawReplayTexture, kNativeDrawReplayTextureSlots> textures;
     NativeDrawReplaySampler                                            sampler;
-    // Empty retains the shared sampler contract of existing recipes.
-    std::vector<NativeDrawReplaySampler> samplers;
-    NativeDrawReplayDepthState           depth;
-    NativeDrawReplayRasterizer           rasterizer;
-    NativeDrawReplayTargetFormat         targetFormat = NativeDrawReplayTargetFormat::Rgba8;
+    std::vector<NativeDrawReplaySampler>                               samplers;
+    NativeDrawReplayDepthState                                         depth;
+    NativeDrawReplayRasterizer                                         rasterizer;
+    NativeDrawReplayTargetFormat                                       targetFormat = NativeDrawReplayTargetFormat::Rgba8;
     // RT1.. the pixel shader writes. Recipe files never set them.
     std::uint8_t                               extraTargetCount = 0;
     std::array<NativeDrawReplayExtraTarget, 3> extraTargets{};
@@ -445,15 +439,18 @@ struct NativeDrawReplayRecipe
     std::uint64_t                vertexShaderHash     = 0;
     std::uint64_t                pixelShaderHash      = 0;
     NativeDrawReplayStencilState stencil;
-    // RB_MODECONTROL depth-only mode runs no pixel shader: the pixel hash is
-    // zero, the pixel DXIL is empty and no color target is written.
-    bool depthOnly = false;
+    bool                         depthOnly = false;
 
-    // Validated draws may share immutable owned bytecode. Each shared payload
-    // excludes its corresponding mutable vector and survives cache retirement.
     std::shared_ptr<const std::vector<std::uint8_t>>     sharedVertexShaderDxil;
     std::shared_ptr<const std::vector<std::uint8_t>>     sharedPixelShaderDxil;
     std::shared_ptr<const NativeDrawReplayShaderVersion> shaderVersion;
+
+    // A corpus draw writes only the targets it binds: every slot past RT0 and
+    // the extras gets a zero write mask, so a pixel stage's extra exports land
+    // nowhere. Catalog recipes leave it false and repeat RT0's state.
+    bool maskUnboundTargets = false;
+
+    bool userClipPlane = false;
 
     std::span<const std::uint8_t> vertexShaderBytes() const noexcept
     {
@@ -474,11 +471,9 @@ struct NativeDrawReplayRecipe
 class NativeRawReadback
 {
 public:
-    virtual ~NativeRawReadback() = default;
-    // Linear texels of the whole destination, rows packed at rowPitch bytes.
-    virtual bool Read(std::vector<std::uint8_t>& texels, std::uint32_t& rowPitch, std::string& error) const = 0;
-    // Host bytes the readback holds until released.
-    virtual std::uint64_t Bytes() const noexcept = 0;
+    virtual ~NativeRawReadback()                                                                                     = default;
+    virtual bool          Read(std::vector<std::uint8_t>& texels, std::uint32_t& rowPitch, std::string& error) const = 0;
+    virtual std::uint64_t Bytes() const noexcept                                                                     = 0;
 };
 
 struct NativeDrawReplayResult
@@ -491,26 +486,111 @@ struct NativeDrawReplayResult
     std::uint64_t completionFenceValue = 0;
     // For a failed stream request: the last queue fence value signaled before
     // the failure was published, which covers every batch it already submitted.
-    std::uint64_t submittedFenceValue = 0;
-    // Admission lineage for an explicitly requested SDK GPU output copy.
-    std::uint64_t presenterToken = 0;
-    // Owned packed R10G10B10A2 pixels, when requested by a frame or stream caller.
-    std::vector<std::uint8_t> resolvedOutput;
-    // Linear host-format texels before swizzle, gamma, or guest byte encoding.
-    std::vector<std::uint8_t> rawOutput;
-    std::uint32_t             rawRowPitch = 0;
-    // A recorded prefix's resolve readbacks, by destination texture id.
+    std::uint64_t                                                                   submittedFenceValue = 0;
+    std::uint64_t                                                                   presenterToken      = 0;
+    std::vector<std::uint8_t>                                                       resolvedOutput;
+    std::vector<std::uint8_t>                                                       rawOutput;
+    std::uint32_t                                                                   rawRowPitch = 0;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<const NativeRawReadback>>> rawReadbacks;
-    // Pins the exact export's consumer lineage independently of later frames.
-    std::shared_ptr<rex::ui::d3d12::GpuGuestOutputTicket> gpuOutputTicket;
+    std::shared_ptr<rex::ui::d3d12::GpuGuestOutputTicket>                           gpuOutputTicket;
+#if REREVVED_DEVELOPER
+    // Steady-clock nanoseconds: when the stream finished recording this
+    // request, when it saw a deferred frame's fence reached, and when that
+    // frame's completion settled.
+    std::uint64_t recordedNanoseconds = 0, reachedNanoseconds = 0, retiredNanoseconds = 0;
+#endif
+};
+
+inline constexpr std::size_t kNativeConstantFileBytes     = 256 * 16;
+inline constexpr std::size_t kNativeConstantFilePoolLimit = 8192;
+
+// A constant file of exactly kNativeConstantFileBytes bytes whose contents are
+// unspecified: the caller must write every byte. Recycled from admitted draws.
+std::vector<std::uint8_t> TakeNativeConstantFile();
+
+void ReturnNativeConstantFile(std::vector<std::uint8_t>& file) noexcept;
+
+// What the calling thread does with constant files. The prepare worker never takes the shared pool or its lock: it
+// takes from the supply and allocates when that is empty or held. While a supply is open every other thread offers a
+// retired file to it first; nobody ever waits on it.
+enum class NativeConstantFileRole
+{
+    Shared,
+    PrepareWorker,
+};
+void SetNativeConstantFileRole(NativeConstantFileRole role) noexcept;
+
+// The supply is opened before the prepare worker starts and closed, and emptied, once it has stopped.
+inline constexpr std::size_t kNativeConstantFileSupplyLimit = 512;
+bool                         NativeConstantFileSupplyOpen() noexcept;
+void                         OpenNativeConstantFileSupply() noexcept;
+void                         CloseNativeConstantFileSupply() noexcept;
+std::size_t                  NativeConstantFileSupplySize() noexcept;
+std::mutex&                  NativeConstantFileSupplyMutexForTest() noexcept;
+unsigned                     NativeConstantFileSupplyOpenCountRawForTest() noexcept;
+void                         NativeConstantFileSupplyHoldForTest(void (*inside)(void*), void* context);
+
+std::size_t NativeDrawReplayLegacyKeyCapacity(const NativeDrawReplayRecipe& recipe);
+
+struct NativeDrawReplayForecast
+{
+    std::uint64_t occurrences = 0, owners = 0, cpuKeys = 0, subresources = 0, textures = 0;
+    std::size_t   legacyKeyCapacity = 0;
+};
+
+NativeDrawReplayForecast ForecastAdmittedNativeDrawReplayRecipe(const NativeDrawReplayRecipe& recipe);
+
+// A borrowed callable that edits a recipe; valid only for the call it is passed to.
+class NativeDrawReplayEdit
+{
+public:
+    template <typename Callable>
+        requires(!std::is_same_v<Callable, NativeDrawReplayEdit>)
+    NativeDrawReplayEdit(const Callable& edit) noexcept
+    : context_(&edit)
+    , call_([](const void* context, NativeDrawReplayRecipe& recipe)
+            {
+                (*static_cast<const Callable*>(context))(recipe);
+            })
+    {
+    }
+
+    void operator()(NativeDrawReplayRecipe& recipe) const
+    {
+        call_(context_, recipe);
+    }
+
+private:
+    const void* context_;
+    void (*call_)(const void*, NativeDrawReplayRecipe&);
+};
+
+struct NativeDrawReplayPrepared
+{
+    bool usable = false;
+    // Held so that comparing it with a recipe's owner tells a different recipe.
+    std::shared_ptr<const NativeDrawReplayRecipe>              source;
+    NativeDrawReplayPipelineStateKey                           key;
+    NativeDrawReplayForecast                                   forecast;
+    std::vector<NativeDrawReplayTextureBinding>                bindings;
+    std::array<std::size_t, 3 + kNativeDrawReplayTextureSlots> extents{};
+    std::size_t                                                vertexConstantBytes = 0, pixelConstantBytes = 0;
+    std::array<std::size_t, 4>                                 payloadSizes{};
 };
 
 class NativeDrawReplayAdmission
 {
 public:
+    ~NativeDrawReplayAdmission();
+
     const NativeDrawReplayRecipe& Recipe() const noexcept
     {
         return recipe_;
+    }
+
+    const NativeDrawReplayForecast& Forecast() const noexcept
+    {
+        return forecast_;
     }
 
     const NativeDrawReplayPipelineStateKey& PipelineStateKey() const noexcept
@@ -519,6 +599,13 @@ public:
     }
 
     bool ValidateSharedPayloads(std::string& error) const;
+
+    // Whether a frame holding this admission for several draws charges its inputs for each of them, as it would for
+    // a separate admission of each draw, instead of once.
+    bool ChargesEachOccurrence() const noexcept
+    {
+        return chargeEachOccurrence_;
+    }
 
     std::span<const NativeDrawReplayTextureBinding> TextureBindings() const noexcept
     {
@@ -536,25 +623,83 @@ public:
     }
 
 private:
-    NativeDrawReplayAdmission(const NativeDrawReplayAdmission&)            = delete;
-    NativeDrawReplayAdmission& operator=(const NativeDrawReplayAdmission&) = delete;
-    friend bool                AdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe, std::shared_ptr<const NativeDrawReplayAdmission>&, std::string&);
-    friend bool                TryAdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe&, std::shared_ptr<const NativeDrawReplayAdmission>&, std::string&);
+    NativeDrawReplayAdmission(const NativeDrawReplayAdmission&)                                        = delete;
+    NativeDrawReplayAdmission&                             operator=(const NativeDrawReplayAdmission&) = delete;
+    friend bool                                            AdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe, std::shared_ptr<const NativeDrawReplayAdmission>&, std::string&);
+    friend bool                                            TryAdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe&, std::shared_ptr<const NativeDrawReplayAdmission>&, std::string&, bool);
+    friend bool                                            AdmitEditedNativeDrawReplayRecipe(const NativeDrawReplayRecipe&, NativeDrawReplayEdit, std::shared_ptr<const NativeDrawReplayAdmission>&, std::shared_ptr<const NativeDrawReplayRecipe>&, std::string&);
+    friend std::unique_ptr<const NativeDrawReplayPrepared> PrepareNativeDrawReplayAdmission(std::shared_ptr<const NativeDrawReplayRecipe>, const NativeDrawReplayAdmission&, std::size_t);
+    friend bool                                            AdmitLeanNativeDrawReplayRecipe(const NativeDrawReplayPrepared&, NativeDrawReplayEdit, std::shared_ptr<const NativeDrawReplayAdmission>&);
+    friend const char*                                     NativeDrawReplayAdmissionDifference(const NativeDrawReplayAdmission&, const NativeDrawReplayAdmission&);
     explicit NativeDrawReplayAdmission(NativeDrawReplayRecipe&& recipe);
-    const NativeDrawReplayRecipe                               recipe_;
+    NativeDrawReplayAdmission(const NativeDrawReplayRecipe& source, NativeDrawReplayEdit edit, std::string& error, bool& valid);
+    NativeDrawReplayAdmission(const NativeDrawReplayPrepared& prepared, NativeDrawReplayEdit edit, bool& valid);
+
+    template <typename T>
+    struct LeanAllocator
+    {
+        using value_type = T;
+        LeanAllocator()  = default;
+
+        template <typename U>
+        LeanAllocator(const LeanAllocator<U>&) noexcept
+        {
+        }
+
+        T* allocate(std::size_t count)
+        {
+            return std::allocator<T>().allocate(count);
+        }
+
+        void deallocate(T* pointer, std::size_t count) noexcept
+        {
+            std::allocator<T>().deallocate(pointer, count);
+        }
+
+        template <typename U, typename... Arguments>
+        void construct(U* pointer, Arguments&&... arguments)
+        {
+            ::new (static_cast<void*>(pointer)) U(std::forward<Arguments>(arguments)...);
+        }
+
+        template <typename U>
+        bool operator==(const LeanAllocator<U>&) const noexcept
+        {
+            return true;
+        }
+    };
+
+    NativeDrawReplayRecipe                                     recipe_; // mutable only for the destructor's pool return
     const NativeDrawReplayPipelineStateKey                     pipelineStateKey_;
     const std::vector<NativeDrawReplayTextureBinding>          textureBindings_;
+    const NativeDrawReplayForecast                             forecast_;
     std::array<std::size_t, 3 + kNativeDrawReplayTextureSlots> sharedExtents_{};
+    bool                                                       chargeEachOccurrence_ = false;
 };
 
 bool AdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe                            recipe,
                                  std::shared_ptr<const NativeDrawReplayAdmission>& admission,
                                  std::string&                                      error);
-// The same with one validation and one move: the admission takes an
-// admitted recipe, and a refused one stays with the caller unchanged.
 bool TryAdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe&                           recipe,
                                     std::shared_ptr<const NativeDrawReplayAdmission>& admission,
-                                    std::string&                                      error);
+                                    std::string&                                      error,
+                                    bool                                              chargeEachOccurrence = false);
+
+bool AdmitEditedNativeDrawReplayRecipe(const NativeDrawReplayRecipe&                     source,
+                                       NativeDrawReplayEdit                              edit,
+                                       std::shared_ptr<const NativeDrawReplayAdmission>& admission,
+                                       std::shared_ptr<const NativeDrawReplayRecipe>&    refused,
+                                       std::string&                                      error);
+
+std::unique_ptr<const NativeDrawReplayPrepared> PrepareNativeDrawReplayAdmission(std::shared_ptr<const NativeDrawReplayRecipe> source,
+                                                                                 const NativeDrawReplayAdmission&              admission,
+                                                                                 std::size_t                                   editedSlotEnd = 0);
+
+bool AdmitLeanNativeDrawReplayRecipe(const NativeDrawReplayPrepared&                   prepared,
+                                     NativeDrawReplayEdit                              edit,
+                                     std::shared_ptr<const NativeDrawReplayAdmission>& admission);
+
+const char* NativeDrawReplayAdmissionDifference(const NativeDrawReplayAdmission& a, const NativeDrawReplayAdmission& b);
 
 bool LoadNativeDrawReplayRecipe(const std::filesystem::path& recipePath,
                                 NativeDrawReplayRecipe&      recipe,
@@ -562,5 +707,19 @@ bool LoadNativeDrawReplayRecipe(const std::filesystem::path& recipePath,
 
 bool ValidateNativeDrawReplayRecipe(const NativeDrawReplayRecipe& recipe,
                                     std::string&                  error);
+
+// The blend of each of the eight D3D12 blend slots; the PSO binds the first four. A catalog single-target draw repeats
+// RT0's state on every slot; an MRT or corpus draw takes RT1.. from its extras and gives the other slots a zero write mask.
+struct NativeDrawReplaySlotBlends
+{
+    std::array<NativeDrawReplayBlendState, 8> slots;
+    bool                                      independent = false;
+};
+
+NativeDrawReplaySlotBlends NativeDrawReplayPsoBlends(const NativeDrawReplayRecipe& recipe);
+NativeDrawReplaySlotBlends NativeDrawReplayPsoBlends(const NativeDrawReplayBlendState&                 blend,
+                                                     std::uint8_t                                      extraTargetCount,
+                                                     const std::array<NativeDrawReplayExtraTarget, 3>& extraTargets,
+                                                     bool                                              maskUnboundTargets);
 
 } // namespace rerevved::gpu

@@ -4,12 +4,18 @@
 #include "gpu/guest_d3d/native_draw_dispatch.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -18,13 +24,13 @@ namespace rerevved::gpu::completion
 
 // Progress block B = *(G+0x2A90) and scratch block S2 = *(G+0x2A94), as
 // 0x8269C8E0 allocates them and 0x8269BCA8, 0x8269BF40 and 0x826A4150 encode them.
-inline constexpr std::uint32_t kFenceOffset            = 0x00; // completed fence that 0x8269BE70 polls
-inline constexpr std::uint32_t kCursorOffset           = 0x04; // command cursor at that fence
-inline constexpr std::uint32_t kReadPointerOffset      = 0x3C; // RPTR writeback
-inline constexpr std::uint32_t kScratchMaskOffset      = 0x00; // SCRATCH_REG0: CPUs still owing a callback
-inline constexpr std::uint32_t kScratchFlipOffset      = 0x04; // SCRATCH_REG1: pending flip
-inline constexpr std::uint32_t kScratchCallbackOffset  = 0x10; // SCRATCH_REG4
-inline constexpr std::uint32_t kScratchParameterOffset = 0x14; // SCRATCH_REG5
+inline constexpr std::uint32_t kFenceOffset            = 0x00;
+inline constexpr std::uint32_t kCursorOffset           = 0x04;
+inline constexpr std::uint32_t kReadPointerOffset      = 0x3C;
+inline constexpr std::uint32_t kScratchMaskOffset      = 0x00;
+inline constexpr std::uint32_t kScratchFlipOffset      = 0x04;
+inline constexpr std::uint32_t kScratchCallbackOffset  = 0x10;
+inline constexpr std::uint32_t kScratchParameterOffset = 0x14;
 // 0x8269B450 traps when it finds this callback, so it marks a retired slot.
 inline constexpr std::uint32_t kRetiredCallback = 0x0BADF00D;
 // The handler clears 1 << cpu in S2+0; mask 4 is the only modeled target.
@@ -33,20 +39,18 @@ inline constexpr std::uint32_t kCallbackCpu  = 2;
 // EndTiling predicates its worker-kick callback with this bin mask (G+0x31A4).
 // Xenos sets bit 31 in BIN_SELECT only for an untiled pass or tile 0, so the
 // callback fires once per tiled sequence.
-inline constexpr std::uint32_t kFirstPassPredicate = 0x80000000;
-// The title call site shared by off-screen and scanout resolves.
+inline constexpr std::uint32_t kFirstPassPredicate     = 0x80000000;
 inline constexpr std::uint32_t kFrontbufferResolveCall = 0x8250AFEC;
-// 0x826A9BA0 writes the GPU timestamp into one of eight words at B+0x40.
-inline constexpr std::uint32_t kTimestampOffset = 0x40;
-inline constexpr std::uint32_t kTimestampEnd    = 0x60;
+inline constexpr std::uint32_t kTimestampOffset        = 0x40;
+inline constexpr std::uint32_t kTimestampEnd           = 0x60;
 
 enum class ProgressKind : std::uint8_t
 {
-    InvalidateState, // PM4_INVALIDATE_STATE 0x7FFF from 0x8269BCA8; no completion effect
-    Fence,           // B+4 = cursor, then B+0 = fence
-    Callback,        // source-1 interrupt through the scratch block
-    ScratchWrite,    // scratch register writeback to guest memory
-    GpuWait,         // later records wait until the guest word equals the reference
+    InvalidateState,
+    Fence,
+    Callback,
+    ScratchWrite,
+    GpuWait,
     Draw,
     Clear,
     Resolve,
@@ -59,9 +63,9 @@ const char* ProgressKindName(ProgressKind kind) noexcept;
 
 enum class InterruptResult : std::uint8_t
 {
-    Raised,    // the guest handler ran
+    Raised,
     NoHandler, // no interrupt callback is registered yet; retried later
-    Stopped,   // the interrupt thread is shutting down
+    Stopped,
 };
 
 // The only guest-visible effects the ledger produces. Addresses are guest
@@ -78,21 +82,26 @@ public:
         return false;
     }
 
-    virtual std::optional<std::uint32_t> ReadPhysical(std::uint32_t address) = 0;
-    // Raises interrupt source 1 on `cpu` and returns after the guest handler ran.
-    virtual InterruptResult RaiseCallbackInterrupt(std::uint32_t cpu) = 0;
+    virtual std::optional<std::uint32_t> ReadPhysical(std::uint32_t address)       = 0;
+    virtual InterruptResult              RaiseCallbackInterrupt(std::uint32_t cpu) = 0;
 };
 
-// The host fence that completes a flush, or why there is none yet.
+#if REREVVED_DEVELOPER
+// Steady-clock nanoseconds of one host target's legs; zero where unknown.
+struct HostStamps
+{
+    std::uint64_t recorded = 0, reached = 0, retired = 0, observed = 0;
+};
+#endif
+
 struct DrawFlush
 {
-    std::uint64_t fence = 0;     // nonzero on success
-    bool          retry = false; // not yet possible; the ledger asks again on its next poll
-    std::string   error;         // set when fence is zero
+    std::uint64_t fence = 0;
+    bool          retry = false;
+    std::string   error;
 };
 
-// Return the completed resolve image or why it is absent. Closing holds the
-// span without failure because the source closes before the ledger.
+// Closing holds the span without failure because the source closes before the ledger.
 struct GuestImageTake
 {
     std::optional<guest_d3d::GuestResolveImage> image;
@@ -105,10 +114,45 @@ struct GuestImageTake
     std::vector<std::pair<std::uint64_t, guest_d3d::GuestResolveImage>> before;
 };
 
-// Writes one encoded image to guest memory, false when it could not.
 using GuestImageWriter = std::function<bool(const guest_d3d::GuestResolveImage&)>;
-// CompletionLedger::WithImageWrites, as a holder of images reaches it.
 using GuestImageWrites = std::function<bool(const std::function<void(const GuestImageWriter&)>&)>;
+
+// Held images the ledger applied and their holder has not settled, by op mark. The holder calls Retire when an image
+// is written, dropped or fails, in any order against End. Never calls out, so any thread may call it under its own locks.
+class GuestImageDebt
+{
+public:
+    void Begin(std::uint64_t opMark) noexcept;
+    void End(std::uint64_t opMark, bool held) noexcept;
+    void Retire(std::uint64_t opMark) noexcept;
+    // Retire for an image that failed to encode or write: counted, so no close proof reads it as landed.
+    void Failed(std::uint64_t opMark) noexcept;
+
+    std::uint64_t Failures() const noexcept
+    {
+        return failures_.load(std::memory_order_relaxed);
+    }
+
+    // Images held and not settled, plus any whose bookkeeping failed, which
+    // stay counted until close rather than being omitted.
+    std::uint64_t                Held() const noexcept;
+    std::optional<std::uint64_t> TryHeld() const noexcept;
+    std::size_t                  Tracked() const noexcept;
+
+private:
+    enum class Phase : std::uint8_t
+    {
+        Taking,
+        TakingRetired,
+        Held
+    };
+
+    // One entry per mark moves between phases in place, so End never allocates.
+    mutable std::mutex             mutex_;
+    std::map<std::uint64_t, Phase> marks_;
+    std::uint64_t                  held_ = 0, untracked_ = 0;
+    std::atomic<std::uint64_t>     failures_{ 0 };
+};
 
 // Host completion of admitted GPU operations. The ledger cuts spans at WPTR kicks while
 // frames close at VdSwap, so a fence emitted mid-epoch must not wait for the swap.
@@ -116,9 +160,7 @@ class IDrawCompletion
 {
 public:
     virtual ~IDrawCompletion() = default;
-    // Submits every admitted operation through `sequence`, cutting the open
-    // VdSwap epoch when its swap has not arrived, and returns the host fence
-    // value that completes them. A zero fence without retry is a failure.
+    // A zero fence without retry is a failure.
     virtual DrawFlush     FlushThrough(std::uint64_t sequence) = 0;
     virtual std::uint64_t Completed() const                    = 0;
 
@@ -142,11 +184,16 @@ public:
         static_cast<void>(opMark);
     }
 
-    // Census mode: the ledger skipped the admitted resolve at opMark, so its
-    // image is never written. Called outside the ledger's lock.
     virtual void GuestImageSkipped(std::uint64_t opMark)
     {
         static_cast<void>(opMark);
+    }
+
+    // The ledger's image debt, given once at ledger construction: a holder of
+    // images retires each settled image through it.
+    virtual void BindGuestImageDebt(std::shared_ptr<GuestImageDebt> debt)
+    {
+        static_cast<void>(debt);
     }
 
     // HostWriting/HostWrote bracket unwatchable host-view physical writes, even
@@ -170,47 +217,153 @@ public:
     {
         return 0;
     }
+
+#if REREVVED_DEVELOPER
+    virtual bool HostStampsFor(std::uint64_t target, HostStamps& out) const
+    {
+        static_cast<void>(target);
+        static_cast<void>(out);
+        return false;
+    }
+#endif
 };
 
 struct LedgerFailure
 {
     std::string   detail;
     ProgressKind  kind    = ProgressKind::Unmodeled;
-    std::uint32_t address = 0; // emitter, call site or draw caller
+    std::uint32_t address = 0;
 };
 
-// One distinct census failure form and how often it occurred. A form is the
-// kind, address and detail, with per-operation counters such as op marks
-// collapsed; `failure` is its first occurrence.
 struct CensusForm
 {
     LedgerFailure failure;
     std::uint64_t count = 0;
 };
 
-// Distinct forms kept; later new forms count under one overflow form.
 inline constexpr std::size_t kCensusFormLimit = 1024;
+
+struct DrainTally
+{
+    std::uint64_t spans = 0, callbacks = 0, resolves = 0, held = 0, replays = 0, images = 0;
+
+    bool empty() const
+    {
+        return guestWorkEmpty() && !images;
+    }
+
+    // Nothing the guest still owes: every class but the held images. A held image's record was
+    // applied; the image only waits for a guest read, lock or later resolve to land or drop it.
+    bool guestWorkEmpty() const
+    {
+        return !spans && !callbacks && !resolves && !held && !replays;
+    }
+
+    DrainTally& operator+=(const DrainTally& other)
+    {
+        spans += other.spans;
+        callbacks += other.callbacks;
+        resolves += other.resolves;
+        held += other.held;
+        replays += other.replays;
+        images += other.images;
+        return *this;
+    }
+
+    DrainTally minus(const DrainTally& rest) const
+    {
+        return { spans - rest.spans, callbacks - rest.callbacks, resolves - rest.resolves, held - rest.held, replays - rest.replays, images - rest.images };
+    }
+};
+
+enum class LedgerSite : std::uint8_t
+{
+    Unknown,
+    CensusDrain,
+    InvalidateState,
+    Fence,
+    Callback,
+    ScratchWrite,
+    GpuTimestamp,
+    GpuWait,
+    BeginDraw,
+    ReopenDraw,
+    FinishDraw,
+    DetachDraw,
+    AbandonDraw,
+    BeginDrawRun,
+    SealDrawRun,
+    SettleDrawRunPrefix,
+    CancelDrawRun,
+    Resolve,
+    AwaitingResolveCopy,
+    FinishResolve,
+    Clear,
+    Unmodeled,
+    Barrier,
+    Swap,
+    Kick,
+    TiledProgress,
+    TiledSegment,
+    BeginTiledList,
+    Defer,
+    MarkReplayThread,
+    Suspend,
+    Resume,
+    AcquireDevice,
+    ReleaseDevice,
+    BeginDeviceOwnerSwap,
+    EndDeviceOwnerSwap,
+    ReplaySubmit,
+    DirectSubmit,
+    SilentSubmit,
+    RequestFence,
+    Fail,
+    CloseEpoch,
+    RegisterWriteback,
+    Pump,
+    BeginClose,
+    Close,
+    WithImageWrites,
+    Snapshot,
+    Outstanding,
+    AwaitingWritebackRegistration,
+    Failure,
+    Census,
+    TrySnapshot,
+    TryOutstanding,
+    BeginDetachedDraw,
+    Count
+};
+
+inline constexpr std::size_t kLedgerSiteCount = static_cast<std::size_t>(LedgerSite::Count);
+
+const char* LedgerSiteName(std::size_t site) noexcept;
 
 struct LedgerSnapshot
 {
-    std::uint32_t ringEpoch     = 0;
-    std::uint64_t spansReleased = 0, partialSpans = 0, spansDropped = 0, callbacksReleased = 0;
-    std::uint64_t swaps = 0, partialSwaps = 0;
-    std::uint64_t deferredSpans = 0, replaySubmits = 0;
-    std::uint64_t deviceSuspends = 0, deferredSwaps = 0;
-    // Acquires that took a span with records from another thread.
-    std::uint64_t deviceHandoffs = 0;
-    // Tiled lists whose callback buffer was submitted, and the most lists
-    // recorded and not yet retired at once.
-    std::uint64_t tiledListsStarted = 0, maxTiledLists = 0;
-    std::uint32_t lastCallback      = 0;
-    std::uint32_t lastReleasedFence = 0;
-    bool          fenceReleased     = false;
-    std::uint32_t requestedFence    = 0; // last fence 0x8269BE70 was asked to wait for
-    bool          fenceRequested    = false;
-    std::uint32_t fenceBlock        = 0; // physical B from the newest fence record or fence wait; zero when unknown
-    std::uint32_t writebackPointer  = 0;
-    // The oldest unreleased span and what holds it.
+    std::uint32_t                                                ringEpoch     = 0;
+    std::uint64_t                                                spansReleased = 0, partialSpans = 0, spansDropped = 0, callbacksReleased = 0;
+    std::uint64_t                                                swaps = 0, partialSwaps = 0;
+    std::uint64_t                                                deferredSpans = 0, replaySubmits = 0;
+    std::uint64_t                                                deviceSuspends = 0, deferredSwaps = 0;
+    std::uint64_t                                                deviceHandoffs    = 0;
+    std::uint64_t                                                tiledListsStarted = 0, maxTiledLists = 0;
+    std::uint32_t                                                lastCallback   = 0;
+    std::uint64_t                                                beginContended = 0;
+    std::array<std::uint64_t, kLedgerSiteCount>                  beginContendedBySite{};
+    std::array<std::uint64_t, kLedgerSiteCount>                  beginWaitNsBySite{};
+    std::uint64_t                                                pumpPassesSkipped = 0;
+    std::uint32_t                                                lastReleasedFence = 0;
+    bool                                                         fenceReleased     = false;
+    std::uint32_t                                                requestedFence    = 0;
+    bool                                                         fenceRequested    = false;
+    std::uint32_t                                                fenceBlock        = 0;
+    std::uint32_t                                                writebackPointer  = 0;
+    std::uint64_t                                                epochCloses = 0, epochClosesAbandoning = 0, epochSettleSkipped = 0, epochSettleFailed = 0, epochSettleFaults = 0;
+    DrainTally                                                   epochOutstanding, epochSettled, epochAbandoned;
+    bool                                                         closedFinal = false;
+    DrainTally                                                   finalAbandoned;
     bool                                                         pending      = false;
     std::uint64_t                                                oldestSpan   = 0;
     bool                                                         oldestClosed = false;
@@ -223,37 +376,35 @@ struct LedgerSnapshot
     std::optional<std::string>                                   failure;
 };
 
-struct LedgerConfig
+// `blocking` is empty unless work is owed or the ledger failed. The tally also counts a deferred span that holds no
+// record yet, which the final close tally does not.
+struct LedgerOutstanding
 {
-    guest_d3d::NativeDrawMode mode  = guest_d3d::NativeDrawMode::Strict;
-    IGuestProgressSink*       sink  = nullptr; // not owned; must outlive Close
-    IDrawCompletion*          draws = nullptr; // not owned; null leaves admitted draws unowned
-    // Called once for the session failure, outside the ledger lock.
-    std::function<void(const LedgerFailure&)> failed;
-    // Census mode: called once per distinct form, outside the ledger lock.
-    std::function<void(const LedgerFailure&)> census;
+    DrainTally  tally;
+    std::string blocking;
+    // The only thing owed is held images: no guest work, and the ledger has not failed. Nothing
+    // the guest does after it stops can release them.
+    bool imagesOnly = false;
 };
 
-// Closed spans release in order after admitted draws host-complete (or with
-//   none); effects apply in record order, RPTR last. Normally an unowned span
-//   never releases. Failure stops records; fully owned earlier spans release,
-//   the failing and later spans do not. Census counts unowned records/Fail by
-//   form and skips their effects; model failures such as unattributed kicks
-//   still end the session.
-// Guest control             | Span/release dependency
-// CP_RB_WPTR kick           | Closes the submitting thread's span; hooks record
-//   in program order, completion thread releases.
-// G+0x2B00 != 0             | 0x8269BD98 chains segments to the tile-replay
-//   worker list rather than kicking.
-// 0x8269B900 worker submit  | Releases deferred spans only after submission, in
-//   deferred order.
-// G+0x33B0 != 0             | Tiled segments release with the following main
-//   kick; per-tile worker re-submissions are host-only.
-// 0x826AC32C buffer submit  | Activates the newest list and retires all older
-//   lists; the worker replays only that active list.
-// Worker kicks             | Never close the main thread's open span.
-// EndTiling side buffers   | Worker-kick callbacks/fence join the span
-//   submitting their buffer, directly or deferred.
+struct LedgerConfig
+{
+    guest_d3d::NativeDrawMode                 mode  = guest_d3d::NativeDrawMode::Strict;
+    IGuestProgressSink*                       sink  = nullptr; // not owned; must outlive Close
+    IDrawCompletion*                          draws = nullptr; // not owned; null leaves admitted draws unowned
+    std::function<void(const LedgerFailure&)> failed;
+    std::function<void(const LedgerFailure&)> census;
+    // Called, outside the ledger lock, after a record that can let Pump
+    // release a span (a kick, swap or settled draw). It must be cheap and must
+    // not enter the ledger.
+    std::function<void()>     wake;
+    bool                      reservedDrawSlot      = false;
+    bool                      beginContention       = false;
+    bool                      pumpIdleSkip          = false;
+    bool                      failRunPublishTimeout = false;
+    std::chrono::milliseconds runPublishLimit{ 5000 };
+};
+
 class CompletionLedger
 {
 public:
@@ -265,12 +416,7 @@ public:
 
     // Guest-thread records. None blocks; physical addresses are resolved by the caller.
     void InvalidateState(std::uint32_t emitter);
-    // deferredBuffer names the side buffer EndTiling's fence is emitted into at
-    // 0x826AC33C; the record joins the span that submits that buffer.
     void Fence(std::uint32_t block, std::uint32_t fence, std::uint32_t cursor, std::optional<std::uint32_t> deferredBuffer = std::nullopt);
-    // predicateMask=G+0x31A4 when emitter ORs predicates(G+0x31AC); only
-    // kFirstPassPredicate is modeled. sideBuffer names 0x826AC32C worker-kick
-    // buffer; it and earlier first-pass callbacks join the submitting span.
     void Callback(std::uint32_t                scratch,
                   std::uint32_t                function,
                   std::uint32_t                parameter,
@@ -282,9 +428,20 @@ public:
     // modeled as a nonzero, increasing ledger counter; `block` is phys(B).
     void GpuTimestamp(std::uint32_t address, std::uint32_t block);
     void GpuWait(std::uint32_t address, std::uint32_t reference, std::uint32_t emitter);
-    void BeginDraw(guest_d3d::NativeDrawHook hook, std::uint32_t caller);
-    // A rejected draw's failure names `refusal`, the family detail, when one is given.
-    void FinishDraw(std::uint64_t sequence, guest_d3d::NativeDrawHook hook, std::uint32_t caller, std::optional<guest_d3d::NativeDrawReason> verdict, std::string_view refusal = {});
+
+    struct EventSerials
+    {
+        bool          trackThread = false;
+        std::uint64_t before = 0, after = 0;
+        bool          threadChanged = false;
+    };
+
+    static void SetEventSerial(bool on) noexcept;
+    // Draw runs are in use in this process (the lane's native_lane_draw_runs): every ledger then behaves as
+    // with LedgerConfig::failRunPublishTimeout. Set once at startup.
+    static void SetDrawRunsInUse(bool on) noexcept;
+    void        BeginDraw(guest_d3d::NativeDrawHook hook, std::uint32_t caller, EventSerials* serials = nullptr);
+    void        FinishDraw(std::uint64_t sequence, guest_d3d::NativeDrawHook hook, std::uint32_t caller, std::optional<guest_d3d::NativeDrawReason> verdict, std::string_view refusal = {});
 
     // This thread's open draw record, handed off so another thread reports
     // its verdict: its span holds until then. Null without an open draw.
@@ -295,16 +452,87 @@ public:
     };
 
     std::optional<DetachedDraw> DetachDraw();
-    // FinishDraw for a detached record, from any thread. A record whose span
-    // an epoch reset dropped is not recorded again.
+    std::optional<DetachedDraw> BeginDetachedDraw(guest_d3d::NativeDrawHook hook, std::uint32_t caller, EventSerials* serials = nullptr);
+    void                        ReopenDraw(const DetachedDraw& draw);
+    // A draw settled twice, or beyond those joined, fails the session (draw_run_overrun).
     void FinishDraw(const DetachedDraw& draw, std::uint64_t sequence, guest_d3d::NativeDrawHook hook, std::uint32_t caller, std::optional<guest_d3d::NativeDrawReason> verdict, std::string_view refusal = {});
-    // A detached record whose draw reports no verdict, as an unwound root.
     void AbandonDraw(const DetachedDraw& draw);
+
+    // The producer calls BeginDrawRun, then ExtendDrawRun, the draw's effects and PublishDrawRun per further draw,
+    // calling no ledger function between extend and publish. Ledger events seal the run and wait for a counted
+    // draw to publish; every counted draw is owed exactly one settle, by its RunDrawHandle.
+    struct DrawRunControl
+    {
+        static constexpr std::uint64_t kSealed     = 1;
+        static constexpr std::uint64_t kPublishing = 2;
+        static constexpr std::uint64_t kOne        = 4;
+
+        std::atomic<std::uint64_t> word{ kOne | kPublishing };
+        // Fixed once BeginDrawRun returns.
+        std::thread::id           thread;
+        std::uint64_t             ledger     = 0;
+        guest_d3d::NativeDrawHook hook       = guest_d3d::NativeDrawHook::IndexedBuffer;
+        std::uint32_t             caller     = 0;
+        std::uint64_t             span       = 0;
+        std::size_t               index      = 0;
+        std::uint32_t             generation = 0;
+        // Guarded by the ledger lock.
+        std::uint64_t                  settled = 0;
+        std::uint64_t                  lowFree = 0;
+        std::vector<std::uint64_t>     settledBits;
+        std::uint64_t                  mark     = 0;
+        bool                           marked   = false;
+        bool                           released = false;
+        std::optional<std::thread::id> threadBefore;
+        bool                           epochWorkBefore = false;
+    };
+
+    struct DrawRun
+    {
+        std::uint64_t                   span  = 0;
+        std::size_t                     index = 0;
+        std::shared_ptr<DrawRunControl> control;
+    };
+
+    // The detached handle of the draw with this ordinal (0 for the first draw, then the count ExtendDrawRun returned minus one), as
+    // FinishDraw and AbandonDraw take it. Layout: bits 0..31 record index, 32..43 run generation, 44..62 ordinal, 63 the flag.
+    // A run holds at most kMaxRunDraws draws.
+    static constexpr std::size_t   kRunDrawFlag = std::size_t{ 1 } << 63;
+    static constexpr std::uint64_t kMaxRunDraws = std::uint64_t{ 1 } << 19;
+
+    static DetachedDraw RunDrawHandle(const DrawRun& run, std::uint64_t ordinal) noexcept
+    {
+        const auto generation = run.control ? run.control->generation & 0xFFFU : 0U;
+        return { run.span, run.index | kRunDrawFlag | (static_cast<std::size_t>(generation) << 32) | static_cast<std::size_t>(ordinal << 44) };
+    }
+
+    // Fails the session for a run's bookkeeping that could not allocate (draw_run_bookkeeping_failed), without
+    // formatting or allocating, so it holds under the same memory pressure. Safe from any thread.
+    void FailRunBookkeeping(std::uint32_t caller) noexcept;
+
+    // One draw's verdict, as FinishDraw takes it; `unwound` reports none, as AbandonDraw. A hook or caller that differs from the
+    // run's is draw_abandoned. `refusal` need only outlive the call.
+    struct DrawRunDraw
+    {
+        std::uint64_t                              sequence = 0;
+        guest_d3d::NativeDrawHook                  hook     = guest_d3d::NativeDrawHook::IndexedBuffer;
+        std::uint32_t                              caller   = 0;
+        std::optional<guest_d3d::NativeDrawReason> verdict;
+        std::string_view                           refusal;
+        bool                                       unwound = false;
+    };
+
+    std::optional<DrawRun> BeginDrawRun(guest_d3d::NativeDrawHook hook, std::uint32_t caller, bool published = false);
+    bool                   ExtendDrawRun(const DrawRun& run, guest_d3d::NativeDrawHook hook, std::uint32_t caller, std::uint64_t* ordinal = nullptr) const noexcept;
+    void                   PublishDrawRun(const DrawRun& run) const noexcept;
+    bool                   SealDrawRun(const DrawRun& run, std::uint64_t drawCount);
+    bool                   SettleDrawRunPrefix(const DrawRun& run, std::span<const DrawRunDraw> draws);
+    bool                   ReopenDrawRun(const DrawRun& run);
+    bool                   CancelDrawRun(const DrawRun& run);
     // Resolve opens a record that FinishResolve settles on the same thread. Any
     // other record from that thread first unowns a still-open resolve as
     // resolve_copy_not_captured, so a missed copy hook never holds silently.
     void Resolve(std::uint32_t call, std::optional<std::uint32_t> destination);
-    // True while this thread's resolve still awaits FinishResolve.
     bool AwaitingResolveCopy() const;
     void FinishResolve(std::uint64_t opMark, bool frontbuffer, bool partial, std::string error = {});
     // Skip mode treats an unsupported clear as a skipped raster operation.
@@ -312,17 +540,10 @@ public:
     void Clear(std::uint64_t opMark, std::string error = {});
     void Unmodeled(std::uint32_t emitter);
     void Barrier(std::uint32_t emitter);
-    // Returns true when the VdSwap epoch it closes released anything partially.
     bool Swap(std::uint32_t frontbufferPhysical);
-    // On a thread with a pending ReplaySubmit, submits that segment; otherwise
-    // closes the open span with the records held for a DirectSubmit buffer.
     void Kick(std::uint32_t writePointer);
-    // Progress that would run once per tile, after the worker starts.
     void TiledProgress(ProgressKind kind, std::uint32_t site);
 
-    // Tile-replay worker. TiledSegment adds a segment to the newest tiled list,
-    // which BeginTiledList (0x826AC0A8) starts; Defer closes the open span as
-    // deferred until the worker submits `physical`.
     void TiledSegment(std::uint32_t physical, std::uint32_t dwords);
     void BeginTiledList();
     void Defer(std::uint32_t physical, std::uint32_t dwords);
@@ -345,28 +566,25 @@ public:
     void BeginDeviceOwnerSwap();
     void EndDeviceOwnerSwap();
     void ReplaySubmit(std::uint32_t physical, std::uint32_t dwords, std::uint32_t site);
-    // 0x8269BD98 submits `physical` directly at 0x8269BE5C, before its kick.
     void DirectSubmit(std::uint32_t physical, std::uint32_t dwords);
-    // Silent direct submit seals the open span without kick or guest RPTR
-    // publication.
     void SilentSubmit();
-    // `block` is phys(*(G+0x2A90)) as the waiter reads it, or zero when unknown.
     void RequestFence(std::uint32_t fence, std::uint32_t block);
     // A session failure that is not tied to one record; census mode counts it
     // unless it is `fatal`, as a stopped native draw stream or device loss is:
     // no later span could complete, so it fails the session in every mode.
     void Fail(std::string detail, ProgressKind kind, std::uint32_t address, bool fatal = false);
 
-    // Ring lifecycle. CloseEpochWrites runs after the guest drained and before
-    // it frees B and S2; no write for an earlier span starts after it returns.
-    // Both drop every span and discard the dropped resolves' images.
+    // CloseEpochWrites runs after the guest drained and before it frees B and S2; no write for an earlier span starts
+    // after it returns. It never waits for a Pump.
     void CloseEpochWrites();
     void BeginRingEpoch();
     void RegisterWriteback(std::uint32_t pointer);
 
-    // Completion thread: releases what it can without blocking on the guest.
-    // Returns true when a span was released.
     bool Pump();
+    // The completion source is about to close while the guest still runs. A
+    // record that cannot be owned from here on is the close, so it holds its
+    // span without failing the session or counting as a census form.
+    void BeginClose();
     // No guest write starts after this returns.
     void Close();
     // Run body under image-write gate with ledger writer; false after close
@@ -375,15 +593,28 @@ public:
     bool WithImageWrites(const std::function<void(const GuestImageWriter&)>& body);
 
     LedgerSnapshot Snapshot() const;
-    // True while the oldest span is closed and owned but its epoch has no
-    // registered writeback yet. Cheap enough for the vblank thread's debt check.
-    bool                       AwaitingWritebackRegistration() const;
-    std::optional<std::string> Failure() const;
-    // Census forms in first-seen order; empty outside census mode.
-    std::vector<CensusForm> Census() const;
+    std::uint64_t  BeginContended() const noexcept;
+    std::uint64_t  IdleTagBumps() const noexcept;
+    // Runs `body` under the gate that serialises ledger-side polls of the completion source, for a
+    // caller that polls the source itself while the ledger may close an epoch. It must not enter
+    // the ledger. Without LedgerConfig::pumpIdleSkip it just runs `body`.
+    void                             WithPollGate(const std::function<void()>& body) const;
+    std::uint64_t                    PollGateWaits() const noexcept;
+    std::optional<LedgerSnapshot>    TrySnapshot() const;
+    LedgerOutstanding                Outstanding() const;
+    std::optional<LedgerOutstanding> TryOutstanding() const;
+    bool                             AwaitingWritebackRegistration() const;
+    std::optional<std::string>       Failure() const;
+    std::vector<CensusForm>          Census() const;
 
 private:
     struct State;
+    bool              PumpPass(bool settling, std::unique_lock<std::mutex>* held);
+    void              CloseEpoch(bool begin);
+    LedgerOutstanding OutstandingLocked(std::uint64_t images, bool gateHeld) const;
+    // The caller holds the ledger mutex. `readCompletion` asks the draw sequencer for its completed
+    // count, which can wait on its timeline and advance completion state.
+    LedgerSnapshot         SnapshotLocked(bool readCompletion) const;
     std::unique_ptr<State> state;
 };
 

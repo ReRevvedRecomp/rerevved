@@ -83,8 +83,6 @@ std::array<std::uint8_t, 24> fetchBytes(const std::array<std::uint32_t, 6>& fetc
     return bytes;
 }
 
-// Literal tables are read as 0x826ADB98 and 0x826ADEF8 consume them: the
-// header word at +20 locates a table whose records follow its 20-byte head.
 void readLiterals(const ReadMemory& read, std::uint64_t headerAddress, std::span<const std::uint8_t> header, std::vector<std::uint8_t>& literals)
 {
     const auto relative = word(header, 20);
@@ -118,11 +116,10 @@ bool ReadLabelDrawInputs(const NativeDrawSubmission& submission, const ReadMemor
     return ReadLabelDrawInputsForDigest(kLabelPixelWordDigest, submission, read, inputs, error);
 }
 
-bool ReadLabelDrawInputsForDigest(std::string_view pixelWordDigest, const NativeDrawSubmission& submission, const ReadMemory& read, LabelDrawInputs& inputs, std::string& error)
+bool ReadLabelDrawInputsForDigest(std::string_view pixelWordDigest, const NativeDrawSubmission& submission, const ReadMemory& read, LabelDrawInputs& inputs, std::string& error, bool corpusInterface)
 {
     inputs = {};
     error.clear();
-    // r3..r10 at entry: device, primitive, vertex count, CPU vertices, stride.
     const auto& r = submission.arguments;
     if (submission.hook != NativeDrawHook::NonindexedUp || submission.caller != kLabelDrawCaller ||
         r[1] != 4 || r[4] != kLabelStride || !r[2] || r[2] % 3)
@@ -148,7 +145,6 @@ bool ReadLabelDrawInputsForDigest(std::string_view pixelWordDigest, const Native
             return false;
         inputs.labelCandidate = true;
 
-        // With an active PS, 0x826ADD88 selects regular VS variant zero.
         inputs.variant      = 0;
         inputs.vertexHeader = read(inputs.vertexObject, 912, false);
         require(inputs.vertexHeader.size() == 912, "label_shader_header_extent");
@@ -169,12 +165,13 @@ bool ReadLabelDrawInputsForDigest(std::string_view pixelWordDigest, const Native
             inputs.fetchTemplates = read(std::uint64_t(inputs.vertexObject) + 68, fetchCount * 12, false);
         }
         const bool link          = needsLinkage(inputs.vertexMetadata, inputs.pixelMetadata);
-        const auto vsCount       = link ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
-        const auto psCount       = link ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
+        const auto vsCount       = link || corpusInterface ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
+        const auto psCount       = link || corpusInterface ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
         const auto linkageOffset = recordsOffset + fetchCount * 4;
         require(linkageOffset + vsCount * 4 <= kMaxCodeBytes, "label_linkage_metadata_extent");
-        inputs.vertexMetadata  = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
-        inputs.pixelMetadata   = read(psMetadataAddress, 32 + psCount * 4, false);
+        inputs.vertexMetadata = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
+        inputs.pixelMetadata  = read(psMetadataAddress, 32 + psCount * 4, false);
+        require(!corpusInterface || inputs.pixelMetadata.size() == 32 + psCount * 4, "label_pixel_metadata_extent");
         const auto listsOffset = linkageOffset + vsCount * 4;
         for (unsigned i = 0; i < vsCount; ++i)
         {
@@ -311,7 +308,6 @@ bool LoadLabelDrawInputs(const std::filesystem::path& root, LabelDrawInputs& in,
         require(in.vertices.size() == std::uint64_t(in.arguments.vertexCount) * in.arguments.stride, "label_vertex_extent");
         const auto recorded = table["texture_size"].value<std::uint64_t>();
         require(recorded && in.textureBytes.size() == *recorded && table["texture_sha256"].value_or(std::string{}) == sha(in.textureBytes), "label_texture_digest");
-        // The fetch alone must still describe the saved range.
         NativeTextureMemoryRange range;
         std::string              textureError;
         require(GetNativeTextureMemoryRange(in.textureFetch, range, textureError) && range.address == in.textureAddress &&

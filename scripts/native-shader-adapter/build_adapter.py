@@ -14,7 +14,7 @@ from pathlib import Path
 
 UPSTREAM_REVISION = "339af41df2c23dbe3256c1c377716b81a0e0fe6b"
 EXPECTED_RAW_ADAPTER_SHA256 = (
-    "f145fdd0e4d0b61c343c36b7d37a5bd8337192bd2db27109085950312f627c97"
+    "565ea6eaf2fc646a7d03524926e612b214acb8a710913f0fc21b4993f7210edf"
 )
 SUBMODULE_REVISIONS = {
     "thirdparty/dxc-bin": "737ac9f51c3d06f0cd1ee7e14dc065bafd52310d",
@@ -209,6 +209,7 @@ def reconstruct(source_repo: Path, build_root: Path) -> dict:
         "exec-clause-gate.patch",
         "register-lod-flow.patch",
         "loop-constants.patch",
+        "container-mode.patch",
     ):
         apply_unified_patch(source_root, owned / name)
     return reconstruction

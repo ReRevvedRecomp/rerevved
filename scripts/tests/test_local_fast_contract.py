@@ -58,6 +58,10 @@ LOCAL_FAST_CASES = frozenset(
         "unit_movement_rules_c_header",
         "unit_production_cost_rules_contract",
         "unit_production_cost_rules_c_header",
+        "native_plume_frame_bytes_reused_set_matches_fresh_set",
+        "native_plume_pipeline_memo_second_lookup_only_on_a_miss",
+        "native_plume_readback_rows_match_row_by_row_copy",
+        "native_plume_outcome_output_moves_to_the_result_exactly",
         "unit_combat_rules_contract",
         "unit_combat_rules_c_header",
         "unit_effect_rules_contract",
@@ -116,6 +120,13 @@ PYTHON_CONTRACTS = (
     "building_veteran_contract",
     "resync_record_contract",
     "network_admission_contract",
+    "leaf_setter_bodies",
+)
+# Hidden benchmarks run by name; they carry no ctest, research or manual tag.
+HIDDEN_BENCH_CASES = frozenset(("ledger_draw_run_bench", "scene_draw_lane_bench"))
+# A suite tag that may accompany the case's own suite tag.
+SECONDARY_SUITE_TAGS = frozenset(
+    ("completion-ledger", "scene-draw-adapter", "thread-pc-sampler")
 )
 SCHEDULING_TAG = re.compile(r"^(native_gpu|run_serial|timeout-[0-9]+)$")
 CASE = re.compile(r'TEST_CASE\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*\)')
@@ -175,6 +186,10 @@ class LocalFastTierContractTests(unittest.TestCase):
                         [tag for tag in tags if SCHEDULING_TAG.match(tag)]
                         + [tag for tag in tags if tag == "local-fast"]
                     )
+                elif name in HIDDEN_BENCH_CASES:
+                    self.assertIn(".", tags, f"{path.name} bench case is not hidden")
+                    self.assertNotIn("ctest", tags)
+                    self.assertNotIn("local-fast", tags)
                 else:
                     self.assertIn("ctest", tags, f"{path.name} case is not discovered")
                 suites = [
@@ -191,6 +206,8 @@ class LocalFastTierContractTests(unittest.TestCase):
                     )
                     and not SCHEDULING_TAG.match(tag)
                 ]
+                if len(suites) > 1:
+                    suites = [t for t in suites if t not in SECONDARY_SUITE_TAGS]
                 self.assertEqual(len(suites), 1, "one suite tag is required")
                 self.assertRegex(suites[0], r"^[a-z0-9]+(-[a-z0-9]+)*$")
                 self.assertEqual(len(tags), len(set(tags)))

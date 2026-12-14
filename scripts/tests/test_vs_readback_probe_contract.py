@@ -53,9 +53,13 @@ class VsReadbackProbeContractTests(unittest.TestCase):
                 text.rindex(f"__imp__sub_{address}(ctx, base)"), text.index(".End(ctx)")
             )
             self.assertEqual(text.count(".End(ctx)"), 1)
-            self.assertEqual(
-                text.split("{", 1)[1].lstrip().split("(", 1)[0].strip(), "if"
+            first_statement = re.sub(
+                r"\[\[maybe_unused\]\][^;]*HookDepthGuard\s+hookDepth\([^;]*;",
+                "",
+                text.split("{", 1)[1],
+                count=1,
             )
+            self.assertEqual(first_statement.lstrip().split("(", 1)[0].strip(), "if")
         self.assertIn("VsReadbackFunction::Refresh", wrapper(ENTRIES[0]))
         self.assertIn("VsReadbackFunction::Readback", wrapper(ENTRIES[1]))
 

@@ -51,11 +51,17 @@ void check(void (*hook)(PPCContext&, std::uint8_t*))
 
 // The route wrappers under test; the fixture Original is installed per case.
 #define ORIGINAL_New(address) REX_EXTERN(sub_##address);
+#if REREVVED_HOOK_LEAF_SETTERS
+#define ORIGINAL_Leaf(address) REX_EXTERN(sub_##address);
+#else
+#define ORIGINAL_Leaf(address)
+#endif
 #define ORIGINAL_Existing(address)
 #define ROUTE_ENTRY(address, groups, mode) ORIGINAL_##mode(address)
 #include "gpu/guest_d3d/route_entries.inc"
 #undef ROUTE_ENTRY
 #undef ORIGINAL_New
+#undef ORIGINAL_Leaf
 #undef ORIGINAL_Existing
 
 namespace
@@ -117,6 +123,11 @@ TEST_CASE("scene_resource_hooks", "[ctest][scene-resource-hooks]")
     routeTraceEnabled.store(true, std::memory_order_release);
     sceneCaptureSession.store(recorder.get(), std::memory_order_release);
 #define CHECK_New(address) check(sub_##address);
+#if REREVVED_HOOK_LEAF_SETTERS
+#define CHECK_Leaf(address) check(sub_##address);
+#else
+#define CHECK_Leaf(address)
+#endif
 #define CHECK_Existing(address)
 #define ROUTE_ENTRY(address, groups, mode) CHECK_##mode(address)
 #include "gpu/guest_d3d/route_entries.inc"
@@ -135,11 +146,13 @@ TEST_CASE("scene_resource_hooks", "[ctest][scene-resource-hooks]")
 #define WINDOW_New(address)                          \
     if constexpr (SceneEntryWindowOnly(0x##address)) \
         check(sub_##address);
+#define WINDOW_Leaf(address)
 #define WINDOW_Existing(address)
 #define ROUTE_ENTRY(address, groups, mode) WINDOW_##mode(address)
 #include "gpu/guest_d3d/route_entries.inc"
 #undef ROUTE_ENTRY
 #undef WINDOW_New
+#undef WINDOW_Leaf
 #undef WINDOW_Existing
     UNSCOPED_INFO("outside-window gating preserves Original effects");
     REQUIRE((begins == outsideWindow && ends == begins));
@@ -170,6 +183,7 @@ TEST_CASE("scene_resource_hooks", "[ctest][scene-resource-hooks]")
 #include "gpu/guest_d3d/route_entries.inc"
 #undef ROUTE_ENTRY
 #undef CHECK_New
+#undef CHECK_Leaf
 #undef CHECK_Existing
     UNSCOPED_INFO("disabled scene gate does not invoke observer");
     REQUIRE((begins == disabled && ends == disabled));

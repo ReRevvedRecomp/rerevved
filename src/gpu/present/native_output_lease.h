@@ -9,22 +9,20 @@
 #include <memory>
 #include <mutex>
 
-struct ID3D12Resource;
-struct ID3D12Fence;
+#include "gpu/d3d12/native_gpu_timeline.h"
 
 namespace rerevved::gpu
 {
 
-// Retirement states of one published native output. Retired and Cancelled
-// return the source to its producer; Failed never does.
+// Retired and Cancelled return the source to its producer; Failed never does.
 enum class OutputLeaseState : std::uint8_t
 {
-    Published,     // offered after native completion, not yet claimed
-    Claimed,       // a consumer owns the offer, no GPU work is submitted
-    CopySubmitted, // the consumer copy is submitted and may read the source
-    Retired,       // the consumer copy fence completed
-    Cancelled,     // ended before any consumer GPU use
-    Failed         // outcome unproved
+    Published,
+    Claimed,
+    CopySubmitted,
+    Retired,
+    Cancelled,
+    Failed
 };
 
 enum class OutputLeaseFailure : std::uint8_t
@@ -50,8 +48,7 @@ enum class DeadlinePhase : std::uint8_t
     Host
 };
 
-// One expiry shared by every wait of a drain. Spend is attributed to a phase
-// for diagnostics; it never extends the expiry.
+// Spend is attributed to a phase for diagnostics; it never extends the expiry.
 class OperationDeadline
 {
 public:
@@ -84,7 +81,6 @@ public:
         return now >= expiry_;
     }
 
-    // Timeout for one bounded wait: the lesser of the cap and the shared remainder.
     std::chrono::nanoseconds Allot(std::chrono::nanoseconds cap, Clock::time_point now = Clock::now()) const noexcept
     {
         const auto remaining = Remaining(now);
@@ -111,8 +107,6 @@ private:
     std::array<std::chrono::nanoseconds, 3> spent_{};
 };
 
-// Output lease transitions are checked; producer publishes after native
-// completion and consumer retires after copy fence.
 class NativeOutputLease final
 {
 public:
@@ -143,14 +137,11 @@ public:
     bool MarkCopySubmitted(std::uint64_t copySubmissionId);
     bool Retire();
     bool Fail(OutputLeaseFailure reason);
-    // Truthful terminal state for an event that ends every pending lease:
-    // unclaimed offers cancel, claimed or submitted ones fail with the reason.
+    // Unclaimed offers cancel; claimed or submitted ones fail with the reason.
     bool Terminate(OutputLeaseFailure reason);
 
-    // Caps every producer wait on this lease at the shared drain expiry.
     void SetDeadline(Clock::time_point expiry);
 
-    // True only for Retired or Cancelled, bounded by timeout and the deadline.
     bool AwaitRetirement(std::chrono::milliseconds timeout);
     // Producer slot reuse drops an unclaimed offer, but never a consumer-owned one.
     bool AwaitReuse(std::chrono::milliseconds timeout);
@@ -169,6 +160,25 @@ private:
     Clock::time_point                 deadline_{};
 };
 
-using NativeTitleOutputPublisher = std::function<std::shared_ptr<NativeOutputLease>(ID3D12Resource*, ID3D12Fence*, std::uint64_t)>;
+// Stays valid until the lease retires.
+using NativeOutputHandle = void*;
+
+enum class NativeOutputKind : std::uint8_t
+{
+    D3D12Resource,
+    PlumeTexture
+};
+
+// The point on the producer's timeline at which the output is complete. The
+// timeline is read during the offer only; the producer keeps it alive for as
+// long as it needs it afterwards.
+struct NativeOutputCompletion
+{
+    const NativeGpuTimeline* timeline = nullptr;
+    std::uint64_t            value    = 0;
+    NativeOutputKind         kind     = NativeOutputKind::D3D12Resource;
+};
+
+using NativeTitleOutputPublisher = std::function<std::shared_ptr<NativeOutputLease>(NativeOutputHandle, NativeOutputCompletion)>;
 
 } // namespace rerevved::gpu

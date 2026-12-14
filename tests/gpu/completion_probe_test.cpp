@@ -275,9 +275,9 @@ void testBounds()
     end(probe, id, snapshot(1));
     auto report = probe.Take();
     UNSCOPED_INFO("records are bounded with explicit overflow");
-    REQUIRE((report.size == kCompletionRecords && report.counts.eventDrop == 6));
-    UNSCOPED_INFO("log cap preserves counters and invalidates lost balance");
-    REQUIRE((report.counts.pOdd == kCompletionRecords + 5 && report.counts.adds[1] == 1 && report.counts.balanceIndeterminate == 1));
+    REQUIRE((report.size == kCompletionRecords && report.counts.recordDrop == 6 && report.counts.eventDrop == 0));
+    UNSCOPED_INFO("log cap preserves counters and the balance");
+    REQUIRE((report.counts.pOdd == kCompletionRecords + 5 && report.counts.adds[1] == 1 && report.counts.balanceOk == 1 && report.counts.balanceIndeterminate == 0));
     for (std::size_t i = 0; i < kCompletionCalls; ++i)
     {
         UNSCOPED_INFO("call fits");

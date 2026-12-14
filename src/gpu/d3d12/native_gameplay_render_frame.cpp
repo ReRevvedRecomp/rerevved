@@ -897,8 +897,6 @@ bool buildGameplayRenderFrame(Input& input, NativeRenderFrame& frame, std::strin
         if (!resource.texture.imported && !producedResolveCount.contains(resource.texture.id))
             return fail(error, "declared gameplay frame resource has no native producer");
 
-    // Alias validation above still inspects earlier draws. Transfer payloads
-    // only after those checks; const callers retain their owned input buffers.
     for (std::size_t index = 0; index < input.passes.size(); ++index)
     {
         auto& pass = frame.passes[index];
@@ -1528,8 +1526,6 @@ bool makeSnapshotDraw(NativeGameplayShaderValidationCache&                      
 bool isProvenNoEffectDraw(const DrawCaptureFrameEvent& event, std::span<const std::uint32_t> registers)
 {
     const auto& draw = event.draw.draw;
-    // Host-issued no-input journal draws are omitted; any owned input keeps
-    // normal shader/state and memexport validation.
     return event.kind == DrawCaptureFrameEvent::Kind::kDraw && event.host_issued &&
            event.draw.guest_vertex_shader_hash == kNoEffectVertexHash &&
            event.draw.guest_pixel_shader_hash == kNoEffectPixelHash &&
@@ -1540,7 +1536,6 @@ bool isProvenNoEffectDraw(const DrawCaptureFrameEvent& event, std::span<const st
 
 bool isPreparedMainLeftClearState(std::span<const std::uint32_t> registers)
 {
-    // Match the collector's exact captured form before touching feed or prefix state.
     return registers.size() == kRegisterCount && registers[0x2000] == kSurfaceMain && registers[0x2001] == 0 &&
            registers[0x2002] == kMainDepthBase && registers[0x2205] == 0x10000 && registers[0x2208] == 6 &&
            registers[0x2080] == 0 && registers[0x2081] == 0 && registers[0x2082] == 0x02D00280 &&
@@ -1586,13 +1581,13 @@ bool isPreparedMainLeftClearEvent(const DrawCaptureFrameEvent& event, std::span<
 struct NativeGameplayCommandFeed::Impl
 {
     NativeGameplayPreparationContext*              preparationContext = nullptr;
-    bool                                           preparationFeed = false, preparationSucceeded = false, reservationActive = false;
+    bool                                           preparationFeed = false, preparationSucceeded = false;
     bool                                           preparationOwnersKnown = true;
-    std::size_t                                    activeCacheBudget = 0, ownerBytes = 0, localBytes = 0, completedPassBytes = 0;
+    std::size_t                                    ownerBytes = 0, localBytes = 0, completedPassBytes = 0;
     std::span<const NativeGameplayShaderInterface> shaders;
     NativeGameplayGeometryCache*                   reusableGeometry;
     NativeGameplayShaderValidationCache            shaderValidation;
-    NativeGameplayGeometryCache                    frameGeometry{ 512U * 1024U * 1024U };
+    NativeGameplayGeometryCache                    frameGeometry;
     NativeGameplayGeometryCache&                   geometryCache;
     NativeGameplayRenderFrameInput                 input;
     PrefixConsumer                                 prefixConsumer;
@@ -1610,7 +1605,7 @@ struct NativeGameplayCommandFeed::Impl
     PrefixRecording                                                           prefixRecording = PrefixRecording::FirstPass;
     NativeRenderFramePass::Target                                             prefixTarget{};
     std::size_t                                                               emittedPasses        = 0;
-    std::size_t                                                               emittedBatchedPasses = 0; // sent in prefix packets
+    std::size_t                                                               emittedBatchedPasses = 0;
     bool                                                                      prefixDeferred       = false;
     std::map<std::uint32_t, NativeDrawReplayTexture>                          decodedTextures;
     std::map<std::uint32_t, std::uint64_t>                                    pageResources;
@@ -1686,296 +1681,9 @@ struct NativeGameplayCommandFeed::Impl
         return preparation::Add(fixedBytes(), preparation::Add(ownerBytes, localBytes));
     }
 
-    static preparation::Forecast forecastConstruction() noexcept
-    {
-        using namespace preparation;
-        Forecast forecast{ true };
-        forecast.Allocate(sizeof(Impl));
-        forecast.Allocate(Tree<typename decltype(decodedTextures)::value_type>(0));
-        forecast.Allocate(Tree<typename decltype(pageResources)::value_type>(0));
-        forecast.Allocate(Tree<typename decltype(resourceLayouts)::value_type>(0));
-        forecast.Allocate(Tree<typename decltype(producerProofs)::value_type>(0));
-        forecast.Allocate(Tree<typename decltype(resources)::value_type>(0));
-        forecast.Allocate(Multiply(4, Tree<typename decltype(copyVersions)::value_type>(0)));
-        forecast.Allocate(Hash<typename decltype(planningPayloads)::value_type>(0, 8));
-        forecast.Allocate(Hash<typename decltype(planningShaderVersions)::value_type>(0, 8));
-        forecast.Allocate(Hash<typename decltype(planningTextureVersions)::value_type>(0, 8));
-        return forecast;
-    }
-
-    static std::size_t errorScratch(const std::string& error) noexcept
-    {
-        using namespace preparation;
-        constexpr auto literal = sizeof("gameplay shader generated pixel parameter specialization does not match SQ_PROGRAM_CNTL") - 1;
-        constexpr auto context = sizeof("gameplay event ") - 1 + 20 + sizeof(": texture fetch ") - 1 + 10 + sizeof(" page ") - 1 + 10 + sizeof(": ") - 1 + literal;
-        auto           bytes   = Add(String(error), StringGrowth<char>(error.capacity(), literal));
-        bytes                  = Add(bytes, Add(StringGrowth<char>(15, 20), Multiply(2, StringGrowth<char>(15, 10))));
-        return Add(bytes, Multiply(8, StringGrowth<char>(15, context)));
-    }
-
-    // This function runs before any selected whole unit, including replacement
-    // Impl allocation. Its callback owns no feed buffers or allocation capture.
-    static bool fund(NativeGameplayPreparationContext* context, NativeGameplayGeometryCache* cache, std::size_t committed, const preparation::Forecast& forecast, std::size_t& cacheBudget, bool& active, std::string& error)
-    {
-        using namespace preparation;
-        active = false;
-        if (!context)
-            return true;
-        if (!context->Settle(false, error))
-            return false;
-        if (context->state == NativeGameplayPreparationStatus::Success)
-            return true;
-        auto total = Add(context->receipt.bytes, Add(committed, context->callerBankBytes));
-        total      = Add(total, Add(forecast.logical, forecast.allocations));
-        if (SupportedAbi && context->receipt.known && context->receipt.basis == Basis && forecast.known && total <= Budget)
-        {
-            const auto remaining  = Budget - total;
-            const auto supplement = Add(cache ? cache->Supplements() : 0, forecast.cacheSupplements);
-            cacheBudget           = supplement <= remaining ? remaining - supplement : 0;
-            if (cache)
-                cache->SetBudget(cacheBudget);
-            if (!cache || cache->ManagedBytes() <= remaining)
-            {
-                active = true;
-                return true;
-            }
-        }
-        if (!context->Settle(true, error))
-            return false;
-        if (cache)
-            cache->SetBudget(committed <= Budget ? Budget - committed : 0);
-        return true;
-    }
-
-    bool fund(const preparation::Forecast& forecast, std::string& error)
-    {
-        const auto result = fund(preparationContext, &geometryCache, std::max(planningBytes, managedBytes()), forecast, activeCacheBudget, reservationActive, error);
-        if (result && !reservationActive)
-            geometryCache.SetBudget(preparation::Budget - planningBytes);
-        return result;
-    }
-
-    preparation::Forecast forecastBegin(std::size_t count, std::size_t pages, const std::string& error) const noexcept
-    {
-        using namespace preparation;
-        auto forecast  = forecastConstruction();
-        forecast.known = count <= NativeRenderBatchCommands && pages <= NativeRenderBatchCommands && !prefixConsumer && !prefixQueueConsumer;
-        forecast.Charge(sizeof(copyState));
-        forecast.Allocate(Allocation<NativeGameplayRetainedTexture>(count));
-        forecast.Allocate(Allocation<std::uint32_t>(pages));
-        forecast.Allocate(Multiply(count, Tree<typename decltype(resources)::value_type>(0) + Tree<typename decltype(resourceLayouts)::value_type>(0) + Tree<typename decltype(retainedVersions)::value_type>(0) + Tree<typename decltype(pageResources)::value_type>(0)));
-        forecast.Allocate(Add(Hash<std::uint32_t>(0, 8), HashInsertions<std::uint32_t>(0, 8, pages)));
-        forecast.Allocate(errorScratch(error));
-        return forecast;
-    }
-
-    preparation::Forecast forecastConsume(const DrawCaptureFrameEvent& event, std::span<const std::uint32_t> registers, std::span<const DrawCaptureTexture> textures, const std::map<std::uint32_t, NativeDrawReplayTexture>& cpu, const std::string& error, bool prepared) const noexcept
-    {
-        using namespace preparation;
-        Forecast forecast{ registers.size() == kRegisterCount && !havePendingTrigger };
-        forecast.Charge(sizeof(NativeGameplayRenderFramePass) + sizeof(NativeGameplayRenderFrameOperation));
-        forecast.Allocate(errorScratch(error));
-        if (!forecast.known)
-            return forecast;
-        if (!prepared && event.kind == DrawCaptureFrameEvent::Kind::kDraw && !event.host_issued && registers[0x2208] == 6 && event.draw.draw.primitive_type == 8)
-        {
-            forecast.known = false;
-            return forecast;
-        }
-        if (event.kind == DrawCaptureFrameEvent::Kind::kSwap || (event.kind != DrawCaptureFrameEvent::Kind::kCopy && ((!prepared && !event.host_issued) || isProvenNoEffectDraw(event, registers))))
-            return forecast;
-        forecast.Allocate(Pushes(input.passes, 2));
-        if (event.kind == DrawCaptureFrameEvent::Kind::kCopy)
-        {
-            std::size_t rectangles = 0;
-            for (const auto& fetch : event.draw.draw.vertex_fetches)
-                if (fetch.fetch_constant == 0)
-                {
-                    ++rectangles;
-                    if (fetch.availability != DrawCaptureAvailability::kComplete || fetch.Payload().size() != 24)
-                        forecast.known = false;
-                }
-            forecast.known = forecast.known && event.copy_mode == "resolve" && rectangles == 1;
-            forecast.Charge(sizeof(NativeGameplayRenderFrameCopy) + sizeof(NativeGameplayResolveAdmission));
-            forecast.Allocate(Separate<NativeGameplayResolveAdmission>());
-            forecast.Allocate(Tree<typename decltype(resources)::value_type>(0));
-            forecast.Allocate(Tree<typename decltype(resourceLayouts)::value_type>(0));
-            forecast.Allocate(Tree<typename decltype(producerProofs)::value_type>(0));
-            forecast.Allocate(Multiply(3, Tree<typename decltype(pageResources)::value_type>(0)));
-            forecast.Allocate(Multiply(3, Tree<typename decltype(copyVersions)::value_type>(0)));
-            forecast.Allocate(Pushes(input.resources, 1));
-            forecast.Allocate(Add(Pushes(current.copies, 1), Allocation<NativeGameplayRenderFrameCopy>(1)));
-            forecast.Allocate(Add(Pushes(current.operations, 1), Allocation<NativeGameplayRenderFrameOperation>(1)));
-            forecast.Allocate(Add(Pushes(pendingCopyClears, 1), Allocation<NativeRenderFramePass::Clear>(1)));
-            return forecast;
-        }
-        const auto& draw = event.draw.draw;
-        if (event.draw.guest_vertex_shader_hash == 0x1E6883FCCDE1F688ULL && event.draw.guest_pixel_shader_hash == 0xA4A965C189287B99ULL)
-        {
-            forecast.known = draw.vertex_ucode.size() == 27 && draw.pixel_ucode.size() == 9 && draw.requested_index_count && draw.requested_index_count <= 4096 && draw.requested_index_count % 3 == 0 && draw.vertex_fetches.size() == 1;
-            forecast.Allocate(Add(StringGrowth<char>(15, 108), StringGrowth<char>(15, 36)));
-            forecast.Allocate(Multiply(2, StringGrowth<char>(15, 64)));
-            forecast.Allocate(Pushes<NativeRenderFramePass::Clear>(0, 0, draw.requested_index_count / 3));
-            return forecast;
-        }
-        const auto  msaa   = (registers[0x2000] >> 16) & 3U;
-        const auto  bias   = (registers[0x2001] >> 20) & 0x3FU;
-        const auto* shader = findSnapshotShader(event, registers, shaders, (registers[0x2001] >> 16) & 0xFU, static_cast<std::int32_t>((bias ^ 0x20U) - 0x20U), msaa ? 4 : 1, msaa ? 9 : 1);
-        if (!shader || msaa > 1 || shader->vertexAttributes.empty() || shader->vertexAttributes.size() > 16 || shader->textureFetchSlots.size() > 32 ||
-            registers[0x2204] != 0x80000 || registers[0x2206] != 0x43F || registers[0x2302] != 4 || registers[0x2307] != 0xFF000 || registers[0x2308] != 0xFF100 ||
-            shader->vertexShaderDxil.size() > 4U * 1024U * 1024U || shader->pixelShaderDxil.size() > 4U * 1024U * 1024U || draw.vertex_ucode.size() > 1024U * 1024U || draw.pixel_ucode.size() > 1024U * 1024U ||
-            shader->vertexGuestWordDigest.size() != 64 || shader->pixelGuestWordDigest.size() != 64 || shader->vertexDxilDigest.size() != 64 || shader->pixelDxilDigest.size() != 64 ||
-            (draw.primitive_type != 4 && draw.primitive_type != 6) || !draw.requested_index_count || draw.requested_index_count > (16U * 1024U * 1024U) / (draw.primitive_type == 4 ? 4 : 12) || draw.vertex_fetches.empty() || draw.vertex_fetches.size() > 96)
-        {
-            forecast.known = false;
-            return forecast;
-        }
-        std::array<const rex::graphics::diagnostic::DrawCaptureVertexFetch*, 96> fetches{};
-        std::size_t                                                              sourceBytes = 0;
-        for (const auto& fetch : draw.vertex_fetches)
-        {
-            if (fetch.fetch_constant >= fetches.size() || fetches[fetch.fetch_constant] || fetch.availability != DrawCaptureAvailability::kComplete || fetch.Payload().empty())
-            {
-                forecast.known = false;
-                return forecast;
-            }
-            fetches[fetch.fetch_constant] = &fetch;
-            sourceBytes                   = Add(sourceBytes, fetch.Payload().size());
-        }
-        if (sourceBytes > 16U * 1024U * 1024U)
-        {
-            forecast.known = false;
-            return forecast;
-        }
-        std::size_t vertices = (registers[0x2100] & 0xFFFFFFU) + 1U;
-        for (const auto& attribute : shader->vertexAttributes)
-        {
-            const auto width = NativeGameplayVertexFormatBytes(attribute.format);
-            if (!width || !attribute.strideBytes || attribute.offsetBytes < 0 || attribute.fetchConstant >= fetches.size() || !fetches[attribute.fetchConstant] || Add(attribute.offsetBytes, width) > fetches[attribute.fetchConstant]->Payload().size())
-            {
-                forecast.known = false;
-                return forecast;
-            }
-            vertices = std::min(vertices, (fetches[attribute.fetchConstant]->Payload().size() - attribute.offsetBytes - width) / attribute.strideBytes + 1);
-        }
-        const auto decoded = std::min(Multiply(vertices, 16 * shader->vertexAttributes.size()), std::size_t(16U * 1024U * 1024U));
-        const auto slots = shader->textureFetchSlots.size(), count = std::size_t(draw.requested_index_count), fetchCount = draw.vertex_fetches.size();
-        forecast.Allocate(Allocation<NativeGameplayVertexFetchSpan>(fetchCount));
-        forecast.Allocate(Allocation<NativeDrawReplayTexture>(slots));
-        forecast.Allocate(Allocation<NativeDrawReplaySampler>(slots));
-        forecast.Allocate(Allocation<NativeGameplayTextureBinding>(slots));
-        forecast.Allocate(shaderValidation.ForecastChanges(draw.vertex_ucode.size(), draw.pixel_ucode.size(), *shader));
-        forecast.Allocate(Add(Allocation<std::uint32_t>(count), Allocation<std::uint32_t>(Multiply(3, count))));
-        forecast.Allocate(Allocation<std::uint8_t>(decoded));
-        forecast.Allocate(Multiply(2, Allocation<std::uint64_t>(3 + 6 * shader->vertexAttributes.size() + 4 * fetchCount)));
-        const auto cache = geometryCache.ForecastRemember(shader->vertexAttributes.size(), fetchCount, decoded, sourceBytes, count);
-        forecast.Allocate(cache.allocations);
-        forecast.cacheSupplements = cache.cacheSupplements;
-        const auto shared         = NativeGameplaySharedConstantBytes(draw.vertex_ucode, draw.pixel_ucode, shader->userClipPlane);
-        forecast.Allocate(Add(Multiply(2, Allocation<std::uint8_t>(4096)), Allocation<std::uint8_t>(shared)));
-        forecast.Allocate(Allocation<NativeDrawReplaySampler>(slots));
-        forecast.Allocate(Add(Separate<NativeDrawReplayAdmission>(), Allocation<NativeDrawReplayTextureBinding>(slots)));
-        forecast.Allocate(Multiply(slots, Tree<typename decltype(decodedTextures)::value_type>(0)));
-        forecast.Allocate(HashInsertions(planningPayloads, 3 + slots));
-        forecast.Allocate(HashInsertions(planningShaderVersions, 1));
-        forecast.Allocate(HashInsertions(planningTextureVersions, slots));
-        forecast.Allocate(Add(Pushes(current.draws, 1), Allocation<NativeGameplayRenderFrameDraw>(1)));
-        forecast.Allocate(Add(Pushes(current.operations, 1), Allocation<NativeGameplayRenderFrameOperation>(1)));
-        forecast.Charge(sizeof(NativeGameplayRenderFrameDraw) + sizeof(NativeDrawReplayAdmission) + slots * sizeof(NativeDrawReplayTextureBinding) + sizeof(NativeDrawReplayShaderVersion));
-        forecast.Charge(Add(Add(shader->vertexShaderDxil.size(), shader->pixelShaderDxil.size()), Add(decoded, Add(Multiply(12, count), slots * sizeof(NativeDrawReplaySampler) + 8192 + shared))));
-        for (const auto slot : shader->textureFetchSlots)
-        {
-            const DrawCaptureTextureUse* use = nullptr;
-            for (const auto& candidate : event.draw.texture_uses)
-                if (candidate.fetch_constant == slot && candidate.required)
-                    use = &candidate;
-            if (!use || use->texture_index >= textures.size())
-            {
-                forecast.known = false;
-                return forecast;
-            }
-            const auto& source = textures[use->texture_index];
-            const auto  owned  = cpu.find(use->texture_index);
-            if (owned == cpu.end() && source.availability != DrawCaptureAvailability::kComplete && pageResources.contains(source.guest_base_page))
-                continue;
-            NativeDrawReplayTextureLayout layout;
-            std::size_t                   metadata = 0, payload = 0, subresources = 0;
-            if (owned != cpu.end())
-            {
-                const auto& texture = owned->second;
-                if (!texture.bytes.empty() || !texture.textureVersion || !texture.textureVersion->MatchesOwner(texture.textureVersion) || texture.sharedBytes != texture.textureVersion->Payload() || texture.sharedBytes.owner_before(texture.textureVersion->Payload()) || texture.textureVersion->Payload().owner_before(texture.sharedBytes))
-                {
-                    forecast.known = false;
-                    return forecast;
-                }
-                layout   = texture.textureVersion->Layout();
-                metadata = texture.textureVersion->MetadataBytes();
-                // The admitted owner may retain capacity above its logical size.
-                forecast.Allocate(Add(SharedBytes(texture.sharedBytes->capacity()), Add(Separate<NativeDrawReplayTextureVersion>(), Allocation<NativeDrawReplayTextureSubresource>(texture.textureVersion->SubresourceCapacity()))));
-            }
-            else
-            {
-                layout = { source.host_width, source.host_height, NativeDrawReplayTextureFormat::Rgba8, source.host_mip_levels, use->dimension == 3 ? NativeDrawReplayTextureDimension::TextureCube : NativeDrawReplayTextureDimension::Texture2D };
-                switch (source.host_format)
-                {
-                    case 27:
-                    case 28:
-                        break;
-                    case 60:
-                    case 61:
-                        layout.format = NativeDrawReplayTextureFormat::R8;
-                        break;
-                    case 70:
-                    case 71:
-                        layout.format = NativeDrawReplayTextureFormat::Bc1;
-                        break;
-                    case 73:
-                    case 74:
-                        layout.format = NativeDrawReplayTextureFormat::Bc2;
-                        break;
-                    case 76:
-                    case 77:
-                        layout.format = NativeDrawReplayTextureFormat::Bc3;
-                        break;
-                    case 9:
-                    case 10:
-                        layout.format = NativeDrawReplayTextureFormat::Rgba16Float;
-                        break;
-                    case 33:
-                    case 34:
-                        layout.format = NativeDrawReplayTextureFormat::Rg16Float;
-                        break;
-                    case 39:
-                    case 41:
-                        layout.format = NativeDrawReplayTextureFormat::R32Float;
-                        break;
-                    default:
-                        forecast.known = false;
-                        return forecast;
-                }
-                if (source.host_depth_or_array_size != (use->dimension == 3 ? 6U : 1U) || (use->dimension != 1 && use->dimension != 3))
-                {
-                    forecast.known = false;
-                    return forecast;
-                }
-            }
-            if (!SizeNativeDrawReplayTextureLayout(layout, payload, subresources))
-            {
-                forecast.known = false;
-                return forecast;
-            }
-            forecast.Allocate(Allocation<std::span<const std::uint8_t>>(subresources));
-            forecast.Allocate(Multiply(2, Allocation<NativeDrawReplayTextureSubresource>(subresources)));
-            forecast.Allocate(Add(SharedBytes(payload), Separate<NativeDrawReplayTextureVersion>()));
-            forecast.Charge(Add(payload, std::max(metadata, sizeof(NativeDrawReplayTextureVersion) + subresources * sizeof(NativeDrawReplayTextureSubresource))));
-        }
-        return forecast;
-    }
-
     void retireBytes(std::size_t bytes)
     {
         planningBytes -= bytes;
-        geometryCache.SetBudget(reservationActive ? activeCacheBudget : 512U * 1024U * 1024U - planningBytes);
     }
 
     bool retirePrefixes(std::string& error, bool wait = false)
@@ -2010,8 +1718,6 @@ struct NativeGameplayCommandFeed::Impl
                 prefixEvent(failure, pending.eventId);
                 prefixFailure = std::move(failure);
             }
-            // Retirement refunds only this request. Later callback preparation
-            // remains charged in the producer's current planning total.
             retireBytes(pending.bytes);
             pendingPrefixes.pop_front();
         }
@@ -2110,8 +1816,6 @@ struct NativeGameplayCommandFeed::Impl
             const auto batched = prefix.passes.size();
             if (prefixQueueConsumer)
             {
-                // Allocate the ticket before admission transfers the request's
-                // operation handles to the recording thread.
                 pendingPrefixes.push_back({ {}, prefixBytes, first.lastEvent });
                 retire.bytes = 0;
                 if (!prefixQueueConsumer(std::move(prefix), pendingPrefixes.back().ticket, error))
@@ -2145,8 +1849,6 @@ struct NativeGameplayCommandFeed::Impl
     {
         const auto colorInfo = registers[0x2001];
         const auto colorBase = std::uint64_t(colorInfo) & 0xFFFU;
-        // Depth-disabled composition identifies the attachment from the active
-        // color base only.
         if (((colorInfo >> 16) & 0xFU) == 4U)
             return colorBase;
         return colorBase | ((std::uint64_t(registers[0x2002]) & 0xFFFU) << 12);
@@ -2223,7 +1925,6 @@ struct NativeGameplayCommandFeed::Impl
         if (bytes > maximum - planningBytes)
             throw std::runtime_error("gameplay planning inputs exceed the owned byte bound");
         planningBytes += bytes;
-        geometryCache.SetBudget(reservationActive ? activeCacheBudget : maximum - planningBytes);
     }
 
     void retirePage(std::uint32_t page)
@@ -2510,8 +2211,6 @@ struct NativeGameplayCommandFeed::Impl
                 producerProofs[destinationId] = { event.id, event.frame, event.submission, words.destinationBase, words.destinationPitch, words.destinationInfo, copy.sourceX, copy.sourceY, copy.sourceWidth, copy.sourceHeight, copy.destinationX, copy.producerLayout };
             else
                 producerProofs.erase(destinationId);
-            // A later resolve supersedes a page only for later-converted draws;
-            // earlier recipes retain their resource ID.
             const auto basePage = words.destinationBase / 0x1000U;
             if (trackRetained)
                 if (const auto prior = pageResources.find(basePage); prior != pageResources.end() && prior->second != destinationId)
@@ -2594,7 +2293,6 @@ struct NativeGameplayCommandFeed::Impl
             NativeRenderFramePass clearPass;
             if (prepared)
             {
-                // Reject prepared clear inputs before sealing a prior prefix.
                 if (!BuildNativeGameplayClearPass(event.draw.draw, registers, clearPass, error))
                     return prefixEvent(error, event.id);
                 if (!clearPass.draws.empty() || !clearPass.resolves.empty() || clearPass.clears.empty())
@@ -2638,8 +2336,6 @@ struct NativeGameplayCommandFeed::Impl
         NativeGameplayDrawTarget      target;
         if (trackRetained)
         {
-            // Recorded CPU pixels and the live decoded map both identify
-            // owned CPU versions. Retire native pages at their point of use.
             for (const auto& use : event.draw.texture_uses)
                 if (use.required && use.texture_index < snapshotTextures.size())
                 {
@@ -2862,9 +2558,7 @@ NativeGameplayCommandFeed::NativeGameplayCommandFeed(std::span<const NativeGamep
 {
     const bool  deferred = context.state == NativeGameplayPreparationStatus::Pending;
     std::string error;
-    std::size_t cacheBudget = 0;
-    bool        active      = false;
-    if (!Impl::fund(&context, geometryCache, 0, Impl::forecastConstruction(), cacheBudget, active, error))
+    if (!context.Settle(false, error))
         throw std::runtime_error(error);
     impl                     = std::make_unique<Impl>(shaders, geometryCache);
     impl->preparationContext = &context;
@@ -2905,14 +2599,12 @@ bool NativeGameplayCommandFeed::Begin(std::uint64_t startFrame, std::uint64_t st
         return fail(error, "native command feed still owns an unfinished frame");
     try
     {
-        if (impl->preparationContext && !impl->fund(impl->forecastBegin(retained.size(), retainPages.size(), error), error))
+        if (impl->preparationContext && !impl->preparationContext->Settle(false, error))
             return false;
         auto next                 = std::make_unique<Impl>(impl->shaders, impl->reusableGeometry);
         next->preparationContext  = impl->preparationContext;
         next->preparationFeed     = impl->preparationFeed;
         next->prefixDeferred      = impl->preparationFeed && impl->prefixDeferred;
-        next->reservationActive   = impl->reservationActive;
-        next->activeCacheBudget   = impl->activeCacheBudget;
         next->shaderValidation    = std::move(impl->shaderValidation);
         next->copyState           = impl->copyState;
         next->prefixConsumer      = std::move(impl->prefixConsumer);
@@ -2924,10 +2616,9 @@ bool NativeGameplayCommandFeed::Begin(std::uint64_t startFrame, std::uint64_t st
         impl->startFrame = impl->maximumFrame = startFrame;
         impl->startSubmission = impl->maximumSubmission = startSubmission;
         impl->retained.assign(retained.begin(), retained.end());
-        impl->retainAll         = retainAll;
-        impl->trackRetained     = trackRetained;
-        impl->recording         = impl->begin(error, retainPages);
-        impl->reservationActive = false;
+        impl->retainAll     = retainAll;
+        impl->trackRetained = trackRetained;
+        impl->recording     = impl->begin(error, retainPages);
         return impl->recording;
     }
     catch (const std::exception& exception)
@@ -3143,13 +2834,12 @@ bool NativeGameplayCommandFeed::ConsumeEvent(const DrawCaptureFrameEvent&       
                         return fail(error, nativeSource ? "prepared gameplay draw has no exact native texture binding" : "prepared gameplay draw has no complete CPU texture binding");
                     }
                 }
-        if (impl->preparationContext && !impl->fund(impl->forecastConsume(event, registers, textures, cpuTextures, error, prepared), error))
+        if (impl->preparationContext && !impl->preparationContext->Settle(false, error))
         {
             impl->recording = false;
             return false;
         }
-        impl->recording         = impl->consume(event, registers, textures, cpuTextures, error, prepared);
-        impl->reservationActive = false;
+        impl->recording = impl->consume(event, registers, textures, cpuTextures, error, prepared);
         return impl->recording;
     }
     catch (const std::exception& exception)
@@ -3362,7 +3052,6 @@ static bool buildSnapshotRenderFrame(
             if (!producerEvent)
                 return fail(error, "producer snapshot has no resolve to the requested page");
         }
-        // Unresolved feeds never construct allocating prefix captures.
         if (preparationContext && preparationContext->state == NativeGameplayPreparationStatus::Pending)
         {
             prefixConsumer = {};

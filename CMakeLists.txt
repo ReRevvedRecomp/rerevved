@@ -108,6 +108,160 @@ if(WIN32)
         DEPENDS src/gpu/present/native_immediate.hlsl
         COMMENT "Compiling native overlay shaders"
         VERBATIM)
+
+    # Plume helper passes: the HLSL of the raw executor's helpers built to DXIL,
+    # one header per variant. The raw executor keeps its runtime FXC copies.
+    set(REREVVED_PLUME_HELPER_HEADERS)
+    function(rerevved_plume_helper_shader header_name var_name source profile entry)
+        set(_out "${CMAKE_CURRENT_BINARY_DIR}/generated/native_plume_helper_${header_name}.h")
+        set(_defines)
+        foreach(_define IN LISTS ARGN)
+            list(APPEND _defines -D "${_define}")
+        endforeach()
+        add_custom_command(
+            OUTPUT "${_out}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+            COMMAND "${REREVVED_DXC}" -T ${profile} -E ${entry} -O3 ${_defines}
+                -Fh "${_out}" -Vn ${var_name}
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/plume/${source}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/plume/${source}"
+            COMMENT "Compiling Plume helper shader ${header_name}"
+            VERBATIM)
+        set(REREVVED_PLUME_HELPER_HEADERS ${REREVVED_PLUME_HELPER_HEADERS} "${_out}" PARENT_SCOPE)
+    endfunction()
+    rerevved_plume_helper_shader(copy_vertex kNativePlumeHelperCopyVertexDxil native_plume_helper_copy.hlsl vs_6_0 copy_vs)
+    rerevved_plume_helper_shader(copy_pixel kNativePlumeHelperCopyPixelDxil native_plume_helper_copy.hlsl ps_6_0 copy_ps)
+    rerevved_plume_helper_shader(gamma kNativePlumeHelperGammaDxil native_plume_helper_gamma.hlsl ps_6_0 gamma_ps)
+    rerevved_plume_helper_shader(frame_resolve_single kNativePlumeHelperFrameResolveSingleDxil native_plume_helper_resolve.hlsl ps_6_0 resolve_frame SINGLE_SAMPLE)
+    rerevved_plume_helper_shader(frame_resolve_multi kNativePlumeHelperFrameResolveMultiDxil native_plume_helper_resolve.hlsl ps_6_0 resolve_frame)
+    rerevved_plume_helper_shader(guest_word_color_single kNativePlumeHelperGuestWordColorSingleDxil native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words SINGLE_SAMPLE)
+    rerevved_plume_helper_shader(guest_word_color_multi kNativePlumeHelperGuestWordColorMultiDxil native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words)
+    rerevved_plume_helper_shader(guest_word_depth_single kNativePlumeHelperGuestWordDepthSingleDxil native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words SINGLE_SAMPLE DEPTH)
+    rerevved_plume_helper_shader(guest_word_depth_multi kNativePlumeHelperGuestWordDepthMultiDxil native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words DEPTH)
+    rerevved_plume_helper_shader(surface_depth kNativePlumeHelperSurfaceDepthDxil native_plume_helper_surface_depth.hlsl ps_6_0 convert_depth)
+    add_custom_target(rerevved_plume_helper_shaders DEPENDS ${REREVVED_PLUME_HELPER_HEADERS})
+
+    # SPIR-V helper and presentation shaders for native_api=vulkan. They build only
+    # when REREVVED_DXC_SPIRV names a DXC 1.8.2407.7, the compiler of the dual shader
+    # pack; the DXIL shaders above keep REREVVED_DXC. Without it nothing SPIR-V is
+    # built or defined, and the Vulkan startup gate keeps listing both shader sets.
+    set(REREVVED_DXC_SPIRV "" CACHE FILEPATH "DXC 1.8.2407.7 that emits SPIR-V for native_api=vulkan; empty builds no SPIR-V shaders")
+    set(REREVVED_DXC_SPIRV_SHA256 "" CACHE STRING "Optional SHA-256 the SPIR-V compiler must match")
+    set(REREVVED_DXC_SPIRV_DLL_SHA256 "" CACHE STRING "Optional SHA-256 the dxcompiler.dll beside the SPIR-V compiler must match")
+    set(REREVVED_SPIRV_VAL "" CACHE FILEPATH "Optional spirv-val that checks each SPIR-V shader as it is built")
+    # Carries the SPIR-V macros and the header build to every target that compiles the
+    # native sources: link it. Empty when no SPIR-V compiler is set.
+    add_library(rerevved_spirv_shader_parts INTERFACE)
+    if(REREVVED_DXC_SPIRV)
+        if(NOT EXISTS "${REREVVED_DXC_SPIRV}")
+            message(FATAL_ERROR "REREVVED_DXC_SPIRV does not exist: ${REREVVED_DXC_SPIRV}")
+        endif()
+        # The compiler is dxc.exe plus the dxcompiler.dll beside it; a rule depends on both.
+        get_filename_component(_rerevved_spirv_dxc_dir "${REREVVED_DXC_SPIRV}" DIRECTORY)
+        set(_rerevved_spirv_dxc_dll "${_rerevved_spirv_dxc_dir}/dxcompiler.dll")
+        if(NOT EXISTS "${_rerevved_spirv_dxc_dll}")
+            message(FATAL_ERROR "REREVVED_DXC_SPIRV needs dxcompiler.dll beside it: ${_rerevved_spirv_dxc_dll}")
+        endif()
+        # The checks live in one script that runs now and again before every shader rule, so
+        # replacing the compiler or its dll after configure cannot skip them. A pin that is set
+        # must be a 64-digit hex digest; "0" or "OFF" is an error, not a disabled check.
+        set(_rerevved_spirv_check "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_spirv_compiler.cmake")
+        set(_rerevved_spirv_check_args
+            "-DCOMPILER=${REREVVED_DXC_SPIRV}" "-DDLL=${_rerevved_spirv_dxc_dll}"
+            "-DCOMPILER_SHA256=${REREVVED_DXC_SPIRV_SHA256}" "-DDLL_SHA256=${REREVVED_DXC_SPIRV_DLL_SHA256}")
+        execute_process(COMMAND "${CMAKE_COMMAND}" ${_rerevved_spirv_check_args} -P "${_rerevved_spirv_check}"
+            RESULT_VARIABLE _rerevved_spirv_check_result OUTPUT_VARIABLE _rerevved_spirv_check_out ERROR_VARIABLE _rerevved_spirv_check_err)
+        if(NOT _rerevved_spirv_check_result EQUAL 0)
+            message(FATAL_ERROR "${_rerevved_spirv_check_out}${_rerevved_spirv_check_err}")
+        endif()
+        # A replaced compiler or dll also re-runs configure.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${REREVVED_DXC_SPIRV}" "${_rerevved_spirv_dxc_dll}")
+        if(REREVVED_SPIRV_VAL AND NOT EXISTS "${REREVVED_SPIRV_VAL}")
+            message(FATAL_ERROR "REREVVED_SPIRV_VAL does not exist: ${REREVVED_SPIRV_VAL}")
+        endif()
+
+        # One header per shader holding a SPIR-V byte array. BIND maps the HLSL registers
+        # to the Vulkan bindings Plume's layouts use; the build's shared flags match the
+        # pack's target environment.
+        set(REREVVED_SPIRV_HELPER_HEADERS)
+        set(REREVVED_SPIRV_PRESENT_HEADERS)
+        function(rerevved_spirv_shader group header var_name source profile entry)
+            cmake_parse_arguments(ARG "" "" "BIND;DEFINES" ${ARGN})
+            set(_out "${CMAKE_CURRENT_BINARY_DIR}/generated/${header}.h")
+            set(_spv "${CMAKE_CURRENT_BINARY_DIR}/generated/spirv/${header}.spv")
+            # The flags of the shader pack's SPIR-V build: DX constant layout, the vertex stage
+            # inverts Y so Vulkan's downward framebuffer matches the HLSL clip space under a
+            # positive-height viewport, and the pixel stage keeps the HLSL SV_Position.w.
+            set(_flags -fvk-use-dx-layout)
+            if(profile MATCHES "^vs_")
+                list(APPEND _flags -fvk-invert-y)
+            else()
+                list(APPEND _flags -fvk-use-dx-position-w)
+            endif()
+            foreach(_define IN LISTS ARG_DEFINES)
+                list(APPEND _flags -D "${_define}")
+            endforeach()
+            foreach(_bind IN LISTS ARG_BIND)
+                string(REPLACE "," ";" _bind_args "${_bind}")
+                list(APPEND _flags -fvk-bind-register ${_bind_args})
+            endforeach()
+            set(_validate)
+            if(REREVVED_SPIRV_VAL)
+                set(_validate COMMAND "${REREVVED_SPIRV_VAL}" --target-env vulkan1.2 --scalar-block-layout "${_spv}")
+            endif()
+            add_custom_command(
+                OUTPUT "${_out}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/spirv"
+                COMMAND "${CMAKE_COMMAND}" ${_rerevved_spirv_check_args} -P "${_rerevved_spirv_check}"
+                COMMAND "${REREVVED_DXC_SPIRV}" -spirv -fspv-target-env=vulkan1.2 -T ${profile} -E ${entry} -O3 ${_flags}
+                    -Fo "${_spv}" -Fh "${_out}" -Vn ${var_name} "${source}"
+                ${_validate}
+                DEPENDS "${source}" "${REREVVED_DXC_SPIRV}" "${_rerevved_spirv_dxc_dll}" "${_rerevved_spirv_check}" ${REREVVED_SPIRV_VAL}
+                COMMENT "Compiling SPIR-V shader ${header}"
+                VERBATIM)
+            set(${group} ${${group}} "${_out}" PARENT_SCOPE)
+        endfunction()
+        set(_rerevved_present_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/present/native_present.hlsl")
+        # Presentation: t0 and s1 of space 0 are already bindings 0 and 1 of set 0.
+        rerevved_spirv_shader(REREVVED_SPIRV_PRESENT_HEADERS native_present_vertex_spirv kNativePresentVertexSpirv "${_rerevved_present_hlsl}" vs_6_0 VSMain)
+        rerevved_spirv_shader(REREVVED_SPIRV_PRESENT_HEADERS native_present_pixel_spirv kNativePresentPixelSpirv "${_rerevved_present_hlsl}" ps_6_0 PSMain)
+        # Overlays ship with the present pass: t0 and s1 are set 0 bindings 0 and 1, and the
+        # coordinates are a push constant (HLSL guards it with __spirv__), so no BIND is needed.
+        set(_rerevved_immediate_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/present/native_immediate.hlsl")
+        rerevved_spirv_shader(REREVVED_SPIRV_PRESENT_HEADERS native_immediate_vertex_spirv kNativeImmediateVertexSpirv "${_rerevved_immediate_hlsl}" vs_6_0 VSMain)
+        rerevved_spirv_shader(REREVVED_SPIRV_PRESENT_HEADERS native_immediate_pixel_spirv kNativeImmediatePixelSpirv "${_rerevved_immediate_hlsl}" ps_6_0 PSMain)
+        # Helpers: the textures are set 0 bindings 0 and 1, the constants b0 set 1 binding 0.
+        function(rerevved_plume_helper_spirv header_name var_name source profile entry)
+            cmake_parse_arguments(ARG "" "" "TEXTURES;DEFINES" ${ARGN})
+            set(_binds)
+            if(NOT profile STREQUAL "vs_6_0")
+                set(_binds "b0,0,0,1")
+                foreach(_slot IN LISTS ARG_TEXTURES)
+                    list(APPEND _binds "t${_slot},0,${_slot},0")
+                endforeach()
+            endif()
+            rerevved_spirv_shader(REREVVED_SPIRV_HELPER_HEADERS native_plume_helper_${header_name}_spirv ${var_name}
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/plume/${source}" ${profile} ${entry} BIND ${_binds} DEFINES ${ARG_DEFINES})
+            set(REREVVED_SPIRV_HELPER_HEADERS ${REREVVED_SPIRV_HELPER_HEADERS} PARENT_SCOPE)
+        endfunction()
+        rerevved_plume_helper_spirv(copy_vertex kNativePlumeHelperCopyVertexSpirv native_plume_helper_copy.hlsl vs_6_0 copy_vs)
+        rerevved_plume_helper_spirv(copy_pixel kNativePlumeHelperCopyPixelSpirv native_plume_helper_copy.hlsl ps_6_0 copy_ps TEXTURES 0)
+        rerevved_plume_helper_spirv(gamma kNativePlumeHelperGammaSpirv native_plume_helper_gamma.hlsl ps_6_0 gamma_ps TEXTURES 0)
+        rerevved_plume_helper_spirv(frame_resolve_single kNativePlumeHelperFrameResolveSingleSpirv native_plume_helper_resolve.hlsl ps_6_0 resolve_frame TEXTURES 0 DEFINES SINGLE_SAMPLE)
+        rerevved_plume_helper_spirv(frame_resolve_multi kNativePlumeHelperFrameResolveMultiSpirv native_plume_helper_resolve.hlsl ps_6_0 resolve_frame TEXTURES 0)
+        rerevved_plume_helper_spirv(guest_word_color_single kNativePlumeHelperGuestWordColorSingleSpirv native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words TEXTURES 0 DEFINES SINGLE_SAMPLE)
+        rerevved_plume_helper_spirv(guest_word_color_multi kNativePlumeHelperGuestWordColorMultiSpirv native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words TEXTURES 0)
+        rerevved_plume_helper_spirv(guest_word_depth_single kNativePlumeHelperGuestWordDepthSingleSpirv native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words TEXTURES 0 1 DEFINES SINGLE_SAMPLE DEPTH)
+        rerevved_plume_helper_spirv(guest_word_depth_multi kNativePlumeHelperGuestWordDepthMultiSpirv native_plume_helper_guest_word.hlsl ps_6_0 resolve_guest_words TEXTURES 0 1 DEFINES DEPTH)
+        rerevved_plume_helper_spirv(surface_depth kNativePlumeHelperSurfaceDepthSpirv native_plume_helper_surface_depth.hlsl ps_6_0 convert_depth TEXTURES 0)
+        add_custom_target(rerevved_spirv_shaders DEPENDS ${REREVVED_SPIRV_PRESENT_HEADERS} ${REREVVED_SPIRV_HELPER_HEADERS})
+        # Every target that waits for the DXIL sets waits for these too.
+        add_dependencies(rerevved_present_shaders rerevved_spirv_shaders)
+        add_dependencies(rerevved_plume_helper_shaders rerevved_spirv_shaders)
+        # The macros that open the gate's two parts travel with the dependency on the headers.
+        target_compile_definitions(rerevved_spirv_shader_parts INTERFACE REREVVED_NATIVE_HELPER_SPIRV=1 REREVVED_NATIVE_PRESENT_SPIRV=1)
+        add_dependencies(rerevved_spirv_shader_parts rerevved_spirv_shaders)
+    endif()
 endif()
 
 option(REREVVED_DEVELOPER "Build the developer diagnostics recorders and replay tools; never packaged" OFF)
@@ -117,8 +271,16 @@ else()
     add_compile_definitions(REREVVED_DEVELOPER=0)
 endif()
 
+option(REREVVED_HOOK_LEAF_SETTERS "Hook the leaf D3D setters (sampler, render state, constants, declaration) for diagnostics; off leaves their guest bodies unhooked" OFF)
+if(REREVVED_HOOK_LEAF_SETTERS)
+    add_compile_definitions(REREVVED_HOOK_LEAF_SETTERS=1)
+else()
+    add_compile_definitions(REREVVED_HOOK_LEAF_SETTERS=0)
+endif()
+
 set(REREVVED_SOURCES
     src/app.cpp
+    src/app_close.cpp
     src/rerevved_hooks.cpp
     src/xenos_frame_counter.cpp
     src/xenos_frame_counter.h
@@ -150,6 +312,20 @@ set(REREVVED_SOURCES
     src/gpu/present/native_output_lease.h
     src/usb_camera_stubs.cpp
     src/main.cpp
+    src/gpu/d3d12/native_d3d12_bindings.cpp
+    src/gpu/d3d12/native_d3d12_bindings.h
+    src/gpu/d3d12/native_d3d12_pipeline.cpp
+    src/gpu/d3d12/native_d3d12_pipeline.h
+    src/gpu/d3d12/native_buffer_desc.h
+    src/gpu/d3d12/native_d3d12_buffer.cpp
+    src/gpu/d3d12/native_d3d12_buffer.h
+    src/gpu/d3d12/native_d3d12_texture.cpp
+    src/gpu/d3d12/native_d3d12_texture.h
+    src/gpu/d3d12/native_texture_desc.h
+    src/gpu/d3d12/native_graphics_pipeline_desc.cpp
+    src/gpu/d3d12/native_graphics_pipeline_desc.h
+    src/gpu/d3d12/native_frame_texture_key.h
+    src/gpu/d3d12/native_pipeline_hints.h
     src/gpu/d3d12/native_renderer_d3d12.cpp
     src/gpu/d3d12/native_render_frame.cpp
     src/gpu/d3d12/native_render_frame.h
@@ -165,6 +341,8 @@ set(REREVVED_SOURCES
     src/gpu/d3d12/native_draw_replay.h
     src/gpu/d3d12/native_frame_replay.cpp
     src/gpu/d3d12/native_frame_replay.h
+    src/gpu/d3d12/native_gpu_timeline.h
+    src/gpu/d3d12/native_graphics_device.h
     src/gpu/d3d12/native_gameplay_draw.cpp
     src/gpu/d3d12/native_gameplay_draw.h
     src/gpu/d3d12/native_gameplay_shaders.cpp
@@ -180,9 +358,12 @@ set(REREVVED_SOURCES
     src/gpu/d3d12/native_menu_draw.h
     src/gpu/d3d12/native_texture_upload.cpp
     src/gpu/d3d12/native_texture_upload.h
+    src/gpu/native_texture_footprint.cpp
+    src/gpu/native_texture_footprint.h
     src/gpu/guest_d3d/developer_hooks.h
     src/gpu/guest_d3d/guest_api_entries.inc
     src/gpu/guest_d3d/guest_api_hooks.cpp
+    src/gpu/guest_d3d/leaf_setter_hooks.h
     src/gpu/guest_d3d/route_entries.inc
     src/gpu/guest_d3d/route_hooks.cpp
     src/gpu/guest_d3d/guest_render_capture.h
@@ -216,7 +397,11 @@ set(REREVVED_SOURCES
     src/gpu/guest_d3d/window_writer_consume.cpp
     src/gpu/guest_d3d/window_writer_derive.cpp
     src/gpu/guest_d3d/window_writer_hooks.cpp
+    src/gpu/guest_d3d/drain_census.cpp
     src/gpu/guest_d3d/native_draw_dispatch.cpp
+    src/gpu/guest_d3d/native_draw_hit.cpp
+    src/gpu/guest_d3d/native_scene_lane.cpp
+    src/gpu/guest_d3d/shadow_record.cpp
     src/gpu/guest_d3d/indexed_buffer_consume.h
     src/gpu/guest_d3d/indexed_buffer_gate.h
     src/gpu/guest_d3d/lowerer_consume.h
@@ -224,7 +409,17 @@ set(REREVVED_SOURCES
     src/gpu/guest_d3d/user_pointer_consume.h
     src/gpu/guest_d3d/window_writer_consume.h
     src/gpu/guest_d3d/window_writer_derive.h
+    src/gpu/guest_d3d/drain_census.h
     src/gpu/guest_d3d/native_draw_dispatch.h
+    src/gpu/guest_d3d/native_draw_hit.h
+    src/gpu/guest_d3d/native_scene_lane.h
+    src/gpu/guest_d3d/native_draw_profile.h
+    src/gpu/guest_d3d/scene_lane_memo.h
+    src/gpu/guest_d3d/scene_lane_prefetch.h
+    src/gpu/guest_d3d/draw_run_tally.h
+    src/gpu/guest_d3d/scene_input_epoch.h
+    src/gpu/guest_d3d/hit_constant_delta.h
+    src/gpu/guest_d3d/shadow_record.h
     src/gpu/guest_d3d/native_draw_hook.h
     src/gpu/guest_d3d/native_frame_assembler.cpp
     src/gpu/guest_d3d/native_frame_assembler.h
@@ -235,6 +430,8 @@ set(REREVVED_SOURCES
     src/gpu/guest_d3d/resolve_surface_registry.h
     src/gpu/guest_d3d/resource_mirror_hooks.cpp
     src/gpu/guest_d3d/resource_mirror_hooks.h
+    src/gpu/guest_d3d/owned_state_guest.cpp
+    src/gpu/guest_d3d/owned_state_hooks.h
     src/gpu/guest_d3d/resource_mirror_registry.cpp
     src/gpu/guest_d3d/resource_mirror_registry.h
     src/gpu/guest_d3d/ring_stub_hooks.cpp
@@ -256,6 +453,11 @@ set(REREVVED_SOURCES
     src/map_packs_hooks.cpp
     src/retail_dlc.cpp
     src/retail_dlc_register.cpp
+    src/gpu/native_executor.cpp
+    src/gpu/native_executor.h
+    src/gpu/native_shader_format.h
+    src/gpu/native_shader_pack_pins.h
+    src/gpu/native_vulkan_parts.h
     src/gpu/renderer_backend.cpp
     src/gpu/renderer_backend.h
     src/unique_era_abilities.cpp
@@ -448,6 +650,8 @@ set(REREVVED_SOURCES
 add_library(rerevved_guest_d3d_adapters STATIC
     src/gpu/guest_d3d/label_draw_inputs.cpp
     src/gpu/guest_d3d/label_draw_inputs.h
+    src/gpu/guest_d3d/owned_state.cpp
+    src/gpu/guest_d3d/owned_state.h
     src/gpu/guest_d3d/label_draw_adapter.cpp
     src/gpu/guest_d3d/label_draw_adapter.h
     src/gpu/guest_d3d/gfx_draw_inputs.cpp
@@ -458,6 +662,8 @@ add_library(rerevved_guest_d3d_adapters STATIC
     src/gpu/guest_d3d/indexed_buffer_draw_inputs.h
     src/gpu/guest_d3d/leader_draw_adapter.cpp
     src/gpu/guest_d3d/leader_draw_adapter.h
+    src/gpu/guest_d3d/leader_geometry_store.cpp
+    src/gpu/guest_d3d/leader_geometry_store.h
     src/gpu/guest_d3d/scene_mesh_draw_adapter.cpp
     src/gpu/guest_d3d/scene_mesh_draw_adapter.h
     src/gpu/guest_d3d/shader_resource_literals.cpp
@@ -472,13 +678,22 @@ add_library(rerevved_guest_d3d_adapters STATIC
     src/gpu/guest_d3d/scene_draw_coverage.h
     src/gpu/guest_d3d/native_draw_families.cpp
     src/gpu/guest_d3d/native_draw_families.h
+    src/gpu/guest_d3d/ui_draw_fast.cpp
+    src/gpu/guest_d3d/ui_draw_fast.h
     src/gpu/guest_d3d/native_draw_shader_words.cpp
     src/gpu/guest_d3d/native_draw_shader_words.h
+    src/gpu/guest_d3d/vertex_fetch_replay.cpp
+    src/gpu/guest_d3d/vertex_fetch_replay.h
 )
 # The vertex shader code probe and watch observe consumed dirty vertex fetch
 # draws; only a developer build links them.
 if(REREVVED_DEVELOPER)
     target_sources(rerevved_guest_d3d_adapters PRIVATE
+        src/gpu/guest_d3d/frame_capture.cpp
+        src/gpu/guest_d3d/frame_capture.h
+        src/gpu/guest_d3d/frame_capture_format.h
+        src/gpu/guest_d3d/frame_replay.cpp
+        src/gpu/guest_d3d/frame_replay.h
         src/gpu/guest_d3d/vs_code_probe.cpp
         src/gpu/guest_d3d/vs_code_probe.h
         src/gpu/guest_d3d/vs_code_watch.cpp
@@ -500,8 +715,32 @@ if(WIN32)
         src/gpu/present/native_presentation.cpp
         src/gpu/present/native_immediate_drawer.cpp
         src/gpu/present/native_presentation.h
+        src/gpu/present/native_present_output.h
         src/gpu/present/plume_host.cpp
         src/gpu/present/plume_host.h
+        src/gpu/present/vulkan_pipeline_cache.cpp
+        src/gpu/present/vulkan_pipeline_cache.h
+        src/gpu/plume/native_pipeline_precache.cpp
+        src/gpu/plume/native_pipeline_precache.h
+        src/gpu/plume/native_plume_copy_recorder.h
+        src/gpu/plume/native_plume_executor.cpp
+        src/gpu/plume/native_plume_executor.h
+        src/gpu/plume/native_plume_executor_internal.h
+        src/gpu/plume/native_plume_frame_resources.cpp
+        src/gpu/plume/native_plume_frame_resources.h
+        src/gpu/plume/native_plume_helpers.cpp
+        src/gpu/plume/native_plume_helpers.h
+        src/gpu/plume/native_plume_objects.cpp
+        src/gpu/plume/native_plume_objects.h
+        src/gpu/plume/native_plume_admission.h
+        src/gpu/plume/native_plume_producer.cpp
+        src/gpu/plume/native_plume_producer.h
+        src/gpu/plume/native_plume_release_queue.h
+        src/gpu/plume/native_plume_recorder.cpp
+        src/gpu/plume/native_plume_recorder.h
+        src/gpu/plume/native_plume_resolve.cpp
+        src/gpu/plume/native_plume_timeline.cpp
+        src/gpu/plume/native_plume_timeline.h
     )
 endif()
 
@@ -579,8 +818,11 @@ if(REREVVED_DEVELOPER)
     list(APPEND REREVVED_SOURCES
         src/gpu/guest_d3d/completion_probe.cpp
         src/gpu/guest_d3d/completion_probe.h
+        src/gpu/guest_d3d/original_census.cpp
+        src/gpu/guest_d3d/original_census.h
         src/gpu/guest_d3d/original_residue_probe.cpp
         src/gpu/guest_d3d/original_residue_probe.h
+        src/gpu/guest_d3d/tiling_dependency_hooks.cpp
         src/gpu/guest_d3d/tiling_probe.cpp
         src/gpu/guest_d3d/tiling_probe.h
         src/gpu/guest_d3d/tiling_restore_consume.cpp
@@ -617,6 +859,12 @@ if(REREVVED_DEVELOPER)
         src/gpu/diagnostics/shader_harvest.cpp
         src/gpu/diagnostics/shader_harvest.h
         src/gpu/diagnostics/shader_harvest_hook.h
+        src/gpu/diagnostics/swap_record.cpp
+        src/gpu/diagnostics/swap_record.h
+        src/gpu/diagnostics/thread_cpu_report.cpp
+        src/gpu/diagnostics/thread_cpu_report.h
+        $<$<BOOL:${WIN32}>:src/gpu/diagnostics/thread_pc_sampler.cpp>
+        $<$<BOOL:${WIN32}>:src/gpu/diagnostics/thread_pc_sampler.h>
         src/gpu/diagnostics/xenos_frame_reference.cpp
         src/gpu/diagnostics/xenos_frame_reference.h
         src/gpu/guest_d3d/guest_api_census.cpp
@@ -633,9 +881,21 @@ endif()
 target_link_libraries(rerevved PRIVATE rerevved_guest_d3d_adapters)
 
 if(WIN32)
-    target_link_libraries(rerevved PRIVATE d3d12 dxgi dxguid d3dcompiler)
+    target_link_libraries(rerevved PRIVATE d3d12 dxgi dxguid d3dcompiler winmm)
     target_link_libraries(rerevved PRIVATE plume)
     add_dependencies(rerevved rerevved_present_shaders)
+    add_dependencies(rerevved rerevved_plume_helper_shaders)
+    target_link_libraries(rerevved PRIVATE rerevved_spirv_shader_parts)
+    if(REREVVED_DEVELOPER)
+        # Names native_swap_pc_samples offsets offline; this preset writes no PDB.
+        target_link_options(rerevved PRIVATE "-Wl,/MAP:$<TARGET_FILE_DIR:rerevved>/rerevved.map")
+        # The executable's hash beside the map, to match it to a run's identity.
+        add_custom_command(TARGET rerevved POST_BUILD
+            COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:rerevved>" "-DMAP=$<TARGET_FILE_DIR:rerevved>/rerevved.map"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/map_identity.cmake"
+            COMMENT "Recording the executable hash beside rerevved.map"
+            VERBATIM)
+    endif()
 endif()
 
 if(WIN32)
@@ -652,6 +912,20 @@ if(WIN32)
         src/gpu/guest_d3d/solid_draw_adapter.cpp
         src/gpu/d3d12/native_menu_panel.cpp
         src/gpu/guest_d3d/solid_draw_samples.cpp
+        src/gpu/d3d12/native_d3d12_bindings.cpp
+        src/gpu/d3d12/native_d3d12_bindings.h
+        src/gpu/d3d12/native_d3d12_pipeline.cpp
+        src/gpu/d3d12/native_d3d12_pipeline.h
+        src/gpu/d3d12/native_buffer_desc.h
+        src/gpu/d3d12/native_d3d12_buffer.cpp
+        src/gpu/d3d12/native_d3d12_buffer.h
+        src/gpu/d3d12/native_d3d12_texture.cpp
+        src/gpu/d3d12/native_d3d12_texture.h
+        src/gpu/d3d12/native_texture_desc.h
+        src/gpu/d3d12/native_graphics_pipeline_desc.cpp
+        src/gpu/d3d12/native_graphics_pipeline_desc.h
+        src/gpu/d3d12/native_frame_texture_key.h
+        src/gpu/d3d12/native_pipeline_hints.h
         src/gpu/d3d12/native_renderer_d3d12.cpp
         src/gpu/d3d12/native_render_frame.cpp
         src/gpu/d3d12/native_render_frame.h
@@ -665,8 +939,12 @@ if(WIN32)
         src/gpu/d3d12/native_draw_replay.h
         src/gpu/d3d12/native_frame_replay.cpp
         src/gpu/d3d12/native_frame_replay.h
+        src/gpu/d3d12/native_gpu_timeline.h
+        src/gpu/d3d12/native_graphics_device.h
         src/gpu/d3d12/native_texture_upload.cpp
         src/gpu/d3d12/native_texture_upload.h
+        src/gpu/native_texture_footprint.cpp
+        src/gpu/native_texture_footprint.h
         src/gpu/diagnostics/native_renderer_guest_state.cpp
         src/gpu/diagnostics/native_renderer_guest_state.h
         src/gpu/present/native_output_lease.cpp
@@ -683,7 +961,10 @@ if(WIN32)
         dxgi
         dxguid
         d3dcompiler
+        plume
     )
+    # PUBLIC: the targets that link the fixture core compile its sources' flags in step.
+    target_link_libraries(rerevved_native_fixture_core PUBLIC rerevved_spirv_shader_parts)
     rexglue_apply_target_settings(rerevved_native_fixture_core)
 
     # The replay tools are developer-only; the fixture core above stays because
@@ -777,6 +1058,32 @@ add_custom_command(TARGET rerevved POST_BUILD
         "$<TARGET_FILE_DIR:rerevved>/gamecontrollerdb.txt"
     COMMENT "Staging SDL controller mappings"
     VERBATIM)
+if(REREVVED_DEVELOPER AND WIN32)
+    # Translated from retail shaders, so the pack stays in the private asset
+    # checkout and only a developer build stages it. The native route refuses
+    # to start without it.
+    set(REREVVED_NATIVE_SHADER_PACK "" CACHE PATH "Translated native shaders staged beside the developer executable")
+    set(_rerevved_shader_pack "${REREVVED_NATIVE_SHADER_PACK}")
+    if(_rerevved_shader_pack AND NOT EXISTS "${_rerevved_shader_pack}/pack.toml")
+        message(FATAL_ERROR "REREVVED_NATIVE_SHADER_PACK has no pack.toml: ${_rerevved_shader_pack}")
+    endif()
+    foreach(_rerevved_assets ../rerevved-private-assets ../../rerevved-private-assets)
+        cmake_path(ABSOLUTE_PATH _rerevved_assets BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        if(NOT _rerevved_shader_pack AND EXISTS "${_rerevved_assets}/native-shaders/pack/pack.toml")
+            set(_rerevved_shader_pack "${_rerevved_assets}/native-shaders/pack")
+        endif()
+    endforeach()
+    if(_rerevved_shader_pack)
+        add_custom_target(rerevved_native_shaders
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${_rerevved_shader_pack}" "$<TARGET_FILE_DIR:rerevved>/native-shaders"
+            COMMENT "Staging native shaders"
+            VERBATIM)
+        add_dependencies(rerevved rerevved_native_shaders)
+    else()
+        message(WARNING "No native shader pack found; renderer=native will refuse to start. Set REREVVED_NATIVE_SHADER_PACK.")
+    endif()
+endif()
 set(REREVVED_NATIVE_PRESENT_CATALOG "" CACHE PATH "Admitted native presentation shader catalog")
 include(CTest)
 if(BUILD_TESTING)
@@ -811,3 +1118,54 @@ target_sources(rerevved PRIVATE
 # import hooks; the stub table and its observations are developer-only.
 target_sources(rerevved PRIVATE
     src/gpu/guest_d3d/video_import_stub_hooks.cpp)
+
+# Windowless guest shader generator harness. It reuses the title's sources so
+# every guest hook resolves as in the title; built only when named explicitly.
+if(WIN32 AND REREVVED_DEVELOPER AND NOT REREVVED_TESTS_ONLY AND TARGET rerevved_recomp)
+    get_target_property(_harness_sources rerevved SOURCES)
+    list(REMOVE_ITEM _harness_sources
+        src/main.cpp
+        "${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp"
+        "${REXGLUE_SHARE_DIR}/rex_app.cpp"
+        "${CMAKE_CURRENT_BINARY_DIR}/rerevved.rc")
+    add_executable(rerevved_guest_shader_harness EXCLUDE_FROM_ALL ${_harness_sources} tools/guest_shader_harness.cpp src/gpu/offline/guest_shader_generator.cpp)
+    set_target_properties(rerevved_guest_shader_harness PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_shader_harness")
+    target_include_directories(rerevved_guest_shader_harness PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/api
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
+        ${CMAKE_CURRENT_SOURCE_DIR}/generated/default)
+    target_compile_definitions(rerevved_guest_shader_harness PRIVATE
+        GAMEPLAY_API_EXPORTS
+        NATION_SELECT_TEXT_API_EXPORTS
+        ERA_ABILITIES_API_EXPORTS
+        UNIQUE_UNIT_RULES_API_EXPORTS
+        UNIT_MOVEMENT_RULES_API_EXPORTS
+        UNIT_PRODUCTION_COST_RULES_API_EXPORTS
+        UNIT_COMBAT_RULES_API_EXPORTS
+        UNIT_EFFECT_RULES_API_EXPORTS
+        TERRAIN_YIELD_RULES_API_EXPORTS
+        BUILDING_EFFECT_RULES_API_EXPORTS
+        WONDER_EFFECT_RULES_API_EXPORTS
+        UNIT_CATALOG_API_EXPORTS
+        REREVVED_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(rerevved_guest_shader_harness PRIVATE
+        rerevved_guest_d3d_adapters
+        rerevved_recomp
+        rex::runtime
+        d3d12 dxgi dxguid d3dcompiler plume
+        rerevved_spirv_shader_parts)
+    add_dependencies(rerevved_guest_shader_harness rerevved_codegen rerevved_present_shaders rerevved_plume_helper_shaders)
+    # The SDK helper re-adds its windowed entry point, which needs an app
+    # creator the harness does not define.
+    rexglue_configure_target(rerevved_guest_shader_harness GPU_PLUGINS xenos)
+    get_target_property(_harness_all_sources rerevved_guest_shader_harness SOURCES)
+    list(REMOVE_ITEM _harness_all_sources "${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp")
+    set_property(TARGET rerevved_guest_shader_harness PROPERTY SOURCES ${_harness_all_sources})
+    # No console window; the SDK reads the program path from wide startup state.
+    target_link_options(rerevved_guest_shader_harness PRIVATE
+        "-Wl,/SUBSYSTEM:WINDOWS" "-Wl,/ENTRY:wmainCRTStartup"
+        "-Wl,/MAP:$<TARGET_FILE_DIR:rerevved_guest_shader_harness>/rerevved_guest_shader_harness.map")
+endif()

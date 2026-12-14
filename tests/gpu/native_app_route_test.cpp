@@ -109,15 +109,6 @@ TEST_CASE("native_app_route", "[ctest][native-app-route]")
     UNSCOPED_INFO("lifecycle script requires the fixture");
     REQUIRE(AdmitNativeAppRoute(true, guestTrace).find("native_present_fixture") != std::string::npos);
 #endif
-    Flags panel;
-    panel.values["native_draw_panel_capture"] = std::string("capture");
-    UNSCOPED_INFO("native guest boot admits the panel capture");
-    REQUIRE(AdmitNativeAppRoute(true, panel).empty());
-    UNSCOPED_INFO("the panel capture is rejected outside renderer=native");
-    REQUIRE(AdmitNativeAppRoute(false, panel).find("native_draw_panel_capture") != std::string::npos);
-    panel.values["native_present_fixture"] = std::string("catalog");
-    UNSCOPED_INFO("the panel capture is rejected with the fixture");
-    REQUIRE(AdmitNativeAppRoute(true, panel).find("native_draw_panel_capture") != std::string::npos);
     for (const auto option : { "native_guest_adapter_output", "native_route_trace", "native_scene_capture" })
     {
         auto enabled           = flags;

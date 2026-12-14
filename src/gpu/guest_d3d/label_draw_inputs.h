@@ -29,24 +29,18 @@ inline constexpr std::string_view kLabelPixelWordDigest  = "da7bca278e09ebf26d76
 // to vertex count/base/stride.
 struct LabelDrawInputs : SolidDrawInputs
 {
-    bool                         labelCandidate = false; // the pixel shader is the pinned label PS
-    std::array<std::uint32_t, 6> textureFetch{};         // G+0x480, host-order words
-    std::uint32_t                textureAddress = 0;     // physical base of textureBytes
-    GuestBytes                   textureBytes;           // the fetch's base level, guest layout
+    bool                         labelCandidate = false;
+    std::array<std::uint32_t, 6> textureFetch{}; // G+0x480, host-order words
+    std::uint32_t                textureAddress = 0;
+    GuestBytes                   textureBytes;
 };
 
-// Catalog word digest of guest microcode bytes in guest (big-endian) order.
 std::string LabelMicrocodeWordDigest(std::span<const std::uint8_t> bytes);
 bool        IsLabelPixelShader(std::span<const std::uint8_t> pixelCode);
 
-// Label input reads CPU state only; foreign calls return false with an empty
-// error.
 bool ReadLabelDrawInputs(const NativeDrawSubmission& submission, const ReadMemory& read, LabelDrawInputs& inputs, std::string& error);
-// The same with an explicit pixel shader word digest, for fixtures whose
-// microcode is not the retail pixel shader.
-bool ReadLabelDrawInputsForDigest(std::string_view pixelWordDigest, const NativeDrawSubmission& submission, const ReadMemory& read, LabelDrawInputs& inputs, std::string& error);
+bool ReadLabelDrawInputsForDigest(std::string_view pixelWordDigest, const NativeDrawSubmission& submission, const ReadMemory& read, LabelDrawInputs& inputs, std::string& error, bool corpusInterface = false);
 
-// The root must not exist. Load checks the recorded texture digest and extent.
 bool SaveLabelDrawInputs(const std::filesystem::path& root, const LabelDrawInputs& inputs, std::string& error);
 bool LoadLabelDrawInputs(const std::filesystem::path& root, LabelDrawInputs& inputs, std::string& error);
 

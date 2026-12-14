@@ -9,7 +9,6 @@
 namespace rerevved::gpu
 {
 
-// Trace presentation changes, not the UI tick or overlay publication cadence.
 class NativeAppTrace
 {
 public:
@@ -62,15 +61,8 @@ std::string AdmitNativeAppRoute(bool native, Lookup lookup)
     constexpr bool    trace = false;
     const std::string script;
 #endif
-    const bool panel = !lookup("native_draw_panel_capture", std::string{}).empty();
     if (!native)
-    {
-        if (panel)
-            return "native_draw_panel_capture requires renderer=native.";
         return fixture || trace || !script.empty() ? "Native presentation fixture controls require renderer=native." : "";
-    }
-    if (panel && fixture)
-        return "native_draw_panel_capture requires a guest boot without native_present_fixture.";
     for (const auto name : { "native_guest_adapter_output", "native_route_trace", "native_scene_capture" })
         if (!lookup(name, std::string{}).empty())
             return "renderer=native rejects hybrid/live option: " + std::string(name);
@@ -78,7 +70,6 @@ std::string AdmitNativeAppRoute(bool native, Lookup lookup)
         if (lookup(name, bool{}))
             return "renderer=native rejects hybrid/live option: " + std::string(name);
 #if REREVVED_DEVELOPER
-    // Without a fixture, renderer=native boots the guest on title video services.
     if (!script.empty() && !fixture)
         return "native_present_script requires native_present_fixture.";
     if (!script.empty() && (!lookup("window_hidden", bool{}) || !trace))

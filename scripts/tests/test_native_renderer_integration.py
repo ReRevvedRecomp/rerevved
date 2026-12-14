@@ -121,7 +121,6 @@ class NativeRendererIntegrationTests(unittest.TestCase):
         start = APP_CPP.index("configuredRenderer = REXCVAR_GET(renderer)")
         player = APP_CPP[APP_CPP.index("#else", start) : APP_CPP.index("#endif", start)]
         self.assertIn('LatchRendererBackend("xenos")', player)
-        self.assertIn("NativeDrawFamilyRegistry()", player)
         # They also saved gpu_plugin = "", which outranks the Xenos default.
         self.assertIn('rex::cvar::SetFlagByName("gpu_plugin", "xenos")', player)
         self.assertNotIn("ShowSimpleMessageBox", player)
@@ -413,7 +412,10 @@ class NativeRendererIntegrationTests(unittest.TestCase):
         )
         self.assertIn("bridge.service = nullptr;", GUEST_SERVICE_CPP)
         self.assertIn("bridge.callbacksInFlight == 0", GUEST_SERVICE_CPP)
-        self.assertIn("MmioCallbackLease lease(callbackContext);", GUEST_SERVICE_CPP)
+        self.assertIn(
+            "MmioCallbackLease lease(callbackContext);",
+            " ".join(GUEST_SERVICE_CPP.split()),
+        )
         self.assertIn("unbindMmioBridge(state.get());", GUEST_SERVICE_CPP)
 
     def test_native_surface_is_created_after_sdk_window_open(self) -> None:
@@ -546,7 +548,7 @@ class NativeRendererIntegrationTests(unittest.TestCase):
 
     def test_windows_links_are_explicit(self) -> None:
         self.assertIn(
-            "target_link_libraries(rerevved PRIVATE d3d12 dxgi dxguid d3dcompiler)",
+            "target_link_libraries(rerevved PRIVATE d3d12 dxgi dxguid d3dcompiler winmm)",
             CMAKE,
         )
 

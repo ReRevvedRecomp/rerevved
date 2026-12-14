@@ -1,11 +1,15 @@
 #include "native_texture_upload.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
+#include <type_traits>
+#include <vector>
 
 #include <rex/graphics/pipeline/texture/conversion.h>
 #include <rex/graphics/pipeline/texture/util.h>
+#include <rex/logging.h>
 
 namespace rerevved::gpu
 {
@@ -401,6 +405,205 @@ bool checkSourceSlice(std::span<const std::uint8_t> source,
     return true;
 }
 
+// CopySwapBlock's k16in32 bytes, kept inside the output and the source. The
+// SDK counts `length` as 32-bit units there, four times the bytes; this rotates
+// the same units, stops at the output's end and reads zeros past the source.
+void swap16in32Bounded(std::uint8_t* output, std::size_t outputRoom, const std::uint8_t* input, std::size_t inputRoom, std::size_t length)
+{
+    for (std::size_t at = 0; at < length * 4 && at < outputRoom; at += 4)
+    {
+        std::uint8_t word[4]{};
+        if (at < inputRoom)
+            std::memcpy(word, input + at, std::min<std::size_t>(4, inputRoom - at));
+        const std::uint8_t rotated[4]{ word[2], word[3], word[0], word[1] };
+        std::memcpy(output + at, rotated, std::min<std::size_t>(4, outputRoom - at));
+    }
+}
+
+std::atomic<bool>          fastUntile{ false };
+std::atomic<std::uint32_t> untileVerify{ 0 };
+std::atomic<std::uint64_t> untileChecks{ 0 }, untileFast{ 0 }, untileSdk{ 0 }, untileVerified{ 0 }, untileMismatches{ 0 };
+
+// The tile addressing of the SDK's Untile (texture_conversion::Untile),
+// repeated term for term so the direct untile reads the same input bytes.
+std::uint32_t tiledRow(std::uint32_t y, std::uint32_t width, std::uint32_t log2Bpp)
+{
+    const std::uint32_t macro = ((y / 32) * (width / 32)) << (log2Bpp + 7);
+    const std::uint32_t micro = ((y & 6) << 2) << log2Bpp;
+    return macro + ((micro & ~0xFU) << 1) + (micro & 0xF) + ((y & 8) << (3 + log2Bpp)) + ((y & 1) << 4);
+}
+
+std::uint32_t tiledColumn(std::uint32_t x, std::uint32_t y, std::uint32_t log2Bpp, std::uint32_t base)
+{
+    const std::uint32_t macro  = (x / 32) << (log2Bpp + 7);
+    const std::uint32_t micro  = (x & 7) << log2Bpp;
+    const std::uint32_t offset = base + (macro + ((micro & ~0xFU) << 1) + (micro & 0xF));
+    return ((offset & ~0x1FFU) << 3) + ((offset & 0x1C0) << 2) + (offset & 0x3F) + ((y & 16) << 7) + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6);
+}
+
+template <typename Word, xenos::Endian Swap>
+Word swapUnits(Word value)
+{
+    constexpr Word bytes = Word(0x00FF00FF00FF00FFULL), halves = Word(0x0000FFFF0000FFFFULL);
+    value = Word(((value & bytes) << 8) | ((value >> 8) & bytes));
+    if constexpr (Swap == xenos::Endian::k8in32)
+        value = Word(((value & halves) << 16) | ((value >> 16) & halves));
+    return value;
+}
+
+template <std::uint32_t Bytes, xenos::Endian Swap>
+void copyBlock(std::uint8_t* output, const std::uint8_t* input)
+{
+    if constexpr (Swap == xenos::Endian::kNone)
+        std::memcpy(output, input, Bytes);
+    else if constexpr (Bytes == 2)
+    {
+        output[0] = input[1];
+        output[1] = input[0];
+    }
+    else
+    {
+        using Word = std::conditional_t<Bytes == 4, std::uint32_t, std::uint64_t>;
+        for (std::uint32_t at = 0; at < Bytes; at += sizeof(Word))
+        {
+            Word value;
+            std::memcpy(&value, input + at, sizeof(Word));
+            value = swapUnits<Word, Swap>(value);
+            std::memcpy(output + at, &value, sizeof(Word));
+        }
+    }
+}
+
+template <std::uint32_t Bytes, xenos::Endian Swap>
+void untileDirect(std::uint8_t* output, const std::uint8_t* input, const rex::graphics::texture_conversion::UntileInfo& info)
+{
+    constexpr std::uint32_t log2Bpp = (Bytes / 4) + ((Bytes / 2) >> (Bytes / 4));
+    const std::uint32_t     pitch   = info.output_pitch * Bytes;
+    for (std::uint32_t y = 0, rowOffset = 0; y < info.height; ++y, rowOffset += pitch)
+    {
+        const auto row    = tiledRow(info.offset_y + y, info.input_pitch, log2Bpp);
+        auto*      target = output + rowOffset;
+        for (std::uint32_t x = 0; x < info.width; ++x, target += Bytes)
+            copyBlock<Bytes, Swap>(target, input + std::size_t(tiledColumn(info.offset_x + x, info.offset_y + y, log2Bpp, row) >> log2Bpp) * Bytes);
+    }
+}
+
+template <xenos::Endian Swap>
+void untileSwap(std::uint32_t bytes, std::uint8_t* output, const std::uint8_t* input, const rex::graphics::texture_conversion::UntileInfo& info)
+{
+    switch (bytes)
+    {
+        case 1:
+            if constexpr (Swap == xenos::Endian::kNone)
+                untileDirect<1, Swap>(output, input, info);
+            break;
+        case 2:
+            if constexpr (Swap != xenos::Endian::k8in32)
+                untileDirect<2, Swap>(output, input, info);
+            break;
+        case 4:
+            untileDirect<4, Swap>(output, input, info);
+            break;
+        case 8:
+            untileDirect<8, Swap>(output, input, info);
+            break;
+        case 16:
+            untileDirect<16, Swap>(output, input, info);
+            break;
+    }
+}
+
+// The forms whose bytes the direct untile reproduces. A block shorter than
+// the swap unit is one the SDK's swap writes nothing of, and k16in32 never
+// is one: the SDK's swap there counts the block's bytes as 32-bit units.
+bool untileDirectForm(xenos::Endian endian, const rex::graphics::texture_conversion::UntileInfo& info)
+{
+    const auto bytes = info.input_format_info->bytes_per_block();
+    if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8 && bytes != 16)
+        return false;
+    switch (endian)
+    {
+        case xenos::Endian::kNone:
+            return true;
+        case xenos::Endian::k8in16:
+            return bytes >= 2;
+        case xenos::Endian::k8in32:
+            return bytes >= 4;
+        default:
+            return false;
+    }
+}
+
+void untileDirectRun(xenos::Endian endian, std::uint8_t* output, const std::uint8_t* input, const rex::graphics::texture_conversion::UntileInfo& info)
+{
+    const auto bytes = info.input_format_info->bytes_per_block();
+    if (endian == xenos::Endian::kNone)
+        untileSwap<xenos::Endian::kNone>(bytes, output, input, info);
+    else if (endian == xenos::Endian::k8in16)
+        untileSwap<xenos::Endian::k8in16>(bytes, output, input, info);
+    else
+        untileSwap<xenos::Endian::k8in32>(bytes, output, input, info);
+}
+
+void untileTexture(xenos::Endian                                  endian,
+                   std::uint8_t*                                  output,
+                   std::size_t                                    outputBytes,
+                   const std::uint8_t*                            input,
+                   std::size_t                                    inputBytes,
+                   rex::graphics::texture_conversion::UntileInfo& info)
+{
+    const bool fast   = fastUntile.load(std::memory_order_relaxed);
+    const auto verify = untileVerify.load(std::memory_order_relaxed);
+    const auto sdk    = [&](std::uint8_t* target)
+    {
+        if (endian == xenos::Endian::k16in32)
+        {
+            const auto outputEnd = target + outputBytes;
+            const auto inputEnd  = input + inputBytes;
+            info.copy_callback   = [outputEnd, inputEnd](void* destination, const void* source, std::size_t size)
+            {
+                const auto* from = static_cast<const std::uint8_t*>(source);
+                auto*       to   = static_cast<std::uint8_t*>(destination);
+                swap16in32Bounded(to, std::size_t(outputEnd - to), from, std::size_t(inputEnd - from), size);
+            };
+        }
+        else
+            info.copy_callback = [endian](void* destination, const void* source, std::size_t size)
+            {
+                rex::graphics::texture_conversion::CopySwapBlock(endian, destination, source, size);
+            };
+        rex::graphics::texture_conversion::Untile(target, input, &info);
+    };
+    if (!(fast || verify) || !untileDirectForm(endian, info))
+    {
+        if (fast || verify)
+            untileSdk.fetch_add(1, std::memory_order_relaxed);
+        sdk(output);
+        return;
+    }
+    if (!verify || untileChecks.fetch_add(1, std::memory_order_relaxed) % verify != 0)
+    {
+        if (!fast)
+        {
+            sdk(output);
+            return;
+        }
+        untileDirectRun(endian, output, input, info);
+        untileFast.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    sdk(output);
+    std::vector<std::uint8_t> direct(outputBytes);
+    untileDirectRun(endian, direct.data(), input, info);
+    untileVerified.fetch_add(1, std::memory_order_relaxed);
+    if (std::memcmp(direct.data(), output, outputBytes) != 0 && untileMismatches.fetch_add(1, std::memory_order_relaxed) == 0)
+        REXLOG_WARN("Native texture untile: the direct untile differs from the SDK's for format {} endian {} {}x{} blocks",
+                    int(info.input_format_info->format),
+                    int(endian),
+                    info.width,
+                    info.height);
+}
+
 bool decodeSubresource(const FullLayout&             layout,
                        const SubresourceStorage&     storage,
                        const MipExtent&              extent,
@@ -427,28 +630,37 @@ bool decodeSubresource(const FullLayout&             layout,
         info.output_pitch       = extent.blocksWide;
         info.input_format_info  = layout.format;
         info.output_format_info = layout.format;
-        info.copy_callback      = [&](void* destinationBytes, const void* input, std::size_t size)
-        {
-            rex::graphics::texture_conversion::CopySwapBlock(layout.fetch.endianness, destinationBytes, input, size);
-        };
-        rex::graphics::texture_conversion::Untile(destination.data(), source.data() + sourceOffset, &info);
+        untileTexture(layout.fetch.endianness, destination.data(), destination.size(), source.data() + sourceOffset, source.size() - sourceOffset, info);
         return true;
     }
 
-    for (std::uint32_t row = 0; row < extent.blocksHigh; ++row)
+    const auto rows = [&](auto copy)
     {
-        const auto inputOffset = std::uint64_t(sourceOffset) +
-                                 std::uint64_t(storage.offsetY + row) * storage.level->row_pitch_bytes +
-                                 std::uint64_t(storage.offsetX) * bytesBlock;
-        if (inputOffset > source.size() || extent.rowBytes > source.size() - inputOffset)
+        for (std::uint32_t row = 0; row < extent.blocksHigh; ++row)
         {
-            error = "native texture source does not contain its linear subresource row";
-            return false;
+            const auto inputOffset = std::uint64_t(sourceOffset) +
+                                     std::uint64_t(storage.offsetY + row) * storage.level->row_pitch_bytes +
+                                     std::uint64_t(storage.offsetX) * bytesBlock;
+            if (inputOffset > source.size() || extent.rowBytes > source.size() - inputOffset)
+            {
+                error = "native texture source does not contain its linear subresource row";
+                return false;
+            }
+            const auto outputOffset = std::size_t(row) * extent.rowBytes;
+            copy(destination.data() + outputOffset,
+                 destination.size() - outputOffset,
+                 source.data() + static_cast<std::size_t>(inputOffset),
+                 source.size() - static_cast<std::size_t>(inputOffset),
+                 extent.rowBytes);
         }
-        rex::graphics::texture_conversion::CopySwapBlock(
-            layout.fetch.endianness, destination.data() + std::size_t(row) * extent.rowBytes, source.data() + static_cast<std::size_t>(inputOffset), extent.rowBytes);
-    }
-    return true;
+        return true;
+    };
+    if (layout.fetch.endianness == xenos::Endian::k16in32)
+        return rows(&swap16in32Bounded);
+    return rows([endian = layout.fetch.endianness](std::uint8_t* output, std::size_t, const std::uint8_t* input, std::size_t, std::size_t length)
+                {
+                    rex::graphics::texture_conversion::CopySwapBlock(endian, output, input, length);
+                });
 }
 
 bool getFullPayloadSize(const FullLayout& layout, std::size_t& payloadSize, std::string& error)
@@ -523,6 +735,17 @@ bool decodeFull(const FullLayout&             layout,
 
 } // namespace
 
+void SetNativeTextureFastUntile(bool fast, std::uint32_t verify) noexcept
+{
+    fastUntile.store(fast, std::memory_order_relaxed);
+    untileVerify.store(verify, std::memory_order_relaxed);
+}
+
+NativeTextureUntileCounts NativeTextureUntileCountsSnapshot() noexcept
+{
+    return { untileFast.load(std::memory_order_relaxed), untileSdk.load(std::memory_order_relaxed), untileVerified.load(std::memory_order_relaxed), untileMismatches.load(std::memory_order_relaxed) };
+}
+
 bool GetNativeTextureMemoryRange(const NativeTextureFetch& fetch,
                                  NativeTextureMemoryRange& range,
                                  std::string&              error)
@@ -560,17 +783,21 @@ bool DecodeNativeTexture(const NativeTextureFetch&     fetch,
         info.output_pitch       = info.width;
         info.input_format_info  = layout.format;
         info.output_format_info = layout.format;
-        info.copy_callback      = [&](void* destination, const void* input, std::size_t size)
-        {
-            rex::graphics::texture_conversion::CopySwapBlock(layout.fetch.endianness, destination, input, size);
-        };
-        rex::graphics::texture_conversion::Untile(bytes.data(), source.data(), &info);
+        untileTexture(layout.fetch.endianness, bytes.data(), bytes.size(), source.data(), source.size(), info);
     }
     else
     {
-        for (std::uint32_t row = 0; row < layout.rows; ++row)
-            rex::graphics::texture_conversion::CopySwapBlock(
-                layout.fetch.endianness, bytes.data() + std::size_t(row) * layout.rowBytes, source.data() + std::size_t(row) * layout.rowPitch, layout.rowBytes);
+        if (layout.fetch.endianness == xenos::Endian::k16in32)
+            for (std::uint32_t row = 0; row < layout.rows; ++row)
+                swap16in32Bounded(bytes.data() + std::size_t(row) * layout.rowBytes,
+                                  bytes.size() - std::size_t(row) * layout.rowBytes,
+                                  source.data() + std::size_t(row) * layout.rowPitch,
+                                  source.size() - std::size_t(row) * layout.rowPitch,
+                                  layout.rowBytes);
+        else
+            for (std::uint32_t row = 0; row < layout.rows; ++row)
+                rex::graphics::texture_conversion::CopySwapBlock(
+                    layout.fetch.endianness, bytes.data() + std::size_t(row) * layout.rowBytes, source.data() + std::size_t(row) * layout.rowPitch, layout.rowBytes);
     }
     texture = std::move(layout.texture);
     return true;

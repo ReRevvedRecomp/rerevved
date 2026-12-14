@@ -5,14 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 struct PPCContext;
 
 namespace rerevved::gpu::guest_d3d
 {
 
-// Draw hooks run Original except consume roots from indexed_buffer_consume.h or
-// user_pointer_consume.h; consumed wrappers skip nested lowerer/sink.
 enum class NativeDrawHook : std::uint8_t
 {
     IndexedBuffer,    // 0x826A39F8
@@ -29,7 +28,6 @@ inline constexpr std::array<std::uint32_t, kNativeDrawHookCount> kNativeDrawHook
     0x826A39F8, 0x826A3568, 0x826A3000, 0x826A3048, 0x826A2B58, 0x826A3608
 };
 
-// Return addresses of the static child calls inside the two outer UP wrappers.
 inline constexpr std::uint32_t kIndexedUpLowererReturn = 0x826A35B0;
 inline constexpr std::uint32_t kNonindexedSinkReturn   = 0x826A3024;
 
@@ -52,15 +50,91 @@ constexpr std::optional<NativeDrawHook> FindNativeDrawHook(std::uint32_t address
 
 class NativeDrawDispatcher;
 
-// Null keeps every hook on its unchanged Original path. Owners publish and
-// withdraw it only through Install/RemoveNativeDrawDispatcher.
+// Null keeps every hook on its unchanged Original path. Owners publish and withdraw it only through
+// Install/RemoveNativeDrawDispatcher.
 extern std::atomic<NativeDrawDispatcher*> nativeDrawDispatcher;
-// Root draws still holding a dispatcher; nonzero whenever any thread has one in flight.
-extern std::atomic<std::uint64_t> nativeDrawInFlight;
+extern std::atomic<std::uint64_t>         nativeDrawInFlight;
 
 // Set while this thread runs an observed draw, so its children fold into it
 // even after the dispatcher was withdrawn.
 inline thread_local bool nativeDrawThreadActive = false;
+
+enum class ShadowRecordEvent : std::uint8_t
+{
+    Clear   = 1,
+    Resolve = 2,
+};
+extern std::atomic<std::uint32_t> nativeShadowRecordEvents;
+void                              NoteShadowRecordEventSlow(ShadowRecordEvent event) noexcept;
+
+inline void NoteShadowRecordEvent(ShadowRecordEvent event) noexcept
+{
+    if (nativeShadowRecordEvents.load(std::memory_order_relaxed)) [[unlikely]]
+        NoteShadowRecordEventSlow(event);
+}
+
+inline constexpr std::size_t kNativeDrawRepeatHeaderBytes = 32, kNativeDrawRepeatLookupBytes = 24;
+
+enum class NativeDrawRepeatOutcome : std::uint8_t
+{
+    None,        // no lookup was noted
+    NotScene,    // not a scene draw
+    Ineligible,  // no key: the table is off or the index header is unavailable
+    NoBucket,    // a key with no bucket
+    NoEntry,     // a bucket with no entry that matches
+    Matched,     // a matching entry
+    Busy,        // IdentifyRepeat only: a key, but the table was in use
+    Unavailable, // IdentifyRepeat only: a key, but the table's cache is gone or its table is off
+};
+
+enum class NativeDrawRepeatHeld : std::uint8_t
+{
+    NotAsked, // the query named no serial, or the table was not searched
+    Matches,  // the bucket of the query's key holds the entry, and the key matches it
+    Differs,  // the bucket holds the entry, but the key does not match it
+    Absent,   // the bucket holds no entry with the serial
+};
+
+struct NativeDrawRepeatAnswer
+{
+    NativeDrawRepeatOutcome                                outcome = NativeDrawRepeatOutcome::None;
+    NativeDrawRepeatHeld                                   held    = NativeDrawRepeatHeld::NotAsked;
+    std::uint64_t                                          hash = 0, serial = 0, version = 0, nextSerial = 0;
+    std::uint64_t                                          cache = 0;
+    std::array<std::uint8_t, kNativeDrawRepeatLookupBytes> lookup{};
+    std::array<std::uint8_t, kNativeDrawRepeatHeaderBytes> header{};
+
+    bool Keyed() const noexcept
+    {
+        return outcome == NativeDrawRepeatOutcome::NoBucket || outcome == NativeDrawRepeatOutcome::NoEntry || outcome == NativeDrawRepeatOutcome::Matched;
+    }
+
+    bool HasHash() const noexcept
+    {
+        return Keyed() || outcome == NativeDrawRepeatOutcome::Busy || outcome == NativeDrawRepeatOutcome::Unavailable;
+    }
+};
+
+struct NativeDrawRepeatQuery
+{
+    NativeDrawHook                hook   = NativeDrawHook::IndexedBuffer;
+    std::uint32_t                 caller = 0;
+    std::array<std::uint32_t, 5>  arguments{};
+    std::span<const std::uint8_t> shadow, header;
+    std::uint64_t                 cache  = 0;
+    std::uint64_t                 serial = 0;
+};
+
+// One slot per guest thread, trivially destructible: a root's end may run on a thread whose other thread-locals
+// are gone. `owner` names the root's job; only that job takes the answer.
+struct NativeDrawRepeatSlot
+{
+    bool                   wanted = false;
+    const void*            owner  = nullptr;
+    NativeDrawRepeatAnswer answer;
+};
+
+inline thread_local NativeDrawRepeatSlot nativeDrawRepeatSlot;
 
 struct NativeDrawToken
 {
@@ -71,11 +145,8 @@ struct NativeDrawToken
 
 NativeDrawToken BeginNativeDraw(NativeDrawHook hook, const PPCContext& ctx, const std::uint8_t* base) noexcept;
 void            EndNativeDraw(const NativeDrawToken& token, const PPCContext& ctx) noexcept;
-// Finishes this thread's held direct-lowerer root at its commit entry.
-void ObserveNativeDrawCommit(const PPCContext& ctx, const std::uint8_t* base) noexcept;
+void            ObserveNativeDrawCommit(const PPCContext& ctx, const std::uint8_t* base) noexcept;
 
-// A held root keeps the in-flight count and thread flag set, so other threads
-// and idle commits pay only these two loads.
 inline void NoteNativeDrawCommit(const PPCContext& ctx, const std::uint8_t* base) noexcept
 {
     if (nativeDrawInFlight.load(std::memory_order_relaxed) && nativeDrawThreadActive) [[unlikely]]
@@ -87,14 +158,22 @@ class NativeDrawScope
 public:
     NativeDrawScope(NativeDrawHook hook, const PPCContext& ctx, const std::uint8_t* base) noexcept
     {
-        // A thread's own in-flight root keeps the counter nonzero, so the
-        // thread-local flag is read only while some draw is in flight.
         if (nativeDrawDispatcher.load(std::memory_order_relaxed) ||
             (nativeDrawInFlight.load(std::memory_order_relaxed) && nativeDrawThreadActive)) [[unlikely]]
         {
             token   = BeginNativeDraw(hook, ctx, base);
             context = &ctx;
         }
+    }
+
+    struct Adopt
+    {
+    };
+
+    NativeDrawScope(Adopt, const NativeDrawToken& opened, const PPCContext& ctx) noexcept
+    : token(opened)
+    , context(&ctx)
+    {
     }
 
     ~NativeDrawScope()
@@ -106,27 +185,22 @@ public:
     NativeDrawScope(const NativeDrawScope&)            = delete;
     NativeDrawScope& operator=(const NativeDrawScope&) = delete;
 
-    // This scope observes a call: a root with a live dispatcher, or a call nested in one.
     bool Observed() const noexcept
     {
         return token.generation != 0;
     }
 
-    // Names the root this scope belongs to; zero when it observes nothing.
     std::uint64_t Generation() const noexcept
     {
         return token.generation;
     }
 
-    // This scope is the outermost observed draw of its thread, holding a dispatcher.
     bool Root() const noexcept
     {
         return token.generation != 0 && token.root;
     }
 
-    // r1 of the observed call at its entry; zero when the scope observes nothing.
     std::uint32_t EntryStack() const noexcept;
-    // r13 (the guest KPCR) of the observed call at its entry; zero when the scope observes nothing.
     std::uint32_t EntryPcr() const noexcept;
 
 private:
@@ -138,8 +212,6 @@ struct NativeDrawUnobserved
 {
 };
 
-// Expands to a scope only for the six draw entries so shared hook macros cost
-// nothing for every other entry.
 template <std::uint32_t Address>
 auto ObserveNativeDraw(const PPCContext& ctx, const std::uint8_t* base) noexcept
 {

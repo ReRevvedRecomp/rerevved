@@ -1,5 +1,7 @@
 #include "window_writer_consume.h"
 
+#include "original_census.h"
+
 #include <rex/cvar.h>
 #include <rex/ppc/context.h>
 
@@ -22,7 +24,6 @@ namespace
 {
 
 #if REREVVED_DEVELOPER
-// The return addresses of the call sites (see WindowWriterCaller).
 constexpr std::uint32_t kReturn8268F9C0 = 0x8268FAA0, kReturn82690040 = 0x826900F8, kReturn826922D0 = 0x82693110, kReturn82698720 = 0x82698AA0, kReturnClear = 0x826A2948;
 constexpr std::uint32_t kReturnResolveA = 0x8269E964, kReturnResolveB = 0x8269F1C4;
 
@@ -116,7 +117,6 @@ std::optional<WindowWriterFallback> WindowWriterConsumeVerdict(const WindowWrite
     {
         if (!state.stubsReady)
             return WindowWriterFallback::Stubs;
-        // A device that wraps its span cannot be placed: unreadable, as in ReadWindowWriterWatch.
         if (entry.g > 0xFFFFFFFFU - kWindowWriterDeviceSpan)
             return WindowWriterFallback::Unreadable;
         // Before any other guest word is read: a skipped Original's saves would change the words below.
@@ -149,26 +149,33 @@ std::optional<WindowWriterFallback> WindowWriterConsumeVerdict(const WindowWrite
 bool ConsumeWindowWriter(PPCContext& ctx, IRingStubMemory* memory, bool diagnostics) noexcept
 {
     if (!WindowWriterConsumeRequested()) [[likely]]
+    {
+        CountCensusOriginal(CensusEntry::WindowWriter, CensusCause::Off);
         return false;
+    }
     // Held until the decision (and any guest store) is done; a withdrawal waits for it.
     const RingStubLease lease;
     if (!lease) [[unlikely]]
+    {
+        CountCensusOriginal(CensusEntry::WindowWriter, CensusCause::Lease);
         return false;
+    }
     const WindowWriterEntry  entry{ ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r1.u32, ctx.r13.u32 };
     WindowWriterConsumeState state;
-    state.stubsReady = RingStubsReady(entry.g);
-    // The probe reads the body's exit state, which a skipped Original never produces.
+    state.stubsReady  = RingStubsReady(entry.g);
     state.diagnostics = diagnostics || WindowWriterExitCheckRequested();
     WindowWriterPlan plan;
     const auto       verdict = WindowWriterConsumeVerdict(state, ReaderOf(memory), entry, &plan);
     if (verdict)
     {
         noteFallback(*verdict);
+        CountCensusOriginal(CensusEntry::WindowWriter, CensusCause::Refused);
         return false;
     }
     // Nothing is stored: the ring words, the cursor and the stack saves are skipped.
     ctx.r3.u64 = plan.exit.result;
     noteConsumed(static_cast<std::uint32_t>(ctx.lr), plan.exit.words);
+    CountCensusConsumed(CensusEntry::WindowWriter);
     return true;
 }
 
@@ -236,7 +243,6 @@ WindowWriterExitProbe::WindowWriterExitProbe(const PPCContext& ctx, IRingStubMem
         const WindowWriterEntry entry{ ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r1.u32, ctx.r13.u32 };
         if (!compare)
         {
-            // The consume's own Original runs: only the ring words they store are counted.
             if (read(entry.g + 0x30, cursor))
             {
                 g          = entry.g;
@@ -249,7 +255,6 @@ WindowWriterExitProbe::WindowWriterExitProbe(const PPCContext& ctx, IRingStubMem
         }
         auto armed   = std::make_unique<State>();
         armed->entry = entry;
-        // Before any other guest word is read, as in the consume verdict.
         StackReach reach;
         if (entry.g <= 0xFFFFFFFFU - kWindowWriterDeviceSpan && WindowWriterStackOverlaps(read, { entry.pcr, entry.sp }, entry.g, reach))
         {
@@ -268,7 +273,6 @@ WindowWriterExitProbe::WindowWriterExitProbe(const PPCContext& ctx, IRingStubMem
             NoteWindowWriterExitUnmodeled(refusal);
             return;
         }
-        // The ring words the end of the probe reads, behind the cursor word just read.
         if (WindowWriterRingOverlaps(reach, armed->before.cursor, exit->words))
         {
             NoteWindowWriterExitUnmodeled(WindowWriterRefusal::StackOverlap);
@@ -293,7 +297,6 @@ WindowWriterExitProbe::~WindowWriterExitProbe()
 {
     if (!state && !observing)
         return;
-    // A call that unwound has no exit to compare.
     if (std::uncaught_exceptions() > exceptions)
         return;
     try
@@ -316,7 +319,6 @@ WindowWriterExitProbe::~WindowWriterExitProbe()
             NoteWindowWriterExitUnreadable();
             return;
         }
-        // The words Original stored after the entry cursor, as many as the model says.
         std::vector<std::uint32_t> observed;
         observed.reserve(state->predicted.words);
         for (std::uint32_t i = 0; i < state->predicted.words; ++i)

@@ -10,11 +10,13 @@
 #include "gpu/guest_d3d/set_predication_consume.h"
 #include "gpu/guest_gpu_service.h"
 #include "guest_import_doubles.hpp"
+#include "helper_commands.hpp"
 
 #if REREVVED_DEVELOPER
 #include "gpu/diagnostics/route_trace.h"
 #include "gpu/guest_d3d/completion_probe.h"
 #include "gpu/guest_d3d/guest_api_census.h"
+#include "gpu/guest_d3d/original_census.h"
 #include "gpu/guest_d3d/original_residue_probe.h"
 #include "gpu/guest_d3d/tiling_probe.h"
 #include "gpu/guest_d3d/tiling_restore_consume.h"
@@ -33,7 +35,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -63,7 +67,11 @@ DEV_CVAR_DECLARE(bool, native_set_predication_exit_check);
 REXCVAR_DECLARE(bool, native_consume_tiling_restore);
 REXCVAR_DECLARE(bool, native_tiling_restore_exit_check);
 REXCVAR_DECLARE(bool, native_ring_consume_publish);
+REXCVAR_DECLARE(bool, native_tiling_begin_consume);
+REXCVAR_DECLARE(bool, native_consume_token_handler);
+REXCVAR_DECLARE(bool, native_consume_worker_kick);
 REXCVAR_DECLARE(bool, native_original_residue_probe);
+REXCVAR_DECLARE(bool, native_original_census);
 REXCVAR_DECLARE(bool, native_completion_probe);
 REXCVAR_DECLARE(bool, native_tiling_quiesce_check);
 
@@ -80,27 +88,38 @@ REX_EXTERN(sub_8269BD98);
 
 // Declarations of the wrappers the route and guest API hook sources define.
 #define ORIGINAL_New(address) REX_EXTERN(sub_##address);
+#define ORIGINAL_Leaf(address)
 #define ORIGINAL_Existing(address)
 #define ROUTE_ENTRY(address, groups, mode) ORIGINAL_##mode(address)
 #include "gpu/guest_d3d/route_entries.inc"
 #undef ROUTE_ENTRY
 #undef ORIGINAL_Existing
+#undef ORIGINAL_Leaf
 #undef ORIGINAL_New
 
 #define CENSUS_ORIGINAL_Census(address) REX_EXTERN(sub_##address);
+#define CENSUS_ORIGINAL_CensusLeaf(address)
 #define CENSUS_ORIGINAL_Route(address)
+#define CENSUS_ORIGINAL_RouteLeaf(address)
 #define CENSUS_ORIGINAL_Raw(address)
 #define GUEST_API_ENTRY(address, role, name, hook) CENSUS_ORIGINAL_##hook(address)
 #include "gpu/guest_d3d/guest_api_entries.inc"
 #include "manual_cases.hpp"
 #undef GUEST_API_ENTRY
 #undef CENSUS_ORIGINAL_Census
+#undef CENSUS_ORIGINAL_CensusLeaf
 #undef CENSUS_ORIGINAL_Route
+#undef CENSUS_ORIGINAL_RouteLeaf
 #undef CENSUS_ORIGINAL_Raw
 
 REX_EXTERN(sub_826AC0A8);
 REX_EXTERN(sub_826AC218);
 REX_EXTERN(sub_826AB740);
+#if REREVVED_DEVELOPER
+REX_EXTERN(sub_826A9810);
+REX_EXTERN(sub_8268CF60);
+REX_EXTERN(sub_826AAEC0);
+#endif
 
 namespace
 {
@@ -257,9 +276,11 @@ struct HelperCall
 
 std::vector<std::string>                  consumeEvents; // kicks, lock calls and helper calls in order
 std::vector<HelperCall>                   helperCalls;
-std::vector<std::uint32_t>                helperWatch;   // guest addresses to sample at each helper call
-std::function<std::uint32_t(PPCContext&)> growthStorage; // 0x8269C170's return, when set
+std::vector<std::uint32_t>                helperWatch;        // guest addresses to sample at each helper call
+std::function<std::uint32_t(PPCContext&)> growthStorage;      // 0x8269C170's return, when set
+std::uint64_t                             growthHigh     = 0; // ORed into that return
 std::uint64_t                             rolloverResult = 0;
+std::uint32_t                             beginChunk = 0, beginLimitBytes = 0;
 
 void noteHelper(std::uint32_t address, PPCContext& ctx)
 {
@@ -294,7 +315,23 @@ void fixtureSub8269B550(std::uint32_t, PPCContext& ctx, std::uint8_t*)
 void fixtureSub8269C170(std::uint32_t, PPCContext& ctx, std::uint8_t*)
 {
     noteHelper(0x8269C170, ctx);
-    ctx.r3.u64 = growthStorage ? growthStorage(ctx) : ctx.r3.u64;
+    ctx.r3.u64 = growthStorage ? growthHigh | growthStorage(ctx) : ctx.r3.u64;
+}
+
+// 0x8269C3E0's stores and what its 0x8269C170 tailcall leaves: chunk H at L0 and L4,
+// H+4 at L8 and H+4220 at LC, or `beginLimitBytes` past L8 to force the first list's growth.
+void fixtureSub8269C3E0(std::uint32_t, PPCContext& ctx, std::uint8_t*)
+{
+    noteHelper(0x8269C3E0, ctx);
+    const std::uint32_t list  = ctx.r3.u32;
+    const std::uint32_t chunk = beginChunk;
+    beginChunk += 0x2000;
+    tiling.store(list + 16, ctx.r4.u32);
+    tiling.store(list, chunk);
+    tiling.store(list + 4, chunk);
+    tiling.store(list + 8, chunk + 4);
+    tiling.store(list + 12, beginLimitBytes ? chunk + 4 + beginLimitBytes : chunk + 4220);
+    beginLimitBytes = 0;
 }
 
 void fixtureSub8269C270(std::uint32_t, PPCContext& ctx, std::uint8_t*)
@@ -888,8 +925,8 @@ void realPreSwapConsumeDifferential(rex::memory::Memory& memory, std::uint8_t* b
                     const auto code = interval == 4 ? 3U : interval == 2         ? 2U
                                                        : interval == 0x80000000U ? 0U
                                                                                  : 1U;
-                    UNSCOPED_INFO("packed callback argument retained");
-                    CHECK(device.load(device.scratch + completion::kScratchParameterOffset) == ((code << 8) | 0x15U | flip));
+                    UNSCOPED_INFO("packed callback argument carries the no-wait threshold");
+                    CHECK(device.load(device.scratch + completion::kScratchParameterOffset) == LateFlipWithoutWait((code << 8) | 0x15U | flip));
                     UNSCOPED_INFO("same callback retirement and no ledger failure");
                     CHECK((session.sink.interrupts.size() == 1 && session.failed.empty()));
                 }
@@ -3158,6 +3195,1209 @@ void consumeCpuFenceRefusesBeforeMutation(rex::memory::Memory& memory, std::uint
     CHECK(rig.session.failed.empty());
 }
 
+// enter == consumed + fault + every original cause for one entry.
+void requireCensusConserved(const CensusCounts& counts, CensusEntry entry, std::string_view where)
+{
+    const auto    index    = static_cast<std::size_t>(entry);
+    std::uint64_t original = 0;
+    for (const auto n : counts.original[index])
+        original += n;
+    UNSCOPED_INFO(std::string(where) + ": enter equals consumed, fault and every original cause");
+    CHECK(counts.enter[index] == counts.consumed[index] + counts.fault[index] + original);
+}
+
+std::uint64_t censusCause(const CensusCounts& counts, CensusEntry entry, CensusCause cause)
+{
+    return counts.original[static_cast<std::size_t>(entry)][static_cast<std::size_t>(cause)];
+}
+
+// The entry counters collect only while native_original_census is on.
+struct CensusOn
+{
+    CensusOn()
+    {
+        REXCVAR_SET(native_original_census, true);
+    }
+
+    ~CensusOn()
+    {
+        REXCVAR_SET(native_original_census, false);
+    }
+
+    CensusOn(const CensusOn&)            = delete;
+    CensusOn& operator=(const CensusOn&) = delete;
+};
+
+// The device fields BeginTiling reads, and the helper state its children use.
+void placeBegin(ConsumeRig& rig, std::uint32_t count)
+{
+    const auto g = rig.device.g;
+    beginChunk   = rig.list;
+    // BeginTiling starts outside the bracket, so its flush takes Publish's Submit arm.
+    rig.device.store(g + kTiling, 0);
+    rig.device.store(g + kTileRectCount, count);
+    rig.device.store(g + kTileFlags, 0x55);
+    rig.device.store(g + kTileOriginX, 3);
+    rig.device.store(g + kTileOriginY, 7);
+    for (std::uint32_t i = 0; i < 4 * kBeginRecordCapacity; ++i)
+        rig.device.store(g + kTileRects + 4 * i, 100 + i);
+    rig.device.store(g + kFenceLowCopy, 0x40);
+    rig.device.store(g + kFenceCursorCopy, 0x1234);
+    for (std::uint32_t i = 0; i < 5; ++i)
+        rig.device.store(g + kTileList + 4 * i, 0xA0 + i);
+}
+
+struct BeginConsumeScope
+{
+    BeginConsumeScope()
+    {
+        REXCVAR_SET(native_tiling_begin_consume, true);
+        REXCVAR_SET(native_tiling_quiesce_check, true);
+        RefreshTilingProbeRequested();
+        (void)PublishedTilingProbe().Take();
+        (void)TakeCensusCounts();
+    }
+
+    ~BeginConsumeScope()
+    {
+        REXCVAR_SET(native_tiling_begin_consume, false);
+        REXCVAR_SET(native_tiling_quiesce_check, false);
+        RefreshTilingProbeRequested();
+        beginLimitBytes = 0;
+        growthHigh      = 0;
+    }
+
+    BeginConsumeScope(const BeginConsumeScope&)            = delete;
+    BeginConsumeScope& operator=(const BeginConsumeScope&) = delete;
+};
+
+// The consume, its children's order and arguments, and the probe's model on its results.
+void consumeBeginTilingBody(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    const CensusOn          census;
+    ConsumeRig              rig(memory, base);
+    const BeginConsumeScope scope;
+    placeBegin(rig, 2);
+    const auto g      = rig.device.g;
+    const auto highG  = 0xCAFE000000000000ULL | g;
+    const auto record = rig.list + 4;
+    helperWatch       = { g + kTilingNext, g + kTiling, g + kPreviousList + 16 };
+    std::vector<std::uint64_t> saves;
+    residueBody = [&](std::uint32_t address, PPCContext& ctx)
+    {
+        if (address != 0x8269B0E0)
+            return;
+        // 0x8269B0E0's own stores, which the probe's Saved field compares.
+        static constexpr std::array<std::uint32_t, 6> published{ 0x30, 0x34, 0x3A50, 0x3A4C, 0x3A44, 0x3A48 };
+        for (std::uint32_t i = 0; i < published.size(); ++i)
+            rig.device.store(g + 0x3460 + 4 * i, rig.device.load(g + published[i]));
+        saves.insert(saves.end(), { ctx.lr, ctx.r3.u64, static_cast<std::uint64_t>(stubbed(TakeRingStubCounts(), RingStub::Flush)) });
+    };
+    auto ctx             = rig.context(0x8269D280);
+    ctx.r3.u64           = highG;
+    const auto registers = savedRegisters(ctx);
+    sub_826AC0A8(ctx, base);
+
+    UNSCOPED_INFO("begin: no Original of BeginTiling runs");
+    CHECK(originalCalls(0x826AC0A8) == 0);
+    UNSCOPED_INFO("begin: 0x8269B0E0 runs through its hook after 0x8269C588, with the full-width device");
+    CHECK(saves == std::vector<std::uint64_t>{ 0x826AC0CC, highG, 1 });
+    static constexpr std::array<std::uint32_t, 7> returns{ 0x826AC114, 0x826AC120, 0x826AC12C, 0x826AC138, 0x826AC144, 0x826AC150, 0x826AC15C };
+    UNSCOPED_INFO("begin: seven list resets and no growth");
+    REQUIRE(helperCalls.size() == returns.size());
+    for (std::size_t i = 0; i < returns.size(); ++i)
+    {
+        UNSCOPED_INFO("begin: each reset gets its list, the device and its return address");
+        CHECK((helperCalls[i].address == 0x8269C3E0 && helperCalls[i].lr == returns[i] && helperCalls[i].r3 == highG + kEndTilingLists[i] && helperCalls[i].r4 == highG));
+    }
+    UNSCOPED_INFO("begin: the state words are stored before the first reset, from what 0x8269C588's fence left");
+    CHECK(helperCalls[0].words == std::vector<std::uint32_t>{ 1, rig.at(0x108), 0xA4 });
+    UNSCOPED_INFO("begin: r3 is the zero-extended record, and r1, LR and r14-r31 are as at entry");
+    CHECK((ctx.r3.u64 == record && savedRegisters(ctx) == registers));
+    UNSCOPED_INFO("begin: the cursor is past the record");
+    CHECK(rig.device.load(g + kListEnd) == record + kBeginRecordBytes);
+    UNSCOPED_INFO("begin: the head and first rectangle are in the record");
+    CHECK((rig.device.load(record) == 0x80000000 && rig.device.load(record + 4) == 0x55 && rig.device.load(record + 8) == 2 && rig.device.load(record + 12) == 97 && rig.device.load(record + 16) == 94));
+
+    const auto counts = TakeCensusCounts();
+    UNSCOPED_INFO("begin: counted as consumed");
+    CHECK((counts.consumed[static_cast<std::size_t>(CensusEntry::TilingBegin)] == 1 && counts.fault[static_cast<std::size_t>(CensusEntry::TilingBegin)] == 0));
+    requireCensusConserved(counts, CensusEntry::TilingBegin, "begin consume");
+    const auto probe = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("begin: the probe's model read and checked the call, with no mismatch");
+    CHECK((probe.beginChecked == 1 && probe.beginUnreadable == 0));
+    for (std::size_t i = 0; i < probe.beginMismatch.size(); ++i)
+    {
+        UNSCOPED_INFO(std::format("begin: probe field {}", TilingBeginFieldName(static_cast<TilingBeginField>(i))));
+        CHECK(probe.beginMismatch[i] == 0);
+    }
+
+    completion::detail::RecordTiledSegment(0x1000, 4);
+    UNSCOPED_INFO("begin: the ledger's list started, so a segment has somewhere to go");
+    CHECK(rig.session.failed.empty());
+}
+
+// Growth: the record is the helper's whole return, narrowed only for the stores.
+void consumeBeginTilingGrowth(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    ConsumeRig              rig(memory, base);
+    const BeginConsumeScope scope;
+    placeBegin(rig, 1);
+    const auto g     = rig.device.g;
+    const auto grown = rig.list + 0x400;
+    beginLimitBytes  = kBeginRecordBytes - 1;
+    growthHigh       = 0xCAFE000000000000ULL;
+    growthStorage    = [&](PPCContext&)
+    {
+        return grown;
+    };
+    auto ctx = rig.context(0x8269D280);
+    sub_826AC0A8(ctx, base);
+    UNSCOPED_INFO("begin growth: the eighth helper is 0x8269C170 on the tile list");
+    REQUIRE(helperCalls.size() == 8);
+    CHECK((helperCalls[7].address == 0x8269C170 && helperCalls[7].lr == 0x826AC178 && helperCalls[7].r3 == g + kTileList));
+    UNSCOPED_INFO("begin growth: r3 keeps the helper's high word; the stores use the low word");
+    CHECK((ctx.r3.u64 == (growthHigh | grown) && rig.device.load(grown) == 0x80000000 && rig.device.load(g + kListEnd) == grown + kBeginRecordBytes));
+
+    // A limit of exactly 252 bytes fits without growth.
+    helperCalls.clear();
+    placeBegin(rig, 1);
+    beginLimitBytes = kBeginRecordBytes;
+    ctx             = rig.context(0x8269D280);
+    sub_826AC0A8(ctx, base);
+    UNSCOPED_INFO("begin growth: a record that exactly fits does not grow");
+    CHECK(helperCalls.size() == 7);
+}
+
+// Refusals run Original once with no effect of their own; a later failure runs none.
+void consumeBeginTilingRefusesAndFaults(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    const CensusOn          census;
+    ConsumeRig              rig(memory, base);
+    const BeginConsumeScope scope;
+    const auto              g      = rig.device.g;
+    const auto              refuse = [&](std::string_view name, std::uint32_t caller, std::uint32_t count)
+    {
+        placeBegin(rig, count);
+        originals.clear();
+        helperCalls.clear();
+        (void)TakeCensusCounts();
+        rig.device.store(g + kTilingNext, 0);
+        auto ctx = rig.context(caller);
+        sub_826AC0A8(ctx, base);
+        const auto counts = TakeCensusCounts();
+        UNSCOPED_INFO(std::string(name) + ": Original runs once, the host ran no child, counted as Refused");
+        CHECK((originalCalls(0x826AC0A8) == 1 && helperCalls.empty() && censusCause(counts, CensusEntry::TilingBegin, CensusCause::Refused) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TilingBegin)] == 0));
+    };
+    refuse("other caller", 0x8269D804, 1);
+    refuse("count zero", 0x8269D280, 0);
+    refuse("count over", 0x8269D280, kBeginRecordCapacity + 1);
+    (void)PublishedTilingProbe().Take();
+
+    // The record is read-only, so its first store fails after the children ran.
+    auto*               image = memory.LookupHeap(kImagePage);
+    const std::uint32_t page  = kImagePage + 0x20000;
+    REQUIRE((image && image->AllocFixed(page, 0x10000, 0x10000, kAllocation, rex::memory::kMemoryProtectRead)));
+    placeBegin(rig, 1);
+    originals.clear();
+    helperCalls.clear();
+    (void)TakeRingConsumeCounts();
+    (void)TakeCensusCounts();
+    growthStorage = [&](PPCContext&)
+    {
+        return page;
+    };
+    beginLimitBytes = 1;
+    auto ctx        = rig.context(0x8269D280);
+    sub_826AC0A8(ctx, base);
+    const auto counts = TakeCensusCounts();
+    image->Release(page);
+    UNSCOPED_INFO("begin fault: no Original runs over the children's effects");
+    CHECK(originalCalls(0x826AC0A8) == 0);
+    const auto rc = TakeRingConsumeCounts().fault;
+    UNSCOPED_INFO(std::format("begin fault: counted as a fault: census {} consumed {} ring {} helpers {} r3 {:X}", counts.fault[static_cast<std::size_t>(CensusEntry::TilingBegin)], counts.consumed[static_cast<std::size_t>(CensusEntry::TilingBegin)], rc, helperCalls.size(), ctx.r3.u64));
+    CHECK((counts.fault[static_cast<std::size_t>(CensusEntry::TilingBegin)] == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TilingBegin)] == 0 && rc == 1));
+    UNSCOPED_INFO(std::format("begin fault: the ledger carries the step: {} failures, first {}", rig.session.failed.size(), rig.session.failed.empty() ? std::string{} : rig.session.failed[0]));
+    CHECK((rig.session.failed.size() == 1 && rig.session.failed[0].find("ring_consume_fault: begin_record_store") != std::string::npos));
+}
+
+// A routed ring entry with stubs inactive is counted by the route itself: one Enter and
+// one Inactive Original, with no stub runner involved.
+// Each dependency hook runs its Original once with the guest's registers, and counts what it read.
+void tilingDependencyHooks(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    ConsumeRig rig(memory, base);
+    REXCVAR_SET(native_tiling_quiesce_check, true);
+    RefreshTilingProbeRequested();
+    (void)PublishedTilingProbe().Take();
+    const auto g     = rig.device.g;
+    const auto count = [](const TilingProbeCounts& counts, TilingDependency field)
+    {
+        return counts.dependency[static_cast<std::size_t>(field)];
+    };
+    using Hook     = void (*)(PPCContext&, std::uint8_t*);
+    const auto run = [&](Hook hook, std::uint32_t address, std::uint32_t r3, std::uint32_t r4 = 0, std::uint32_t r5 = 0, std::function<void()> during = {})
+    {
+        originals.clear();
+        auto ctx             = rig.context(0x82000000);
+        ctx.r3.u64           = r3;
+        ctx.r4.u64           = r4;
+        ctx.r5.u64           = r5;
+        std::uint32_t seenR4 = 0, seenR5 = 0;
+        residueBody = [&](std::uint32_t called, PPCContext& inner)
+        {
+            if (called != address)
+                return;
+            seenR4 = inner.r4.u32;
+            seenR5 = inner.r5.u32;
+            if (during)
+                during();
+        };
+        hook(ctx, base);
+        residueBody = {};
+        UNSCOPED_INFO(std::format("dependency {:08X}: Original once with the guest's registers", address));
+        CHECK((originals == std::vector<std::pair<std::uint32_t, std::uint32_t>>{ { address, r3 } } && seenR4 == r4 && seenR5 == r5));
+    };
+
+    // The sink dispatcher: other selector, selector 34 null, selector 34 nonnull.
+    run(sub_826A9810, 0x826A9810, 5, 0x1234);
+    run(sub_826A9810, 0x826A9810, 34, 0);
+    run(sub_826A9810, 0x826A9810, 34, 0x1234);
+    // The initializer leaves a sink, then none.
+    rig.device.store(g + 0x5B0C, 0x77);
+    run(sub_8268CC88, 0x8268CC88, g);
+    rig.device.store(g + 0x5B0C, 0);
+    run(sub_8268CC88, 0x8268CC88, g);
+    auto counts = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("dependency: dispatch, selector 34 and nonnull are separate");
+    CHECK((count(counts, TilingDependency::SinkDispatch) == 3 && count(counts, TilingDependency::SinkSet) == 2 && count(counts, TilingDependency::SinkSetNonnull) == 1));
+    UNSCOPED_INFO("dependency: a nonnull sink after the initializer counts once");
+    CHECK((count(counts, TilingDependency::SinkInitChecks) == 2 && count(counts, TilingDependency::SinkInitNonnull) == 1));
+
+    // The pool: a take that leaves G+0x3A48 alone, then one that advances it with both worker
+    // words set at entry and clears them during its guard's wait.
+    rig.device.store(g + 0x3A48, 7);
+    run(sub_8269B618, 0x8269B618, g);
+    rig.device.store(g + kWorkerPending, 1);
+    rig.device.store(g + 0x2AFC, 1);
+    run(sub_8269B618, 0x8269B618, g, 0, 0, [&]
+        {
+            rig.device.store(g + 0x3A48, 8);
+            rig.device.store(g + kWorkerPending, 0);
+            rig.device.store(g + 0x2AFC, 0);
+        });
+    counts = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("dependency: only the advancing take is a reselection, with both worker words set");
+    CHECK((count(counts, TilingDependency::PoolReselect) == 1 && count(counts, TilingDependency::PoolReselectPending) == 1 && count(counts, TilingDependency::PoolReselectActive) == 1));
+
+    // The guard. E = 0x105: generation 0x105 is satisfied; generation 0x106 waits above E & ~3.
+    rig.device.store(g + kWorkerPending, 1);
+    rig.device.store(g + 0x2AFC, 1);
+    rig.device.store(rig.device.block + 4, 0x105);
+    run(sub_8269B158, 0x8269B158, g, 0x200, 0x105);
+    counts = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("dependency: a satisfied guard does not wait");
+    CHECK((count(counts, TilingDependency::GuardCalls) == 1 && count(counts, TilingDependency::GuardWaited) == 0));
+    run(sub_8269B158, 0x8269B158, g, 0x200, 0x106);
+    counts = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("dependency: a guard returning with the predicate false counts, with the worker words at its wait");
+    CHECK((count(counts, TilingDependency::GuardWaited) == 1 && count(counts, TilingDependency::GuardUnsatisfied) == 1 && count(counts, TilingDependency::GuardWaitedPending) == 1 && count(counts, TilingDependency::GuardWaitedActive) == 1));
+    run(sub_8269B158, 0x8269B158, g, 0x200, 0x106, [&]
+        {
+            rig.device.store(rig.device.block + 4, 0x106);
+        });
+    counts = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("dependency: a guard whose endpoint arrives during the call is satisfied at return");
+    CHECK((count(counts, TilingDependency::GuardWaited) == 1 && count(counts, TilingDependency::GuardUnsatisfied) == 0));
+
+    // Lifecycle: unequal waiter totals, two live handles, and a suspend to the selected worker.
+    rig.device.store(g + 0x2AE8, 1);
+    run(sub_8269C8E0, 0x8269C8E0, g);
+    rig.device.store(g + 0x2C3C + 0x30, 0x11);
+    rig.device.store(g + 0x2C3C + 80 * 3 + 0x30, 0x22);
+    run(sub_826AC578, 0x826AC578, g);
+    rig.device.store(g + 0x2C38, 2);
+    rig.device.store(g + 0x2C3C + 80 * 2 + 0x34, 0x4242);
+    run(sub_8268CF60, 0x8268CF60, g, 0, 0, [&]
+        {
+            rig.device.store(g + 0x2A88, 0x4242);
+        });
+    counts = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("dependency: ring init sees the unequal totals");
+    CHECK((count(counts, TilingDependency::RingInit) == 1 && count(counts, TilingDependency::RingInitUnequal) == 1));
+    UNSCOPED_INFO("dependency: stop counts the live handles and its return");
+    CHECK((count(counts, TilingDependency::WorkerStop) == 1 && count(counts, TilingDependency::WorkerStopThreads) == 2 && count(counts, TilingDependency::WorkerStopped) == 1));
+    UNSCOPED_INFO("dependency: suspend compares the owner after its return with the selected worker");
+    CHECK((count(counts, TilingDependency::Suspend) == 1 && count(counts, TilingDependency::SuspendToWorker) == 1 && count(counts, TilingDependency::SuspendPending) == 1));
+    UNSCOPED_INFO("dependency: every read succeeded");
+    CHECK(count(counts, TilingDependency::Unreadable) == 0);
+
+    REXCVAR_SET(native_tiling_quiesce_check, false);
+    RefreshTilingProbeRequested();
+    run(sub_826A9810, 0x826A9810, 34, 0x1234);
+    counts = PublishedTilingProbe().Take();
+    UNSCOPED_INFO("dependency: without the cvar the hook still runs Original and counts nothing");
+    CHECK(count(counts, TilingDependency::SinkDispatch) == 0);
+}
+
+void censusRingStubsInactive(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    const CensusOn census;
+    Device         device(memory);
+    ringStubsActive.store(false);
+    originals.clear();
+    (void)TakeCensusCounts();
+    PPCContext ctx{};
+    ctx.r3.u64 = device.g;
+    ctx.lr     = kCaller;
+    sub_8269C588(ctx, base);
+    const auto counts = TakeCensusCounts();
+    UNSCOPED_INFO("census inactive: Flush runs Original once, counted as Inactive");
+    CHECK((originalCalls(0x8269C588) == 1 && counts.enter[static_cast<std::size_t>(CensusEntry::Flush)] == 1 && censusCause(counts, CensusEntry::Flush, CensusCause::Inactive) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::Flush)] == 0));
+    requireCensusConserved(counts, CensusEntry::Flush, "census inactive Flush");
+}
+
+// native_original_census on the real hooks: the token handler's entry header and the
+// worker kick's queue depth are read before Original, and nothing is read with the option off.
+void censusWorkerSamples(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    Device              device(memory);
+    const std::uint32_t list = allocatePhysical(memory);
+    const std::uint32_t pcr  = allocatePhysical(memory);
+    ringStubsActive.store(true);
+    originals.clear();
+    (void)TakeCensusCounts();
+
+    const auto header = [&](std::uint32_t word, std::uint32_t payload)
+    {
+        device.store(list, word);
+        device.store(list + 4, payload);
+    };
+    const auto handler = [&](std::uint32_t cursor)
+    {
+        PPCContext ctx{};
+        ctx.r3.u64 = cursor;
+        ctx.lr     = kCaller;
+        sub_826AB740(ctx, base);
+    };
+    const auto kick = [&](std::uint32_t threadPointer)
+    {
+        PPCContext ctx{};
+        ctx.r3.u64  = 0x1234;
+        ctx.r13.u64 = threadPointer;
+        ctx.lr      = kCaller;
+        sub_826AC020(ctx, base);
+    };
+
+    // The mid-body observers count the token words and list words; the entries count only calls.
+    const auto noCounts = [](const CensusCounts& c)
+    {
+        const auto zero = [](const auto& values)
+        {
+            return std::all_of(values.begin(), values.end(), [](auto n)
+                               {
+                                   return n == 0;
+                               });
+        };
+        return zero(c.workerTokens) && zero(c.listWords) && zero(c.list8cTarget) && zero(c.list8dTarget) && zero(c.workerDepth) && c.workerDepthUnreadable == 0 && c.workerDepthInconsistent == 0;
+    };
+    UNSCOPED_INFO("the census option and the probe option are independent");
+    REQUIRE(!TilingProbeRequested());
+
+    REXCVAR_SET(native_original_census, false);
+    header(0x8C000000, 0);
+    ObserveTilingHandlerToken(0x81000000);
+    ObserveTilingListWord(list);
+    ObserveTilingListWord(0x10);
+    handler(list);
+    kick(pcr);
+    kick(0x10);
+    auto counts = TakeCensusCounts();
+    UNSCOPED_INFO("census off: no token, list word or depth is counted, not even an unreadable one");
+    CHECK(noCounts(counts));
+    UNSCOPED_INFO("census off: the entries run Original and count nothing");
+    CHECK((originalCalls(0x826AB740) == 1 && originalCalls(0x826AC020) == 2 && counts.enter[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+
+    REXCVAR_SET(native_original_census, true);
+    originals.clear();
+    for (std::uint32_t token = 0x80; token <= 0x8E; ++token)
+        ObserveTilingHandlerToken(token << 24 | 0x40);
+    ObserveTilingHandlerToken(0x8F000000);
+    ObserveTilingHandlerToken(0xBFFFFFFF);
+    ObserveTilingHandlerToken(0x00010004);
+    ObserveTilingHandlerToken(0xC0000000);
+    ObserveTilingHandlerToken(0xC0001234);
+    ObserveTilingHandlerToken(0xFFFFFFFF);
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("census on, probe off: every dispatched token counts once; the exact terminator, every other word with bit 31 set (links, high bytes 0x8F up) and a word with bit 31 clear land apart");
+    bool tokens = true;
+    for (std::size_t slot = 0; slot < kWorkerTokenKinds; ++slot)
+        tokens = tokens && counts.workerTokens[slot] == 1;
+    CHECK((tokens && counts.workerTokens[kWorkerTokenOther] == 1 && counts.workerTokens[kWorkerTokenLink] == 4 && counts.workerTokens[kWorkerTokenTerminator] == 1));
+
+    const auto word = [&](std::uint32_t header, std::uint32_t payload)
+    {
+        device.store(list, header);
+        device.store(list + 4, payload);
+        ObserveTilingListWord(list);
+    };
+    word(0x8C000000, 0);
+    word(0x8C000000, 0x826C0000);
+    word(0x8D000000, 0x00000003);
+    word(0x8D000000, 0);
+    word(0x00010004, 0);
+    word(0xC0001234, 0);
+    word(0xC0000000, 0);
+    word(0x83000000, 0);
+    word(0x8C000001, 0);
+    ObserveTilingListWord(0x10);
+    counts               = TakeCensusCounts();
+    const auto listCount = [&](ListWord kind)
+    {
+        return counts.listWords[static_cast<std::size_t>(kind)];
+    };
+    UNSCOPED_INFO("census on, probe off: each list word lands in its class, a nonexact 0x8C is a control word");
+    CHECK((listCount(ListWord::Install8C) == 2 && listCount(ListWord::Install8D) == 2 && listCount(ListWord::Block) == 1 && listCount(ListWord::Link) == 1 &&
+           listCount(ListWord::Terminator) == 1 && listCount(ListWord::Control) == 2 && listCount(ListWord::Unreadable) == 1));
+    UNSCOPED_INFO("census on: the install targets are zero or set, and they sum to their install words");
+    CHECK((counts.list8cTarget[0] == 1 && counts.list8cTarget[1] == 1 && counts.list8cTarget[2] == 0 && counts.list8dTarget[0] == 1 && counts.list8dTarget[1] == 1 &&
+           counts.list8dTarget[2] == 0));
+    UNSCOPED_INFO("census on: the observers read only, the words are as written");
+    CHECK(device.load(list) == 0x8C000001);
+
+    originals.clear();
+    const auto queue = device.g + kWorkerQueueBase + kWorkerQueueStride * 2;
+    std::memset(memory.TranslateVirtual(pcr), 0, 0x200);
+    *memory.TranslateVirtual(pcr + kThreadCpuIndex) = 2;
+    // The ring stubs are inactive: the sample still happens at every entry.
+    ringStubsActive.store(false);
+    for (const auto [pushed, popped] : std::vector<std::pair<std::uint32_t, std::uint32_t>>{ { 0, 0 }, { 1, 0 }, { 5, 3 }, { 6, 3 }, { 8, 4 }, { 9, 3 }, { 2, 3 } })
+    {
+        device.store(queue + kWorkerQueuePushed, pushed);
+        device.store(queue + kWorkerQueuePopped, popped);
+        kick(pcr);
+    }
+    kick(0x10);
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("census on, ring stubs inactive: the depth lands in its bucket, a difference past the ring is inconsistent, an unreadable queue is its own count");
+    CHECK((counts.workerDepth[0] == 1 && counts.workerDepth[1] == 1 && counts.workerDepth[2] == 1 && counts.workerDepth[3] == 1 && counts.workerDepth[4] == 1 &&
+           counts.workerDepthInconsistent == 2 && counts.workerDepthUnreadable == 1 && originalCalls(0x826AC020) == 8));
+    UNSCOPED_INFO("census on: the depth samples sum to the worker kick entries");
+    CHECK(counts.enter[static_cast<std::size_t>(CensusEntry::WorkerKick)] == 8);
+    UNSCOPED_INFO("census on: the worker kick's queue words are left as the guest had them");
+    CHECK((device.load(queue + kWorkerQueuePushed) == 2 && device.load(queue + kWorkerQueuePopped) == 3));
+
+    // Both options on: the probe counts exactly what it counts alone, and the census counts its own.
+    // The probe keeps distinct install targets, so each run installs a fresh one.
+    const auto drive = [&](std::uint32_t target)
+    {
+        word(0x8C000000, target);
+        word(0x83000000, 0);
+        ObserveTilingHandlerToken(0x83000000);
+        ObserveTilingHandlerToken(0x81000000);
+        ObserveTilingHandlerLink(0xC0001234);
+    };
+    REXCVAR_SET(native_original_census, false);
+    REXCVAR_SET(native_tiling_quiesce_check, true);
+    REQUIRE(RefreshTilingProbeRequested());
+    (void)PublishedTilingProbe().Take();
+    drive(0x826C0000);
+    const auto probeOnly = FormatTilingProbeCounts(PublishedTilingProbe().Take());
+    counts               = TakeCensusCounts();
+    UNSCOPED_INFO("probe on, census off: the census counts nothing");
+    CHECK(noCounts(counts));
+    REXCVAR_SET(native_original_census, true);
+    drive(0x826C0010);
+    const auto both = FormatTilingProbeCounts(PublishedTilingProbe().Take());
+    counts          = TakeCensusCounts();
+    UNSCOPED_INFO("both on: the probe output is identical to probe-only: " + both);
+    CHECK(both == probeOnly);
+    UNSCOPED_INFO("both on: the census counts the same words once");
+    CHECK((counts.workerTokens[0x83 - kWorkerTokenFirst] == 1 && counts.workerTokens[0x81 - kWorkerTokenFirst] == 1 &&
+           counts.listWords[static_cast<std::size_t>(ListWord::Install8C)] == 1 && counts.listWords[static_cast<std::size_t>(ListWord::Control)] == 1 &&
+           counts.list8cTarget[1] == 1));
+    REXCVAR_SET(native_tiling_quiesce_check, false);
+    REQUIRE(!RefreshTilingProbeRequested());
+    (void)PublishedTilingProbe().Take();
+    REXCVAR_SET(native_original_census, false);
+    ringStubsActive.store(false);
+}
+
+// native_consume_token_handler on the real hook: a list the host models runs without Original and
+// leaves the guest as the handler does; a list with a token it does not model, or a word it cannot
+// read, goes to Original whole from the entry with nothing stored; a list that changes under the
+// walk goes to Original from the changed word; with the option off the path is unchanged.
+void consumeTokenHandlerBody(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    namespace wl = rerevved::gpu::guest_d3d::worker_layout;
+    Device              device(memory);
+    const std::uint32_t worker = allocatePhysical(memory);
+    const std::uint32_t list   = allocatePhysical(memory);
+    const std::uint32_t sp     = allocatePhysical(memory) + 0x8000;
+    const auto          at     = [&](std::uint32_t index)
+    {
+        return list + 4 * index;
+    };
+    // The ring the callees write: the allocation holding the hard limit's last dword.
+    device.store(device.g + kHardLimit, allocatePhysical(memory) + 0x1000);
+
+    struct GuestCall
+    {
+        std::uint32_t address;
+        std::uint64_t lr, r1, r3, r4, r5, r6, r7, r9, r12, r25, r26, r27, r28, r29, r30, r31;
+        std::uint32_t first, second; // the two words at r4 of a publisher call
+    };
+
+    std::vector<GuestCall>    calls;
+    std::optional<PPCContext> handoff;
+    std::function<void()>     duringSubmit;
+    const auto                record = [&](std::uint32_t address, PPCContext& ctx, std::uint8_t*)
+    {
+        GuestCall call{ address, ctx.lr, ctx.r1.u64, ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r9.u64, ctx.r12.u64, ctx.r25.u64, ctx.r26.u64, ctx.r27.u64, ctx.r28.u64, ctx.r29.u64, ctx.r30.u64, ctx.r31.u64, 0, 0 };
+        if (address == 0x8269B900)
+        {
+            call.first  = device.load(ctx.r4.u32);
+            call.second = device.load(ctx.r4.u32 + 4);
+            if (duringSubmit)
+                duringSubmit();
+            ctx.r7.u64 = 0x7777; // what a callee leaves behind
+        }
+        if (address == 0x827F8550) // the copy helper: bytes from r4 to r3
+            std::memcpy(memory.TranslateVirtual(ctx.r3.u32), memory.TranslateVirtual(ctx.r4.u32), ctx.r5.u32);
+        if (address == 0x826AB160)
+        {
+            // 0x826AB058 and 0x826AB160 over the lists, bounded: each entry stores a word at its
+            // pointer + 8, a head ends in the next head or 0xC0000000, the second list holds heads.
+            const auto head = [&](std::uint32_t at)
+            {
+                for (std::uint32_t guard = 0; guard < 64; ++guard)
+                {
+                    const auto    end    = device.load(at);
+                    std::uint32_t cursor = at + 4;
+                    for (; cursor < end; cursor += 16)
+                        device.store(device.load(cursor) + 8, 0x80000000U);
+                    const auto next = device.load(cursor);
+                    if (next == 0xC0000000U)
+                        return;
+                    at = next;
+                }
+            };
+            head(ctx.r4.u32);
+            std::uint32_t second = ctx.r5.u32;
+            for (std::uint32_t guard = 0; guard < 64; ++guard)
+            {
+                const auto    end = device.load(second);
+                std::uint32_t at  = second + 4;
+                for (; at < end; at += 4)
+                    head(device.load(at));
+                const auto next = device.load(at);
+                if (next == 0xC0000000U)
+                    break;
+                second = next;
+            }
+        }
+        calls.push_back(call);
+        if (address == 0x826AB360)
+        {
+            ctx.r6.u64 = 0x66660000 + calls.size();
+            // 0x826AAFF0 then 0x826AB360's store, transcribed from the guest code: the mask is
+            // a function of W30 and W34 and is stored when it differs.
+            const auto    w     = ctx.r3.u32;
+            const auto    flags = device.load(w + 48);
+            const auto    tile  = device.load(w + 52);
+            std::uint64_t mask  = static_cast<std::int32_t>(flags) < 0 ? 0x2AAAAAAAULL : ((flags & 0x40000000U) ? 0x15555555ULL : ~0ULL);
+            if (flags & 0x20000000U)
+            {
+                const std::uint32_t r7 = tile << 1;
+                mask &= (r7 & 0x20U) ? 0U : (3U << (r7 & 0x3FU));
+                if (tile == 0 && static_cast<std::int32_t>(flags) >= 0)
+                    mask |= 0x80000000ULL;
+            }
+            if (static_cast<std::uint32_t>(mask) != device.load(w + 356))
+                device.store(w + 356, static_cast<std::uint32_t>(mask));
+        }
+    };
+    rerevved::tests::guest_imports::ScopedImport publisher{ 0x8269B900, record };
+    rerevved::tests::guest_imports::ScopedImport copy{ 0x827F8550, record };
+    rerevved::tests::guest_imports::ScopedImport refresh{ 0x826AB360, record };
+    rerevved::tests::guest_imports::ScopedImport range{ 0x826AB160, record };
+    rerevved::tests::guest_imports::ScopedImport original_{ 0x826AB740, [&](std::uint32_t address, PPCContext& ctx, std::uint8_t*)
+                                                            {
+                                                                originals.emplace_back(address, ctx.r3.u32);
+                                                                handoff = ctx;
+                                                            } };
+
+    const auto resetList = [&](std::initializer_list<std::uint32_t> words)
+    {
+        std::uint32_t index = 0;
+        for (const auto word : words)
+            device.store(at(index++), word);
+    };
+    const auto enter = [&](std::uint64_t cursor, std::uint64_t r1 = 0, std::uint64_t r4 = 0)
+    {
+        calls.clear();
+        handoff.reset();
+        originals.clear();
+        (void)TakeCensusCounts();
+        PPCContext ctx{};
+        ctx.r1.u64  = r1 ? r1 : sp;
+        ctx.r3.u64  = cursor;
+        ctx.r4.u64  = r4 ? r4 : worker;
+        ctx.r12.u64 = 0x1234;
+        ctx.lr      = kCaller;
+        PPCRegister* const saved[7]{ &ctx.r25, &ctx.r26, &ctx.r27, &ctx.r28, &ctx.r29, &ctx.r30, &ctx.r31 };
+        for (std::uint32_t k = 0; k < 7; ++k)
+            saved[k]->u64 = 0xCA11000000002500ULL + k;
+        sub_826AB740(ctx, base);
+        return ctx;
+    };
+    const auto sentinels = [](const PPCContext& ctx)
+    {
+        const PPCRegister* const saved[7]{ &ctx.r25, &ctx.r26, &ctx.r27, &ctx.r28, &ctx.r29, &ctx.r30, &ctx.r31 };
+        bool                     same = true;
+        for (std::uint32_t k = 0; k < 7; ++k)
+            same = same && saved[k]->u64 == 0xCA11000000002500ULL + k;
+        return same;
+    };
+
+    device.store(worker + wl::kEmptyList, 0xC0000000);
+    // A two-tile replay: record, loop start, one command buffer, loop end, terminator. The
+    // record copy puts payload word 1 at W70, the tile count, so word 2 of the list is the 2.
+    const auto replay = [&]
+    {
+        resetList({ 0x80000000 });
+        for (std::uint32_t i = 1; i <= 62; ++i)
+            device.store(at(i), 0x5000 + i);
+        device.store(at(2), 2);
+        device.store(at(63), 0x86000000);
+        device.store(at(64), 0x81000010);
+        device.store(at(65), 0x2000);
+        device.store(at(66), 0x87000000);
+        device.store(at(67), 0xC0000000);
+        device.store(worker + wl::kFlags, 0);
+        device.store(worker + wl::kTile, 0);
+        device.store(worker + wl::kTileCount, 0);
+        device.store(worker + wl::kMask, 0);
+    };
+
+    ringStubsActive.store(true);
+    REXCVAR_SET(native_original_census, true);
+    REXCVAR_SET(native_consume_token_handler, false);
+
+    replay();
+    auto ctx    = enter(at(0));
+    auto counts = TakeCensusCounts();
+    UNSCOPED_INFO("option off: the handler runs Original from the entry, counted as no_consume, and the host reads nothing");
+    CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(0) && calls.empty() && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Off) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+    CHECK((device.load(worker + wl::kTile) == 0 && device.load(sp - 160) == 0));
+
+    REXCVAR_SET(native_consume_token_handler, true);
+    replay();
+    ctx              = enter(at(0));
+    counts           = TakeCensusCounts();
+    const auto frame = sp - 160;
+    UNSCOPED_INFO("option on: a modelled list runs on the host, counted consumed, with Original untouched");
+    CHECK((originalCalls(0x826AB740) == 0 && counts.enter[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 1));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler consume");
+    UNSCOPED_INFO("option on: r3 is the terminator, r1, lr and r25..r31 are the entry's, r12 the entry link register");
+    CHECK((ctx.r3.u64 == at(67) && ctx.r1.u64 == sp && ctx.lr == kCaller && sentinels(ctx) && ctx.r12.u64 == kCaller));
+    UNSCOPED_INFO("option on: the callees run in the handler's order, with its link registers and its frame below r1");
+    std::vector<std::uint32_t> order;
+    for (const auto& call : calls)
+        order.push_back(call.address);
+    CHECK((order == std::vector<std::uint32_t>{ 0x827F8550, 0x826AB360, 0x8269B900, 0x826AB360, 0x8269B900, 0x826AB360 }));
+    bool frames = calls.size() == 6;
+    for (const auto& call : calls)
+        frames = frames && call.r1 == frame;
+    CHECK(frames);
+    CHECK((calls[0].lr == 0x826AB8AC && calls[0].r3 == worker + wl::kRecord && calls[0].r4 == at(1) && calls[0].r5 == 248));
+    CHECK((calls[1].lr == 0x826AB870 && calls[1].r3 == worker));
+    for (const std::size_t i : { std::size_t{ 2 }, std::size_t{ 4 } })
+        CHECK((calls[i].lr == 0x826AB894 && calls[i].r3 == device.g && calls[i].r4 == frame + 80 && calls[i].r5 == 1 && calls[i].first == 0x10 && calls[i].second == 0x2000));
+    UNSCOPED_INFO("option on: the nonvolatile registers a callee's prologue saves are the handler's live ones");
+    bool live = calls.size() == 6;
+    for (const auto& call : calls)
+        live = live && call.r25 == 0xCA11000000002500ULL && call.r26 == 0xFFFFFFFF87000000ULL && call.r27 == device.g && call.r28 == 0xCA11000000002503ULL && call.r29 == 0xCA11000000002504ULL && call.r30 == worker && call.r12 == kCaller;
+    CHECK(live);
+    CHECK((calls[0].r31 == at(0) && calls[1].r31 == at(64) && calls[2].r31 == at(64) && calls[3].r31 == at(64) && calls[4].r31 == at(64) && calls[5].r31 == at(67)));
+    UNSCOPED_INFO("option on: a refresh sets r3 alone; r4..r8 stay as the copy, the publisher and the earlier refresh left them");
+    CHECK((calls[1].r4 == at(1) && calls[1].r5 == 248 && calls[3].r4 == frame + 80 && calls[3].r5 == 1 && calls[3].r7 == 0x7777 && calls[3].r6 == 0x66660000 + 2));
+    UNSCOPED_INFO("option on: the worker's fields end as the replay leaves them, the copy having filled the record");
+    // The guest's masks over the replay: 0x80000003 after the first 0x86 (tile 0), 0xC after the second
+    // (tile 1), 0xFFFFFFFF after the last 0x87 (flags 0): the final refresh decides.
+    CHECK((device.load(worker + wl::kTile) == 2 && device.load(worker + wl::kFlags) == 0 && device.load(worker + wl::kSavedLoop) == at(63) &&
+           device.load(worker + wl::kMask) == 0xFFFFFFFF && device.load(worker + wl::kSelected) == 0xFFFFFFFF));
+    UNSCOPED_INFO("option on: the publisher sees r9 as the dispatch leaves it, the copy and the refreshes theirs");
+    CHECK((calls[2].r9 == 0xFFFFFFFF81000000ULL && calls[4].r9 == 0xFFFFFFFF81000000ULL && calls[0].r9 == 0xFFFFFFFF80000000ULL && calls[1].r9 == 0xFFFFFFFF86000000ULL && calls[3].r9 == 0xFFFFFFFF86000000ULL && calls[5].r9 == 2));
+    CHECK((device.load(worker + wl::kRecord) == 0x5001 && device.load(worker + wl::kTileCount) == 2));
+    UNSCOPED_INFO("option on: the prologue's stores are the guest's: r25..r31 below r1, the link register and the back chain");
+    CHECK((device.load(sp - 8) == kCaller && device.load(frame) == sp && device.load(sp - 64) == 0xCA110000 && device.load(sp - 60) == 0x2500 && device.load(sp - 16) == 0xCA110000 && device.load(sp - 12) == 0x2506));
+    UNSCOPED_INFO("option on: the hook counts each dispatched word once, as Original's loop head would");
+    const auto token = [&](std::uint32_t high)
+    {
+        return counts.workerTokens[high - kWorkerTokenFirst];
+    };
+    CHECK((token(0x80) == 1 && token(0x86) == 2 && token(0x81) == 2 && token(0x87) == 2 && counts.workerTokens[kWorkerTokenTerminator] == 1));
+
+    // A token the host does not model anywhere in the list sends the whole call to Original.
+    resetList({ 0x81000004, 0x3000, 0x8A000000, 0xC0000000 });
+    device.store(worker + wl::kTile, 0);
+    for (const std::uint32_t slot : { sp - 8, sp - 64, sp - 60, sp - 160 })
+        device.store(slot, 0);
+    ctx    = enter(at(0));
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("option on, 0x8A after a 0x81: the prescan refuses, Original takes the list at the entry and the host stores and calls nothing");
+    CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(0) && handoff->r4.u64 == worker && handoff->r1.u64 == sp && handoff->lr == kCaller && handoff->r12.u64 == 0x1234 && sentinels(*handoff)));
+    CHECK((calls.empty() && device.load(sp - 8) == 0 && device.load(sp - 64) == 0 && device.load(sp - 60) == 0 && device.load(sp - 160) == 0));
+    UNSCOPED_INFO("option on, 0x8A: counted as an Original refusal, conserved, and no word counted by the host");
+    CHECK((censusCause(counts, CensusEntry::TokenHandler, CensusCause::Token) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler refusal");
+    CHECK((token(0x81) == 0 && token(0x8A) == 0));
+
+    // Every untaken token is refused with no effect of its own.
+    for (const std::uint32_t word : { 0x82000000U, 0x8A000000U, 0x8B000000U, 0x8C000000U, 0x8C000001U, 0x8D000000U, 0x8E000010U })
+    {
+        resetList({ word, 0xC0000000 });
+        ctx    = enter(at(0));
+        counts = TakeCensusCounts();
+        UNSCOPED_INFO(std::format("option on: {:08X} as the first word runs Original at the entry cursor", word));
+        CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(0) && calls.empty() && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Token) == 1));
+        CHECK((counts.workerTokens[(word >> 24) - kWorkerTokenFirst] == 0));
+    }
+
+    // A 0x89 with a null range pointer would fault in the callee; the host refuses it first.
+    resetList({ 0x89000000, 0, 0x4000, 0xC0000000 });
+    device.store(worker + wl::kMask, 0x80000000);
+    ctx    = enter(at(0));
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("option on: a 0x89 whose range pointer is null runs Original whole, with no host call");
+    CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(0) && calls.empty() && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Unreadable) == 1));
+    device.store(worker + wl::kMask, 0);
+
+    // A list that changes under the walk goes to Original from the changed word.
+    resetList({ 0x81000004, 0x3000, 0x81000008, 0x4000, 0xC0000000 });
+    device.store(worker + wl::kTile, 0);
+    duringSubmit = [&]
+    {
+        device.store(at(2), 0x8A000000);
+    };
+    ctx          = enter(at(0));
+    duringSubmit = nullptr;
+    counts       = TakeCensusCounts();
+    UNSCOPED_INFO("option on, a word replaced after the prescan: the first 0x81 ran, Original takes the list at the new word");
+    CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(2) && handoff->r4.u64 == worker && handoff->r1.u64 == sp && handoff->lr == kCaller && sentinels(*handoff)));
+    CHECK((calls.size() == 1 && calls[0].address == 0x8269B900 && calls[0].first == 4 && calls[0].second == 0x3000 && ctx.r3.u64 == at(2)));
+    UNSCOPED_INFO("option on, diverged: counted under its own cause, conserved, the dispatched word counted once");
+    CHECK((censusCause(counts, CensusEntry::TokenHandler, CensusCause::Diverged) == 1 && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Refused) == 0 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler divergence");
+    CHECK((token(0x81) == 1 && token(0x8A) == 0));
+
+    // A word that changed but is still a taken token is walked as it is: the host keeps going.
+    resetList({ 0x81000004, 0x3000, 0x81000008, 0x4000, 0xC0000000 });
+    device.store(worker + wl::kTile, 0);
+    duringSubmit = [&]
+    {
+        device.store(at(3), 0x5000);
+    };
+    ctx          = enter(at(0));
+    duringSubmit = nullptr;
+    counts       = TakeCensusCounts();
+    UNSCOPED_INFO("option on, a payload changed after the prescan: the host walks the live word and consumes the call");
+    CHECK((originalCalls(0x826AB740) == 0 && ctx.r3.u64 == at(4) && calls.size() == 2 && calls[1].second == 0x5000 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 1));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler live walk");
+
+    // The registers are 64-bit. The host reproduces a zero high half or the sign extension of a
+    // 32-bit value, in r1, r3 and r4 alike; anything else is the guest's to run.
+    constexpr std::uint64_t kSigned = 0xFFFFFFFF00000000ULL;
+    resetList({ 0x81000004, 0x3000, 0xC0000000 });
+    const std::uint64_t wide = kSigned | at(0);
+    ctx                      = enter(wide, kSigned | sp, kSigned | worker);
+    counts                   = TakeCensusCounts();
+    UNSCOPED_INFO("option on: r3 returns at full width and the callee saw r31, r30 and r1 at full width");
+    CHECK((originalCalls(0x826AB740) == 0 && ctx.r3.u64 == (kSigned | at(2)) && calls.size() == 1 && calls[0].r31 == wide && calls[0].r30 == (kSigned | worker) && sentinels(ctx)));
+    UNSCOPED_INFO("option on: r1 keeps its high half through the frame, so the publisher's r4 is the full-width frame + 80");
+    CHECK((ctx.r1.u64 == (kSigned | sp) && calls[0].r1 == (kSigned | (sp - 160)) && calls[0].r4 == (kSigned | (sp - 160)) + 80));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler wide registers");
+
+    const std::uint32_t sentinel = 0x1234ABCD;
+    for (const auto& [r1, r3, r4] : std::vector<std::array<std::uint64_t, 3>>{ { (std::uint64_t{ 5 } << 32) | sp, at(0), worker },
+                                                                               { sp, (std::uint64_t{ 5 } << 32) | at(0), worker },
+                                                                               { sp, at(0), (std::uint64_t{ 5 } << 32) | worker },
+                                                                               { sp, kSigned >> 1 | at(0), worker },
+                                                                               { sp, at(0), 0x7FFFFFFF00000000ULL | worker } })
+    {
+        resetList({ 0x81000004, 0x3000, 0xC0000000 });
+        device.store(sp - 8, sentinel);
+        device.store(sp - 64, sentinel);
+        device.store(sp - 160, sentinel);
+        ctx    = enter(r3, r1, r4);
+        counts = TakeCensusCounts();
+        UNSCOPED_INFO(std::format("option on: r1 {:016X}, r3 {:016X}, r4 {:016X} has a high half the host does not reproduce, so Original runs from entry", r1, r3, r4));
+        CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == r3 && handoff->r4.u64 == r4 && handoff->r1.u64 == r1 && handoff->lr == kCaller && handoff->r12.u64 == 0x1234 && sentinels(*handoff) && calls.empty()));
+        CHECK((device.load(sp - 8) == sentinel && device.load(sp - 64) == sentinel && device.load(sp - 160) == sentinel));
+        CHECK((censusCause(counts, CensusEntry::TokenHandler, CensusCause::Registers) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+        requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler high half");
+    }
+
+    // A 0x89 range call: entries in the first head, its chained head and the second list. The
+    // lists sit from word 16 on; the pointers decide where the three stores land.
+    const auto rangeCall = [&](std::uint32_t base, std::uint32_t p1, std::uint32_t p2, std::uint32_t p3)
+    {
+        device.store(at(base), 0x89000000);
+        device.store(at(base + 1), at(16));
+        device.store(at(base + 2), at(32));
+        device.store(at(base + 3), 0xC0000000);
+        device.store(at(16), at(21));
+        device.store(at(17), p1);
+        device.store(at(21), at(24));
+        device.store(at(24), at(29));
+        device.store(at(25), p2);
+        device.store(at(29), 0xC0000000);
+        device.store(at(32), at(34));
+        device.store(at(33), at(48));
+        device.store(at(34), 0xC0000000);
+        device.store(at(48), at(53));
+        device.store(at(49), p3);
+        device.store(at(53), 0xC0000000);
+        device.store(worker + wl::kTileCount, 1);
+        device.store(worker + wl::kMask, 0x80000000);
+        for (const auto word : { 40U, 42U, 44U })
+            device.store(at(word), sentinel);
+    };
+    resetList({});
+    rangeCall(0, at(40) - 8, at(42) - 8, at(44) - 8);
+    ctx    = enter(at(0));
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("option on, a 0x89 with entries in three range heads: the callee runs and its stores land on the three targets");
+    CHECK((originalCalls(0x826AB740) == 0 && calls.size() == 1 && calls[0].address == 0x826AB160 && calls[0].lr == 0x826ABA28 && calls[0].r3 == worker + wl::kRecord && calls[0].r4 == at(16) && calls[0].r5 == at(32)));
+    CHECK((device.load(at(40)) == 0x80000000 && device.load(at(42)) == 0x80000000 && device.load(at(44)) == 0x80000000 && ctx.r3.u64 == at(3)));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler range call");
+
+    // An entry aimed at the saved registers, the saved link register, or a callee's frame: the
+    // call goes to Original whole, and the aimed word is untouched.
+    for (const std::uint32_t entry : { 0U, 1U, 2U })
+    {
+        for (const std::uint32_t target : { sp - 16, sp - 8, sp - 64, sp - 160, sp - 160 - 200, sp - 160 - 1020 })
+        {
+            resetList({});
+            std::array<std::uint32_t, 3> pointers{ at(40) - 8, at(42) - 8, at(44) - 8 };
+            pointers[entry] = target - 8;
+            rangeCall(0, pointers[0], pointers[1], pointers[2]);
+            device.store(target, sentinel);
+            ctx    = enter(at(0));
+            counts = TakeCensusCounts();
+            UNSCOPED_INFO(std::format("option on, a range entry ({}) aimed at stack word {:08X} (r1 {:08X}): Original runs the whole list and the host stores nothing", entry, target, sp));
+            CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(0) && handoff->r1.u64 == sp && sentinels(*handoff) && calls.empty() && device.load(target) == sentinel));
+            CHECK((censusCause(counts, CensusEntry::TokenHandler, CensusCause::Stack) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+            requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler stack alias");
+        }
+    }
+    {
+        resetList({});
+        rangeCall(0, at(40) - 8, at(42) - 8, (sp - 160 - 1100) - 8);
+        ctx = enter(at(0));
+        (void)TakeCensusCounts();
+        UNSCOPED_INFO("option on, a range entry aimed below the guarded stack: consumed");
+        CHECK((originalCalls(0x826AB740) == 0 && device.load(sp - 160 - 1100) == 0x80000000));
+    }
+
+    // The same hazard made live: a word the prescan saw as safe is aimed at the stack by the first
+    // publisher call, before the 0x89 reads it. The 0x89 is refused whole at its cursor and nothing
+    // of it was stored, so Original runs it.
+    resetList({ 0x81000004, 0x3000 });
+    rangeCall(2, at(40) - 8, at(42) - 8, at(44) - 8);
+    device.store(sp - 8, sentinel);
+    duringSubmit = [&]
+    {
+        device.store(at(17), (sp - 8) - 8);
+    };
+    ctx          = enter(at(0));
+    duringSubmit = nullptr;
+    counts       = TakeCensusCounts();
+    UNSCOPED_INFO("option on, an entry aimed at the stack after the prescan: the 0x81 ran, Original takes the 0x89 whole");
+    CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(2) && handoff->r4.u64 == worker && sentinels(*handoff) && calls.size() == 1 && calls[0].address == 0x8269B900));
+    CHECK((device.load(at(40)) == sentinel && device.load(at(42)) == sentinel && device.load(at(44)) == sentinel));
+    UNSCOPED_INFO("option on, live stack alias: counted as diverged, conserved");
+    CHECK((censusCause(counts, CensusEntry::TokenHandler, CensusCause::Diverged) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler live stack alias");
+
+    // An exception out of a live guest callee: the entry is counted as a fault and the exception
+    // leaves unchanged.
+    resetList({ 0x81000004, 0x3000, 0xC0000000 });
+    duringSubmit = []
+    {
+        throw std::runtime_error("callee");
+    };
+    bool thrown = false;
+    try
+    {
+        (void)enter(at(0));
+    }
+    catch (const std::runtime_error& error)
+    {
+        thrown = std::string_view(error.what()) == "callee";
+    }
+    duringSubmit = nullptr;
+    counts       = TakeCensusCounts();
+    UNSCOPED_INFO("option on, an exception from a callee: rethrown unchanged, counted as one entry and one fault");
+    CHECK((thrown && originalCalls(0x826AB740) == 0 && counts.enter[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 1 && counts.fault[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 1 &&
+           counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 0));
+    requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler callee exception");
+
+    // The call exactly as the interpreter makes it at 0x826ABE74 in the generated code: the
+    // cursor is the interpreter's r5 and the worker its r31, moved by `mr r4,r31` and `mr r3,r5`,
+    // with the link register of the call site 0x826ABE80, over the interpreter's own live
+    // registers (r27 the 0xC0000000 it compares against, sign-extended as lis leaves it, r28 = 1
+    // and r29 = 0 as the interpreter has them), which the handler saves and restores.
+    {
+        replay();
+        calls.clear();
+        handoff.reset();
+        originals.clear();
+        (void)TakeCensusCounts();
+        PPCContext interpreter{};
+        interpreter.r1.u64  = sp;
+        interpreter.r5.u64  = at(0);
+        interpreter.r31.u64 = worker;
+        interpreter.r27.u64 = 0xFFFFFFFFC0000000ULL;
+        interpreter.r28.u64 = 1;
+        interpreter.r29.u64 = 0;
+        interpreter.r30.u64 = 0x30;
+        interpreter.r25.u64 = 0x25;
+        interpreter.r26.u64 = 0x26;
+        interpreter.r12.u64 = 0x4D1;
+        // ctx.r4.u64 = ctx.r31.u64; ctx.r3.u64 = ctx.r5.u64; ctx.lr = 0x826ABE80;
+        interpreter.r4.u64 = interpreter.r31.u64;
+        interpreter.r3.u64 = interpreter.r5.u64;
+        interpreter.lr     = 0x826ABE80;
+        sub_826AB740(interpreter, base);
+        counts = TakeCensusCounts();
+        UNSCOPED_INFO("the interpreter's call: consumed to the terminator, with no refusal of any cause");
+        CHECK((originalCalls(0x826AB740) == 0 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 1 && interpreter.r3.u64 == at(67)));
+        for (std::size_t cause = 0; cause < kCensusCauseCount; ++cause)
+            CHECK(counts.original[static_cast<std::size_t>(CensusEntry::TokenHandler)][cause] == 0);
+        UNSCOPED_INFO("the interpreter's registers survive the handler");
+        CHECK((interpreter.r1.u64 == sp && interpreter.lr == 0x826ABE80 && interpreter.r31.u64 == worker && interpreter.r27.u64 == 0xFFFFFFFFC0000000ULL && interpreter.r28.u64 == 1 && interpreter.r29.u64 == 0 &&
+               interpreter.r30.u64 == 0x30 && interpreter.r25.u64 == 0x25 && interpreter.r26.u64 == 0x26));
+        requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler interpreter call");
+    }
+
+#if defined(_WIN32) // elsewhere the heap table decides, and the fixture's other view has no table grant
+    // The lists are read through a physical view other than the one that allocated them: the live
+    // worker's list pointers are 0xDE... (the 0xC0000000 view) over allocations made through the
+    // 0xBE... view (0xA0000000), and the heap table records only the allocating view. The call is
+    // the interpreter's, with the cursor in the other view.
+    {
+        constexpr std::uint32_t kOtherView = 0x20000000;
+        replay();
+        const std::uint64_t viaOther = std::uint64_t{ at(0) } + kOtherView;
+        calls.clear();
+        handoff.reset();
+        originals.clear();
+        (void)TakeCensusCounts();
+        PPCContext interpreter{};
+        interpreter.r1.u64  = sp;
+        interpreter.r5.u64  = viaOther;
+        interpreter.r31.u64 = worker;
+        interpreter.r4.u64  = interpreter.r31.u64;
+        interpreter.r3.u64  = interpreter.r5.u64;
+        interpreter.lr      = 0x826ABE80;
+        sub_826AB740(interpreter, base);
+        counts = TakeCensusCounts();
+        UNSCOPED_INFO(std::format("a list read through the other physical view ({:08X}): consumed to its terminator, no refusal of any cause", viaOther));
+        CHECK((originalCalls(0x826AB740) == 0 && counts.consumed[static_cast<std::size_t>(CensusEntry::TokenHandler)] == 1 && interpreter.r3.u64 == at(67) + kOtherView));
+        for (std::size_t cause = 0; cause < kCensusCauseCount; ++cause)
+            CHECK(counts.original[static_cast<std::size_t>(CensusEntry::TokenHandler)][cause] == 0);
+        CHECK((calls.size() == 6 && calls[0].r4 == viaOther + 4));
+        requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler other-view list");
+    }
+#endif
+
+    // The refusals before the walk name their own cause.
+    {
+        resetList({ 0x81000004, 0x3000, 0xC0000000 });
+        ctx    = enter(at(0), 0x20000); // a stack pointer outside any heap
+        counts = TakeCensusCounts();
+        UNSCOPED_INFO("option on, an r1 whose frame is not writable: Original from entry, cause frame");
+        CHECK((originalCalls(0x826AB740) == 1 && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Frame) == 1 && calls.empty()));
+        requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler frame refusal");
+
+        const auto cell = device.load(kDeviceGlobal);
+        device.store(kDeviceGlobal, 0);
+        ctx    = enter(at(0));
+        counts = TakeCensusCounts();
+        device.store(kDeviceGlobal, cell);
+        UNSCOPED_INFO("option on, an unreadable device pointer: Original from entry, cause device");
+        CHECK((originalCalls(0x826AB740) == 1 && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Device) == 1 && calls.empty()));
+        requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler device refusal");
+
+        resetList({ 0x81000004, 0x3000, 0xFFFFFFFC, 0xC0000000 }); // a link whose target wraps to address 0x100000000, low word 0
+        ctx    = enter(at(0));
+        counts = TakeCensusCounts();
+        UNSCOPED_INFO("option on, a link to inaccessible memory: Original from entry, cause unreadable");
+        CHECK((originalCalls(0x826AB740) == 1 && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Unreadable) == 1 && calls.empty()));
+        requireCensusConserved(counts, CensusEntry::TokenHandler, "token handler unreadable refusal");
+    }
+
+    ringStubsActive.store(false);
+    resetList({ 0x81000004, 0x3000, 0xC0000000 });
+    ctx    = enter(at(0));
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("option on, stubs inactive: Original runs from the entry, counted inactive");
+    CHECK((originalCalls(0x826AB740) == 1 && handoff && handoff->r3.u64 == at(0) && calls.empty() && censusCause(counts, CensusEntry::TokenHandler, CensusCause::Inactive) == 1));
+
+    REXCVAR_SET(native_consume_token_handler, false);
+    REXCVAR_SET(native_original_census, false);
+    ringStubsActive.store(false);
+}
+
+// One consumed Publish with its nested Submit, one Publish refused by the CPU fence
+// and one Submit refused by a token that wraps, each against the census invariant.
+void censusPublishSubmitOutcomes(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    const CensusOn census;
+    ConsumeRig     rig(memory, base);
+    rig.holdOnHostDraw();
+    const auto g = rig.device.g;
+    (void)TakeCensusCounts();
+
+    auto ctx = rig.context(0x8269C61C);
+    sub_8269C400(ctx, base);
+    auto counts = TakeCensusCounts();
+    UNSCOPED_INFO("census consumed: Publish and its nested Submit each enter and are consumed once");
+    CHECK((counts.enter[static_cast<std::size_t>(CensusEntry::Publish)] == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::Publish)] == 1));
+    CHECK((counts.enter[static_cast<std::size_t>(CensusEntry::Submit)] == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::Submit)] == 1));
+    requireCensusConserved(counts, CensusEntry::Publish, "census consumed Publish");
+    requireCensusConserved(counts, CensusEntry::Submit, "census consumed Submit");
+    UNSCOPED_INFO("census consumed: no refusal is counted");
+    CHECK(FormatRingConsumeCounts(TakeRingConsumeCounts()).find("refusal") == std::string::npos);
+
+    // Publish refused by the CPU fence, before any mutation.
+    originals.clear();
+    rig.mode(kModeCpuFence, 0, 0);
+    ctx = rig.context(0x8269C61C);
+    sub_8269C400(ctx, base);
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("census refused: Publish runs Original once, counted as Refused");
+    CHECK((originalCalls(0x8269C400) == 1 && counts.enter[static_cast<std::size_t>(CensusEntry::Publish)] == 1 && censusCause(counts, CensusEntry::Publish, CensusCause::Refused) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::Publish)] == 0));
+    requireCensusConserved(counts, CensusEntry::Publish, "census refused Publish");
+    auto       rc     = TakeRingConsumeCounts();
+    const auto fields = FormatRingConsumeCounts(rc);
+    UNSCOPED_INFO("census refused: the refusal is named exactly: " + fields);
+    CHECK((rc.publishRefusal[static_cast<std::size_t>(RingConsumeRefusal::CpuFence)] == 1 && fields.find(" rc_publish_refusal_cpu_fence=1") != std::string::npos && fields.find("rc_submit_refusal") == std::string::npos));
+
+    // Submit refused by a token that wraps the address space.
+    originals.clear();
+    rig.mode(0, 0, 0);
+    rig.device.store(g + kWorkerPending, 9);
+    rig.workerList(g + kTileList, rig.list + 0x40);
+    ctx        = rig.context(0x826AC3B4);
+    ctx.r4.u64 = 0xFFFFFFF8ULL;
+    ctx.r5.u64 = viewAdjusted(rig.at(0x100));
+    ctx.r6.u64 = 13;
+    ctx.r7.u64 = 1;
+    ctx.r8.u64 = g + kTileList;
+    sub_8269BD98(ctx, base);
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("census refused: Submit runs Original once, counted as Refused");
+    CHECK((originalCalls(0x8269BD98) == 1 && counts.enter[static_cast<std::size_t>(CensusEntry::Submit)] == 1 && censusCause(counts, CensusEntry::Submit, CensusCause::Refused) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::Submit)] == 0));
+    requireCensusConserved(counts, CensusEntry::Submit, "census refused Submit");
+    rc                  = TakeRingConsumeCounts();
+    const auto submitRc = FormatRingConsumeCounts(rc);
+    UNSCOPED_INFO("census refused: the Submit refusal is named exactly: " + submitRc);
+    CHECK((rc.submitRefusal[static_cast<std::size_t>(RingConsumeRefusal::TokenWrap)] == 1 && submitRc.find(" rc_submit_refusal_token_wrap=1") != std::string::npos && submitRc.find("rc_publish_refusal") == std::string::npos));
+}
+
+// A runRingStub exception before and after an effect, the CPU fence's partial store
+// and the drain's refusal before its flush, as the route's Enter would precede them.
+void censusRunnerOutcomes(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    const CensusOn census;
+    ConsumeRig     rig(memory, base);
+    (void)TakeCensusCounts();
+    (void)TakeRingStubCounts();
+
+    // The publisher's kick throws before the stub stores anything.
+    residueKick = [](std::uint32_t)
+    {
+        throw std::runtime_error("kick");
+    };
+    CountCensusEnter(CensusEntry::Publisher);
+    auto ctx = rig.context(0x8269B900);
+    UNSCOPED_INFO("census exception: the stub declines, so Original runs");
+    CHECK(!RunRingStub(0x8269B900, ctx, base));
+    residueKick = {};
+    auto counts = TakeCensusCounts();
+    UNSCOPED_INFO("census exception: counted as an Exception Original, not consumed");
+    CHECK((censusCause(counts, CensusEntry::Publisher, CensusCause::Exception) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::Publisher)] == 0));
+    requireCensusConserved(counts, CensusEntry::Publisher, "census exception");
+
+    // B+0 lands on the last word of a writable allocation and B+4 on a read-only one.
+    auto*               image = memory.LookupHeap(kImagePage);
+    const std::uint32_t page  = kImagePage + 0x10000;
+    UNSCOPED_INFO("census fence: a read-only allocation follows B+0");
+    REQUIRE((image && image->AllocFixed(page, 0x10000, 0x10000, kAllocation, rex::memory::kMemoryProtectRead)));
+    rig.device.store(rig.device.g + kProgressBlock, page - 4);
+    rig.mode(kModeCpuFence, 0, 0);
+    CountCensusEnter(CensusEntry::Fence);
+    ctx                    = rig.context(0x826AC340);
+    ctx.r4.u64             = rig.at(0x100);
+    const auto fenceBefore = rig.device.load(rig.device.g + kNextFence);
+    const bool served      = RunRingStub(0x8269BCA8, ctx, base);
+    image->Release(page);
+    UNSCOPED_INFO("census fence: B+0 stored, B+4 refused, F unchanged, and no Original runs after the partial store");
+    CHECK((served && ctx.r3.u32 == rig.at(0x100) + 40 && rig.device.load(page - 4) == fenceBefore && rig.device.load(rig.device.g + kNextFence) == fenceBefore));
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("census fence: counted as a fault, not an Original");
+    CHECK((censusCause(counts, CensusEntry::Fence, CensusCause::Exception) == 0 && censusCause(counts, CensusEntry::Fence, CensusCause::Refused) == 0 && counts.fault[static_cast<std::size_t>(CensusEntry::Fence)] == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::Fence)] == 0));
+    requireCensusConserved(counts, CensusEntry::Fence, "census fence");
+    UNSCOPED_INFO("census fence: the ring fault names its step");
+    CHECK(TakeRingConsumeCounts().fault == 1);
+    UNSCOPED_INFO("census fence: the ledger carries the failure");
+    CHECK((rig.session.failed.size() == 1 && rig.session.failed[0].find("ring_consume_fault: fence_store") != std::string::npos));
+
+    // The next fence word is on the page released above. The cursor is past its limit, so
+    // only the refusal's order keeps the flush from running.
+    const std::uint32_t unreadable = page - kNextFence;
+    rig.device.store(unreadable + kCursor, 2);
+    rig.device.store(unreadable + kCursorLimit, 1);
+    CountCensusEnter(CensusEntry::Drain);
+    ringStubsValidatedDevice.store(unreadable);
+    ctx             = rig.context(0x826AC340);
+    ctx.r3.u64      = unreadable;
+    const bool held = RunRingStub(0x8269C810, ctx, base);
+    ringStubsValidatedDevice.store(rig.device.g);
+    counts = TakeCensusCounts();
+    UNSCOPED_INFO("census drain: refused before an effect, so Original runs");
+    CHECK((!held && censusCause(counts, CensusEntry::Drain, CensusCause::Refused) == 1 && counts.fault[static_cast<std::size_t>(CensusEntry::Drain)] == 0 && counts.enter[static_cast<std::size_t>(CensusEntry::Flush)] == 0));
+
+    UNSCOPED_INFO("census fail-stop: a guest call throwing under a Flush terminates with the fault");
+    CHECK(rerevved::tests::RunHelperChild("ring-stub-route.fail-stop") == 73);
+}
+
+// Child of censusRunnerOutcomes: an exception after a Flush's first effect must reach
+// the terminate handler with its fault counted and no Original of the Flush.
+void failStopChild(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    REXCVAR_SET(native_original_census, true);
+    ConsumeRig rig(memory, base);
+    REXCVAR_SET(native_ring_consume_publish, false);
+    (void)TakeCensusCounts();
+    residueBody = [](std::uint32_t, PPCContext&)
+    {
+        throw std::runtime_error("guest call");
+    };
+    std::set_terminate([]
+                       {
+                           const auto counts = TakeCensusCounts();
+                           const bool named  = counts.fault[static_cast<std::size_t>(CensusEntry::Flush)] == 1;
+                           std::_Exit(named && originalCalls(0x8269C400) == 1 && originalCalls(0x8269C588) == 0 ? 73 : 74);
+                       });
+    auto ctx = rig.context(0x8269C61C);
+    (void)RunRingStub(0x8269C588, ctx, base);
+    std::_Exit(0);
+}
+
 // No Original checker exists, so PT2 plans every call itself: a plain call is consumed
 // and writes the guest tail, a recording call is refused to exactly one Original, and the
 // dispatch counts balance.
@@ -3572,6 +4812,324 @@ void consumeEndTilingBracket(rex::memory::Memory& memory, std::uint8_t* base)
     CHECK(rig.session.failed.empty());
 }
 
+// The KeSetEvent seam of the worker kick consume, which takes a plain function pointer.
+std::function<void(PPCContext&)> workerKickEvent;
+
+void workerKickEventTrampoline(PPCContext& ctx, std::uint8_t*)
+{
+    workerKickEvent(ctx);
+}
+
+std::function<void(std::uint32_t)> workerKickStore;
+
+void workerKickStoreTrampoline(std::uint32_t address)
+{
+    workerKickStore(address);
+}
+
+// native_consume_worker_kick on the real hook, against a transcription of the generated
+// 0x826AC020 as its Original: the host leaves the same memory, the same registers and the same
+// callee arguments, and every refusal runs Original from entry with nothing stored.
+void consumeWorkerKickBody(rex::memory::Memory& memory, std::uint8_t* base)
+{
+    Device                  device(memory);
+    const std::uint32_t     pcr                     = allocatePhysical(memory);
+    const std::uint32_t     sp                      = allocatePhysical(memory) + 0x8000;
+    constexpr std::uint8_t  kCpu                    = 2;
+    const std::uint32_t     queue                   = device.g + kWorkerQueueBase + kWorkerQueueStride * kCpu;
+    constexpr std::uint64_t kRoot                   = 0x5555000040012340ULL;
+    constexpr std::uint64_t kSaved                  = 0x0123456789ABCDEFULL;
+    constexpr std::uint32_t kDiagnostic             = 0x826AAEC0;
+    *memory.TranslateVirtual(pcr + kThreadCpuIndex) = kCpu;
+
+    struct Call
+    {
+        std::uint32_t address;
+        std::uint64_t lr, r1, r3, r4, r5, r10, r11, r31;
+        bool          operator==(const Call&) const = default;
+    };
+
+    std::vector<Call> calls;
+    std::size_t       referenceCalls = 0;
+    const auto        note           = [&](std::uint32_t address, const PPCContext& ctx)
+    {
+        calls.push_back({ address, ctx.lr, ctx.r1.u64, ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r10.u64, ctx.r11.u64, ctx.r31.u64 });
+    };
+    // The leaf's clobbers are what the generated 0x826AAEC0 leaves in r6 to r11.
+    rerevved::tests::guest_imports::ScopedImport diagnostic{ kDiagnostic, [&](std::uint32_t address, PPCContext& ctx, std::uint8_t*)
+                                                             {
+                                                                 note(address, ctx);
+                                                                 ctx.r6.u64  = 0x6006;
+                                                                 ctx.r7.u64  = 0x7007;
+                                                                 ctx.r8.u64  = 0x8008;
+                                                                 ctx.r9.u64  = 0x9009;
+                                                                 ctx.r10.u64 = 0x10AA;
+                                                                 ctx.r11.u64 = 0x11AA;
+                                                                 ctx.cr0.lt  = 0;
+                                                                 ctx.cr0.eq  = 1;
+                                                                 ctx.cr6.lt  = 1;
+                                                                 ctx.cr6.eq  = 0;
+                                                             } };
+    workerKickEvent = [&](PPCContext& ctx)
+    {
+        note(0x82E92594, ctx);
+        ctx.r3.u64 = 0x77;
+    };
+    SetWorkerKickEventCallForTesting(&workerKickEventTrampoline);
+    // Host stores in the order they land: a concurrent worker may pop between the slot and the count.
+    std::vector<std::uint32_t> storeOrder;
+    std::uint32_t              rootAtCount = 0;
+    workerKickStore                        = [&](std::uint32_t address)
+    {
+        storeOrder.push_back(address);
+        if (address == queue + kWorkerQueuePushed)
+            rootAtCount = device.load(queue + kWorkerQueueSlots + 4 * ((device.load(address) - 1) & 3));
+    };
+    SetWorkerKickStoreHookForTesting(&workerKickStoreTrampoline);
+
+    // 0x826AC020, statement for statement from the generated body. A refusal case only records
+    // the registers Original starts with.
+    bool                                         execute = true;
+    std::optional<PPCContext>                    handoff;
+    rerevved::tests::guest_imports::ScopedImport original_{
+        0x826AC020, [&](std::uint32_t, PPCContext& ctx, std::uint8_t* b)
+        {
+            ++referenceCalls;
+            handoff = ctx;
+            if (!execute)
+                return;
+            const auto sw = [&](std::uint32_t address, std::uint32_t value)
+            {
+                device.store(address, value);
+            };
+            ctx.r12.u64 = ctx.lr;
+            sw(ctx.r1.u32 + static_cast<std::uint32_t>(-8), ctx.r12.u32);
+            sw(ctx.r1.u32 + static_cast<std::uint32_t>(-16), static_cast<std::uint32_t>(ctx.r31.u64 >> 32));
+            sw(ctx.r1.u32 + static_cast<std::uint32_t>(-12), ctx.r31.u32);
+            const std::uint32_t ea = static_cast<std::uint32_t>(-96) + ctx.r1.u32;
+            sw(ea, ctx.r1.u32);
+            ctx.r1.u32  = ea;
+            ctx.r11.s64 = -2113929216;
+            ctx.r10.u64 = *memory.TranslateVirtual(ctx.r13.u32 + 268);
+            ctx.r5.u64  = ctx.r3.u64;
+            ctx.r10.s64 = static_cast<std::int64_t>(ctx.r10.u64 * static_cast<std::uint64_t>(80));
+            ctx.r11.u64 = device.load(ctx.r11.u32 + 2544);
+            ctx.r11.u64 = device.load(ctx.r11.u32 + 0);
+            ctx.r3.s64  = -1431699456;
+            ctx.r11.u64 = ctx.r10.u64 + ctx.r11.u64;
+            ctx.r3.u64  = ctx.r3.u64 | 43690;
+            ctx.r31.s64 = ctx.r11.s64 + 11324;
+            ctx.r10.u64 = device.load(ctx.r11.u32 + 11380);
+            ctx.r10.u64 = ctx.r10.u32 & 0x3;
+            ctx.r10.s64 = ctx.r10.s64 + 16;
+            ctx.r10.u64 = (ctx.r10.u32 << 2) & 0xFFFFFFFCU;
+            sw(ctx.r10.u32 + ctx.r31.u32, ctx.r5.u32);
+            ctx.r10.u64 = device.load(ctx.r11.u32 + 11380);
+            ctx.r10.s64 = ctx.r10.s64 + 1;
+            sw(ctx.r11.u32 + 11380, ctx.r10.u32);
+            ctx.lr = 0x826AC07C;
+            sub_826AAEC0(ctx, b);
+            ctx.r3.u64 = ctx.r5.u64;
+            ctx.lr     = 0x826AC084;
+            sub_826AAEC0(ctx, b);
+            ctx.r5.s64 = 0;
+            ctx.r4.s64 = 1;
+            ctx.r3.s64 = ctx.r31.s64 + 32;
+            ctx.lr     = 0x826AC094;
+            workerKickEvent(ctx);
+            ctx.r1.s64  = ctx.r1.s64 + 96;
+            ctx.r12.u64 = device.load(ctx.r1.u32 + static_cast<std::uint32_t>(-8));
+            ctx.lr      = ctx.r12.u64;
+            ctx.r31.u64 = (std::uint64_t{ device.load(ctx.r1.u32 + static_cast<std::uint32_t>(-16)) } << 32) | device.load(ctx.r1.u32 + static_cast<std::uint32_t>(-12));
+        }
+    };
+
+    const auto reset = [&](std::uint32_t pushed)
+    {
+        calls.clear();
+        referenceCalls = 0;
+        storeOrder.clear();
+        rootAtCount = 0;
+        originals.clear();
+        for (std::uint32_t offset = 0; offset < 0x100; offset += 4)
+            device.store(sp - 0x100 + offset, 0xE5E5E5E5);
+        device.store(queue + kWorkerQueuePushed, pushed);
+        device.store(queue + kWorkerQueuePopped, 3);
+        for (std::uint32_t slot = 0; slot < 4; ++slot)
+            device.store(queue + kWorkerQueueSlots + 4 * slot, 0x51070000 + slot);
+        (void)TakeCensusCounts();
+    };
+    const auto entryContext = [&](std::uint64_t r1, std::uint32_t thread)
+    {
+        PPCContext ctx{};
+        ctx.r1.u64  = r1 ? r1 : sp;
+        ctx.r3.u64  = kRoot;
+        ctx.r13.u64 = thread ? thread : pcr;
+        ctx.r31.u64 = kSaved;
+        ctx.lr      = kCaller;
+        return ctx;
+    };
+    const auto kick = [&](std::uint64_t r1 = 0, std::uint32_t thread = 0)
+    {
+        auto ctx = entryContext(r1, thread);
+        sub_826AC020(ctx, base);
+        return ctx;
+    };
+    const auto sameCr = [](const PPCCRRegister& a, const PPCCRRegister& b)
+    {
+        return a.lt == b.lt && a.gt == b.gt && a.eq == b.eq && a.so == b.so;
+    };
+    const auto sameRegisters = [&sameCr](const PPCContext& a, const PPCContext& b)
+    {
+        return a.r1.u64 == b.r1.u64 && a.r3.u64 == b.r3.u64 && a.r4.u64 == b.r4.u64 && a.r5.u64 == b.r5.u64 && a.r6.u64 == b.r6.u64 && a.r7.u64 == b.r7.u64 && a.r8.u64 == b.r8.u64 &&
+               a.r9.u64 == b.r9.u64 && a.r10.u64 == b.r10.u64 && a.r11.u64 == b.r11.u64 && a.r12.u64 == b.r12.u64 && a.r13.u64 == b.r13.u64 && a.r31.u64 == b.r31.u64 && a.lr == b.lr &&
+               a.ctr.u64 == b.ctr.u64 && sameCr(a.cr0, b.cr0) && sameCr(a.cr6, b.cr6);
+    };
+    // The frame and the queue words the body touches.
+    const auto words = [&]
+    {
+        std::vector<std::uint32_t> state;
+        for (std::uint32_t offset = 0; offset < 0x100; offset += 4)
+            state.push_back(device.load(sp - 0x100 + offset));
+        for (std::uint32_t offset = 0x90; offset < 0x130; offset += 4)
+            state.push_back(device.load(pcr + offset));
+        for (std::uint32_t offset = kWorkerQueuePushed; offset < kWorkerQueueSlots + 16; offset += 4)
+            state.push_back(device.load(queue + offset));
+        return state;
+    };
+
+    ringStubsActive.store(true);
+    ringStubsValidatedDevice.store(device.g);
+    REXCVAR_SET(native_original_census, true);
+    REXCVAR_SET(native_consume_token_handler, true);
+
+    for (const std::uint32_t pushed : { 5U, 0xFFFFFFFFU })
+    {
+        REXCVAR_SET(native_consume_worker_kick, false);
+        LatchWorkerKickConsume();
+        reset(pushed);
+        const auto off      = kick();
+        const auto offWords = words();
+        const auto offCalls = calls;
+        auto       counts   = TakeCensusCounts();
+        UNSCOPED_INFO("kick option off: the Original runs once, counted as no_consume, and the host reads nothing");
+        CHECK((referenceCalls == 1 && censusCause(counts, CensusEntry::WorkerKick, CensusCause::NoConsume) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::WorkerKick)] == 0));
+
+        REXCVAR_SET(native_consume_worker_kick, true);
+        LatchWorkerKickConsume();
+        reset(pushed);
+        const auto on      = kick();
+        const auto onWords = words();
+        counts             = TakeCensusCounts();
+        UNSCOPED_INFO("kick option on: the host runs the body, Original untouched, counted consumed");
+        CHECK((referenceCalls == 0 && counts.enter[static_cast<std::size_t>(CensusEntry::WorkerKick)] == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::WorkerKick)] == 1));
+        requireCensusConserved(counts, CensusEntry::WorkerKick, "worker kick consume");
+        UNSCOPED_INFO("kick option on: memory, callee arguments and every register equal the Original's");
+        CHECK((onWords == offWords && calls == offCalls && sameRegisters(on, off)));
+
+        // The same values from the guest code's arithmetic, derived by hand.
+        const std::uint32_t slot = queue + kWorkerQueueSlots + 4 * (pushed & 3);
+        UNSCOPED_INFO("kick option on: frame stores (the 64-bit one reported once), then the root in its slot, then the count; the slot holds the root when the count lands");
+        CHECK((storeOrder == std::vector<std::uint32_t>{ sp - 8, sp - 16, sp - 96, slot, queue + kWorkerQueuePushed } && rootAtCount == 0x40012340));
+        UNSCOPED_INFO("kick option on: the three frame stores, the root in its slot and the pushed count plus one");
+        CHECK((device.load(sp - 8) == kCaller && device.load(sp - 16) == 0x01234567 && device.load(sp - 12) == 0x89ABCDEF && device.load(sp - 96) == sp));
+        CHECK((device.load(slot) == 0x40012340 && device.load(queue + kWorkerQueuePushed) == pushed + 1 && device.load(queue + kWorkerQueuePopped) == 3));
+        UNSCOPED_INFO("kick option on: no other slot, frame word or word below the frame moves");
+        bool others = device.load(sp - 100) == 0xE5E5E5E5 && device.load(sp - 4) == 0xE5E5E5E5 && device.load(sp - 20) == 0xE5E5E5E5;
+        for (std::uint32_t i = 0; i < 4; ++i)
+            others = others && (queue + kWorkerQueueSlots + 4 * i == slot || device.load(queue + kWorkerQueueSlots + 4 * i) == 0x51070000 + i);
+        CHECK(others);
+        UNSCOPED_INFO("kick option on: two diagnostic calls with the guest's arguments, then the event of the queue");
+        CHECK((calls.size() == 3 && calls[0] == Call{ kDiagnostic, 0x826AC07C, sp - 96, 0xFFFFFFFFAAAAAAAAULL, 0, kRoot, std::uint64_t{ pushed } + 1, std::uint64_t{ device.g } + 0xA0, queue }));
+        CHECK((calls[1].address == kDiagnostic && calls[1].lr == 0x826AC084 && calls[1].r3 == kRoot && calls[1].r5 == kRoot && calls[1].r10 == 0x10AA && calls[1].r11 == 0x11AA));
+        CHECK((calls[2] == Call{ 0x82E92594, 0x826AC094, sp - 96, std::uint64_t{ queue } + kWorkerQueueEvent, 1, 0, 0x10AA, 0x11AA, queue }));
+        UNSCOPED_INFO("kick option on: the guest's registers at return");
+        CHECK((on.r1.u64 == sp && on.lr == kCaller && on.r12.u64 == kCaller && on.r31.u64 == kSaved && on.r3.u64 == 0x77 && on.r4.u64 == 1 && on.r5.u64 == 0));
+    }
+
+    // Every refusal runs Original from entry with every register untouched and nothing stored.
+    REXCVAR_SET(native_consume_worker_kick, true);
+    LatchWorkerKickConsume();
+    execute            = false;
+    const auto refused = [&](std::string_view what, CensusCause cause, const std::function<void()>& arrange, const std::function<void()>& restore, std::uint64_t r1, std::uint32_t thread)
+    {
+        reset(5);
+        const auto before = words();
+        arrange();
+        handoff.reset();
+        const auto entry = entryContext(r1, thread);
+        (void)kick(r1, thread);
+        const auto after  = words();
+        const auto counts = TakeCensusCounts();
+        restore();
+        UNSCOPED_INFO(std::string(what) + ": Original runs once from entry with the entry registers, and the host stores and calls nothing");
+        CHECK((referenceCalls == 1 && handoff && sameRegisters(*handoff, entry) && before == after && calls.empty()));
+        UNSCOPED_INFO(std::string(what) + ": counted under its cause");
+        CHECK((censusCause(counts, CensusEntry::WorkerKick, cause) == 1 && counts.consumed[static_cast<std::size_t>(CensusEntry::WorkerKick)] == 0));
+        requireCensusConserved(counts, CensusEntry::WorkerKick, std::string(what));
+    };
+    const auto none = []
+    {
+    };
+    refused("token handler consume off", CensusCause::Off, [&]
+            {
+                REXCVAR_SET(native_consume_token_handler, false);
+            },
+            [&]
+            {
+                REXCVAR_SET(native_consume_token_handler, true);
+            },
+            0,
+            0);
+    refused("unvalidated device", CensusCause::Inactive, [&]
+            {
+                ringStubsValidatedDevice.store(device.g + 0x10);
+            },
+            [&]
+            {
+                ringStubsValidatedDevice.store(device.g);
+            },
+            0,
+            0);
+    refused("unreadable thread pointer", CensusCause::Device, none, none, 0, 0x10);
+    refused("device pointer zero", CensusCause::Device, [&]
+            {
+                device.store(device.cell, 0);
+            },
+            [&]
+            {
+                device.store(device.cell, device.g);
+            },
+            0,
+            0);
+    refused("unwritable frame", CensusCause::Frame, none, none, 0x40, 0);
+    refused("unwritable queue", CensusCause::Unreadable, [&]
+            {
+                device.store(device.cell, 0x100);
+                ringStubsValidatedDevice.store(0x100);
+            },
+            [&]
+            {
+                device.store(device.cell, device.g);
+                ringStubsValidatedDevice.store(device.g);
+            },
+            0,
+            0);
+    refused("frame on the queue", CensusCause::Alias, none, none, queue + 0x60, 0);
+    refused("frame on the CPU byte", CensusCause::Alias, none, none, pcr + kThreadCpuIndex + 8, 0);
+
+    SetWorkerKickEventCallForTesting(nullptr);
+    SetWorkerKickStoreHookForTesting(nullptr);
+    workerKickStore = nullptr;
+    workerKickEvent = nullptr;
+    REXCVAR_SET(native_consume_worker_kick, false);
+    LatchWorkerKickConsume();
+    REXCVAR_SET(native_consume_token_handler, false);
+    REXCVAR_SET(native_original_census, false);
+    ringStubsValidatedDevice.store(0);
+    ringStubsActive.store(false);
+}
+
 #endif
 
 // The ledger fault channel carries the named detail.
@@ -3592,6 +5150,14 @@ public:
     RouteFixtures()
     {
         originals.clear();
+#if REREVVED_DEVELOPER
+        // The cases that consume turn these on in their own scopes.
+        REXCVAR_SET(native_ring_consume_publish, false);
+        REXCVAR_SET(native_tiling_begin_consume, false);
+        REXCVAR_SET(native_consume_token_handler, false);
+        REXCVAR_SET(native_consume_worker_kick, false);
+        LatchWorkerKickConsume();
+#endif
     }
 
     ~RouteFixtures()
@@ -3600,6 +5166,11 @@ public:
         residueKick        = nullptr;
         setPredicationBody = nullptr;
 #if REREVVED_DEVELOPER
+        REXCVAR_SET(native_ring_consume_publish, savedRingConsume_);
+        REXCVAR_SET(native_tiling_begin_consume, savedBeginConsume_);
+        REXCVAR_SET(native_consume_token_handler, false);
+        REXCVAR_SET(native_consume_worker_kick, false);
+        LatchWorkerKickConsume();
         growthStorage = nullptr;
 #endif
         decodedInterval = std::nullopt;
@@ -3618,6 +5189,10 @@ public:
     RouteFixtures& operator=(const RouteFixtures&) = delete;
 
 private:
+#if REREVVED_DEVELOPER
+    bool savedRingConsume_  = REXCVAR_GET(native_ring_consume_publish);
+    bool savedBeginConsume_ = REXCVAR_GET(native_tiling_begin_consume);
+#endif
     rerevved::tests::guest_imports::ScopedFallbackImport fallback_{ [](std::uint32_t address, PPCContext& ctx, std::uint8_t*)
                                                                     {
                                                                         censusOriginal(address, ctx);
@@ -3630,6 +5205,7 @@ private:
     rerevved::tests::guest_imports::ScopedImport link_{ 0x8269B550, fixtureSub8269B550 };
     rerevved::tests::guest_imports::ScopedImport growth_{ 0x8269C170, fixtureSub8269C170 };
     rerevved::tests::guest_imports::ScopedImport rollover_{ 0x8269C270, fixtureSub8269C270 };
+    rerevved::tests::guest_imports::ScopedImport listReset_{ 0x8269C3E0, fixtureSub8269C3E0 };
 #endif
     rerevved::tests::guest_imports::ScopedImport reset_{ 0x8269B118, fixtureSub8269B118 };
 };
@@ -3656,6 +5232,11 @@ void runRoute(std::string_view selected)
     if (selected == "residueRawWrapperInvariance")
     {
         residueRawWrapperInvariance(*memory, base);
+        return;
+    }
+    if (selected == "failStopChild")
+    {
+        failStopChild(*memory, base);
         return;
     }
 #endif
@@ -3708,6 +5289,16 @@ void runRoute(std::string_view selected)
     consumeSubmitRefusalReasons(*memory, base);
     consumeEntryChecksTheAllocation(*memory, base);
     consumeFallbacksAndPrerequisites(*memory, base);
+    consumeBeginTilingBody(*memory, base);
+    consumeBeginTilingGrowth(*memory, base);
+    consumeBeginTilingRefusesAndFaults(*memory, base);
+    tilingDependencyHooks(*memory, base);
+    censusPublishSubmitOutcomes(*memory, base);
+    censusRunnerOutcomes(*memory, base);
+    censusRingStubsInactive(*memory, base);
+    censusWorkerSamples(*memory, base);
+    consumeTokenHandlerBody(*memory, base);
+    consumeWorkerKickBody(*memory, base);
 #endif
     consumeFaultReachesTheLedger(*memory);
 }
@@ -3729,3 +5320,12 @@ TEST_CASE("ring_stub_route_selected", "[.][manual][ring-stub-route]")
 }
 
 REREVVED_MANUAL_HELPER(ringStubRouteCase, "ring-stub-route.case", "ring_stub_route_selected")
+
+#if REREVVED_DEVELOPER
+TEST_CASE("ring_stub_route_fail_stop", "[.][manual][ring-stub-route]")
+{
+    runRoute("failStopChild");
+}
+
+REREVVED_MANUAL_HELPER(ringStubRouteFailStop, "ring-stub-route.fail-stop", "ring_stub_route_fail_stop")
+#endif

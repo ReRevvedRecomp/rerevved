@@ -1496,7 +1496,7 @@ void preparedCollectorResources()
         boundary.registers                                 = source.draw.draw.registers;
         boundary.gamma_256                                 = gamma;
         boundary.is_8bpc                                   = true;
-        NativeGameplayGeometryCache      cache(preparation::Budget);
+        NativeGameplayGeometryCache      cache;
         NativeGameplayPreparationContext context;
         NativeGameplayCommandFeed        commands(shaders, &cache, context);
         NativeGameplayLiveInputs         inputs;
@@ -1793,7 +1793,7 @@ void preparedDrawOperation()
     std::array<NativeDrawReplayRecipe, 2>            recipes;
     for (const bool prepared : { false, true })
     {
-        NativeGameplayGeometryCache      cache(preparation::Budget);
+        NativeGameplayGeometryCache      cache;
         NativeGameplayPreparationContext context;
         NativeGameplayCommandFeed        commands(shaders, &cache, context);
         auto                             event = targetDrawEvent(1, 0x0A010280, { 640, 720, 4, NativeDrawReplayTargetFormat::Rgba8 }, 0);
@@ -1844,7 +1844,7 @@ void preparedDrawFunding()
     if (!preparation::SupportedAbi)
         return;
     const std::vector<NativeGameplayShaderInterface> shaders{ targetShader(4, 0) };
-    NativeGameplayGeometryCache                      cache(preparation::Budget);
+    NativeGameplayGeometryCache                      cache;
     NativeGameplayPreparationContext                 first;
     NativeGameplayCommandFeed                        producer(shaders, &cache, first);
     auto                                             event = targetDrawEvent(1, 0x0A010280, { 640, 720, 4, NativeDrawReplayTargetFormat::Rgba8 }, 0);
@@ -1890,73 +1890,40 @@ void preparedDrawFunding()
     UNSCOPED_INFO(error);
     REQUIRE((issued.Begin(1, 1, {}, error) && issued.Consume(issuedEvent, {}, {}, error) && issued.Draw(1)));
     const auto expected = issued.Draw(1)->Recipe();
-    for (const auto result : { NativeGameplayPreparationStatus::Success, NativeGameplayPreparationStatus::Failed })
+    // Counted caller bank bytes past the former 512 MiB never make the feed wait for its predecessor: the prepared
+    // draw is admitted while the predecessor stays pending, and a predecessor that fails still ends the feed.
+    for (const bool succeeds : { true, false })
     {
-        struct Pressure
+        struct Predecessor
         {
-            std::promise<void>                waiting, released;
-            std::shared_future<void>          release = released.get_future().share();
-            std::vector<std::uint8_t>         sidecar;
-            NativeGameplayPreparationContext* context = nullptr;
-            NativeGameplayPreparationStatus   result;
-            std::size_t                       charge = 0;
-            unsigned                          waits  = 0;
-        } pressure;
+            NativeGameplayPreparationStatus result;
+            unsigned                        waits = 0;
+        } predecessor2{ succeeds ? NativeGameplayPreparationStatus::Success : NativeGameplayPreparationStatus::Failed };
 
-        pressure.result                          = result;
-        auto                             waiting = pressure.waiting.get_future();
-        NativeGameplayPreparationContext context{ receipt, NativeGameplayPreparationStatus::Pending, 0, &pressure, [](void* value, bool wait, std::string&)
+        NativeGameplayPreparationContext context{ receipt, NativeGameplayPreparationStatus::Pending, 0, &predecessor2, [](void* value, bool wait, std::string&)
                                                   {
-                                                      auto& owner = *static_cast<Pressure*>(value);
+                                                      auto& owner = *static_cast<Predecessor*>(value);
                                                       if (!wait)
                                                           return NativeGameplayPreparationStatus::Pending;
                                                       ++owner.waits;
-                                                      owner.waiting.set_value();
-                                                      owner.release.wait();
-                                                      if (owner.result == NativeGameplayPreparationStatus::Success)
-                                                      {
-                                                          std::vector<std::uint8_t>().swap(owner.sidecar);
-                                                          owner.context->callerBankBytes -= owner.charge;
-                                                      }
                                                       return owner.result;
                                                   } };
-        pressure.context = &context;
+        context.callerBankBytes += std::size_t(512) << 20;
         NativeGameplayCommandFeed commands(shaders, &cache, context);
-        std::size_t               prefixes = 0;
         commands.SetPrefixConsumer([&](auto, std::string&)
                                    {
-                                       ++prefixes;
                                        return true;
                                    });
         UNSCOPED_INFO(error);
         REQUIRE(commands.Begin(1, 1, {}, error));
-        pressure.sidecar.reserve(preparation::Budget - receipt.bytes - 64U * 1024U);
-        pressure.charge = preparation::Vector(pressure.sidecar);
-        context.callerBankBytes += pressure.charge;
-        auto       consuming = std::async(std::launch::async, [&]
-                                          {
-                                        return commands.ConsumePreparedDraw(large, {}, {}, error);
-                                          });
-        const bool held      = waiting.wait_for(2s) == std::future_status::ready && consuming.wait_for(20ms) == std::future_status::timeout &&
-                               !commands.Draw(1) && prefixes == 0;
-        pressure.released.set_value();
-        const bool accepted = consuming.get();
-        UNSCOPED_INFO("insufficient prepared headroom waits before admitting an operation or emitting a prefix");
-        REQUIRE(held);
-        if (result == NativeGameplayPreparationStatus::Success)
+        const bool accepted = commands.ConsumePreparedDraw(large, {}, {}, error);
+        UNSCOPED_INFO("a prepared draw is admitted beside 512 MiB of counted bytes without waiting for the predecessor");
+        REQUIRE((accepted && predecessor2.waits == 0 && context.state == NativeGameplayPreparationStatus::Pending && commands.Draw(1) &&
+                 commands.Draw(1)->Recipe().indices == expected.indices &&
+                 std::ranges::equal(commands.Draw(1)->Recipe().vertexBytes(), expected.vertexBytes()) &&
+                 commands.Draw(1)->Recipe().sharedConstants == expected.sharedConstants));
+        if (!succeeds)
         {
-            UNSCOPED_INFO("successful retirement refunds only destroyed sidecar storage and admits the exact issued counterpart operation");
-            REQUIRE((accepted && pressure.waits == 1 && commands.Draw(1) && pressure.sidecar.capacity() == 0 &&
-                     context.receipt.bytes == 0 && context.callerBankBytes == receipt.callerBankBytes &&
-                     commands.Draw(1)->Recipe().indices == expected.indices &&
-                     std::ranges::equal(commands.Draw(1)->Recipe().vertexBytes(), expected.vertexBytes()) &&
-                     commands.Draw(1)->Recipe().sharedConstants == expected.sharedConstants));
-        }
-        else
-        {
-            UNSCOPED_INFO("failed predecessor retains its receipt and caller allocation without prepared operation or prefix output");
-            REQUIRE((!accepted && pressure.waits == 1 && !commands.Draw(1) && prefixes == 0 &&
-                     pressure.sidecar.capacity() > 0 && context.callerBankBytes == pressure.charge && context.receipt.bytes == receipt.bytes));
             NativeRenderFrame                          frame;
             std::vector<NativeGameplayRetainedTexture> next;
             auto                                       preparedTerminal = terminal;
@@ -1969,7 +1936,7 @@ void preparedDrawFunding()
             REQUIRE((!commands.FinishPrepared(preparedTerminal, swap, 2, 1, frame, next, error) && !frame.outputTextureId && frame.passes.empty() && next.empty()));
         }
     }
-    std::cout << "Prepared draw pending funding, pressure and failed retirement passed\n";
+    std::cout << "Prepared draw pending funding and failed retirement passed\n";
 }
 
 void preparedCopyFunding()
@@ -1996,73 +1963,44 @@ void preparedCopyFunding()
     REQUIRE((receipt.known && receipt.bytes && !bank.empty() && receipt.callerBankBytes == preparation::Vector(bank)));
     copy.success          = false;
     copy.execution_status = DrawCaptureExecutionStatus::kUnfinished;
-    for (const bool pressure : { false, true })
-        for (const auto result : { NativeGameplayPreparationStatus::Success, NativeGameplayPreparationStatus::Failed })
+    // Counted caller bank bytes past the former 512 MiB never make the feed wait for its predecessor.
+    for (const auto result : { NativeGameplayPreparationStatus::Success, NativeGameplayPreparationStatus::Failed })
+    {
+        struct Retirement
         {
-            struct Retirement
-            {
-                std::vector<std::uint8_t>         sidecar;
-                NativeGameplayPreparationContext* context = nullptr;
-                NativeGameplayCommandFeed*        feed    = nullptr;
-                NativeGameplayPreparationStatus   result;
-                std::size_t                       charge = 0, prefixes = 0;
-                unsigned                          waits = 0;
-            } retirement;
+            NativeGameplayPreparationStatus result;
+            std::size_t                     prefixes = 0;
+            unsigned                        waits    = 0;
+        } retirement;
 
-            retirement.result = result;
-            NativeGameplayPreparationContext context{ receipt, NativeGameplayPreparationStatus::Pending, 0, &retirement, [](void* value, bool wait, std::string&)
-                                                      {
-                                                          auto& owner = *static_cast<Retirement*>(value);
-                                                          if (!wait)
-                                                              return NativeGameplayPreparationStatus::Pending;
-                                                          ++owner.waits;
-                                                          UNSCOPED_INFO("prepared copy waits before admission or prefix emission");
-                                                          REQUIRE((!owner.feed->Copy(2) && !owner.prefixes));
-                                                          if (owner.result == NativeGameplayPreparationStatus::Success)
-                                                          {
-                                                              std::vector<std::uint8_t>().swap(owner.sidecar);
-                                                              owner.context->callerBankBytes -= owner.charge;
-                                                          }
-                                                          return owner.result;
-                                                      } };
-            retirement.context = &context;
-            NativeGameplayCommandFeed commands(std::span<const NativeGameplayShaderInterface>{}, nullptr, context);
-            retirement.feed = &commands;
-            commands.SetPrefixConsumer([&](auto, std::string&)
-                                       {
-                                           ++retirement.prefixes;
-                                           return true;
-                                       });
-            UNSCOPED_INFO(error);
-            REQUIRE((commands.Begin(1, 1, {}, error) && commands.Consume(clearEvent(1), {}, {}, error)));
-            if (pressure)
-            {
-                retirement.sidecar.reserve(preparation::Budget - receipt.bytes - sizeof(retirement.sidecar));
-                retirement.charge = preparation::Vector(retirement.sidecar);
-                context.callerBankBytes += retirement.charge;
-            }
-            const bool accepted = commands.ConsumePreparedCopy(copy, {}, {}, error);
-            if (!pressure)
-            {
-                UNSCOPED_INFO("funded prepared copy retains Pending ownership without forcing predecessor retirement");
-                REQUIRE((accepted && commands.Copy(2) && retirement.waits == 0 && !retirement.prefixes && context.state == NativeGameplayPreparationStatus::Pending));
-            }
-            else if (result == NativeGameplayPreparationStatus::Success)
-            {
-                UNSCOPED_INFO("prepared copy waits and refunds only successfully retired ownership");
-                REQUIRE((accepted && commands.Copy(2) && retirement.waits == 1 && context.receipt.bytes == 0 &&
-                         context.callerBankBytes == receipt.callerBankBytes && retirement.sidecar.capacity() == 0));
-            }
-            else
-            {
-                UNSCOPED_INFO("failed retirement retains actual predecessor and caller charges without prepared copy output");
-                REQUIRE((!accepted && !commands.Copy(2) && retirement.waits == 1 && !retirement.prefixes && retirement.sidecar.capacity() > 0 &&
-                         context.callerBankBytes == retirement.charge && context.receipt.bytes == receipt.bytes));
-                NativeRenderFrame failed;
-                UNSCOPED_INFO("failed prepared copy funding cannot publish terminal output");
-                REQUIRE((!commands.FinishProducer(0x100, 2, failed, error) && failed.passes.empty()));
-            }
+        retirement.result = result;
+        NativeGameplayPreparationContext context{ receipt, NativeGameplayPreparationStatus::Pending, 0, &retirement, [](void* value, bool wait, std::string&)
+                                                  {
+                                                      auto& owner = *static_cast<Retirement*>(value);
+                                                      if (!wait)
+                                                          return NativeGameplayPreparationStatus::Pending;
+                                                      ++owner.waits;
+                                                      return owner.result;
+                                                  } };
+        context.callerBankBytes += std::size_t(512) << 20;
+        NativeGameplayCommandFeed commands(std::span<const NativeGameplayShaderInterface>{}, nullptr, context);
+        commands.SetPrefixConsumer([&](auto, std::string&)
+                                   {
+                                       ++retirement.prefixes;
+                                       return true;
+                                   });
+        UNSCOPED_INFO(error);
+        REQUIRE((commands.Begin(1, 1, {}, error) && commands.Consume(clearEvent(1), {}, {}, error)));
+        const bool accepted = commands.ConsumePreparedCopy(copy, {}, {}, error);
+        UNSCOPED_INFO("a prepared copy is admitted beside 512 MiB of counted bytes while the predecessor Recording remains pending");
+        REQUIRE((accepted && commands.Copy(2) && retirement.waits == 0 && !retirement.prefixes && context.state == NativeGameplayPreparationStatus::Pending));
+        if (result == NativeGameplayPreparationStatus::Failed)
+        {
+            NativeRenderFrame failed;
+            UNSCOPED_INFO("a failed predecessor cannot publish terminal output");
+            REQUIRE((!commands.FinishProducer(0x100, 2, failed, error) && failed.passes.empty()));
         }
+    }
 }
 
 // Finishes a gameplay tail on the chain its packets appended, joins them as
@@ -2561,6 +2499,38 @@ void admittedOperations()
     UNSCOPED_INFO("changed shared extents permanently end cumulative prefix admission");
     REQUIRE((!state.Append(packet, error) && error.find("extent changed") != std::string::npos &&
              !state.Append(packet, error) && error.find("already failed") != std::string::npos));
+
+    // An admission shared among many draws is charged for each draw that holds it when it says so, as a separate
+    // admission of each draw would be, and once when it does not. Frames of 1024 draws with 192 KiB of constants
+    // each: eight pass the 512 MiB retained input bound when it is charged once, and two when it is charged for
+    // each, the third holding over 576 MiB of inputs.
+    for (const bool each : { false, true })
+    {
+        auto big = owner->Recipe();
+        big.vertexConstants.resize(64U * 1024U);
+        big.pixelConstants.resize(64U * 1024U);
+        big.sharedConstants.resize(64U * 1024U);
+        std::shared_ptr<const NativeDrawReplayAdmission> shared;
+        UNSCOPED_INFO(error);
+        REQUIRE(TryAdmitNativeDrawReplayRecipe(big, shared, error, each));
+        REQUIRE(shared->ChargesEachOccurrence() == each);
+        NativeRenderFrame many;
+        many.passes.resize(1);
+        many.passes[0].admittedDraws.assign(1024, shared);
+        NativeRenderFramePrefixState held;
+        unsigned                     accepted = 0;
+        while (accepted < 8 && held.Append(many, error))
+            ++accepted;
+        UNSCOPED_INFO(std::to_string(accepted) + " frames of a shared admission were accepted, charged " + (each ? "for each draw" : "once"));
+        REQUIRE(accepted == (each ? 2U : 8U));
+        if (each)
+            REQUIRE(error.find("owned byte bound") != std::string::npos);
+        NativeRenderFrame whole;
+        whole.passes.resize(1);
+        whole.passes[0].admittedDraws.assign(3U * 1024U, shared);
+        UNSCOPED_INFO("a batch of the same draws is charged the same way");
+        REQUIRE(BatchNativeRenderFrame(whole, error) == !each);
+    }
 }
 
 void shaderVersionFeed()
@@ -3533,7 +3503,7 @@ void preparationRetirementGate()
 {
     using namespace std::chrono_literals;
     std::string                      error;
-    NativeGameplayGeometryCache      cache(preparation::Budget);
+    NativeGameplayGeometryCache      cache;
     NativeGameplayPreparationContext first;
     NativeGameplayCommandFeed        producer({}, &cache, first);
     UNSCOPED_INFO(error);
@@ -3661,7 +3631,7 @@ void fundedAggregateDrawPressure()
         use.availability      = rex::graphics::diagnostic::DrawCaptureAvailability::kComplete;
         event.draw.texture_uses.push_back(use);
     }
-    NativeGameplayGeometryCache      cache(preparation::Budget);
+    NativeGameplayGeometryCache      cache;
     NativeGameplayPreparationContext first;
     NativeGameplayCommandFeed        producer(shaders, &cache, first);
     auto                             repeated = event;
@@ -3676,49 +3646,36 @@ void fundedAggregateDrawPressure()
     REQUIRE(producer.Finish(terminal, boundary.final_swap, 2, 1, frame, bank, error));
     const auto receipt = producer.PreparationReceipt(frame, bank);
     UNSCOPED_INFO("multiple supported bounded textures create a real aggregate predecessor charge");
-    REQUIRE((receipt.known && receipt.bytes >= 300U * 1024U * 1024U && receipt.bytes < preparation::Budget));
+    REQUIRE((receipt.known && receipt.bytes >= 300U * 1024U * 1024U));
     const auto decoded = frame.passes[0].Draw(1).sharedVertexData;
     UNSCOPED_INFO("the predecessor's reused draw owns a decoded cache payload");
-    REQUIRE((decoded && cache.ManagedBytes() > 0));
-    cache.SetBudget(0);
-    UNSCOPED_INFO("cache eviction leaves the predecessor's immutable decoded owner alive");
-    REQUIRE((cache.ManagedBytes() == 0 && !decoded->empty()));
+    const auto cachedBytes = cache.ManagedBytes();
+    REQUIRE((decoded && cachedBytes > 0));
+    cache.BeginFrame();
+    cache.BeginFrame();
+    UNSCOPED_INFO("an entry unused for a frame leaves the predecessor's immutable decoded owner alive");
+    REQUIRE((cache.ManagedBytes() < cachedBytes && !decoded->empty()));
 
-    struct Pressure
-    {
-        std::promise<void>       waiting, released;
-        std::shared_future<void> release = released.get_future().share();
-        std::atomic<unsigned>    waits{ 0 };
-    } pressure;
-
-    auto                             waiting = pressure.waiting.get_future();
-    NativeGameplayPreparationContext context{ receipt, NativeGameplayPreparationStatus::Pending, 0, &pressure, [](void* value, bool wait, std::string&)
+    std::atomic<unsigned>            waits{ 0 };
+    NativeGameplayPreparationContext context{ receipt, NativeGameplayPreparationStatus::Pending, 0, &waits, [](void* value, bool wait, std::string&)
                                               {
-                                                  auto& owner = *static_cast<Pressure*>(value);
                                                   if (!wait)
                                                       return NativeGameplayPreparationStatus::Pending;
-                                                  if (++owner.waits == 1)
-                                                      owner.waiting.set_value();
-                                                  owner.release.wait();
+                                                  ++*static_cast<std::atomic<unsigned>*>(value);
                                                   return NativeGameplayPreparationStatus::Success;
                                               } };
     NativeGameplayCommandFeed consumer(shaders, &cache, context);
     UNSCOPED_INFO(error);
     REQUIRE(consumer.Begin(1, 1, bank, error));
-    auto consuming = std::async(std::launch::async, [&]
-                                {
-                                    return consumer.Consume(event, textures, cpu, error);
-                                });
-    UNSCOPED_INFO("aggregate pressure waits before any operation entry, even when each frame fits separately");
-    REQUIRE((waiting.wait_for(2s) == std::future_status::ready && consuming.wait_for(20ms) == std::future_status::timeout && consumer.Draw(event.id) == nullptr));
+    UNSCOPED_INFO("a predecessor receipt of over 300 MiB does not make the feed wait before an operation entry");
+    REQUIRE((consumer.Consume(event, textures, cpu, error) && waits == 0 && context.state == NativeGameplayPreparationStatus::Pending && consumer.Draw(event.id)));
     UNSCOPED_INFO("cache eviction cannot refund the immutable predecessor receipt");
     REQUIRE(context.receipt.bytes == receipt.bytes);
-    pressure.released.set_value();
     UNSCOPED_INFO(error);
-    REQUIRE((consuming.get() && pressure.waits == 1 && consumer.Draw(event.id) && consumer.Consume(copyEvent(2), {}, {}, error) && consumer.Consume(copyEvent(3, true), {}, {}, error)));
+    REQUIRE((consumer.Consume(copyEvent(2), {}, {}, error) && consumer.Consume(copyEvent(3, true), {}, {}, error)));
     NativeRenderFrame                          second;
     std::vector<NativeGameplayRetainedTexture> next;
-    UNSCOPED_INFO("the pressured original draw executes exactly once after successful Recording: " + error);
+    UNSCOPED_INFO("the original draw executes exactly once after successful Recording: " + error);
     REQUIRE((consumer.Finish(terminal, boundary.final_swap, 2, 1, second, next, error) && second.passes.size() == frame.passes.size() && second.passes[0].DrawCount() == 1));
     UNSCOPED_INFO("the next successful receipt retains every distinct CPU owner");
     REQUIRE(consumer.PreparationReceipt(second, next).bytes >= 300U * 1024U * 1024U);
@@ -3733,7 +3690,7 @@ void preparationUnknownAndEarlySuccess()
 {
     using namespace std::chrono_literals;
     std::string                      error;
-    NativeGameplayGeometryCache      cache(preparation::Budget);
+    NativeGameplayGeometryCache      cache;
     NativeGameplayPreparationContext first;
     NativeGameplayCommandFeed        producer({}, &cache, first);
     auto                             trigger = copyEvent(2);
@@ -3757,8 +3714,8 @@ void preparationUnknownAndEarlySuccess()
                                                   return NativeGameplayPreparationStatus::Success;
                                               } };
     NativeGameplayCommandFeed sequential({}, &cache, unknown);
-    UNSCOPED_INFO("Unknown predecessor waits before construction, then preserves sequential input");
-    REQUIRE((waits == 1 && sequential.Begin(1, 1, {}, error) && sequential.Consume(clearEvent(1), {}, {}, error)));
+    UNSCOPED_INFO("an Unknown predecessor receipt does not make the feed wait, and sequential input is preserved");
+    REQUIRE((waits == 0 && sequential.Begin(1, 1, {}, error) && sequential.Consume(clearEvent(1), {}, {}, error)));
     NativeGameplayPreparationContext ready{ {}, NativeGameplayPreparationStatus::Pending, 0, nullptr, [](void*, bool, std::string&)
                                             {
                                                 return NativeGameplayPreparationStatus::Success;
@@ -3805,34 +3762,21 @@ void preparationUnknownAndEarlySuccess()
     cpu[0].format                = NativeDrawReplayTextureFormat::R8;
     cpu[0].bytes                 = { 0x7F };
 
-    struct Pending
-    {
-        std::promise<void>       waiting, released;
-        std::shared_future<void> release = released.get_future().share();
-    } pending;
-
-    auto                             waiting = pending.waiting.get_future();
-    NativeGameplayPreparationContext held{ knownReceipt, NativeGameplayPreparationStatus::Pending, 0, &pending, [](void* value, bool wait, std::string&)
+    unsigned                         heldWaits = 0;
+    NativeGameplayPreparationContext held{ knownReceipt, NativeGameplayPreparationStatus::Pending, 0, &heldWaits, [](void* value, bool wait, std::string&)
                                            {
-                                               auto& owner = *static_cast<Pending*>(value);
                                                if (!wait)
                                                    return NativeGameplayPreparationStatus::Pending;
-                                               owner.waiting.set_value();
-                                               owner.release.wait();
+                                               ++*static_cast<unsigned*>(value);
                                                return NativeGameplayPreparationStatus::Success;
                                            } };
     NativeGameplayCommandFeed feed(shaders, &cache, held);
     UNSCOPED_INFO(error);
     REQUIRE(feed.Begin(1, 1, {}, error));
-    auto consuming = std::async(std::launch::async, [&]
-                                {
-                                    return feed.Consume(rawDraw, sources, cpu, error);
-                                });
-    UNSCOPED_INFO("raw caller-owned bytes wait before the original conversion and are not canonicalized by forecasting");
-    REQUIRE((waiting.wait_for(2s) == std::future_status::ready && consuming.wait_for(20ms) == std::future_status::timeout && !cpu[0].textureVersion));
-    pending.released.set_value();
+    UNSCOPED_INFO("raw caller-owned bytes are admitted without waiting and are not canonicalized by the feed");
+    REQUIRE((feed.Consume(rawDraw, sources, cpu, error) && heldWaits == 0 && !cpu[0].textureVersion));
     UNSCOPED_INFO(error);
-    REQUIRE((consuming.get() && feed.Consume(copyEvent(2), {}, {}, error) && feed.Consume(copyEvent(3, true), {}, {}, error)));
+    REQUIRE((feed.Consume(copyEvent(2), {}, {}, error) && feed.Consume(copyEvent(3, true), {}, {}, error)));
     const auto end = terminalEvent(4);
     UNSCOPED_INFO("raw Unknown input converts once through the original owned recipe copy after retirement: " + error);
     REQUIRE((feed.Finish(end, boundary.final_swap, 2, 1, frame, bank, error) && frame.passes[0].DrawCount() == 1 && frame.passes[0].Draw(0).textures[0].bytes == cpu[0].bytes && frame.passes[0].Draw(0).textures[0].bytes.data() != cpu[0].bytes.data()));
@@ -3869,7 +3813,7 @@ void preparationGenericSharedOwner()
         delete payload;
     };
     cpu[0].sharedBytes = std::shared_ptr<const Payload>(new Payload{ 0x7F }, deleter);
-    NativeGameplayGeometryCache      cache(preparation::Budget);
+    NativeGameplayGeometryCache      cache;
     NativeGameplayPreparationContext first;
     NativeGameplayCommandFeed        producer(shaders, &cache, first);
     UNSCOPED_INFO(error);
@@ -3886,41 +3830,21 @@ void preparationGenericSharedOwner()
     REQUIRE((!receipt.known && receipt.bytes == 0 && receipt.basis == preparation::Basis && receipt.callerBankBytes == preparation::Vector(bank) &&
              frame.passes[0].Draw(0).textures[0].sharedBytes == cpu[0].sharedBytes && !cpu[0].textureVersion));
 
-    struct Pending
-    {
-        std::promise<void>       waiting, released;
-        std::shared_future<void> release = released.get_future().share();
-        std::atomic<unsigned>    waits{ 0 };
-    } pending;
-
-    auto                             waiting = pending.waiting.get_future();
-    NativeGameplayPreparationContext held{ receipt, NativeGameplayPreparationStatus::Pending, 0, &pending, [](void* value, bool wait, std::string&)
+    std::atomic<unsigned>            waits{ 0 };
+    NativeGameplayPreparationContext held{ receipt, NativeGameplayPreparationStatus::Pending, 0, &waits, [](void* value, bool wait, std::string&)
                                            {
-                                               auto& owner = *static_cast<Pending*>(value);
                                                if (!wait)
                                                    return NativeGameplayPreparationStatus::Pending;
-                                               if (++owner.waits == 1)
-                                                   owner.waiting.set_value();
-                                               owner.release.wait();
+                                               ++*static_cast<std::atomic<unsigned>*>(value);
                                                return NativeGameplayPreparationStatus::Success;
                                            } };
-    std::atomic<bool> constructed{ false };
-    auto              preparing = std::async(std::launch::async, [&]
-                                             {
-                                    NativeGameplayCommandFeed next(shaders, &cache, held);
-                                    constructed.store(true, std::memory_order_release);
-                                    if (!next.Begin(1, 1, {}, error) || !next.Consume(event, sources, cpu, error) || !next.Draw(event.id) || !next.Consume(copyEvent(2), {}, {}, error) || !next.Consume(copyEvent(3, true), {}, {}, error))
-                                        return false;
-                                    NativeRenderFrame                          terminal;
-                                    std::vector<NativeGameplayRetainedTexture> nextBank;
-                                    return next.Finish(end, boundary.final_swap, 2, 1, terminal, nextBank, error) && terminal.passes[0].DrawCount() == 1 && !next.PreparationReceipt(terminal, nextBank).known;
-                                             });
-    UNSCOPED_INFO("unproved generic predecessor ownership waits before the successor constructor's whole unit");
-    REQUIRE((waiting.wait_for(2s) == std::future_status::ready && !constructed.load(std::memory_order_acquire) && preparing.wait_for(20ms) == std::future_status::timeout));
-    pending.released.set_value();
-    const auto prepared = preparing.get();
-    UNSCOPED_INFO("successful Recording releases the whole successor once while the real caller bank stays charged: " + error);
-    REQUIRE((prepared && pending.waits == 1 && held.callerBankBytes == receipt.callerBankBytes));
+    NativeGameplayCommandFeed next(shaders, &cache, held);
+    UNSCOPED_INFO("an unproved generic predecessor does not make the successor wait");
+    REQUIRE((next.Begin(1, 1, {}, error) && next.Consume(event, sources, cpu, error) && next.Draw(event.id) && next.Consume(copyEvent(2), {}, {}, error) && next.Consume(copyEvent(3, true), {}, {}, error)));
+    NativeRenderFrame                          terminal;
+    std::vector<NativeGameplayRetainedTexture> nextBank;
+    UNSCOPED_INFO("the successor finishes beside the pending predecessor: " + error);
+    REQUIRE((next.Finish(end, boundary.final_swap, 2, 1, terminal, nextBank, error) && terminal.passes[0].DrawCount() == 1 && !next.PreparationReceipt(terminal, nextBank).known));
 
     NativeGameplayPreparationReceipt overflow{ true, preparation::Unknown - 8, receipt.callerBankBytes, preparation::Basis };
     overflow.RetainCallerStorage(9);
@@ -4072,7 +3996,7 @@ void preparationLayoutAndCapacity()
     const auto before = validation.ManagedBytes();
     UNSCOPED_INFO("inherited validator slack, bytecode controls and all digest capacities remain committed after a smaller shader");
     REQUIRE(before >= preparation::Separate<NativeDrawReplayShaderVersion>() + preparation::SharedBytes(4) * 2 + preparation::StringGrowth<char>(15, 64) * 4 + preparation::Allocation<std::uint32_t>(4096) * 2);
-    NativeGameplayGeometryCache                      cache(preparation::Budget);
+    NativeGameplayGeometryCache                      cache;
     const std::vector<NativeGameplayShaderInterface> shaders{ shader };
     NativeGameplayPreparationContext                 context;
     NativeGameplayCommandFeed                        feed(shaders, &cache, context);
@@ -4100,7 +4024,7 @@ void preparationLayoutAndCapacity()
     REQUIRE((indices.size() == 6 && indices.capacity() >= 21));
     bank.reserve(NativeRenderBatchCommands);
     const auto                       stripReceipt = feed.PreparationReceipt(frame, bank);
-    NativeGameplayGeometryCache      listCache(preparation::Budget);
+    NativeGameplayGeometryCache      listCache;
     NativeGameplayPreparationContext listContext;
     NativeGameplayCommandFeed        listFeed(shaders, &listCache, listContext);
     const auto                       listEvent = targetDrawEvent(1, 0x0A010280, { 640, 720, 4, NativeDrawReplayTargetFormat::Rgba8 }, 0);

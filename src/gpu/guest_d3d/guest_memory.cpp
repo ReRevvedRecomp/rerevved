@@ -63,6 +63,25 @@ bool CopyGuestGuardedWith(GuestCopyFn copy, void* destination, const void* sourc
 #endif
 }
 
+bool GuestGuardedCall(GuestReadFn read, void* context, const void* source)
+{
+    volatile GuestReadFn call = read;
+#if defined(_WIN32)
+    __try
+    {
+        call(context, source);
+        return true;
+    }
+    __except (_exception_code() == 0xC0000005 || _exception_code() == 0xC0000006 ? 1 : 0)
+    {
+        return false;
+    }
+#else
+    call(context, source);
+    return true;
+#endif
+}
+
 bool CopyGuestGuarded(void* destination, const void* source, std::size_t size) noexcept
 {
     return CopyGuestGuardedWith(&copyThunk, destination, source, size);

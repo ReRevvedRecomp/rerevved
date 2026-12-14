@@ -1,3 +1,4 @@
+#include "original_census.h"
 #include "vs_readback_probe.h"
 
 #include <rex/hook.h>
@@ -11,6 +12,7 @@ REX_EXTERN(__imp__sub_82694480);
 
 REX_HOOK_RAW(sub_82662D28)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookDepthGuard hookDepth(rerevved::gpu::guest_d3d::HookFamily::Aux);
     if (!guest::VsReadbackProbeRequested()) [[likely]]
     {
         __imp__sub_82662D28(ctx, base);
@@ -23,6 +25,7 @@ REX_HOOK_RAW(sub_82662D28)
 
 REX_HOOK_RAW(sub_82694480)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookDepthGuard hookDepth(rerevved::gpu::guest_d3d::HookFamily::Aux);
     if (!guest::VsReadbackProbeRequested()) [[likely]]
     {
         __imp__sub_82694480(ctx, base);

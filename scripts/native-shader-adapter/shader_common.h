@@ -262,6 +262,65 @@ float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, flo
     return g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], cubeMapData.cubeMapDirections[texCoord.z]);
 }
 
+// The SDK adds the fetch offset to the face coordinates before rebuilding the
+// direction from the face index: xy are texels on the face, z moves the face.
+// The face and its coordinates are recovered from the direction the cube
+// instruction stored, with that instruction's major axis tie order. A zero
+// direction gives face 4 at the face centre: the guest's reciprocal chain
+// multiplies the zero coordinates by infinity, and the SDK returns +0 for a
+// zero factor. A zero-sized texture (a null descriptor) gets no coordinate
+// offset; the SDK's size is the fetch constant's size plus one, never zero.
+float3 cubeOffsetDirection(float3 direction, float3 offset, TextureCube<float4> texture)
+{
+    uint2 size;
+    texture.GetDimensions(size.x, size.y);
+    float3 magnitude = abs(direction);
+    float major;
+    float2 coord;
+    uint face;
+    if (magnitude.z >= magnitude.x && magnitude.z >= magnitude.y)
+    {
+        major = magnitude.z;
+        face = direction.z < 0.0 ? 5 : 4;
+        coord = float2(direction.z < 0.0 ? -direction.x : direction.x, -direction.y);
+    }
+    else if (magnitude.y >= magnitude.x)
+    {
+        major = magnitude.y;
+        face = direction.y < 0.0 ? 3 : 2;
+        coord = float2(direction.x, direction.y < 0.0 ? -direction.z : direction.z);
+    }
+    else
+    {
+        major = magnitude.x;
+        face = direction.x < 0.0 ? 1 : 0;
+        coord = float2(direction.x < 0.0 ? direction.z : -direction.z, -direction.y);
+    }
+    float2 shift = select(size != 0u, 2.0 * offset.xy / float2(size), float2(0.0, 0.0));
+    coord = (major != 0.0 ? coord / major : float2(0.0, 0.0)) + shift;
+    face = min(uint(max(float(face) + offset.z, 0.0)), 5u);
+    float axisSign = (face & 1) != 0 ? -1.0 : 1.0;
+    if (face < 2)
+        return float3(axisSign, -coord.y, -axisSign * coord.x);
+    if (face < 4)
+        return float3(coord.x, axisSign, axisSign * coord.y);
+    return float3(axisSign * coord.x, -coord.y, axisSign);
+}
+
+float4 tfetchCubeRegisterLod(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData, float3 offset, float registerLod)
+{
+    TextureCube<float4> texture = g_TextureCubeDescriptorHeap[resourceDescriptorIndex];
+    return texture.SampleLevel(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+        cubeOffsetDirection(cubeMapData.cubeMapDirections[(uint)texCoord.z], offset, texture), registerLod);
+}
+
+float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData, float3 offset)
+{
+    TextureCube<float4> texture = g_TextureCubeDescriptorHeap[resourceDescriptorIndex];
+    return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+        cubeOffsetDirection(cubeMapData.cubeMapDirections[(uint)texCoord.z], offset, texture));
+}
+
 #ifdef REBLUE_RECOMP
 // DEC3N normal decode; IA binds as R32_UINT so lane .x carries the raw bits (asuint recovers them).
 float4 tfetchR11G11B10(float4 value)

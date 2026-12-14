@@ -3862,8 +3862,9 @@ the guest queue
 its next draw stream request while the stream records one. With
 `native_direct_stream=false`, the stream holds two
 requests, counting the one recording, and records them one at a time in order.
-It admits a queued request when it takes it, against the surfaces, textures and
-owned-byte charge the requests before it left, so a refused admission fails
+It admits a queued request when it takes it, checking the request's own input
+against the 512 MiB input check (the bytes the renderer holds for other requests
+and caches never refuse or delay it), so a refused admission fails
 that request's result, with no submitted fence, instead of the call that queued
 it. A refused prefix packet, or a refused frame that would close an open
 prefix, also stops the stream, since an open prefix cannot end without its
@@ -3872,9 +3873,19 @@ admits it. Synchronous submissions drain the queue first either way.
 
 `--native_direct_stream` is read only at startup and is on by default.
 The stream charges each request's own bytes to a running total, released when
-the request retires, instead of walking every owner. It holds up to two
-terminal frames instead of two requests, and destroys retired frames on a
-deleter thread.
+the request retires, instead of walking every owner. The total is counted for
+`owned_mb` and limits nothing: a request or chain is refused only when its own
+bytes pass the 512 MiB input check. It holds terminal frames instead of two
+requests, destroys retired frames on a deleter thread, and past six waiting
+terminal frames the thread that retires one destroys the oldest, with the
+packets before it, one entry at a time. Each packet is size-checked where it
+is posted and the chain when the stream takes each packet, so a chain past the
+check is refused at intake.
+
+The executor, graphics API, shader requirements, queue options and resource
+options are in [Renderer selection and shader
+requirements](#renderer-selection-and-shader-requirements) and [Submission,
+queues and GPU resources](#submission-queues-and-gpu-resources).
 
 ### Completion ledger
 
@@ -3977,7 +3988,8 @@ Under `--renderer=native` the proved consume stack is on by default:
 `native_consume_set_predication` with its pre-swap form,
 `native_consume_window_writer`, and
 `native_gamma_apply`, which applies the guest's display gamma table (see the
-display gamma paragraphs below). The lowerer consumes stay off. The exit,
+display gamma paragraphs below), and the lowerer consumes
+(`native_consume_lowerer` and its `_tiled` form). The exit,
 derive, effect and observe checks and the consume counters exist only in a
 developer build (see [Development](development.md#developer-build)). Each
 consume still refuses to Original when its model does not hold. The draw,
@@ -4024,6 +4036,182 @@ and `tiling_tokens` (`0x826AB740` calls), each with an `_original` variant.
 `tiling_end_original` counts EndTiling calls left to guest code; the other
 variants count calls made before the stubs checked the device.
 
+A developer build with `--native_original_census=true` also samples the worker
+that always runs as Original, with reads only and before Original. The option
+alone enables it; `--native_tiling_quiesce_check` is not needed and, when on, is
+unaffected. With the census off, each observer adds one cvar read and no guest
+read, and the entry, outcome and caller counters count nothing; the quiesce
+probe, if on, still does its own reads.
+
+Two sources feed separate field groups. `n5_token_80` through `n5_token_8e`,
+`n5_token_other`, `n5_token_link` and `n5_token_terminator` count every word the
+token handler `0x826AB740` dispatches (the mid-body hook at `0x826AB770`, one
+count per loop iteration, bit 31 set). The handler follows every word outside
+`0x80..0x8E` itself: exactly `0xC0000000` is `terminator`, where it returns; every
+other word with bit 31 set, high bytes `0x8F` to `0xFF`, is `link`, and the cursor
+becomes the word plus 4; `other` is a word with bit 31 clear, which the hook
+position never sees. Payload words are never counted, because
+each token's cursor step skips them. `n5_list_<class>` counts every list word the
+interpreter `0x826ABB90` reads at `0x826ABD0C`: `8c` and `8d` (the exact words
+`0x8C000000` and `0x8D000000`, which the interpreter installs itself), `block`
+(bit 31 clear), `terminator` (exactly `0xC0000000`), `link` (every other word with
+both high bits set), `other` (control words the handler is called for, including
+a nonexact `0x8C` or `0x8D` word) and `unreadable`. For an install word
+`n5_list_8c_target_zero`, `_set` and `_unreadable` (and the `8d` equivalents)
+classify the payload word at +4. The hook runs before the guest's own load, so the
+class is a sample of the word at hook time, read again from guest memory.
+
+Every `0x826AC020` entry samples the queue depth `Q+0x38 - Q+0x3C` of the calling
+CPU's queue (`Q = G + 0x2C3C + 0x50 * the byte at r13+0x10C`), whether or not the
+ring stubs are active, in `n5_depth_worker_kick_0` through `_3`, `_4plus` (exactly
+four, the ring's capacity), `_inconsistent` and `_unreadable`. The two counters
+are read separately while other threads enqueue and dequeue, so the histogram is a
+sample, not an exact depth, and a difference above four is `inconsistent`. Guest
+reads use the probe's fault-safe reader; an unreadable word is counted, never
+faulted on. Zero fields are omitted.
+
+What the counts prove, for the counted window:
+
+- `n5_token_XX == 0` alone shows the handler dispatched no word with high byte
+  `XX`: the hook sees every dispatch. `n5_list_*` cannot show it, because control
+  words share `n5_list_other` and can be read before the handler runs.
+- `n5_list_8c == 0` (or `8d`) shows the interpreter read no exact install word
+  only when `n5_list_unreadable == 0`.
+- The `n5_list_*` classes, `unreadable` included, partition the sampled reads.
+  `n5_list_8c` equals `n5_list_8c_target_zero + _set + _unreadable`, the same for
+  `8d`.
+- The `n5_depth_worker_kick_*` fields sum to `n5_enter_worker_kick`, since one
+  sample is taken at each entry while the census is on.
+- The two equalities above hold for run totals, summed over every periodic record
+  and the final one, not per record, because the counters are taken separately.
+- A call whose first word has bit 31 clear returns without a handler dispatch, so
+  `n5_enter_token_handler` bounds nothing in the token counts.
+- Every handler call that ends at the exact terminator counts one
+  `n5_token_terminator`, so over a whole run `n5_token_terminator` is at most
+  `n5_enter_token_handler` and equals it only when every call ends there. In a single
+  reporting window it can exceed the entries, because a call that entered in an earlier
+  window counts its terminator in the later one. A call ends without one when its
+  first word has bit 31 clear, when the list reaches a word with bit 31 clear, or at
+  any word with high byte `0x8C` or `0x8D`, exact or not, where the handler returns at
+  that word's own cursor. `n5_token_link` is the number of chain words followed.
+
+A developer build with `--native_consume_token_handler=true` (on by default, read
+only at startup, needs the ring stubs) runs the token handler on the host for the
+words it models: `0x80`, `0x81`, `0x83` through `0x89`, links and the terminator.
+Each runs the stores and guest calls of `0x826AB740` in its order (the record copy
+`0x827F8550`, the publisher `0x8269B900` with the pair at `80(r1)` and `84(r1)`,
+`0x826AB360` and `0x826AB160`). Each call has the link register of its call site and
+the handler's live nonvolatile registers (`r26` is `0x87000000`, `r27` the device,
+`r30` the worker, `r31` the cursor, `r25`, `r28` and `r29` as at entry), so a callee's
+register saves store what the guest's do; only the argument registers the handler
+sets are set, so `0x826AB360` gets `r3` alone. The prologue's saves are one
+doubleword store each, below the caller's `r1`, then the link register and the back
+chain. The cursor is a 64-bit register: adds are 64-bit, addresses 32-bit, and `r3`
+returns the cursor at full width.
+
+A read-only prescan runs first, as a predictor. It walks the whole list from the entry
+cursor as the handler does, links followed to the terminator, over an overlay of memory in
+which the record copy is applied exactly and the refresh stores the mask `0x826AAFF0`
+computes. If it meets `0x82` or `0x8A` to `0x8E` (never dispatched in a census run; `0x8A`
+and `0x8C` unproved), an inaccessible list word, worker field or stack the host or a
+callee's first stores reach, a copy whose ranges overlap, or more than 262144 words, or if
+it fails to allocate, the whole call runs Original from entry with every register
+untouched and nothing stored, counted with the cause that names the refusal (`unreadable`,
+`token` (an unmodelled form, an unaligned record copy included), `bound`, `alias`, `stack`,
+`allocation`, or `frame`, `device` and `registers` before the
+prescan). Entry `r1`, `r3` or `r4` with a
+high half that is neither zero nor the sign extension of its low word (what `lis`, `li`,
+`addi` and `extsw` leave) is refused the same way; the accepted forms are the ones the
+guest's full-width adds carry on, and the guest's frame update writes `r1` through its low
+word only, so the frame keeps `r1`'s high half, including in the publisher's `r4`
+(`r1` plus 80). For `0x89` the preflight lists the loads and stores `0x826AB160` makes
+from the record: the tile words, each range head's end word, each 16-byte entry and the
+entry pointer's `+8` store target, and the word past the entries, followed along the head
+chain, and the same for each head of the second list. `0x826A72F8`, which `0x826AB058`
+calls per second-list pointer, makes no stores. Every iteration of every one of those
+loops, including one that follows a link back to itself, spends one budget of 4096, and an
+empty budget refuses the call with cause `bound`. The call is also refused when a store
+target lies within 1024 bytes below the handler's frame or on the frame and its register
+saves (the frames of `0x826AB160` and `0x826AB058` and the handler's own saves would be
+rewritten by the store, which the host's saved copy would not follow), or on a list word
+the enumeration read (the stores could redirect later ones). A callee's later loads of the
+record past the checked extent are the guest's own; a fault there is the one Original takes
+at the same instruction.
+
+Every comparison of two ranges (a stack reach against a range output, an output against a
+descriptor, list or worker word, the `0x80` copy's source against its destination and the
+register saves, and the prescan's overlay) is by the backing the address names, not by its
+raw value, from the SDK's `map_info` table entry for entry. The `0x80000000` and `0x90000000`
+views are one backing; `0x7F000000`, `0xA0000000`, `0xC0000000` and the raw view name the same
+physical bytes at the same offset, and `0xE0000000` names offset plus `0x1000`
+(`PhysicalHeap::GetPhysicalAddress` adds the same); the last page of the `0xE0000000` view,
+`0xFFFFF000` and up, has no backing. Every span the walk compares or reads (the stack from
+1024 bytes below the frame, the worker words, each token with its payload, the `0x80` source
+and destination, each range word and output) must lie wholly inside one table entry, or the
+call is refused before any effect as `alias`. None of the structure the walk reads (every token
+with its payload, the `0x80` source, each range head, entry and descriptor word) may lie on that
+stack span (`stack`), and an output of one `0x89` may not lie on a range word a later `0x89`
+reads (`alias`). The device block (`G` to `G+0x5B10`) and the ring (the allocation holding the
+hard limit's last dword, `G+0x34` minus 4) are one span each inside one view and clear of the
+stack span, else the call is refused at the start (`alias`, `stack`); a ring that cannot be found
+counts `device`. With the option off, a developer build counts the call `off`; a build without
+the consume path counts `no_consume`. The list and worker words are read through a reader that, on Windows, takes a
+physical-view range under a fault guard when a heap holds it, whichever view the heap's
+table records; elsewhere, where no fault guard exists, the table's grant decides in every
+view. An output that lands on a list word the prescan has yet to read, or on a worker word
+the walk reads or writes, refuses the call as `alias`; the whole 160-byte frame must be one
+writable range before the first save.
+
+The walk does not rely on the prescan's words. It walks live memory, so a word another
+thread changed, or one a range call changed through its output pointer, is walked as it is
+when it is still a taken token whose preflight passes. If the live word is not a taken
+token, or a preflight fails, Original takes the rest of the list from that cursor, counted
+with cause `diverged`. Original then starts with `r3` the cursor at full width, `r4` the
+worker, `r1`, the link register and `r25` to `r31` as at entry, the worker's fields as the
+host left them, and the prologue stores repeated with the same values at the same
+addresses; its loop re-derives `r9` to `r11` and the condition fields at the token and its
+loop state is the cursor and the worker alone. `r4` and `r12` are the only registers that
+differ from the guest's there: every token path sets `r4` before a callee reads it, or
+reaches none that does (`0x826AB360` and its callees read `r3` and set `r4` and `r5`
+before the publisher call), and every callee's prologue writes `r12` first. A callee's
+later loads and stores through pointers (`0x826AB160` walks chains from its two
+arguments) are the guest's own.
+
+A call run to the terminator counts as consumed and one whose store or call failed
+after its token began, or that leaves through an exception from a guest callee (rethrown
+unchanged), as a fault; all count through the entry `token_handler`, so the
+conservation of the Original census holds, and each dispatched word counts once in the
+token fields because the host reports it where Original's loop head would. A consumed
+call returns with `r1`, the link register, `r12` (the low word of the entry link register,
+as `__restgprlr_25` leaves it) and `r25` to `r31` as the guest leaves them. `r9` to
+`r11`, the condition fields and `ctr` differ from a run of the guest: the only caller,
+`0x826ABB90` at `0x826ABE7C`, copies `r3` to `r5`, calls `0x826AAEC0` with `r3` set, and
+reaches `0x826ABCE4`, where each later read of `r4` to `r11` and of the condition
+fields follows a write of its own and the indirect callback is passed `r3` to `r6`, all set. With the option off the hook is unchanged. Inactive
+ring stubs run Original with cause `inactive`.
+
+A developer build with `--native_consume_worker_kick=true` (on by default, read only at
+startup, needs `--native_consume_token_handler=true`) runs the worker kick `0x826AC020` on
+the host. The kick is a straight line, so the host does all of it in the guest's order: the
+three frame stores (`lr` at `-8(r1)`, `r31` at `-16(r1)`, `r1` at `-96(r1)`), the root `r3` in
+slot `P & 3` of the calling CPU's queue `Q = G + 0x2C3C + 0x50 * the byte at r13+0x10C`
+(`P` is `Q+0x38`, the slots start at `Q+0x40`), `Q+0x38` plus one, two calls of the guest
+diagnostic `0x826AAEC0` and the kernel's `KeSetEvent` on `Q+0x20`. The guest worker stays
+guest code: it wakes on the event and pops the root, so the parked count, the
+consumer counts and the pending count `G+0x2B00` keep their guest writers. The registers
+after the call (`r1`, `r12`, `r31`, `lr`, and `r3` to `r11` as the callees leave them) are
+the generated body's. Everything that can refuse is checked before the first store: the
+thread's CPU byte, the global `0x820009F0`, the device it names, the queue words and the
+96-byte frame. A refusal runs Original from entry with every register untouched, counted
+with its cause: `off` (the token handler option is off), `inactive` (the device is not the
+one the stubs validated), `device` (the thread byte, the global word or the device word is unreadable, or
+the global or device pointer is zero; a CPU byte of zero is accepted), `frame` (the frame is not one
+writable range, which includes one that crosses an address view), `unreadable` (the queue
+words are not one writable range or `Q+0x38` cannot be read) and `alias` (the frame shares
+backing with a word the body reads or stores, or one of those words lies outside one address view). An
+exception from the diagnostic call or the kernel call after the first store ends the process
+as the other runner consumes do. With the option off the kick counts `no_consume`.
+
 The VdSwap call at `0x826A4884` in the present owner `0x826A4638` is replaced
 by a preflight followed by a commit. The preflight reads the guest memory, the
 kernel and its owner, the detached video delegate and the swap arguments, and
@@ -4069,7 +4257,9 @@ hold with the ring stubs on or off. Everything inside EndTiling's own body,
 the optional-submit guard and the `opt` site, counts only when that body runs,
 which is `--native_ring_stubs=false` or the calls counted in
 `tiling_end_original`. The worker, token handler and list-store hooks sit in
-code that always runs as guest code. The publisher hook counts the calls that
+code that runs as guest code unless `--native_consume_token_handler=true` runs
+the handler's own words on the host, which report the handler's token and link
+observations where Original's loop would. The publisher hook counts the calls that
 reach the guest body, which with the stubs on are the calls the stub refused
 (a sink is set or the device was not yet validated).
 
@@ -4148,7 +4338,22 @@ reach the guest body, which with the stubs on are the calls the stub refused
   nonzero), `tiling_watchdog_reset` the path that zeroes `G+0x2B00` and
   `tiling_watchdog_zero` the path whose reread of `G+0x3478` is zero and ends
   in a trap. The first eight of the last two log `G+0x2B00` and `G+0x3478`.
-- `tiling_probe_error` counts guest words the probe could not read.
+- `tiling_probe_error` counts guest words the probe could not read, and
+  `tiling_error_<site>` splits it by site, printed when nonzero. The first eight
+  `list_word` failures log the address and its allocation.
+- `tiling_root_*` is a ledger joining counted additions to `G+0x2B00` to the
+  root each worker-kick emission names, its delivery at `0x826AC020`, its
+  selection at `0x826ABCE0` and its retirement at `0x826ABB34`. Additions reach
+  it through the completion probe, so it needs `native_completion_probe` too.
+  `emitted`, `added`, `delivered`, `selected_{fresh,resume,pending}`,
+  `exit_{participant,final_pending,final}` and `retired` are the normal path.
+  `add_unbound`, `delivered_unknown`, `selected_unknown`, `retired_unknown`,
+  `retired_undelivered`, `reuse_live`, `exit_store_mismatch`, `underflow`,
+  `device_change` and `overflow` are anomalies, and the first eight of most log
+  their root and worker words. `reset` counts the watchdog reset, which
+  invalidates the interval. `Native tiling probe final:` at shutdown adds `live`,
+  `live_max`, `n_first`, `n_last`, the modular `n_residual`
+  (`n_last - n_first - live`) and the live obligations.
 
 #### Original residue decision census
 
@@ -4198,9 +4403,9 @@ counts the wrapper immediately before its Original call, even if that call
 never returns. Direct Original calls, interior entries and other bypasses
 are outside this census. An impossible enum increments `or_internal_error`.
 
-Without `--native_ring_consume_publish`, Publish calls equal Publish Original
+With `--native_ring_consume_publish=false`, Publish calls equal Publish Original
 dispatches and the census field format is unchanged. A developer build with
-that control on also emits the consumed counts, plus nonzero
+that control on, its default, also emits the consumed counts, plus nonzero
 `or_<function>_site_<site>_<reason>_dispatch_<dispatch>` cells. Dispatch names
 are `original`, `served_kick`, `served_silent`, `consumed_tiling`,
 `consumed_submit`, `consumed_starved` and `consumed_deferred`. Each
@@ -4242,8 +4447,8 @@ ownership, allocation lifetime, callback delivery or completion.
 
 #### Native ring consume (Publish and Submit)
 
-`--native_ring_consume_publish=true` exists only in a developer build
-(`REREVVED_DEVELOPER`), is read only at startup and off by default. A shipping
+`--native_ring_consume_publish` exists only in a developer build
+(`REREVVED_DEVELOPER`), is read only at startup and on by default. A shipping
 build has no
 such control: Publish `0x8269C400` forwards to Original, Submit `0x8269BD98`
 keeps its direct-stub or deferred-Original routing from the ring stubs, and
@@ -4348,10 +4553,35 @@ retirement and refuses the mode before any store.
 The entry invariants are counts only. `cursor_extent` and `start_extent` flag a
 cursor or start that is unmapped, lies past the hard limit `G+0x34` (a zero
 limit is none), or lies outside the heap allocation that holds the limit's
-last dword, which is the command buffer's allocation, and `list_capacity` flags
+last dword, which is the command buffer's allocation. A cursor equal to the
+limit is legal: the reservation helper `0x8269C7A8` admits
+`C + 4 * words == G+0x34` and `0x826AC610` can fill through it, so Publish can
+run at the limit, including a 65-word tiled record. `list_capacity` flags
 `E+8` past `G+0x3444` when the growth
 helper does not run. If the services are withdrawn or disabled with a wait or
 consume call still open, the final report keeps `rc_final_incomplete`.
+
+A retirement resets the monitor exactly as a lifecycle reset does: the generation
+changes, every slot is cleared and every active count is set to zero. Just
+before the clear it also copies the slots that look open into a table of eight
+records. The records are a best-effort diagnostic: a wait that starts or ends
+during the retirement may be missing, counted in `overflow` instead, or shown as
+`not_completed` even though it ended. Each record holds kind, caller, host thread
+id (`host_thread`, the Windows thread id; the guest thread is not available to
+the wait wrappers without work on every wait), device, the requested word, the
+open time, and whether and how long after the retirement its scope ended. The
+requested word is the fence of a fence wait (`fence=`) and `r4` of a ring-space
+wait (`ring_start=`; its `r5` count is not recorded); a drain has none. `overflow`
+counts waits beyond the table plus open waits the active count shows but the
+table did not hold, so it is approximate. One mutex serializes the copy, the
+retirement flags, the final take, and a scope that ends after its generation
+changed (which then marks its record, keyed by the generation it opened in, its
+slot and its start time); a wait that ends in its own generation takes no lock.
+The final report logs one line beside the `shutdown` line, `Native ring consume:
+retired waits recorded=N overflow=M [<kind> caller=... host_thread=... device=...
+fence=...|ring_start=... age_us=... completed_after_us=...|not_completed]`, and
+nothing when no wait was open. A scope that ends after the final report is not
+shown.
 
 The fence wait (`0x8269BE70`), ring-space wait (`0x8269B1F0`) and the pending-N
 drain of `0x8269C810` are measured by wait scopes in the route wrappers. The
@@ -4993,8 +5223,8 @@ the ledger record and native submission are unchanged. In a developer build the
 `Native frame timing:` line adds `draw_consumed_indexed_buffer` and, for each nonzero
 reason, `draw_fallback_indexed_buffer_<reason>` with the reasons `dispatcher`,
 `nested`, `stubs`, `stack_overlap`, `tiling`, `unreadable`, `state_dirty`,
-`dirty_recorded`, `dirty_mode`, `dirty_zprepass`, `dirty_vertex_fetch`,
-`tiled_state` and `diagnostics`.
+`dirty_recorded`, `dirty_mode`, `dirty_zprepass`, `dirty_vertex_fetch`, `dirty_store`,
+`tiled_state`, `tiled_prepass` and `diagnostics`.
 
 Every consume of an Original body (IndexedBuffer, the user-pointer wrappers, the
 direct lowerer, Clear, Resolve, SetPredication and the window writer) treats the
@@ -5096,7 +5326,8 @@ that fails one counts as `tiled_state`. Every other tiling byte with a bit of
 nested, stubs, stack, tiling byte, dirty word, tiled conditions, diagnostics. The
 cvar has no effect without `native_consume_indexed_buffer`. In a developer build
 the line adds `draw_consumed_indexed_buffer_tiled`, which is also counted in
-`draw_consumed_indexed_buffer`. In a developer build with both cvars on,
+`draw_consumed_indexed_buffer`, and `draw_consumed_indexed_buffer_tiled_prepass`,
+the consumed roots whose tiling byte was `0x61`, which are also counted in the tiled total. In a developer build with both cvars on,
 EndTiling `0x826AC218` also reads the record list of its bracket before the stub
 or Original terminates it, and the line adds `tiling_list_records`,
 `tiling_list_empty` and `tiling_list_misaligned`; a shipping build does not read
@@ -5106,6 +5337,66 @@ before the first record, off a 16-byte boundary or with an unreadable header
 counts as misaligned and adds no records.
 The effect probe samples tiled roots apart from untiled ones, in `tiled_*` keys and
 `[[changed_offset_tiled]]` rows, and keeps the Original for each sampled root.
+
+`--native_consume_indexed_buffer_tiled_prepass` is read only at startup and is on by
+default; it needs the tiled cvar. The tiled byte `0x61` is
+`0x21` with the Z prepass bit `0x40`. In the Original the root `0x826A39F8`
+selects its tile-record branch by bit `0x01` of that byte alone (g218:13893). Of
+its direct callees only `0x826ADD88` and `0x826AC8C8` read bit `0x40`; `0x8269C588`
+and `0x8269C400` test only bit `0x80`. With the bit set, `0x826ADD88` (dirty bits
+`0x1E0000`) computes a local mode, stores it at `G+0x319C` when it differs from the
+cached word, and ends in a Z tail instead of the ordinary tail: more ring words, a
+cursor store, and bits `0x8`, `0x8000`, `0x10000` and 56 cleared in the mask it
+returns, which only selects the ring emitters that follow. `0x826AC8C8`, which the
+root calls when the dirty qword at `G+0x10` meets the mask qword at `G+0x28`, adds
+ring words with the bit set and returns the same mask. No other store differs, and
+`G+0x319C` is read only by that local mode. The one effect on a guest word the
+consume tests is `G+0x2ABE` bit `0x40`, set by the alternate variant that only the
+local mode reaches; the `dirty_zprepass` guard below refuses a root that would.
+
+With the cvar on, a root whose byte is exactly `0x61` is consumed as a tiled root,
+under the same tripwires, with any of its five dirty qwords at `G+0` to `G+0x27`
+set. A dirty qword is cleared as in a consumed `0x21` root; the ring words, the
+cursor advance and `G+0x319C` are not replayed, and the advance is not bounded. A
+dirty bit of `0x1E0000` needs the dirty cvar and passes the dirty guards and the
+dirty store guards of any dirty root, in which the Z prepass guard applies, and no mode fold or fetch
+replay admits a root with bit `0x40` set, so a mode toggle keeps the Original.
+The Original must not wrap the ring at entry (cursor `G+0x30` above the soft
+limit `G+0x38`, unsigned), must not grow the tile list (cursor `G+0x33C8` plus 16
+above the end `G+0x33CC`, unsigned) and must not loop (`r7` above 65535 indices).
+Growth allocates through a pool object with an indirect callback and the wrap
+reaches indirect callees, so neither is shown free of bit `0x40`; only the entry
+words decide them, and the dirty emitters' own wraps are not modelled. No dirty
+emitter stores the list words, so the growth test holds for a dirty root. The
+Original's stack saves, its first two ring stores (at cursor `+4` and `+8`) and its
+16-byte tile record write guest memory, and the consume does not, so each of them
+must lie wholly outside the device block `[G, G+0x33D0)`, as must the stack reach.
+The root also loads the words at `+0` and `+24` of the pointer at `G+0x3094` into a
+ring command, so a pointer that lies in the block, or whose words would, keeps the
+Original. A known `0x61` root with more than 65535 indices is reported before any
+other word is read, and a word that cannot be read does not hide a refusal already
+established. A `0x61` root that fails a test below keeps its Original and counts as
+`tiled_prepass`; one that passes them but trips a tiled tripwire (for example
+`G+0x33B0` = 0) counts as `tiled_state`, as a `0x21` root does; with the cvar off, or
+the tiled cvar off, it counts as `tiling`.
+In a developer build the line adds
+`draw_prepass_refused_indexed_buffer_<reason>` for each nonzero reason, which sum to
+`draw_fallback_indexed_buffer_tiled_prepass` in every window, because the total is
+derived from the reasons. The first failed test names the reason:
+`index_count`, `stack_reach`, `alias_ring`, `cursor`, `alias_state_pointer`,
+`alias_tile_record`, `tile_record`, then the dirty guards `dirty_off` (the dirty cvar
+is off), `dirty_recorded`, `dirty_mode`, `dirty_zprepass`, `dirty_vertex_fetch` and
+`dirty_store`. Every other tiling byte with a bit of `0x21` still counts as
+`tiling`. With the cvar off the effect probe skips a `0x61` root as any other set tiling
+byte; with it on, it samples it as a tiled one.
+
+With `--native_original_census=true`, each root whose IndexedBuffer Original ran
+for its tiling byte (`tiling` or `tiled_prepass`) also counts that byte, as the
+tiling gate read it, in `n5_tiling_byte_indexed_buffer_<hex>`. The first eight distinct values
+keep a field, in order of first sight, and later new values add to
+`n5_tiling_byte_indexed_buffer_other`. The fields sum to
+`draw_fallback_indexed_buffer_tiling` plus `draw_fallback_indexed_buffer_tiled_prepass`
+when the line and the census are taken over the same window.
 
 `--native_consume_indexed_buffer_dirty` is on by default. It extends the skip to a
 root whose dirty word at `G+0x14` has a bit of `0x1E0000`, whose body would call
@@ -5137,7 +5428,46 @@ user-pointer wrappers the first stream byte is the wrapper's
 stride, `(stride >> 2) & 0xFF`, which the nested call stores first. This check follows the other
 dirty guards. An unreadable word counts as `unreadable`. With the
 cvar off a dirty root counts as `state_dirty`. These checks follow the dirty
-word and come before the tiled conditions. The cvar has no effect without
+word and come before the tiled conditions.
+
+With `--native_consume_indexed_buffer_tiled_prepass` on, every consumed IndexedBuffer
+dirty root (`0x61`, `0x21` and untiled) also replays the guest stores of the update that
+a later guest or host reader sees, in Original order: `G+0x2940`, which
+`0x826AC6C8` derives under dirty bit `0x20000` even with no VS (the derive is the
+user-pointer wrappers'); then, for a live VS whose Original neither copies it inline nor
+patches it and that no mode fold or fetch miss route serves, `G+0x2928` (a PS under
+dirty `0x100000`), the key cache `G+0x2E38` of a hit (a declaration and no VS flag `0x40`), `G+0x2924` and `G+0x2920`
+(dirty `0x80000` or `0x100000`) and, for a hit, a declaration-less or no-patch VS, the
+stamp at `VS+64` (dirty `0x80000`), the fence `G+0x2A9C`. A miss the dirty vertex
+fetch cvar admits replays the shadows only and leaves the patch words, the record, the
+declaration ID, the key cache and the stamp unstored, as that cvar always does. A root that keeps its
+Original for one of these counts as `dirty_store`. The byte stores of `G+0x2ABD` (`0x826AC6C8`
+clears bit 4 and writes two ring words, or sets it) and `G+0x2ABE` (`0x826ADEA4` sets bit 8
+from the PS model word) are replayed as one read-modify-write of the word `G+0x2ABC`, the
+ring words omitted as for every consumed dirty root; a root a mode fold or the fetch
+miss route serves keeps the refusals `hiz_emit`, `hiz_pending` and `sticky` on every such
+route. Some of those routes store the word `G+0x2ABC` themselves (the folds that set
+`inlineModes`), which the byte read-modify-write would clobber; a mode-toggle fold with a null
+PS and no linkage difference does not, but is not modelled. The emit refuses with `ring` when the cursor is above the
+soft limit (for a `0x61` root the earlier prepass `cursor` guard counts it as `cursor`
+instead), and `extent` when the words after the cursor meet the device block, another
+object or the index object at `G+0x3094`. Otherwise a refusal is: the stamp follows a ring wrap
+that the cursor above the soft limit makes (`ring`); or a word the stores read or
+write is unreadable, unwritable or in the device block, the ring window or the stack
+reach, or the VS, PS or declaration object shares backing (by the guest view table, so the
+aliased physical views meet) with the device block, the ring window from the cursor to the
+hard limit, the tile record or the stack reach, or the VS shares backing with the PS or
+declaration (`extent`); the Original would copy the VS inline (`inline_copy`: `G+0x2ABE`
+bit `0x80`, `G+0x2ABC` bit `0x80` with a patchable VS and the stride bit, a linkage
+difference, or a miss whose record is still in flight); or it would reach KeBugCheck
+(`bugcheck`: `G+0x34C0` is 0 and the VS or PS flag `0x10` is set). With the cvar off none
+of this is planned: a dirty root is consumed with its dirty clears and the stores a mode
+fold, the linkage fold or the fetch miss route replays. The developer
+line adds `draw_dirty_store_refused_indexed_buffer_<guard>` for each nonzero guard,
+which sum to `draw_fallback_indexed_buffer_dirty_store` plus
+`draw_prepass_refused_indexed_buffer_dirty_store`; `draw_dirty_store_refused_prepass_indexed_buffer_<guard>`
+is the `0x61` part, and `draw_consumed_indexed_buffer_dirty_store_<hiz_emit|hiz_pending|sticky>`
+counts roots consumed in a state that used to be refused. The dirty cvar has no effect without
 `native_consume_indexed_buffer`, and a dirty tiled root also needs the tiled
 cvar. In a developer build the line adds `draw_consumed_indexed_buffer_dirty`, which is also counted
 in `draw_consumed_indexed_buffer`, and in `draw_consumed_indexed_buffer_tiled`
@@ -5182,6 +5512,73 @@ shader cache and record stay as the last Original left them. An Original
 that reaches 0x826ADD88 checks the selected variant's record itself: on a miss it patches
 again, and a hit is correct because that record, its tag and memory still
 agree.
+
+A mode toggle that the consume replays stores the
+in-flight stamp, the fence `G+0x2A9C` read at entry, at `VS+64+416*variant`. Original
+compares the cursor `G+0x30` with the soft limit `G+0x38` (unsigned) before its ring
+words and stamp (`rerevved_recomp.127.cpp:13334-13340`, `:14271-14277`) and wraps through
+0x8269C588 above it. The consume, after every other guard has passed, reads `G+0x38`
+and keeps Original when the cursor is already above it or the word is unreadable,
+counted as `draw_mode_fold_refused_indexed_buffer_ring` beside `dirty_mode`. It does
+not claim the stamp equals Original's in other cases: Original's own ring words can
+still reach a later flush. The linkage fold replays no stamp and has no such test.
+
+`--native_consume_indexed_buffer_fetch_miss` is read only at startup and is on by
+default; it needs the dirty cvar. It lets the IndexedBuffer entry replay the
+guest's work for one case and then consume the root: a primary reusable miss of a
+root whose dirty word has `0x80000` and no other bit of `0x1E0000`, no Z prepass,
+variant 0 (not the alternate variant of a root without a pixel shader), no
+linkage difference, a declaration ID, and a variant record that is not in flight.
+Before the first store the consume reads each word it needs and proves that every
+address and bound is in range and that no range it reads or writes overlaps another,
+the device block through `G+0x34C0`, the thread's stack reach or the three patch
+frames below the entry's r1 (1192 bytes). It also proves that every store is
+writable. The planner of 0x826AD150 produces the patched fetch words from one
+snapshot of its inputs, and the 16 key bytes and the shader words come from that
+same snapshot. The list of 0x826ADB98 is still read: each nonzero entry's head and the
+word after it must be readable.
+
+A consumed draw emits no ring words and leaves the cursor alone, so the only ring
+condition is the one pending at entry: a cursor `G+0x30` above the soft limit `G+0x38`
+(unsigned) is the one condition refused as `ring`: Original calls the wrap routine
+0x8269C588 on it, which may move `G+0x2A9C`. The first soft-limit checks on this
+scoped path are the same unsigned compare in 0x826ADB98 for a nonempty list
+(`rerevved_recomp.70.cpp:13334-13342`) and in 0x826AE538 (`.127.cpp:14271-14277`); the
+compare in 0x826ADD88 (`.127.cpp:13334-13340`) needs the `0x100000` bit this route
+excludes, and `.218.cpp:13770` is the draw entry's own check. Original's constant flush and other emitters may precede those checks, so
+the route does not claim that no emitter comes first. It claims the convention of the
+other consumed entries: a consumed draw emits no ring words and leaves the cursor
+alone, so no wrap check fires because of it. With the cursor not above the soft limit
+at entry, Original's stamp could differ only if its own ring words wrapped during this
+draw, which a draw that emits none cannot do. The stamp is the fence `G+0x2A9C` read
+at the replay, right before the store, and marks the patched code as last used then.
+Ranges are compared by guest address; no helper maps the physical mirror views
+(`0xA...`, `0xC...`, `0xE...`, views of one physical heap in the SDK's
+`src/system/xmemory.cpp`) onto one another here, so two ranges in different ones of
+them are refused as `alias`. The virtual heaps below `0xA0000000` have their own backing
+and only the ordinary address overlap test applies to them.
+
+The stores follow the guest's order: the patched slots, the declaration ID at
+`VS+40`, the 16 key bytes at `VS+48` and `G+0x2E38`, `G+0x2924` and `G+0x2920` from
+the shader model words, and the stamp `G+0x2A9C` at `VS+64`. The ring packets and
+cursor are omitted as in every consumed dirty root, and the dirty qwords are then
+cleared. A store that fails after the proofs, which the writer should not do, is
+counted as `draw_fetch_miss_indexed_buffer_failed`, is not counted served and
+terminates the process unless a test handler is installed. A root that fails any
+proof keeps its Original with no store and counts as `dirty_vertex_fetch`, plus one
+reason of `draw_fetch_miss_refused_indexed_buffer_<reason>`: `dirty`, `z_prepass`,
+`variant`, `inline`, `import`, `sticky`, `fresh_id`, `busy`, `ring`, `stack`, `alias`,
+`extent` or `plan`. With `--native_consume_dirty_vertex_fetch` also on, a refused
+miss falls to that skip. A served root is reported to the vertex shader code watch,
+which then finds the patched backing and key it expects. The developer
+`Native frame timing:` line adds `draw_fetch_miss_indexed_buffer_served` for the
+roots served, which are also counted in `draw_consumed_indexed_buffer` and
+`draw_consumed_indexed_buffer_dirty`, not in
+`draw_consumed_indexed_buffer_dirty_vertex_fetch`; the served count shares its
+atomic with the consumed count, so one timing interval never splits them. Fresh
+declaration IDs, a busy record, the alternate variant and the user-pointer wrappers
+keep their Original, and a linkage difference is the linkage fold's row or keeps its
+Original.
 
 The vertex shader code watch is part of the developer build only (see
 [Development](development.md#developer-build)).
@@ -5641,9 +6038,32 @@ changed table on a swap without presented work as described under the displayed
 image above.
 
 Each ring registration starts a ledger epoch. When `0x8269C8E0` has drained the
-old ring and before it frees the blocks, unreleased spans of the earlier epoch
-are dropped without writes. Later spans wait for the next writeback
-registration before any write.
+old ring and before it frees the blocks, the ledger first releases, in order,
+the front spans whose host work has completed. It never waits: not for a Pump
+(a close behind a running Pump, or from inside one, skips the settle), not for
+host work, and it never flushes, takes a resolve image or raises a callback
+interrupt. A span stops at its first unflushed or host-incomplete draw, unmet
+guest wait, resolve, callback delivery, or word it cannot read or write, and
+effects already applied stay applied. The remaining spans of the earlier epoch
+are dropped without writes, and the old spans and writeback are cleared even if
+the settle throws. The pumping lock is held for the settle pass only. Registering the new ring runs after the guest freed the old
+blocks, so it only drops. Later spans wait for the next writeback registration
+before any write.
+
+The snapshot sums every epoch close: what the ledger held (spans with records or
+a kick, unapplied callback and resolve records including held side-buffer
+records, other held side-buffer records such as a deferred fence, an unpassed
+replay pointer, and held images not yet written through the image gate), what
+the close settled and what it abandoned. A close with nothing abandoned drained.
+The held image count is a level that persists across closes, so one image can
+recur in several closes; it is an upper bound, since an image write outside the
+gate is not seen.
+Separate counters give closes that skipped the settle for a running Pump, settles
+that threw, and settles stopped by a word the ledger could not read or write. The
+dropped count covers abandoned spans only. The final close records what it left
+unapplied the same way, so zero dropped spans at shutdown is not evidence by
+itself. The "GPU completion drain" and "ring epoch opened" log lines print these
+tallies as spans/callbacks/resolves/held/replays/images.
 
 ### Native frames
 
@@ -6833,11 +7253,13 @@ as the SDK's DepthUnorm load converts it: each endian-swapped word's upper 24
 bits through `xenos::UNorm24To32`, with stencil dropped.
 
 Eight families are admitted, tried in the order of
-`NativeDrawFamilyRegistry` (`src/gpu/guest_d3d/native_draw_families.cpp`):
+`NativeDrawFamilyRegistry` (`src/gpu/guest_d3d/native_draw_families.cpp`).
+Each loads from its directory of the
+[native shader pack](native-shaders.md#native-shader-pack):
 
 - The solid menu panel: indexed-UP draws at `0x826A3568` from `0x82303E40` or
-  `0x82303E90` with an 8-byte stride. `--native_draw_panel_capture=<directory>`
-  names a solid adapter capture whose saved panel shaders supply its
+  `0x82303E90` with an 8-byte stride. The pack's `panel` directory
+  holds a solid adapter capture whose saved panel shaders supply its
   interface; the saved vertex and pixel words must match the pinned panel
   shader identity.
 - The label batches: nonindexed-UP draws at `0x826A3000` from `0x82304258`
@@ -6855,7 +7277,7 @@ Eight families are admitted, tried in the order of
   `label_stencil_mask 0x210d: <value>`; the native draw takes that test,
   reference and masks as the SDK does. Other depth or color control words
   fail `label_fixed_state depth <value> color <value>`.
-  `--native_draw_label_shaders=<directory>` names a shader catalog whose label
+  The pack's `label` directory holds a shader catalog whose label
   entries must match the pinned word digests and input layout: one at 2X and
   optionally one at one sample, without which the off-screen form fails
   `label_offscreen_unpinned`.
@@ -6891,7 +7313,7 @@ Eight families are admitted, tried in the order of
   magnification and minification filters differ, a nonzero LOD bias
   (`gfx_sampler_lod_bias`) or gradient exponent adjust
   (`gfx_sampler_gradient_adjust`), which change the filter the guest picks.
-  `--native_draw_gfx_shaders=<directory>` names a
+  The pack's `gfx` directory holds a
   shader catalog whose GFx pairs must each match a pinned form's word digests
   and input layout. The loading pair also draws the Hall of Glory panels into
   the 928x688 1X surface (`RB_SURFACE_INFO` `0x0E8003C0`, depth `0x5FC`)
@@ -6912,7 +7334,7 @@ Eight families are admitted, tried in the order of
   second host target. Other forms fail with `scene_mesh_` or
   `indexed_buffer_` codes such as `scene_mesh_fixed_state 0x2003: 0x21c` or
   `scene_mesh_unsupported_draw_tuple`.
-  `--native_draw_mesh_shaders=<directory>` names a shader catalog whose
+  The pack's `mesh` directory holds a shader catalog whose
   prepass pair must match the pinned word digests and input layout and
   declare `color_targets = 2` with `color1_format = 2`. A catalog entry
   without `color_targets` writes RT0 only, and `color1_format` is valid only
@@ -6930,7 +7352,7 @@ Eight families are admitted, tried in the order of
   `RB_ALPHA_REF`, source-alpha blend and back-face culling. Other forms fail
   with `scene_mesh_` or `indexed_buffer_` codes such as
   `scene_mesh_literal_shape` or `scene_mesh_texture_form`.
-  `--native_draw_menu_shaders=<directory>` names a shader catalog whose menu
+  The pack's `menu` directory holds a shader catalog whose menu
   pair must match the pinned word digests and input layout, with one 2D
   texture at fetch 0 and alpha test `Greater`. Every other entry is a civ
   select prop pair that `0x8250C768` draws with leader state into the
@@ -6977,7 +7399,7 @@ Eight families are admitted, tried in the order of
   with `leader_` or `indexed_buffer_` codes such as
   `leader_blend_control: 0x7010701`, `leader_fixed_state 0x2180: <value>`,
   `leader_literal_stage` or `leader_sampler_lod_bias`.
-  `--native_draw_leader_shaders=<directory>` names a shader catalog. Every
+  The pack's `leader` directory holds a shader catalog. Every
   pair needs texture slots 0..n-1, alpha test `Greater`, one color target,
   a distinct pixel word digest, and attributes on vertex fetch 95 that share
   one stride: signed 32-bit float pairs or triples, or unsigned normalized
@@ -7001,7 +7423,7 @@ Eight families are admitted, tried in the order of
   `movie_state 0x2201: 0x7060706` or the GFx sampler codes renamed, such as
   `movie_sampler_lod_bias`. The plane samplers use mip filter base map, which
   the one-level sampler admits like point or linear.
-  `--native_draw_movie_shaders=<directory>` names a shader catalog whose movie
+  The pack's `movie` directory holds a shader catalog whose movie
   pair must match the pinned word digests, input layout and
   `screen_space_position = true`.
 - The scene catalog: `IndexedBuffer` draws at `0x826A39F8` from the engine
@@ -7070,15 +7492,16 @@ Eight families are admitted, tried in the order of
   set by `0x8269D7D8` and cleared by `0x8269DB20`) is replayed by the
   shader flush `0x826ADD88` depth-only in the Z bins and normally in the
   color bins. The route draws it once as its color pass when its depth
-  test and depth write are on with LEQUAL or ALWAYS, its blend is
-  ONE/ZERO, stencil is off, it writes color, and the Z bins keep the
+  test and depth write are on with LEQUAL or ALWAYS and its blend is
+  ONE/ZERO, or its depth test is on with LEQUAL and its depth write off
+  with any admitted blend, stencil is off, it writes color, and the Z bins keep the
   draw's own vertex shader (G+0x2ABE bit 6 and the bound VS's header word
   +872 bit 0x20 clear). Otherwise it is refused
   `scene_conditional_or_recorded_shader: zpass depth <value>`,
   `: zpass blend <value>`, `: zpass depth-only variant` or
   `: zpass depth-only draw`, or `scene_fixed_state 0x2104: 0x0` for a
   color mask of 0.
-  `--native_draw_scene_shaders=<directory>` names a shader catalog. Every
+  The pack's `scene` directory holds a shader catalog. Every
   entry needs pixel texture slots 0..n-1, optionally followed by slot 16,
   the same pixel slots across entries of one pixel shader, and attributes
   as the leader catalog admits them, where `k_8_8_8_8` may also be an
@@ -7114,9 +7537,8 @@ Eight families are admitted, tried in the order of
   `scene_depth_only_fetch_patch`, `scene_vertex_fetch_layout` and
   `scene_color_control: <value>`.
 
-Each option is bring-up only and is rejected outside `renderer=native` and
-with `native_present_fixture`. A family without its option has no native
-route, and without any of them no draw is admitted.
+A native guest boot loads all eight; a missing or invalid family refuses
+startup. `native_present_fixture` loads none.
 
 `ReadShaderResourceLiterals` reads the shader resource literals that
 `0x826ADB98` loads when a shader is set (`0x826ADEF8` for a pixel shader), such
@@ -7266,7 +7688,11 @@ since the notice precedes the store; from that notice on no read, lock or
 later image writes it. An image dropped before the ledger takes it ends at
 the take unencoded. Images land in op-mark order: one
 written now first writes every older held image it overlaps. At most 128
-images and 128 MiB stay held; a further image lands when taken. A guest CPU
+images stay held, whatever the images retain; a further image lands when taken.
+A dropped image's host copy is destroyed after the assembler's lock is released,
+on the eager flush helper while at most 16 images wait for or are in its
+destruction, and otherwise on the settling thread. Held bytes are counted for
+the gauge and limit nothing. A guest CPU
 read of a destination without a lock reads older bytes; the SDK's watches
 see writes only, so no such read is counted. With the registry on, the `Native frame timing:` line
 adds `surface_hits`, fetches bound to an entry; `surface_misses`, fetches of
@@ -7403,8 +7829,10 @@ Times are wall-clock sums on their own threads, so they overlap and can exceed
 the window.
 `texture_prepare_ms` is the producer's frame texture preparation before
 recording, which assigns storage and matches texture content across payload
-owners. `draw_builds` and `draw_build_ms` count the draw family builds on the
-guest drawing threads, including their resolved reads and texture decodes.
+owners. `draw_builds` and `draw_build_ms` count calls of the composed draw build
+on the guest drawing threads, with their splits by class and hook, and the
+sampled `rec_*` durations are described under
+[Reading the timing line](#reading-the-timing-line).
 The `rec_<phase>_ms` entries split `recording_ms` into the producer's per-draw
 phases, which sum to it: `setup`; `textures`, the per-slot texture work not
 named below; `texture_compare`, comparing a payload with the bytes its storage
@@ -7430,18 +7858,18 @@ content that changed.
 The pool entries describe the producer's fenced pools. `upload_pool_hits`,
 `upload_pool_new` and `upload_pool_evictions` count the window's upload buffer
 acquisitions served by an idle buffer, the buffers created, and the idle
-buffers released over the idle cap; `upload_pool_idle_mb` and
+buffers released after idling for the frame limit; `upload_pool_idle_mb` and
 `upload_pool_live_mb` give the bytes held idle and in all when the line is
 written. `texture_pool_hits` and `attachment_pool_hits` count the window's
 frame CPU texture and frame attachment creations served by an idle resource,
 and `texture_pool_evictions` and `attachment_pool_evictions` the idle resources
-released over the cap; `texture_pool_idle_mb`, `texture_pool_pending_mb` and
+released after idling for the frame limit; `texture_pool_idle_mb`, `texture_pool_pending_mb` and
 `attachment_pool_idle_mb` give the bytes held when the line is written,
 pending bytes waiting for their fence. `textures` counts only the frame CPU
 textures the pool did not serve. `resolve_pool_hits` and
 `resolve_pool_evictions` count the frame resolve destinations served by an
-idle destination and the idle ones released over the cap or under storage
-pressure, and `resolve_pool_idle_mb` and `resolve_pool_pending_mb` the bytes
+idle destination and the idle ones released after idling for the frame limit,
+and `resolve_pool_idle_mb` and `resolve_pool_pending_mb` the bytes
 held. A destination returns to that
 pool when its last holder, a frame, the retained textures or the surface
 store, releases it, and serves a later destination of its allocation once the
@@ -7449,21 +7877,39 @@ signal after its return completes. `version_texture_hits`,
 `version_texture_uploads` and `version_texture_evictions` count the frame
 texture bindings of an immutable texture version served by its stored
 texture, the versions uploaded into one, and the stored textures evicted,
-back to the texture pool, when their version expired, over the 256 MiB cap or
-under storage pressure; `version_texture_mb` gives the bytes stored. While a
+back to the texture pool, when their version expired; the store has no byte
+bound. `version_texture_mb` gives the bytes stored. While a
 version stays stored, every later frame, on either frame context, samples its
 texture without uploading it again. Megabytes are decimal.
 `stream_queue_waits` and `stream_queue_wait_ms` count the window's draw stream
 callers that blocked before the stream took their request, with their total
 wait, and `stream_future_waits` and `stream_future_wait_ms` the synchronous
-calls that then blocked on their own result. A guest read of a pending graph
+calls that then blocked on their own result; under Plume the first two count the
+producer's queue admission waits. A guest read of a pending graph
 resolve's image waits in the resolve graph line's `peek_wait_ms` instead.
-`owned_mb` gives the bytes charged against the renderer's 512 MiB owned bound
-when the line is written, and `owned_peak_mb` the most charged since the
-renderer was created. `attachment_pool_misses` counts the window's frame
+`owned_mb` gives the owned bytes the renderer counts as held when the line is
+written (a count; it limits no admission), and `owned_peak_mb` the most
+counted since the renderer was created. Both are raw-executor values and read 0
+under Plume. `attachment_pool_misses` counts the window's frame
 attachment creations the pool could not serve, and `attachment_pool_evicted_mb`
-the megabytes of the idle attachments it released, over its cap or for storage
-pressure. `attachment_creates` and `attachment_create_ms` count the window's
+the megabytes of the idle attachments it released by age or at shutdown.
+`attachment_pool_age_evictions` and `attachment_pool_release_evictions`
+split the window's attachment evictions by cause: idle for more than the frame
+limit, and a release at shutdown. `attachment_pool_cap_evictions` and
+`attachment_pool_cap_mb` stay as columns that always read 0.
+`attachment_pool_idle_peak_mb` is the most idle bytes the pool held at a return
+in the window, and
+`attachment_retained_peak_mb` the most retained attachment bytes seen by the
+window's attachment storage checks. Retained attachment storage has no byte
+bound: attachments in use cannot be given up, idle pooled ones leave after
+600 frames unused, a frame context keeps its cached set until its next frame, and
+a failed device allocation ends the creation with an error.
+The renderer's retained storage has no aggregate byte bound: pools age out idle
+entries, retained frame textures are replaced by each frame, and frame pipelines
+leave after 64 recordings unused.
+`frame_command_owners` is the number of command owners the draw stream rotates
+frame chunks through (raw executor; 0 under Plume).
+`attachment_creates` and `attachment_create_ms` count the window's
 attachment creation calls after a pool miss, failed ones included, and the
 time in them, at all four take sites listed below.
 After a window with attachment pool misses, a `Native attachment misses:` line
@@ -7495,6 +7941,19 @@ call to its draw sink, a `Clear` that loops over `ClearF`, and the per-tile
 resolves of `EndTiling` each count once. Calls of different roles nest freely:
 a device reset that reinitializes the ring counts in `api_device` and
 `api_ring_internal`.
+
+The leaf D3D setters (the sampler state, render state, shader constant and
+vertex declaration setters marked `CensusLeaf` or `RouteLeaf` in
+`guest_api_entries.inc`) are not hooked by default, so their callers reach the
+guest body directly: their bodies call nothing but the register save and
+restore stubs, so no stop check, wait or ring write is reachable inside them.
+The census line therefore never shows `set_sampler_state`,
+`set_shader_constants` or `set_vertex_declaration`, and `set_render_state`
+counts only the one render state setter that calls the hooked scissor body.
+Every other graphics hook holds its stop deferral for the whole call. Configure
+with `-DREREVVED_HOOK_LEAF_SETTERS=ON` to hook the leaf setters for
+diagnostics; their census fields, route trace rows and owned-state refresh then
+appear.
 With the resolve graph on, a `Native resolve graph:` line follows in
 each window. It counts graph resolve passes that continued a source's
 attachments and those that replayed it whole, resolves that fell back to a
@@ -7544,8 +8003,13 @@ memory read the native renderer mirrors, 64 by default. A mirrored range
 keeps its last bytes, returns them while guest memory still holds them, and is
 watched for guest writes once it compares equal, so later reads skip the
 compare until a write is reported. Smaller values trade a copy per read for a
-retained entry and watched pages; mirrored bytes stay within the 256 MiB
-mirror budget, and a read that does not fit is a plain copy.
+retained entry and watched pages. Mirrored bytes are counted and never
+limited; an accepted swap drops the ranges no read used for 600 swaps, oldest
+first and at most 16 a swap, the rest on the next swaps; a swap that drops
+none reads one entry. The same swap ages the leader texture cache the same
+way: a decoded texture unused for 600 presented frames is dropped by the
+swap, with no decode needed, and its bytes are counted and never limited. A
+swap that is refused (stopped, failed or out of order) ages nothing.
 
 `--native_resource_mirrors=true` is read only at startup. It binds the texture,
 vertex stream
@@ -7578,29 +8042,33 @@ intersecting it. When the lookup fails, the span is the freed page or, when
 longer, the largest registered range starting there. A released object stops
 binding at once and its entry is erased at the next registration or bind;
 frames in flight keep the copies they share until the producer retires them by
-fence. The full and subrange copies the registry keeps stay within one 1 GiB
-budget, and an object keeps at most eight subrange copies, evicting the
-oldest. Subrange copies served without being kept and copies that draws in
-flight still hold can exceed the budget.
+fence. The full and subrange copies the registry keeps are counted and never
+limited, and an object keeps at most eight subrange copies, evicting the
+oldest.
 With the registry on, the `Native frame timing:` line adds its counters:
 `mirror_hits`, binds served from a copy; `mirror_fallbacks`, binds that copied
 guest memory (no registered object, changed words, a locked object, an
-unrecorded lock, an unwatchable range, a write during the copy or the
-budget);
+unrecorded lock, an unwatchable range or a write during the copy);
 `mirror_uploads` and `mirror_upload_mb`, ranges copied into the registry;
 `mirror_resolved`, binds of resolve destinations; `mirror_watch_dirty`, write
 notices over a held copy, which are guest writes outside a lock;
 `mirror_bind_registrations`, objects first registered at a bind;
-`mirror_view_evictions`, subrange copies evicted for the per-object limit or
-the budget and subrange binds served without keeping their copy;
+`mirror_view_evictions`, subrange copies evicted for the per-object limit;
 `mirror_free_unsized`, physical frees whose extent the heap lookup could not
-give, shown when nonzero; and `mirror_locks_<kind>`, lock core calls by the
+give, shown when nonzero; `mirror_hold_misses`, bind checks that the calling
+thread's cache of held headers could not answer and that took the registry's
+mutex, shown when nonzero; and `mirror_locks_<kind>`, lock core calls by the
 locked object's kind (`texture`, `vertex_buffer`, `index_buffer` or
-`surface`), shown when nonzero.
+`surface`), shown when nonzero. A cached answer for a header ends only with a
+registration, replacement, release or erasure of that header's object, so a
+registration of another header leaves it standing.
+
+`native_resource_mirror_share_read` and `native_texture_fast_untile` are
+described under [Resolves, surfaces and mirrors](#resolves-surfaces-and-mirrors).
 
 ### Draw modes
 
-In the default strict mode the first unsupported draw, resolve or unmodeled
+In strict mode, the default of a developer build, the first unsupported draw, resolve or unmodeled
 record fails the session. For a draw, the log and the window title name its
 hook and caller. `native_present_trace` records `completion_failed`. After a
 failure the ledger takes no new records. Spans that closed before the failing
@@ -7615,8 +8083,9 @@ source draws keep that frame partial. Unsupported resolves and draws skipped
 for any other reason hold their spans. The log names the first partial span and
 the first partial `VdSwap`.
 
-`--native_census=true` selects a bring-up census mode and overrides
-`--native_draw_skip`. Each draw refusal, unsupported clear or resolve, failed
+`--native_census=true` selects census mode and overrides
+`--native_draw_skip`. A player build always runs in census mode, so a draw it
+cannot perform is skipped and logged instead of ending the session. Each draw refusal, unsupported clear or resolve, failed
 resolve readback, failed host flush, frame or guest write, and failed native
 epoch is logged once per distinct form with a `census:` prefix. The ledger then
 applies none of that operation's remaining guest effect and keeps releasing
@@ -7700,9 +8169,579 @@ the overlays and opaque overlay pixels must match exactly; translucent RGB
 allows one UNORM step for blend rounding. It also checks texture retirement and
 restoration of the original backbuffer when the overlay closes.
 
+## Renderer selection and shader requirements
+
+`--renderer=xenos` is the default. `--renderer=native` and
+`--native_present_fixture` exist only in a developer build
+(`REREVVED_DEVELOPER`); a player build renders with Xenos, logs a warning for
+any other `renderer` value or a set `native_present_fixture`, and ignores them.
+A native guest boot (`renderer=native` without `native_present_fixture`)
+loads the shader pack from `native-shaders/` beside the executable and refuses
+to start when the pack does not load, does not carry the pinned identity, or a
+draw family refuses its admission; the message reads
+`<path> is not a usable native shader pack: <reason>`. Pack discovery,
+identity, the required families, the SPIR-V variants and the CMake variable
+that stages the pack are in [Native shader pack](native-shaders.md#native-shader-pack).
+`native_present_fixture` loads a presentation catalog and no pack.
+
+Every draw family requires its pinned shader form from the pack: DXIL on
+Direct3D 12, SPIR-V on Vulkan. A family whose stage or variant lacks the
+required form refuses admission by name, for example
+`shader_format_missing: <stage id>` when a DXIL-only pack meets Vulkan.
+
+### Executor and API
+
+`native_executor` selects the draw executor and `native_api` the graphics API.
+Both are developer-only, read once at startup, and an unknown value is refused
+by name (`Invalid ReRevved native_api '...'; expected d3d12 or vulkan`).
+
+| Option | Values | Meaning |
+|---|---|---|
+| `native_executor` | `plume` (default), `raw` | `plume` records through the Plume executor on the host's Plume device. `raw` records through the D3D12 recorder. |
+| `native_api` | `d3d12` (default), `vulkan` | The graphics API. `vulkan` requires `renderer=native` and `native_executor=plume`. |
+
+`native_api=vulkan` is refused at startup when `renderer` is not `native`
+(`native_api=vulkan requires renderer=native.`), when the executor is not
+`plume` (`native_api=vulkan requires native_executor=plume.`; a message
+carries both refusals when both apply), and when the build lacks a required
+part: the message `native_api=vulkan cannot run a guest frame yet. Missing: ...`
+lists the SPIR-V helper shaders, the SPIR-V presentation shaders and a promoted
+dual shader pack identity (`kNativeDualPackPin` in
+`src/gpu/native_shader_pack_pins.h`) as they apply. A Vulkan device below API
+1.2 is refused as below the 1.2 the SPIR-V shaders need. Vulkan draws come only
+from the corpus pack; the non-corpus recipe path refuses a SPIR-V interface as
+`legacy_catalog_spirv`.
+
+On Vulkan the producer records on the host's own Plume queue, and the presenter
+copies the producer's output into a Plume display texture, draws it to the
+swap chain with the SPIR-V present pass, and draws the ImGui overlays over it
+with the SPIR-V immediate shaders. A Vulkan device keeps a pipeline cache file
+`native-vulkan-pipelines.bin` in the cache root (`cache_root`). Startup merges
+it into the device's `VkPipelineCache` before the first pipeline is created and
+a clean shutdown writes it back through a `.tmp` file that is renamed over it.
+The file holds a magic, a format version, the driver's byte count, the driver
+bytes and an FNV-1a 64-bit hash, and is at most 256 MiB. A file that is
+damaged, or whose `VkPipelineCacheHeaderVersionOne` names another vendor,
+device or `pipelineCacheUUID`, is removed on a best-effort basis and the device
+starts with an empty cache. A shutdown that cannot prove the device idle, or a
+lost device, writes nothing. D3D12 keeps no such file.
+
+### Build variables
+
+| CMake variable | Meaning |
+|---|---|
+| `REREVVED_DXC_SPIRV` | Path of a DXC 1.8.2407.7 (the version is checked at configure time) that builds the SPIR-V helper and presentation shaders. Separate from `REREVVED_DXC`, which builds the DXIL shaders. When set, `REREVVED_NATIVE_PRESENT_SPIRV` and `REREVVED_NATIVE_HELPER_SPIRV` are defined; when empty no SPIR-V shader is built and the Vulkan gate keeps listing the missing parts. |
+| `REREVVED_DXC_SPIRV_SHA256`, `REREVVED_DXC_SPIRV_DLL_SHA256` | Optional SHA-256 pins of the compiler and of the `dxcompiler.dll` beside it. They are checked at configure time and whenever a shader rule runs; set both to guard a compiler replaced in place. |
+| `REREVVED_SPIRV_VAL` | Optional `spirv-val` that checks each shader as it is built, against `--target-env vulkan1.2 --scalar-block-layout`. |
+| `REREVVED_HOOK_LEAF_SETTERS` | `OFF` by default. Hooks the leaf Direct3D setters. |
+| `REREVVED_NATIVE_SHADER_PACK` | Directory holding `pack.toml` that a Windows developer build stages beside the executable; see the shader pack guide. |
+
+The SPIR-V build passes `-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout
+-O3`, with `-fvk-invert-y` on vertex shaders and `-fvk-use-dx-position-w` on
+pixel shaders, so a positive-height Vulkan viewport shows HLSL clip space the
+right way up. A helper's textures bind at set 0 binding n and its constants at
+set 1 binding 0; the present pass keeps `t0` and `s1` as bindings 0 and 1 of
+set 0.
+
+### Pipeline precache
+
+These options create guest-draw pipelines before the stream thread needs them,
+so a first draw does not wait for the driver. They apply under
+`native_executor=plume` on D3D12 and Vulkan. Helper pipelines are not covered.
+With both `native_pipeline_precache` and `native_pipeline_precache_record` off
+the stream thread creates each pipeline at first use.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_pipeline_precache` | `false` | startup | After the pack loads, builds the pipelines named by `pipeline-keys.bin` beside the pack and by `native-pipeline-keys.bin` in the cache root, on a background pool, and lets the stream thread adopt them at the start of each frame. A draw whose pipeline is still being built waits for it; a draw whose key is in neither file creates its own. The first draw that uses an adopted pipeline compares its description with the one built and counts a mismatch. |
+| `native_pipeline_precache_record` | `false` | startup | Notes each guest pipeline the stream thread creates that neither file names, and a clean shutdown that proves the GPU idle writes the union with the earlier recording to `native-pipeline-keys.bin`. Works with `native_pipeline_precache` on or off. |
+| `native_pipeline_precache_threads` | `2` | startup | Pool size, run below normal priority; at least 1, at most 4 and the hardware threads minus 2. |
+
+A key file names each shader by the DXIL SHA-256 of its pack variant, which is
+the same in every format of a dual pack, so one shipped file serves both APIs.
+The file is pinned to the pack digest and a key layout version, and its body
+carries an FNV-1a hash. A damaged file, or one that names another pack or
+layout version, is ignored with a warning and left in place; a recorded one is
+replaced at the next save. An entry whose description holds a value no guest
+draw can have is dropped with a warning. A file contributes at most 16384
+entries; later entries are dropped and counted. Writers take turns through a
+named mutex; a save gives up with one warning when it gets no mutex in time,
+cannot read an existing file or cannot replace it. The startup line
+`Native pipeline precache:` gives the key counts, and with
+`native_frame_timing` a companion line follows each timing line.
+
+## Guest graphics hooks and execution
+
+Without the SDK graphics system, the title's own Direct3D code runs as guest
+code with host hooks at fixed addresses. The hooks observe guest state, replace
+guest functions with host implementations that store what the guest would
+store, and fall back to the guest body (Original) when a guard fails. The base
+sections above describe each hooked function; this section covers the options,
+guards and counters that select between them.
+
+### Execution modes
+
+In a developer build the default draw mode is strict: the first unsupported
+draw, resolve or unmodeled record fails the session. `native_draw_skip` selects
+a bring-up mode that skips draws with no native route, and `native_census`
+overrides it. A player build always runs in census mode. See
+[Draw modes](#draw-modes).
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_draw_skip` | `false` | startup | Developer builds only. Skips guest draws with no native route and labels their completion partial. |
+| `native_census` | `false` | startup | Logs each distinct unsupported draw, clear, resolve or completion failure once (`census:`), skips it and keeps completing. Overrides `native_draw_skip`. |
+
+### Consume options
+
+The consume options replace guest functions on the host. Each is read at
+startup, and each reverts to Original for a call whose guard fails, counting
+the cause.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_tiling_begin_consume` | `true` | startup | With `native_ring_stubs`, runs BeginTiling `0x826AC0A8` on the host with its guest children; the worker, its callbacks and EndTiling are unchanged. Developer-only. |
+| `native_consume_token_handler` | `true` | startup | With `native_ring_stubs`, runs the worker token handler `0x826AB740` on the host for the tokens it models (`0x80`, `0x81`, `0x83` to `0x89`, links and the terminator). A list the host cannot walk whole goes to Original from entry; a list that turns unmodelled under the walk hands the rest to Original from that word. |
+| `native_consume_worker_kick` | `true` | startup | Needs `native_consume_token_handler`. Runs the worker kick `0x826AC020` on the host with the guest stores, diagnostic calls and `KeSetEvent`, so the guest worker still wakes. Goes to Original when the device is not the validated one or a word it touches is not accessible. |
+| `native_consume_indexed_buffer_tiled_prepass` | `true` | startup | With `native_consume_indexed_buffer_tiled`, also skips the IndexedBuffer draw entry's Original on roots whose tiling byte is exactly `0x61` (tiled with the Z prepass bit) when the tripwires and dirty guards hold; also makes every consumed dirty root replay the `0x826ADD88` stores it can model. |
+| `native_consume_indexed_buffer_fetch_miss` | `true` | startup | With `native_consume_indexed_buffer_dirty`, also skips Original on a primary reusable vertex-fetch miss of a root whose only dirty bit is `0x80000`, after replaying the stores `0x826ADD88` would make. A root that fails a guard keeps its Original, counted by reason. |
+| `native_tiling_end_guest_turns` | `false` | startup | Bring-up only. With `native_tiling_quiesce_check`, runs every other EndTiling `0x826AC218` as the guest body instead of its stub, so one run compares both with the model. |
+
+Token handler and worker kick refusals count the cause: `refused`, `off`,
+`lease`, `inactive`, `exception`, `no_consume`, `diverged`, `registers`,
+`device`, `frame`, `unreadable`, `token`, `bound`, `alias`, `stack` and
+`allocation`. The token handler's read-only prescan walks the whole list before
+the first store and refuses the call as `bound` past 262144 words
+(`kTokenPrescanSteps`); every loop iteration of a modelled `0x89` record spends
+one of a budget of 4096 (`kRangeBudget`).
+
+The tiled prepass refuses a `0x61` root, counting it as `tiled_prepass` with
+the first failed test as its reason: `index_count`, `stack_reach`,
+`alias_ring`, `cursor`, `alias_state_pointer`, `alias_tile_record`,
+`tile_record`, then the dirty guards `dirty_off`, `dirty_recorded`,
+`dirty_mode`, `dirty_zprepass`, `dirty_vertex_fetch` and `dirty_store`. The
+reasons are logged as `draw_prepass_refused_indexed_buffer_<reason>` in a
+developer build and sum to `draw_fallback_indexed_buffer_tiled_prepass`.
+Dirty-store replay refuses with `extent`, `hiz_emit`, `hiz_pending`, `sticky`,
+`ring`, `inline_copy` and `bugcheck`; the `hiz_emit`, `hiz_pending` and
+`sticky` guards apply only to a root that a mode fold or the fetch-miss route
+serves. The fetch-miss route refuses with `dirty`, `z_prepass`, `variant`,
+`inline`, `import`, `sticky`, `fresh_id`, `busy`, `ring`, `stack`, `alias`,
+`extent` and `plan`, logged as `draw_fetch_miss_refused_indexed_buffer_<reason>`
+with `draw_fetch_miss_indexed_buffer_served` and `_failed`. A mode fold refuses
+with `extent`, `z_prepass`, `color_copy`, `route`, `miss`, `import`, `sticky`
+and `ring`, logged as `draw_mode_fold_refused_indexed_buffer_<reason>`.
+
+### Original census
+
+`native_original_census` (developer builds, off by default, read at startup)
+reports what ran at each consumed-hook entry: enter, consumed, fault and
+Original, by cause. Each field is named `n5_<kind>_<name>[_<cause>]` and zero
+fields are omitted. It samples reads only, before Original runs, and with the
+census off each observer costs one option read.
+
+- `n5_token_80` to `n5_token_8e`, `n5_token_other`, `n5_token_link` and
+  `n5_token_terminator` count every word the token handler `0x826AB740`
+  dispatches. Payload words are never counted, because each token's cursor
+  step skips them.
+- `n5_list_<class>` counts every list word the interpreter `0x826ABB90` reads:
+  `8c` and `8d` (the exact install words), `block`, `link`, `terminator`,
+  `other` and `unreadable`. `n5_list_8c_target_zero`, `_target_set` and
+  `_target_unreadable` classify the payload word at +4 of an install word.
+- `n5_depth_worker_kick_<bucket>` samples the queue depth of the calling CPU's
+  queue at each worker-kick entry: `0` to `3`, `4plus` (the ring capacity),
+  `inconsistent` and `unreadable`. The two depth counters are read separately
+  while other threads run, so a bucket is a sample; compare run totals.
+- `n5_tiling_byte_indexed_buffer_<hex>` counts the tiling byte of each root
+  whose Original ran for `tiling` or `tiled_prepass`; the first eight distinct
+  values keep a field and later ones add to `n5_tiling_byte_indexed_buffer_other`.
+
+### Present owner and VdSwap
+
+The `VdSwap` call in the present owner `0x826A4638` is replaced by a preflight
+that changes nothing followed by a commit that calls the renderer swap observer
+and then the detached video delegate's `OnSwap`. A refusal or exception in the
+preflight runs the original `VdSwap` exactly once.
+
+### Guest-state diagnostics
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_original_census` | `false` | startup | See above. Developer builds. |
+| `native_guest_device_pin` | `true` | startup | Asks the memory system once per frame and device whether the `0x3500`-byte guest device shadow is readable, and answers the draw checks' reads and views inside it from that. |
+| `native_dirty_clear_block` | `true` | startup | A consumed draw proves its `0x28`-byte dirty clear readable and writable with one page check and zeroes it with one store instead of ten word checks and ten stores. |
+| `native_dirty_clear_block_verify` | `0` | startup | With `native_dirty_clear_block`, every Nth block proof also runs the per-word checks and re-reads the cleared words, counting a disagreement as `dirty_clear_block_mismatch`; 0 is off. |
+| `native_guest_page_proof_hosts` | `false` | startup | Each page proof also keeps its page's host address, and the draw checks read and store a proven word through it. Needs the page proofs the renderer always takes. |
+| `native_lean_hooks` | `true` | startup | The first thread in the IndexedBuffer draw hook stores its diagnostic counts with plain stores in a part of each counter only it writes, instead of atomic adds; totals and log lines are unchanged. A developer build also skips its per-draw draft self-check. |
+| `native_owned_state_compare` | `false` | startup | Keeps a host copy of the device shadow words that stored draws read, refreshed from every hooked writer and replay, and compares it with the device at each draw root. A mismatch is counted per group and word offset, logged, and the copy resyncs; the draw is unchanged. Counted on the `Native owned state` line. |
+| `native_ledger_draw_slot` | `true` | startup | The completion ledger keeps each thread's open draw in a reused slot instead of a map node per draw, and skips its census lock when no form is queued. |
+| `native_ledger_begin_contention` | `false` | startup | Counts the draw begins on the game thread that find the ledger lock held, by the holding thread site, and the time they then wait, on the GPU completion line. Diagnostic only. |
+| `native_ledger_pump_idle_skip` | `true` | startup | The GPU completion thread skips the ledger lock on a pass while the previous pass ended waiting for host work still short of its target and no ledger call that could change that has run since. Counted as `pump_skipped` on the GPU completion line. |
+| `native_reserve_surface_binding` | `true` | startup | A draw binds a posted resolve's texture without waiting for the helper thread to submit it, and the flush that follows submits that resolve before the draw or the resolve that replays it. |
+| `native_resolve_reserve_assembled` | `true` | startup | With `native_reserve_surface_binding`, a draw also binds an assembled (multi-tile) resolve whose tiles the helper thread was all asked to submit; counted as `reserved_assembled` and `reserved_assembled_refused` on the `Native resolve graph` line. |
+
+### Scene lane
+
+`native_scene_lane` (default on, read at startup) lets the IndexedBuffer draw
+hook begin the root of an established scene repeat draw in one straight line,
+doing what the draw scope, assembler and families do at their begin, and then
+run the same consume, Original and root end as for any root. The lane is built
+only when the scene family exists and the draw worker, `native_hit_direct_admit`,
+`native_hit_constant_delta`, `native_dirty_clear_block` and
+`native_ledger_draw_slot` are all active (`native_draw_sequencer` turns the
+worker off) and, in a developer build, `native_frame_capture` is not set. The
+startup log line `Native scene lane: on` confirms it. A root the lane does not
+take runs through the chain and counts `not_taken_<reason>`: `busy`, `off`,
+`diagnostics` (a shader harvest, scene capture or route trace is active),
+`no_views`, `draft`, `target`, `ended_set`, `no_bucket`, `no_entry`, `stale`,
+`stamp`, `record`, `facts`, `slots`, `verify`, `changed`, `failed`,
+`renew_epoch`, `renew_leader`, `renew_changed` and `renew_verify`. The lane's
+stage times are named `views`, `key_match`, `checks`, `queries`, `target`,
+`capture`, `tail` and `ledger`. The lane never changes the draw.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_scene_lane` | `true` | startup | See above. |
+| `native_scene_lane_epoch` | `true` | startup | A scene entry whose pack, stamp and resolved-texture checks already ran in this frame under an unmoved scene input epoch replays what they came to instead of running them again. Any change to a mirrored resource, shader epoch, corpus pack, surface registry entry, fast table or installed device moves the epoch. Counted as `epoch_fast`, `epoch_slow_*`, `target_fast`, `target_slow` and `epoch_bump_*`. |
+| `native_scene_lane_renew` | `true` | startup | The first root of each entry's shader record in each frame is renewed in the lane, on the check that every byte the record's shader reads still holds under an unmoved shader epoch, instead of by the chain. `native_draw_fast_verify` sends every Nth renewal through the chain to build fresh and compare. Counted as `renew_served`, `renew_verify_armed`, `renew_verified`, `renew_mismatches` and `not_taken_renew_*`. |
+| `native_lane_listed_memo` | `true` | startup | A template's listed pack stages are proved once per pack generation instead of on every lane hit. |
+| `native_lane_successor_prefetch` | `true` | startup | Each lane hit records which entry followed the previous lane hit and prefetches that entry's lines for the next one. Counted as `prefetch_pred_hit` and `prefetch_pred_miss`. |
+| `native_lane_run_stats` | `false` | startup | Counts runs of consecutive lane draws that share a thread, hook and caller with no other ledger record between them (`run_runs`, `run_draws`, `run_len_*`, `run_break_*`). Excludes `native_lane_draw_runs`. |
+| `native_lane_draw_runs` | `true` | startup | Consecutive lane draws of one thread, hook and caller join one ledger draw run (one record, one pending hold); every draw is still settled by its own verdict on the worker. A sealing event that finds a counted draw still unpublished after the publish limit fails the session (`draw_run_publish_timeout`). |
+
+## Submission, queues and GPU resources
+
+The draw stream carries frames from the guest to the executor. A prefix packet
+holds the draws recorded before a frame ends; a terminal frame ends a chain and
+is presented. The stream admits a queued request when it takes it, checking the
+request's own retained input capacities against a 512 MiB bound
+(`kNativePlumeRequestBytes` under Plume, `kOwnedByteBound` under raw): a
+request over it is refused as `native render frame retained input capacities
+exceed the owned byte bound`, and a request whose size cannot be counted as
+`could not be counted`. The bytes the renderer holds for other requests and
+caches never refuse or delay a request. A frame's CPU texture uploads, rows
+padded, and one recipe's uploads must also fit 512 MiB.
+
+A refused frame outside a chain settles with that text and the stream keeps
+running. Any other failure ends the stream: a frame the executor did not
+submit, a failed retired frame, a device loss, or a refused or invalid prefix
+packet or a terminal that continues or interrupts a chain. Queued requests then
+settle with an error and later queue calls are refused. When the GPU cannot be
+proven idle at shutdown the session leaks the presentation host and its device
+whole, logs one message, and the stream timeline reports lost.
+
+### Queue options
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_stream_queue` | `true` | startup | Bring-up. Queues the next request while one records. False makes each request wait for the stream to drain; under Plume it sets the queue depth to 1. |
+| `native_direct_stream` | `true` | startup | The stream charges each request's own bytes to a running total instead of walking every owner, holds terminal frames instead of two requests, and destroys retired frames on a deleter thread. The total is counted as `owned_mb` and limits nothing. |
+| `native_direct_held_terminals` | `3` | startup | With `native_direct_stream`, the terminal frames held at once before the guest waits to queue the next; 1 to 4. Under Plume it also bounds the held terminals. |
+| `native_frame_command_owners` | `4` | startup | Raw executor only: the command owners the stream rotates frame chunks through; 0 keeps the built-in 2, any other value is clamped to 2..4. Has no effect under Plume, and a startup log line says so. |
+
+Under Plume, `heldTerminals` (from `native_direct_held_terminals`) governs
+admission when `native_direct_stream` is on and a prefix packet never waits for
+a slot; otherwise the queue depth (2, or 1 with `native_stream_queue=false`)
+governs, counting requests of either kind. A request is held until the stream
+has recorded it; the executor's in-flight cap and upload ring bound what the
+GPU holds. A caller that blocks before the stream takes its request is counted
+in `stream_queue_waits`, `stream_queue_wait_ms` and the `stream_queue_wait_slot`
+and `stream_queue_wait_bytes` splits (the latter always 0 under Plume), and
+`stream_queue_peak_requests` and `stream_queue_peak_terminals` give the most
+requests and terminal frames held at once (0 under raw).
+
+### Plume executor
+
+The Plume producer is one stream thread (`NativePlumeStream`) that records on
+the host's Plume device with a forwarding completion timeline, and a thread
+`NativePlumeWake` that sleeps on the oldest in-flight fence and calls the
+completion hook when the completed value advances, so a prefix packet's
+readback is announced when its list finishes. The stream thread feeds the same
+`Native frame timing:` stages as the raw stream. The raw-only values stay zero:
+`rec_texture_compare`, `rec_texture_retain`, `rtv_writes`,
+`texture_descriptor_reuses`, `tex_changed`, `tex_unretained`, `tex_uncached`,
+`pipeline_lookup_steps`, `constant_repeat_chunk_*` and
+`resident_upload_failures`.
+
+A CPU texture that is an immutable version of its owner stays in a texture of
+the executor between frames, keyed by the version's address and checked against
+its control block; only the first sight of a version uploads it. No byte limit
+applies; `version_texture_mb` reports an estimate that counts each entry's
+texel bytes rounded up to the 64 KiB placement granule. An entry whose version
+expired leaves at the next recording. A texture uploaded by a list that is not
+submitted is dropped with it. A pipeline is found by the identity of the
+shared shader payloads and the draw state, across batches and frames; the
+table is dropped whole at 4096 entries and at shutdown.
+
+A resolve readback copies the whole destination texture into a readback buffer
+after the resolve; the settled result carries a handle whose `Read` returns the
+rows packed at four bytes a texel once the stream timeline reaches the
+packet's value, and fails before that and after a device loss. Readback buffers
+are pooled by size and kept until no presenting request took one for 600 ticks
+(`kPoolIdleFrames`); a tick is one terminal request that recorded.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_plume_offthread_release` | `true` | startup | The stream thread hands each recorded frame to a thread of the producer's own to destroy. Refused and canceled frames and the prefix chain state stay with the stream thread. The thread starts and ends with the stream. |
+| `native_plume_handoff_slot_release` | `false` | startup | Needs `native_plume_offthread_release`. Releases a recorded request's admission slot when the stream thread hands its frame to the release thread, instead of after that thread destroyed it. The frame's bytes stay charged until it is destroyed. Without it the slot is held until the frame is destroyed. |
+| `native_plume_validate_memo` | `true` | startup | The prefix chain validation skips the owner-set lookup for an owner equal (by pointer) to the one the same call last put in for that role. Verdicts, error text and charged bytes are unchanged. |
+| `native_plume_shared_cube_set` | `true` | startup | On a DXIL device, a texture table with no cube slot shares one cube descriptor set per batch with every other such table of its slot count, instead of writing its own. The descriptors the GPU sees are the same. |
+| `native_plume_admission_diagnostics` | `false` | startup | Logs a `Native Plume admission wait` line for each wait of 10 ms or more to queue a request, with the stream thread's state, the release thread's state and the slot holders at the wait's start and end, and adds slot-release latency fields to the `native_frame_timing` line. |
+| `native_plume_framebuffer_dedupe` | `false` | startup | Vulkan only. The recorder skips a framebuffer bind that repeats the one the command list holds while no barrier came after it, so the render pass stays open across draws. |
+| `native_plume_view_cache` | `false` | startup | Vulkan only. Keeps a texture view a table needs (another format, a swizzle, the stencil plane or a cube) for later tables and batches, keyed by texture and view, instead of making one per table. A texture's views are destroyed with it. |
+
+### Resource residency and descriptors
+
+Both executors keep immutable shared vertex and index payloads in persistent
+chunks and bind them on later draws instead of copying them every draw. A
+vertex span is keyed by owner identity in four chunks of 16 MiB with 4096
+entries and 256-byte aligned spans; index spans use a second table of four
+chunks of 4 MiB. Plume writes an admitted span straight into mapped upload
+memory, so no buffer state changes; the chunks are a fixed 64 MiB footprint.
+A draw first finds room in the ring for its worst case, retiring lists or
+splitting the batch as needed, and only then asks the table. A draw that cannot
+fit an empty ring is refused by name.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_vertex_residency` | `true` | startup | See [Native vertex residency](#native-vertex-residency). Both executors use it. |
+| `native_vertex_residency_exact` | `false` | startup | With `native_vertex_residency`, compares every resident span's CPU bytes with a snapshot before each hit and refuses a changed owner. |
+| `native_index_residency` | `true` | startup | Keeps immutable shared index payloads in persistent chunks (never in exact mode). Its `resident_index_*` counters follow the vertex counters. |
+| `native_forecast_at_admission` | `true` | startup | Raw executor. Sums each admitted draw's owner metadata forecast computed at admission instead of walking every draw of the frame. |
+| `native_forecast_verify` | `false` | startup | Developer. Also runs the per-draw forecast walk and the admission sum for every frame and counts frames whose forecasts differ. |
+| `native_rtv_write_cache` | `true` | startup | Raw executor. Skips rewriting a draw or clear color render-target view (slots 0 to 3) when its descriptor slot already views the same resource. Developer `rtv_writes` counts the writes issued. |
+| `native_srv_table_reuse` | `true` | startup | Raw executor. Binds the previous frame draw's texture descriptor table in the same command owner recording instead of writing an identical one. |
+| `native_texture_set_memo` | `true` | startup | With `native_executor=raw` and `native_srv_table_reuse`, skips resolving a frame draw's texture slots when they name the same resources as the previous draw in the same recording and nothing was uploaded since. |
+| `native_skip_null_cube_srv` | `true` | startup | Raw executor. Writes a texture slot's null cube view only when the descriptor position does not already hold the same one. |
+| `native_skip_dead_draw_setup` | `true` | startup | Raw executor. Omits a frame draw's copy-helper viewport, scissor, root signature and heap binds when no helper pass runs before the draw's own binds. |
+| `native_readback_pool` | `true` | startup | Raw executor. Reuses resolve readback buffers through a fenced pool once every holder released them. |
+| `native_surface_texture_pool` | `true` | startup | Raw executor. Reuses the textures of assembled and depth-converted resolve surfaces through a fenced pool once every holder released them, restoring their zeroed start. |
+
+### Resolves, surfaces and mirrors
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_resolve_graph` | `true` | startup | Bring-up. Records off-screen resolves inside the frame's command stream with host readbacks; false replays each resolve in a frame of its own. |
+| `native_eager_graph_segments` | `true` | startup | Bring-up. With `native_resolve_graph`, sends recorded graph passes as segments during the frame; false leaves the open resolves to the swap, which sends them as one segment. |
+| `native_surface_registry` | `true` | startup | Keeps each off-screen resolve as a host surface by destination range across frames and binds it at draws, ended by write locks, unlocked guest stores and frees. |
+| `native_resource_mirrors` | `true` | startup | Keeps host copies of the textures and buffers guest draws bind, refreshed after locks, unlocks and guest writes, and binds them at draws instead of reading guest memory. |
+| `native_read_mirror_min_kib` | `64` | startup | Bring-up. Retains, compares and watches guest memory reads of at least this many KiB; smaller reads are copied. |
+| `native_resource_mirror_share_read` | `false` | startup | With `native_resource_mirrors`, a registry copy refreshed through a read of at least `native_read_mirror_min_kib` keeps the read mirror's buffer as its copy instead of copying it again. A kept buffer is not rewritten while the registry or a decoded texture or frame holds it. Adds `mirror_shared_reads` to the timing line. |
+| `native_resource_mirror_share_read_verify` | `0` | startup | With `native_resource_mirrors` and `native_resource_mirror_share_read` off, copies as before, pairs each copy with the read mirror's buffer it came from and compares the two at every Nth bind served from the copy, when the registry drops the copy and when its last holder releases it; 0 is off. Adds `mirror_share_verified` and `mirror_share_mismatches` to the timing line; close logs `Native resource mirror share read compare:` with `compared`, `mismatched`, `open` and `skipped`. A clean result does not prove that no read saw a wrong byte between compares. |
+| `native_texture_fast_untile` | `false` | startup | Decodes tiled guest textures by copying and swapping each block directly instead of through the SDK's per-block callback, for the block sizes and endian swaps where both write the same bytes; others keep the SDK's untile. It serves blocks of 1, 2, 4, 8 or 16 bytes with no swap, `k8in16` on blocks of at least 2 bytes and `k8in32` on blocks of at least 4; every `k16in32` texture keeps the SDK's untile. |
+| `native_texture_fast_untile_verify` | `0` | startup | Every Nth untile that `native_texture_fast_untile` can serve runs both ways, serves the SDK's bytes and counts a difference. With the fast path off this is a compare alone; 0 is off. The first difference logs a warning, close logs `Native texture untile compare:`, and a developer build also logs `Native texture untile:` with `fast`, `sdk`, `verified` and `mismatches`. |
+
+## Draw reuse and workers
+
+A guest scene draw that repeats with only its float constants changed is
+served without rebuilding. Three structures serve it and each is checked
+against the guest reads it was built from.
+
+- The scene draw memo keeps a finished build and reuses it when only the float
+  shader constants changed.
+- The scene fast table serves a repeated scene color draw from a table keyed by
+  its inputs without rereading them. A leader model draw is served from the
+  same table as a leader entry.
+- The UI draw fast table serves a repeated panel, label or GFx draw from a table
+  keyed by its call shape. An entry holds ways, each with the shadow words
+  it was made for, its journaled reads and its stamps.
+
+The memo, the fast table and the leader entries are always on. A memo or table entry is dropped by sweeps. A sweep runs every 4096 builds (a
+scene draw counts one, and a verified memo hit counts two). A template unseen
+for `native_draw_memo_idle_sweeps` sweeps in a row is dropped with its fast
+table entries; a template that served at least once is kept for
+`native_draw_memo_proven_idle_sweeps`. No byte limit applies to the memo; its
+bytes are counted as `memo_mb`, and `over_budget` on the `Draw memo:` line is
+always 0.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_draw_memo_idle_sweeps` | `3` | live | Sweeps in a row a reused scene draw may go unseen before its saved build is dropped. |
+| `native_draw_memo_proven_idle_sweeps` | `0` | startup | Sweeps in a row a build that was reused at least once may go unseen before it is dropped; 0 uses `native_draw_memo_idle_sweeps`. |
+| `native_draw_memo_verify` | `0` | live | Also builds every Nth reused scene draw fresh and counts differences, logged at close; 0 is off. |
+| `native_draw_memo_classify` | `false` | live | Classifies why reused scene draw lookups missed, logged at close. |
+| `native_draw_memo_sightings` | `false` | startup | With `native_frame_timing`, splits each window's memo misses into first and second sightings, re-misses after a sweep or clear dropped the template, and unserved templates (`Native draw memo window:`). |
+| `native_draw_fast_verify` | `0` | live | Also builds every Nth fast-served draw through the families and counts differences, logged at close; 0 is off. |
+| `native_draw_ui_fast` | `true` | live | Serves a repeated panel, label or GFx draw from the UI table. |
+| `native_draw_ui_fast_verify` | `0` | live | Also builds every Nth UI-table-served draw through the families and counts differences, logged at close; 1 is every draw; 0 follows `native_draw_fast_verify`. |
+| `native_draw_ui_texture_cache` | `true` | live | Keeps several decoded panel, label and GFx textures and matches a retained read buffer without comparing. |
+| `native_draw_ui_fast_group_reads` | `true` | live | With `native_draw_ui_fast`, checks a UI entry's journaled reads that lie in one 4 KiB block of guest memory with one view of the block's span instead of one view each; `journal_views` against `journal_reads` on the UI draw fast path line shows the saving. |
+| `native_draw_ui_fast_admission` | `false` | live | With `native_draw_ui_fast`, a UI draw the table serves reaches the frame as the admission its way holds, which the way reuses while the draw's constant words are those it was made for, instead of a recipe copied and admitted for each hit. Counted as `admission_reused`, `admission_built` and `admission_refused`. |
+| `native_ui_state_patch` | `false` | startup | With `native_draw_ui_fast`, a GFx draw whose UI table ways all differ in state words is built again from a way's held reader inputs on the new shadow, when the words those inputs depend on and the way's reads and stamps still hold. Counted as `patch_served`, `patch_refused` and `patch_filed`. |
+| `native_ui_state_patch_compare` | `false` | startup | With `native_draw_ui_fast`, builds every UI state miss through the families and compares the draw the patch would have served (`patch_compared`, `patch_mismatch`). Overrides `native_ui_state_patch`. |
+| `native_particle_plan` | `false` | startup | Keeps a particle batch's build without its geometry and serves a later batch of the same state from the scene fast table at its commit, decoding only that batch's own indices and vertices. |
+| `native_particle_plan_compare` | `false` | startup | With `native_particle_plan`, also builds each served particle batch through the families and counts where the answers differ; the served answer stays the batch's. |
+| `native_leader_content_reuse` | `true` | live | A leader model draw built fresh takes the decoded vertices and indices of an earlier build whose index bytes, stream bytes, attributes and index controls equal its own, and shares them. Counted on the `Native leader draws` line. |
+| `native_leader_rebind` | `true` | live | A leader model draw of index and stream buffers the guest recreated with bytes the content store holds is filed a fast entry made from the one kept with them and served as a hit. Needs `native_leader_content_reuse`. |
+
+### Draw worker
+
+A fast-served scene draw is finished on one draw worker thread from a copied
+hit block, in draw order, and the worker drains before any other draw, clear,
+resolve or swap. The worker builds each such draw's recipe once, as a copy of
+the draw's plan inside its admission; stages the draw's float constants as
+the groups the guest marked changed since the previous staged draw, with a full
+copy at each chain start; and prefetches the queued draw before it runs.
+`native_draw_sequencer` replaces the worker with one sequencer thread that
+builds every guest draw from snapshots, and turns the scene lane off.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_hit_direct_admit` | `true` | startup | The worker builds each fast-served scene draw's recipe once, as a copy of the draw's plan inside its admission, instead of copying it into the thread's draft and moving it into the admission. |
+| `native_hit_direct_admit_verify` | `0` | startup | Also builds every Nth direct recipe the draft's way, counts differences and uses the draft's recipe on a difference; 0 is off. |
+| `native_hit_constant_delta` | `true` | startup | Stages constants as changed groups. Needs `native_surface_registry`. |
+| `native_hit_constant_delta_verify` | `0` | startup | Sends every Nth delta draw as a full copy that the worker checks against its delta, logged at close; 0 is off. |
+| `native_draw_worker_spin_us` | `50` | startup | Microseconds the draw worker keeps polling for the next draw, and the game thread keeps polling for the worker to finish (up to eight times longer while jobs keep finishing), before either sleeps; 0 sleeps at once, at most 1000. |
+| `native_draw_drain_help` | `false` | startup | Splits each queued fast-served draw's constant join (in draw order) and admission (in any order) off its finish, and a resolve that waits for the worker first admits the queued draws itself. Needs `native_hit_direct_admit`. Counted as `drain_help_drains`, `drain_help_jobs`, `drain_help_worker_ahead` and `drain_help_worker_waits`. |
+| `native_draw_prepare_worker` | `false` | startup | A second thread joins and admits the queued fast-served draws ahead of the draw worker, which still finishes every draw in order. Not with `native_draw_sequencer`. Counted as `prepare_worker_jobs`, `prepare_worker_steals`, `prepare_worker_wakes` and `prepare_worker_spin_ns`. |
+| `native_draw_prepare_audit` | `0` | startup | With `native_draw_drain_help` or `native_draw_prepare_worker`, the worker admits every Nth draw that another thread admitted again from the same joined constants and uses its own answer on a difference (`prepare_audited`, `prepare_mismatch`); 0 is off. |
+| `native_ui_hit_split` | `false` | startup | With `native_draw_ui_fast`, a UI table hit is checked on the game thread, then captured for the draw worker, which copies the entry's recipe, admits it and records it in order. Counted as `ui_split_*`. |
+| `native_ui_hit_split_compare` | `false` | startup | With `native_draw_ui_fast`, serves every UI hit as without `native_ui_hit_split` and checks on the worker that the captured hit admits to the same recipe (`ui_split_compared`, `ui_split_mismatch`). Overrides `native_ui_hit_split`. |
+| `native_draw_sequencer` | `false` | startup | Bring-up. See above. |
+| `native_draw_drain_stats` | `false` | startup | Bring-up. Counts each worker drain by call site and times each worker job (`drain_*` fields on the `Native draw sequencer` line and the final GPU draw drain stats line). |
+| `native_drain_census` | `false` | startup | Developer, with `native_frame_timing`. Counts the guest events before which a reader of deferred draw records would wait for the worker (locks, unlocks, destroys, physical frees, shader fetch patches, guest store faults on armed watches, overlapping mirror registrations, shader epoch moves, device resets, runs of non-indexed-buffer draws), with the jobs outstanding at each and the projected wait. Logged as `Native drain census` after each timing line. |
+| `native_shadow_race_probe` | `false` | startup | Developer measurement. Before each slotted fast hit releases the table lock for its resolved-texture queries, copies the shadow words its capture and key consume, compares them after the queries and counts the roots in which each class changed (`shadow_race_*` on the `Native chain draws` line). Also counts draws arriving on a thread other than the one that first used the device. |
+| `native_shadow_record` | `false` | startup | Bring-up. At every root draw builds a record of the `0x3500`-byte device shadow from its dirty words and applies it to a running copy per game thread and device, never changing the draw. Counted on the `Native shadow record` line. |
+| `native_shadow_record_verify` | `1` | startup | With `native_shadow_record`, compares the running copy with the shadow on one record in N, logging the first 32 mismatches; 0 never compares. |
+| `native_shadow_worker` | `false` | startup | Bring-up. With `native_shadow_record`, posts each root's shadow record to the worker, which keeps the running copies, compares the sampled ones and repeats the scene fast table lookup from its copy. Counted on the `Native shadow worker` line. |
+
+## Diagnostics and interpretation
+
+All options here are developer-build options that change no served byte
+unless the table says otherwise.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_present_trace` | `empty` | startup | Writes a new TOML presentation event log. |
+| `native_frame_timing` | `false` | startup | Bring-up. Logs once a second where guest frame time goes (`Native frame timing:`): swaps, resolved reads, encodes, producer recording, fences and pipelines, and guest D3D calls by role. |
+| `native_swap_records` | `false` | startup | With `native_frame_timing`, keeps a record of each guest swap's parts and logs the window's slowest swaps (`Native swap record:`) after a timing line whose longest swap reaches `native_long_swap_ms`. |
+| `native_long_swap_ms` | `25` | startup | The swap length in ms from which `native_swap_records` logs a window and `main_thread_pc_samples_timeline` keeps a swap's samples. |
+| `native_thread_cpu_report` | `false` | startup | Adds each thread's CPU time to the `Native frame timing` line, sampled once a window on the swap thread. |
+| `thread_cpu_summary` | `false` | live | Windows developer builds. Logs every ten seconds each thread's CPU time as a share of wall time (`Thread CPU:`), busiest first. |
+| `thread_cpu_machine_1s` | `false` | startup | Windows developer builds. Logs every second this process's CPU time against the whole machine's (`Machine CPU:`). |
+| `main_thread_pc_samples` | `empty` | live | Windows developer builds. Writes text files of the guest main thread's program counter samples, one with `.gpu` appended for the Xenos command thread, `.rec` for the native recording thread and `.worker` for the native draw worker, each with a `.stacks` file, at close. |
+| `main_thread_pc_samples_min_draws` | `0` | live | Keeps only samples from about one-second windows whose recorded draws per swap reach this count; 0 keeps every sample. Applied when the timing line closes a window, so it needs `native_frame_timing`. |
+| `main_thread_pc_samples_min_mirror_kib` | `0` | live | Keeps only samples from windows whose read mirror misses per swap reach this many KiB; 0 keeps every sample. Needs `native_frame_timing`. |
+| `main_thread_pc_samples_timeline` | `false` | startup | Also writes each kept sample's swap index and time to a `.timeline` file, and keeps the samples of every swap of at least `native_long_swap_ms`. |
+| `native_swap_pc_samples` | `empty` | startup | Writes a new text file of the swap thread's program counter samples in timing windows below 35 FPS with draw builds, at close. |
+
+### Reading the timing line
+
+`Native frame timing:` times are wall-clock sums on their own threads, so they
+overlap and can exceed the window.
+
+- `draw_builds` and `draw_build_ms` count calls of the composed draw build on
+  the guest drawing threads, including the calls a table serves and the builds
+  the sequencer makes; a root the scene lane begins makes no such call.
+  `draw_build_<class>` and `draw_build_<class>_ms` split them by the class the
+  draw profile gives the call, and `draw_build_<class>_<hook>` by the draw's
+  hook (`indexed_buffer`, `indexed_up`, `nonindexed_up`, `indexed_up_lowerer`,
+  `nonindexed_sink`, `automatic_index`), for nonzero cells only.
+- With timing on, one draw in 64 reads the recording clocks, and its
+  `recording_ms`, `rec_<phase>_ms`, `upload_split_<part>_ms` and
+  `draw_upload_ms` durations are added multiplied by 64, so those totals
+  estimate the window. With timing off `recording_ms` is raw-executor only and
+  times every draw. `texture_upload_ms` and the `texture_upload` phase are
+  exact.
+- The per-draw phase, texture outcome and pool entries are described under
+  [Native frames](#native-frames). `owned_mb`, `owned_peak_mb` and
+  `frame_command_owners` are raw-executor values and read zero under Plume.
+
+### Draw profile
+
+The draw hooks time one root in 64 of each hook on the game thread, from the
+root's open to the end of its record, and add its time to the stage each mark
+names. The lane's roots are sampled apart. The profile never changes what a
+root does and needs no option. Totals since the process began are logged every
+600th swap and when the dispatcher is removed, as `Native UI draws:` (classes
+`ui_hit`, `ui_new`, `ui_state`, `ui_reads`, `ui_stamp`, `ui_other`) and `Native
+chain draws:` (classes `leader_hit`, `scene_hit`, `leader_miss`, `scene_miss`,
+`lane` and `other`). Each class with samples prints `<class>_samples`,
+`<class>_us` and `<class>_<stage>_us` for the stages `open`, `drain`, `target`,
+`scopes`, `lookup`, `words`, `journal`, `copy`, `serve_key`, `serve_record`,
+`serve_checks`, `serve_slots`, `serve`, `build`, `file`, `settle`, `began`,
+`consume`, `end_drain`, `count`, `recorded` and `close`. The means come from
+one root in 64, so a class with few samples says little.
+
+With `native_frame_timing`, the main-thread sample file also tags each sample
+with what the thread was inside. The header ends in `tags=none,<role>...,draw_build`
+and each row ends in the tag's index: 0 is outside every counted call, a role
+is inside the innermost counted call of that role, and `draw_build` is inside
+the composed draw build. Without `native_frame_timing` every tag is 0.
+
+### Completion and ledger lines
+
+The completion ledger logs a completion-debt error after two seconds when the
+published write pointer differs from an unchanged writeback word. The line
+names the ring, writeback, write and read pointers, the swap count and the
+oldest unreleased span with why it cannot release. `native_present_trace`
+records a `completion_debt` event, and the window title names what holds the
+span. Each counter above is cumulative over the process unless its line says
+it is a window.
+
+## Frame capture and offline replay
+
+A developer build can record the draw builds of consecutive frames and replay
+the families' builds offline.
+
+| Option | Default | Read | Effect and dependencies |
+|---|---|---|---|
+| `native_frame_capture` | `empty` | startup | A fresh directory under `out/diagnostics` that receives the capture. While a set records, the scene draw memo and fast table are off (and the scene lane is not built), so every root builds through the families. |
+| `native_frame_capture_frames` | `4` | startup | Consecutive frames per set, 1 to 16. |
+| `native_frame_capture_sets` | `3` | startup | Sets per session, 1 to 16. |
+| `native_frame_capture_min_draws` | `1000` | startup | Draw builds the frame before a set must have had for the set to start there, 1 to 100000; raise it to capture only heavy frames. |
+
+The first set starts 30 s after the capture first qualifies and a later set 30
+s after the previous set ended. The capture stops at 2 GiB. For each draw it
+keeps the submission (hook, caller, registers, frame, operation mark and entry
+shadow), every guest read and view with its bytes, every resolved-texture query
+with its answer, the calls the resource mirror registry saw in order, and the
+draw's outcome (built, refused or threw, its detail and a hash of the recipe).
+The directory holds `capture.txt` (the header, including the shader pack digest
+as `note.shader_pack_digest`), `events.bin` (the records) and `blobs.bin`
+(each distinct content once, keyed by its XXH3-128).
+
+A replay calls the composed build for each captured draw, answering its reads
+from that draw's journal and applying the registry's calls, with the memo and
+the fast tables on, so after the first frames of a set the tables serve the
+draws they served live. It re-drives only the families' builds: the scene fast
+table and memo, the UI draw table, and the leader, label, GFx, panel and movie
+families. The draw hooks, dispatcher root, scene lane, assembler, completion
+ledger, consume, sequencer hand-off, guest code and recorder are not
+re-driven. A replay fails loudly when a read or answer is not in the capture or
+when a draw's outcome or recipe hash differs from the capture's.
+
+The hidden `frame_capture_replay` case of `rerevved_tests` prints the
+per-frame report of several memo and table configurations. The hidden
+`frame_capture_bench` case times the draws and does not start the game. It is
+configured by environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `REREVVED_FRAME_CAPTURE` | The capture folder. Required. |
+| `REREVVED_BLACK_PACK` | A native shader pack whose digest is the capture's `note.shader_pack_digest`. Required. |
+| `REREVVED_BENCH_OUT` | A folder for `frame-bench.txt`. |
+| `REREVVED_BENCH_REPS` | Replays per phase; default 15, 3 to 200. |
+| `REREVVED_BENCH_WARM` | Frames of each set left out as warm-up; default 2. |
+| `REREVVED_BENCH_COLD_SHADOW` | `1` leaves each draw's device shadow cold instead of read just before the draw. |
+| `REREVVED_BENCH_TOLERANCE` | Draws per frame by which a replay's non-draw workload counts may differ from the first replay's; default 8, 0 to 1000. |
+| `REREVVED_BENCH_BASELINE` | A file; the first replay's workload is written there when the file is absent, and otherwise the case fails when the workload differs by more than the tolerance. |
+
+The case replays the capture once untimed, then `REREVVED_BENCH_REPS` times to
+time the draws, then that many times with every draw run as the draw profile's
+sampled root to time its stages. Each replay starts with new tables. The
+report gives, for the frames after the warm-up, each frame's draw time as the
+sum over its draws of that draw's median across the replays, the draw time by
+draw profile class and by family, each with its draws per frame, the median and
+10th to 90th percentile of a draw and its share, and the profile's stage means
+per class. The `BENCH` lines carry the same numbers for a script. The case
+fails when a replay has an error or an outcome or recipe mismatch, or when a
+replay's workload differs from the first replay's from the warm-up on; the
+draws of a frame must be equal.
+
 ## Native vertex residency
 
-`--native_vertex_residency` is read only at startup and is off by default. It
+`--native_vertex_residency` is read only at startup and is on by default. It
 keeps immutable
 shared vertex owners in persistent GPU memory, so a frame draw whose vertex
 span was copied earlier binds that copy instead of writing the bytes to upload
@@ -7748,8 +8787,8 @@ promotes implicitly.
 The `Native frame timing:` line (`--native_frame_timing=true`) appends:
 
 - `resident_hits`, `resident_bytes_avoided`: draws that bound a resident copy
-  and the vertex bytes they did not upload. Index and constant uploads are
-  unchanged.
+  and the vertex bytes they did not upload. Index spans have their own
+  `resident_index_*` fields; constant uploads are unchanged.
 - `resident_misses`, `resident_copy_bytes`: draws that admitted a copy and its
   bytes. The staging write of a miss still counts as vertex upload.
 - `resident_fallbacks` and `resident_fallback_<reason>`: draws that used the
@@ -7767,8 +8806,10 @@ The `Native frame timing:` line (`--native_frame_timing=true`) appends:
 The outcome fields count only draws that recorded successfully and only while
 timing is on; the gauges and events always update, and the event totals stay
 cumulative across a stream restart. The fixed footprint charges
-the renderer's texture storage domain, and the table's metadata (plus the
-64 MiB snapshot ceiling in exact mode) charges its owned bytes.
+the renderer's texture storage domain. The four 16 MiB vertex chunks and the
+four 4 MiB index chunks are fixed GPU buffers; exact snapshots end with their
+record and have no byte bound, and one request longer than a chunk is refused
+as `cap`.
 
 `native_vertex_residency` checks the table with fake fences, generations and
 command lists. `native_frame_stream` draws with residency off, on and exact and

@@ -6,10 +6,15 @@
 #include <memory>
 
 #include <catch2/catch_test_macros.hpp>
+#include <rex/cvar.h>
 #include <rex/hook.h>
+
+#include "gpu/guest_d3d/original_census.h"
 
 #if REREVVED_DEVELOPER
 #include "gpu/diagnostics/route_trace.h"
+
+REXCVAR_DECLARE(bool, native_original_census);
 #endif
 
 REX_EXTERN(sub_826A3568);
@@ -89,6 +94,12 @@ TEST_CASE("draw_hooks", "[ctest][draw-hooks]")
     ObserveNativeGuestGammaTable(gammaDevice, gammaStack);
     ObserveNativeGuestPwlGamma(gammaDevice);
 
+#if REREVVED_DEVELOPER
+    using rerevved::gpu::guest_d3d::CensusCause;
+    using rerevved::gpu::guest_d3d::CensusEntry;
+    REXCVAR_SET(native_original_census, true);
+    (void)rerevved::gpu::guest_d3d::TakeCensusCounts();
+#endif
     checkOriginal(sub_826A3568);
     checkOriginal(sub_826AD150);
     checkOriginal(sub_826A3000, 0x82304258);
@@ -96,6 +107,23 @@ TEST_CASE("draw_hooks", "[ctest][draw-hooks]")
     checkOriginal(sub_826A7040);
     checkOriginal(sub_826A7138);
     checkOriginal(sub_826A2FF0);
+#if REREVVED_DEVELOPER
+    {
+        // The consume options are off here, and the patch and commit have no consume path.
+        const auto counts = rerevved::gpu::guest_d3d::TakeCensusCounts();
+        const auto check  = [&](CensusEntry entry, CensusCause cause)
+        {
+            const auto e = static_cast<std::size_t>(entry);
+            UNSCOPED_INFO("one call is one Enter and one Original with the entry's cause");
+            REQUIRE((counts.enter[e] == 1 && counts.consumed[e] == 0 && counts.fault[e] == 0 && counts.original[e][static_cast<std::size_t>(cause)] == 1));
+        };
+        check(CensusEntry::IndexedUp, CensusCause::Off);
+        check(CensusEntry::NonindexedUp, CensusCause::Off);
+        check(CensusEntry::IndexedBuffer, CensusCause::Off);
+        check(CensusEntry::ShaderPatch, CensusCause::NoConsume);
+        check(CensusEntry::Commit, CensusCause::NoConsume);
+    }
+#endif
 
 #if REREVVED_DEVELOPER
     routeTraceEnabled.store(false, std::memory_order_relaxed);

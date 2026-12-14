@@ -3,6 +3,8 @@
 
 #include "gpu/guest_d3d/stack_guard.h"
 
+#include "gpu/guest_d3d/indexed_buffer_consume.h"
+
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
@@ -324,6 +326,51 @@ void testAllocator()
     REQUIRE(!StackReachesAllocator(words, reach, kG));
 }
 
+// The IndexedBuffer entry's object test reads the vertex shader word once for the three objects it names, and
+// answers as the per-object reads did, whether the word is unreadable, null, clear, inside the reach or unplaceable.
+void testIndexedBufferObjects()
+{
+    const std::array<StackReach, 2> reaches{ StackReach::Between(kLimit, kBase, kSp, 0x58), StackReach{} };
+    const auto                      perObject = [](const Words& words, const StackReach& reach)
+    {
+        const std::uint64_t vertex = std::uint64_t{ kG } + kIndexedBufferVertexShaderOffset;
+        if (StackReachesPointee(words, reach, vertex, kIndexedBufferVertexFlagsOffset, 4))
+            return true;
+        for (std::uint32_t variant = 0; variant < 2; ++variant)
+            if (StackReachesPointee(words, reach, vertex, kIndexedBufferFetchCacheOffset + variant * kIndexedBufferFetchCacheStride, 24))
+                return true;
+        return StackReachesPointee(words, reach, std::uint64_t{ kG } + kIndexedBufferVertexDeclOffset, kIndexedBufferDeclMaskOffset, 20);
+    };
+    // Shader words: unreadable (-1), null, clear, inside the reach by flags, variants or neither, and past 2^32.
+    const std::array<std::int64_t, 9> shaders{ -1, 0, 0x50000000, kSp - 0x40, kSp + 0x58 - 44, kSp + 0x58 - 460, kSp - 880, 0xFFFFFFF0LL, kLimit - 24 };
+    const std::array<std::int64_t, 5> decls{ -1, 0, 0x50001000, kSp - 0x40, kLimit - 32 };
+    std::size_t                       overlapping = 0, clear = 0;
+    for (const auto& reach : reaches)
+        for (const auto shader : shaders)
+            for (const auto decl : decls)
+            {
+                Words words;
+                if (shader >= 0)
+                    words.map[kG + kIndexedBufferVertexShaderOffset] = static_cast<std::uint32_t>(shader);
+                if (decl >= 0)
+                    words.map[kG + kIndexedBufferVertexDeclOffset] = static_cast<std::uint32_t>(decl);
+                std::map<std::uint32_t, int> reads;
+                const auto                   counting = [&](std::uint32_t address, std::uint32_t& value)
+                {
+                    ++reads[address];
+                    return words(address, value);
+                };
+                const bool expected = perObject(words, reach);
+                UNSCOPED_INFO("the object test answers as the per-object reads did");
+                REQUIRE(IndexedBufferStackObjectsOverlap(counting, reach, kG) == expected);
+                UNSCOPED_INFO("the shader word is read once for its three objects and the declaration word at most once");
+                REQUIRE((reads[kG + kIndexedBufferVertexShaderOffset] == 1 && reads[kG + kIndexedBufferVertexDeclOffset] <= 1));
+                (expected ? overlapping : clear) += 1;
+            }
+    UNSCOPED_INFO("the cases cover both answers");
+    REQUIRE((overlapping > 8 && clear > 8));
+}
+
 } // namespace
 
 TEST_CASE("stack_guard", "[ctest][stack-guard][timeout-60]")
@@ -338,4 +385,5 @@ TEST_CASE("stack_guard", "[ctest][stack-guard][timeout-60]")
     testRefuses();
     testPointee();
     testAllocator();
+    testIndexedBufferObjects();
 }

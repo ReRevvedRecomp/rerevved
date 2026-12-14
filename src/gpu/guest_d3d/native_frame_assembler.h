@@ -4,7 +4,9 @@
 #include "gpu/d3d12/native_render_frame.h"
 #include "guest_render_capture.h"
 #include "native_draw_dispatch.h"
+#include "native_draw_hit.h"
 #include "resolve_surface_registry.h"
+#include "scene_input_epoch.h"
 #include "solid_draw_adapter.h"
 
 #include <algorithm>
@@ -26,22 +28,18 @@
 namespace rerevved::gpu::guest_d3d
 {
 
-// One guest VdSwap as the detached video delegate records it. The fetch is
-// the translated frontbuffer fetch the SDK writes into the swap packet.
 struct NativeFrameSwap
 {
-    std::uint64_t sequence = 0; // delegate swap record, strictly increasing
+    std::uint64_t sequence = 0;
     // NativeDrawDispatcher::NumberedThrough at the swap; every draw numbered
     // through it must have been recorded before the epoch closes.
-    std::uint64_t                numberedThrough     = 0;
-    std::uint32_t                frontbufferVirtual  = 0;
-    std::uint32_t                frontbufferPhysical = 0;
-    std::array<std::uint32_t, 6> fetch{};
-    std::uint32_t                textureFormat = 0, colorSpace = 0, width = 0, height = 0;
-    // Copied by the caller at the swap; the producer applies it once.
+    std::uint64_t                  numberedThrough     = 0;
+    std::uint32_t                  frontbufferVirtual  = 0;
+    std::uint32_t                  frontbufferPhysical = 0;
+    std::array<std::uint32_t, 6>   fetch{};
+    std::uint32_t                  textureFormat = 0, colorSpace = 0, width = 0, height = 0;
     std::array<std::uint32_t, 256> gammaTable{};
-    // The caller supplied an assumed table, not the guest's own ramp.
-    bool gammaAssumed = false;
+    bool                           gammaAssumed = false;
 };
 
 enum class NativeFrameStatus : std::uint8_t
@@ -49,9 +47,9 @@ enum class NativeFrameStatus : std::uint8_t
     Complete,    // every submission admitted and nothing assumed; needs the hooked resolve, clear and gamma
     Provisional, // every submission admitted over an assumed clear, resolve or gamma table
     Partial,     // skip mode dropped raster-only draws or presented-target clears; never acceptance output
-    Empty,       // no submissions; nothing to present, CPU-effect completion only
-    Failed,      // nothing was submitted, and the session stays failed
-    Stopped,     // the completion source is closing; nothing was submitted and nothing failed
+    Empty,
+    Failed,  // nothing was submitted, and the session stays failed
+    Stopped, // the completion source is closing; nothing was submitted and nothing failed
 };
 
 const char* NativeFrameStatusName(NativeFrameStatus status) noexcept;
@@ -62,21 +60,16 @@ struct NativeFrameCoverage
     std::array<std::uint64_t, kNativeDrawReasonCount> skipped{}, rejected{};
 };
 
-// Assumptions retained by the presentation path until its corresponding guest
-// clear, scanout resolve and gamma table have been captured.
 struct NativeFrameAssumptions
 {
-    bool clearAssumed   = false; // the target starts transparent black
-    bool impliedResolve = false; // the swap implies the frontbuffer resolve
-    bool gammaAssumed   = false; // the swap's gamma table is not the guest's
+    bool clearAssumed   = false;
+    bool impliedResolve = false;
+    bool gammaAssumed   = false;
 };
 
-// An epoch/span covers all admitted/skipped sequences; Empty0..0 and
-// nonpresented Partial carry no frame, keeping prior image. Segments are prefix
-// work for mid-epoch fences: no resolve/output/presentation.
 struct NativeSpanResolve
 {
-    std::uint64_t    mark = 0, textureId = 0; // the resolve's op mark and destination
+    std::uint64_t    mark = 0, textureId = 0;
     GuestResolveCopy copy;
 };
 
@@ -87,25 +80,17 @@ struct NativeCompletionSpan
     NativeFrameCoverage              coverage;
     NativeFrameAssumptions           assumptions;
     std::optional<NativeRenderFrame> frame;
-    // Preserve attachments across segments only if next target equals prior
-    // last target. Off-screen resolveMark is its own terminal producer, reads
-    // no other span attachments and ends chain; next work replays it.
-    bool                            segment     = false;
-    std::uint64_t                   resolveMark = 0;
-    std::optional<GuestResolveCopy> guestResolve;
-    // With resolveGraph, segments may hold off-screen passes/resolves read from
-    // destination textures after completion. Such resolves do not end the
-    // chain; presented passes resume after them.
-    std::vector<NativeSpanResolve> resolves; // a segment's, in op-mark order
+    bool                             segment     = false;
+    std::uint64_t                    resolveMark = 0;
+    std::optional<GuestResolveCopy>  guestResolve;
+    std::vector<NativeSpanResolve>   resolves;
 };
 
 // A closing source returns kNativeCompletionClosing and stops the assembler
 // without failure.
 inline constexpr std::string_view kNativeCompletionClosing = "closing";
 
-// A completed resolve readback a source handed over unencoded: Encode
-// produces the take TakeGuestImage would have, and Bytes is the host memory
-// it holds until released. Safe from any thread, once each.
+// Safe from any thread, once each.
 class IHeldGuestImage
 {
 public:
@@ -134,34 +119,37 @@ public:
         return {};
     }
 
-    // TakeGuestImage without the encode: a readback still to be encoded
-    // comes back in `held` with an empty take; an image already encoded,
-    // or a failure, comes back as TakeGuestImage returns it.
     virtual completion::GuestImageTake HoldGuestImage(std::uint64_t opMark, std::shared_ptr<const IHeldGuestImage>& held)
     {
         held.reset();
         return TakeGuestImage(opMark);
     }
 
-    // Encodes the image of the submitted resolve at opMark, waiting up to
-    // `timeout` for its readback, without taking it or any older image.
     virtual completion::GuestImageTake PeekGuestImage(std::uint64_t, std::chrono::milliseconds)
     {
         return {};
     }
 
-    // No image at or below opMark will be taken; see IDrawCompletion.
+    // No image at or below opMark will be taken.
     virtual void DiscardGuestImagesThrough(std::uint64_t opMark)
     {
         static_cast<void>(opMark);
     }
 
     virtual bool WaitFor(std::uint64_t value, std::chrono::milliseconds timeout) = 0;
+
+#if REREVVED_DEVELOPER
+    virtual bool HostStampsFor(std::uint64_t value, completion::HostStamps& out) const
+    {
+        static_cast<void>(value);
+        static_cast<void>(out);
+        return false;
+    }
+#endif
 };
 
-// Host completion without a renderer. Spans without a frame complete at
-// submission; a span with draws to render is refused, so no admitted draw is
-// ever reported complete.
+// Spans without a frame complete at submission; a span with draws to render is refused, so no admitted
+// draw is ever reported complete.
 class CpuCompletionSource final : public INativeCompletionSource
 {
 public:
@@ -175,19 +163,15 @@ private:
 
 struct NativeAssembledFrame
 {
-    std::uint64_t          epoch = 0, swapSequence = 0, firstSequence = 0, lastSequence = 0;
-    NativeFrameStatus      status = NativeFrameStatus::Failed;
-    NativeFrameCoverage    coverage;
-    NativeFrameAssumptions assumptions;
-    // Failure cause, or the first skipped submission of a partial frame.
-    std::string detail;
-    // Retained only when no completion source took the frame.
+    std::uint64_t                    epoch = 0, swapSequence = 0, firstSequence = 0, lastSequence = 0;
+    NativeFrameStatus                status = NativeFrameStatus::Failed;
+    NativeFrameCoverage              coverage;
+    NativeFrameAssumptions           assumptions;
+    std::string                      detail;
     std::optional<NativeRenderFrame> frame;
     std::uint64_t                    hostFence = 0;
 };
 
-// Builds one submission's native draw from inputs read before Original. False
-// with an empty detail means it lies outside every admitted family.
 using NativeFrameDrawBuilder = std::function<bool(const NativeDrawSubmission&, NativeDrawReplayRecipe&, std::string& detail)>;
 
 // Coverage requires every sample to be written without pixel kill; alphaOne
@@ -204,88 +188,76 @@ struct NativeFrameDrawCover
     }
 };
 
-// A family's proof for its pinned programs. Empty proves none.
 using NativeFrameDrawCoverage = std::function<std::optional<NativeFrameDrawCover>(const NativeDrawSubmission&, const NativeDrawReplayRecipe&)>;
+
+using NativeFrameDrawCoverageWords = std::function<std::optional<NativeFrameDrawCover>(const NativeDrawReplayRecipe&, std::uint32_t g, const GuestWordReader&)>;
 
 // Decoded positions are reported raw because recipes carry executable shaders,
 // not a CPU position transform. Omitted pixel constant vectors are all zero.
 std::string DescribeNativeDrawVisibility(const NativeDrawSubmission& submission, const NativeDrawReplayRecipe& draw);
 
-// Catalog word digests of a draw's bound VS (variant zero) and PS microcode.
-// The VS is digested as the draw's fetch patch leaves it (HostPatchedVertexDigest).
 struct NativeDrawShaderWords
 {
     std::string vertex, pixel;
 };
 
-// Reads a submission's shader words before Original. False names the
-// unreadable field in `error`.
 using NativeDrawShaderReader = std::function<bool(const NativeDrawSubmission&, NativeDrawShaderWords&, std::string& error)>;
 
-// The largest small-read size class: plain reads below it count by size.
 inline constexpr std::size_t kNativeMirroredReadBytes = std::size_t(1) << 20;
-// The default mirrored read size. A watched hit costs about 0.1 us at any
-// size and a 64 KiB copy about 3.5 us; below it the copies saved do not pay
-// for the extra mirror entries and watched pages.
+// Below this size the copies saved do not pay for the extra mirror entries and watched pages.
 inline constexpr std::size_t kNativeMirroredReadMinBytes = std::size_t(64) << 10;
+// Swaps a mirrored read range may go unread before it is dropped: ten seconds at 60 swaps a second.
+inline constexpr std::uint64_t kNativeMirroredReadIdleSwaps = 600;
 
 struct NativeFrameAssemblerConfig
 {
-    // Census drops refused draws and failed segment work without failing later
-    // epochs; skip mode drops only NoNativeRoute.
-    NativeDrawMode         mode = NativeDrawMode::Strict;
-    NativeFrameDrawBuilder build; // empty admits nothing
-    // Lets an off-screen draw define an uncleared target: within its covered
-    // rectangle and scissor, an opaque color-only draw overwrites every
-    // sample, so a resolve inside that rectangle is modeled. Empty defines none.
-    NativeFrameDrawCoverage coverage;
+    NativeDrawMode               mode = NativeDrawMode::Strict;
+    NativeFrameDrawBuilder       build;
+    NativeFrameDrawCoverage      coverage;
+    NativeFrameDrawCoverageWords coverageWords;
+    // Needs surfaces and readTarget, and coverageWords with coverage.
+    bool splitHits = false;
+    // Requires splitHits. A nonzero hitDirectAdmitVerify also builds every Nth such hit the draft's way and
+    // takes that recipe when the two differ.
+    bool          hitDirectAdmit       = false;
+    std::uint32_t hitDirectAdmitVerify = 0;
+    // Requires hitDirectAdmit. A nonzero prepareAudit has the draw worker prepare every Nth hit another
+    // thread prepared again and take its own answer when the two differ.
+    bool          drainHelp       = false;
+    bool          prepareWorker   = false;
+    std::uint32_t prepareAudit    = 0;
+    bool          uiFastAdmission = false;
     // Not owned and must outlive the assembler; null returns frames to the caller.
-    INativeCompletionSource* completion = nullptr;
-    // Offline checks read the output back instead of publishing it.
-    bool readback = false;
-    // native_resolve_graph: off-screen resolves join the epoch's segments as
-    // passes with readbacks, continuing a source's attachments between its
-    // resolves, instead of each replaying its source in a frame of its own.
-    bool resolveGraph = false;
-    // With resolveGraph: each graph resolve submits its segment when recorded.
-    bool eagerGraphSegments = false;
-    // native_surface_registry holds off-screen resolves for later-frame
-    // imports. ResolvedTexture consults it; frames transfer resolve textures
-    // in and ended store keys out.
+    INativeCompletionSource*                completion         = nullptr;
+    bool                                    readback           = false;
+    bool                                    resolveGraph       = false;
+    bool                                    eagerGraphSegments = false;
+    bool                                    eagerFlushThread   = false;
+    std::function<void()>                   helperStopping;
+    bool                                    reserveSurfaceBinding    = false;
+    bool                                    reserveAssembledSurfaces = false;
     std::shared_ptr<ResolveSurfaceRegistry> surfaces;
     // The renderer views guest-word resolve textures as Rgba8 or Rgb10a2
-    // (NativeRendererD3D12::CastableGuestWordTextures); without it a packed
-    // destination does not bind.
-    bool castableGuestWords = false;
-    // native_gamma_apply: a swap without presented work whose only change from
-    // the shown image is its gamma table adopts the table for the next present
-    // instead of failing swap_display_form_changed. A changed swizzle still fails.
+    // (NativeRendererD3D12::CastableGuestWordTextures); without it a packed destination does not bind.
+    bool castableGuestWords    = false;
     bool adoptGammaWithoutWork = false;
-    // native_frame_timing: count resolve graph decisions for ResolveGraphStats
-    // and mirrored reads for ReadMirror.
-    bool timing = false;
-    // Live mirrored read buffers, including those a family still holds, stay
-    // within this; a read that does not fit is a plain copy.
-    std::size_t mirroredReadBudget = std::size_t(256) << 20;
-    // Reads of at least this many bytes are mirrored; smaller ones are plain
-    // copies. Every mirror entry holds a counted buffer this large or larger,
-    // so the budget also bounds the entries to mirroredReadBudget divided by it.
+    bool timing                = false;
+    // A range becomes eligible for eviction after this many idle swaps; each sweep removes at most
+    // kMirrorSweepPops entries. A buffer a family still holds lives on until its last holder lets go.
+    std::uint64_t mirroredReadIdleSwaps = kNativeMirroredReadIdleSwaps;
+    // Resolve images held for the ledger at once; a take beyond is written when taken.
+    std::size_t heldImageLimit       = 128;
     std::size_t mirroredReadMinBytes = kNativeMirroredReadMinBytes;
     // GuestWrote, HostWrote, and GuestImageWritten must report every writer
     // before mirrored reads stop comparing.
-    std::function<bool(std::uint32_t physical, std::uint32_t length)> watchMirror;
-    // Serialized observation of only the first four recorded admitted draws.
+    std::function<bool(std::uint32_t physical, std::uint32_t length)>                         watchMirror;
     std::function<void(unsigned, const NativeDrawSubmission&, const NativeDrawReplayRecipe&)> observeDraw;
-    // Presented decode may be unset/unreadable. First decode sets EDRAM base;
-    // other base refuses, same-base shape may differ. Scanout checks
-    // base/format, not extent. Off-screen needs matching decode.
-    GuestWordReader readTarget;
-    // viewTarget returns a guest virtual span when readable; cached
-    // target/tiling decode is reused only while its words stay unchanged.
+    GuestWordReader                                                                           readTarget;
     using TargetView = std::function<std::span<const std::uint8_t>(std::uint32_t address, std::uint32_t size)>;
     TargetView viewTarget;
-    // Names the shaders of a draw into an ended tiled MRT set. Only the pinned
-    // loading-screen pairs are discarded there; empty discards nothing.
+    // The same function as viewTarget when it is a plain one, set with it, which the scene lane calls without
+    // the function object. Null where viewTarget is set to something else.
+    std::span<const std::uint8_t> (*viewTargetDirect)(std::uint32_t address, std::uint32_t size) = nullptr;
     NativeDrawShaderReader readShaders;
     // Under assembler lock, arm one-shot guest write at scanout/resolve
     // record. GuestWrote never takes that lock. Without notice, unseen writes
@@ -296,13 +268,11 @@ struct NativeFrameAssemblerConfig
     std::function<void(std::uint64_t begin, std::uint64_t end, bool resolve)> resourceWritten;
 };
 
-// Counter names of the eight NativeResolvedTextureMiss alias refusals, in
-// order: alias_miss_<name>.
+// Counter names of the NativeResolvedTextureMiss alias refusals, in enum order: alias_miss_<name>.
 inline constexpr std::array<const char*, 8> kNativeAliasMissNames{ "form", "coverage", "written", "superseded", "retired", "packing", "reset", "offscreen" };
 
-// Counter names of the fetch conditions a form miss failed, in the order
-// ResolveSurfaceForm checks them; the first failing one counts:
-// alias_form_<name>.
+// Counter names of the fetch conditions a form miss failed, in the order ResolveSurfaceForm checks them;
+// the first failing one counts: alias_form_<name>.
 inline constexpr std::array<const char*, 14> kNativeAliasFormNames{ "format", "type", "base", "endian", "pitch", "size", "stacked", "dimension", "signed", "exp_bias", "mip", "border", "packed_mips", "swizzle" };
 static_assert(kNativeAliasFormNames.size() == kResolveSurfaceFormConditions, "the surface view rule counts its refusals under the alias form names");
 
@@ -310,22 +280,35 @@ static_assert(kNativeAliasFormNames.size() == kResolveSurfaceFormConditions, "th
 // in skip mode.
 struct NativeResolveGraphStats
 {
-    std::uint64_t continuations = 0; // passes recording only new draws
-    std::uint64_t replays       = 0; // passes replaying the whole source
-    std::uint64_t notReady      = 0; // the source could not cut a segment
-    std::uint64_t signed16      = 0; // a k_16_16 target slot
-    std::uint64_t noSource      = 0; // no recorded source content
-    std::uint64_t swapBatch     = 0; // another open resolve at the swap fell back
+    std::uint64_t continuations              = 0;
+    std::uint64_t replays                    = 0;
+    std::uint64_t notReady                   = 0;
+    std::uint64_t signed16                   = 0;
+    std::uint64_t noSource                   = 0;
+    std::uint64_t swapBatch                  = 0;
+    std::uint64_t eagerPosted                = 0;
+    std::uint64_t eagerFlushes               = 0;
+    std::uint64_t lookupFlushUnposted        = 0;
+    std::uint64_t lookupFlushPosted          = 0;
+    std::uint64_t lookupFlushNs              = 0;
+    std::uint64_t eagerTerminalPosted        = 0;
+    std::uint64_t lookupFlushPresentedSingle = 0, lookupFlushPresentedAssembled = 0;
+    std::uint64_t lookupFlushOtherSingle = 0, lookupFlushOtherAssembled = 0;
+    std::uint64_t reserved = 0, reservedPresented = 0, reservedSource = 0, reserveCuts = 0, reserveGuards = 0, reserveSwapSplits = 0;
+    std::uint64_t reserveRefusedCensus = 0, reserveRefusedNoHelper = 0;
+    std::uint64_t reserveRefusedAssembled = 0, reserveRefusedNotPosted = 0, reserveRefusedTiledClear = 0;
+    std::uint64_t reservedAssembled = 0, reservedAssembledRefused = 0;
     // ResolvedTexture refusals by kNativeAliasMissNames; a fetch no resolve
     // covers, or one not admitted to the graph, counts in none.
     std::array<std::uint64_t, kNativeAliasMissNames.size()> aliasMisses{};
-    // The form misses among them by their first failing kNativeAliasFormNames condition.
     std::array<std::uint64_t, kNativeAliasFormNames.size()> aliasForms{};
-    bool                                                    castable = false; // config.castableGuestWords
+    bool                                                    castable = false;
 };
 
 class GuestReadTemplates;
 struct GuestReadSnapshot;
+
+struct UiHitCheck;
 
 class NativeFrameAssembler final : public completion::IDrawCompletion, public IGuestRenderSink
 {
@@ -336,47 +319,49 @@ public:
     NativeFrameAssembler(const NativeFrameAssembler&)            = delete;
     NativeFrameAssembler& operator=(const NativeFrameAssembler&) = delete;
 
-    // Routes the dispatcher's mode, admission and observers here. Its hooks
-    // capture this, so the assembler outlives that dispatcher and any hook
-    // still in flight, including after a timed-out RemoveNativeDrawDispatcher.
+    // Its hooks capture this, so the assembler outlives that dispatcher and any hook still in flight,
+    // including after a timed-out RemoveNativeDrawDispatcher.
     void          Attach(NativeDrawDispatchConfig& dispatch);
     std::uint64_t NumberOperation();
 
-    // The dispatcher seam; offline tests drive it directly.
     void Began(const NativeDrawSubmission& submission) noexcept;
-    // Builds a direct lowerer root that Began held, at its commit.
+    void BeganHit(const NativeDrawSubmission& submission, NativeDrawHit& hit) noexcept;
+    void JoinHit(NativeDrawHit& hit, NativeDrawHitPrepared& prepared) noexcept;
+    void PrepareHit(const NativeDrawHit& hit, const NativeDrawHitPrepared& prepared, NativeDrawHitResult& out) noexcept;
+    enum class LaneBegin : std::uint8_t
+    {
+        Ready,
+        Mode,
+        Draft,
+        Target,
+        EndedSet, // an untiled multi-target draw: Began checks the ended set, which drains first
+    };
+    // Anything but Ready changes nothing.
+    LaneBegin                       BeginLane(const NativeDrawSubmission& submission) noexcept;
+    bool                            LaneDecoded() const noexcept;
+    void                            ReplayLaneQueries(const SceneQueryCounts& counts) noexcept;
+    void                            AbandonLane() noexcept;
+    bool                            FinishLane(NativeDrawHit& hit, const NativeDrawSubmission& submission) noexcept;
+    void                            RejectLane() noexcept;
     void                            Committed(const NativeDrawSubmission& submission) noexcept;
     std::optional<NativeDrawReason> Admit(const NativeDrawSubmission& submission) const noexcept;
-    // A rejected draw that began here copies its family refusal detail to
-    // `refusal`, empty when the families gave none.
-    std::uint64_t Recorded(const NativeDrawSubmission& submission, std::optional<NativeDrawReason> verdict, std::string* refusal = nullptr) noexcept;
-    std::uint64_t Clear(const GuestClear& clear, std::string& error) override;
-    std::uint64_t Resolve(const GuestTarget& target, const GuestResolveCopy& copy, bool frontbuffer, bool& partial, std::string& error) override;
-    void          ClearUnreadable(const std::optional<GuestTarget>& decoded) override;
-    void          ResolveUnmodeled(const std::optional<GuestResolveCopy>& copy) override;
-    // The scanout shape outside a tiled texture pass: once a pass's depth
-    // tile opened it, its color tiles from the presented surface are
-    // textures, as pass 3's are. The tiled scanout pair has no depth tile.
-    bool ScanoutCandidate(const GuestTarget& target, const GuestResolveCopy& copy) const override;
-    // Hands the open epoch's drawing thread to the caller.
-    void DeviceAcquired() noexcept override;
-    // A guest write to physical memory that a watchWrites notice reported.
-    // Safe from any thread, including a memory access handler. It also ends
-    // the watch of any mirrored read the range overlaps.
+    std::uint64_t                   Recorded(const NativeDrawSubmission& submission, std::optional<NativeDrawReason> verdict, std::string* refusal = nullptr) noexcept;
+    std::uint64_t                   Clear(const GuestClear& clear, std::string& error) override;
+    std::uint64_t                   Resolve(const GuestTarget& target, const GuestResolveCopy& copy, bool frontbuffer, bool& partial, std::string& error) override;
+    void                            ClearUnreadable(const std::optional<GuestTarget>& decoded) override;
+    void                            ResolveUnmodeled(const std::optional<GuestResolveCopy>& copy) override;
+    bool                            ScanoutCandidate(const GuestTarget& target, const GuestResolveCopy& copy) const override;
+    void                            DeviceAcquired() noexcept override;
+    // Safe from any thread, including a memory access handler. It also ends the watch of any mirrored
+    // read the range overlaps.
     void GuestWrote(std::uint32_t physical, std::uint32_t length) noexcept;
     // End the watch of mirrored reads the ledger's host write overlaps; while
     // one is between them, no mirrored read is watched again, so none is
     // trusted over bytes the write may not have reached.
-    void HostWriting(std::uint32_t physical, std::uint32_t length) noexcept override;
-    void HostWrote(std::uint32_t physical, std::uint32_t length) noexcept override;
-    // The SDK's physical memory invalidation callback, with the assembler as
-    // its context: reports the write and permits unwatching only the pages it
-    // names, so another watched range keeps its notice.
+    void                                           HostWriting(std::uint32_t physical, std::uint32_t length) noexcept override;
+    void                                           HostWrote(std::uint32_t physical, std::uint32_t length) noexcept override;
     static std::pair<std::uint32_t, std::uint32_t> WriteNotice(void* context, std::uint32_t physical, std::uint32_t length, bool exact) noexcept;
 
-    // ReadResolved overlays pending images in op order after
-    // submission/readback, without assembler locks. Retry/readback waits are
-    // bounded; blocking source submission or swap-held submission lock is not.
     struct ReadResolvedTrace
     {
         bool          overlapped = false, flushed = false;
@@ -384,123 +369,122 @@ public:
         std::uint64_t lockNanoseconds = 0;
     };
 
-    bool ReadResolved(std::uint32_t                                     address,
-                      std::uint32_t                                     size,
-                      const std::function<std::vector<std::uint8_t>()>& read,
-                      std::vector<std::uint8_t>&                        bytes,
-                      std::string&                                      error,
-                      ReadResolvedTrace*                                trace = nullptr);
-    // view reads validated guest memory only when no unwritten image overlays
-    // the range; otherwise it refreshes through ReadResolved.
-    bool ReadResolved(std::uint32_t                                         address,
-                      std::uint32_t                                         size,
-                      const std::function<std::span<const std::uint8_t>()>& view,
-                      GuestBytes&                                           bytes,
-                      std::string&                                          error,
-                      ReadResolvedTrace*                                    trace = nullptr);
-    // flushed marks an unwritten image lacking image or held readback; the
-    // query reads no bytes and serves diagnostics.
+    bool              ReadResolved(std::uint32_t                                     address,
+                                   std::uint32_t                                     size,
+                                   const std::function<std::vector<std::uint8_t>()>& read,
+                                   std::vector<std::uint8_t>&                        bytes,
+                                   std::string&                                      error,
+                                   ReadResolvedTrace*                                trace = nullptr);
+    bool              ReadResolved(std::uint32_t                                         address,
+                                   std::uint32_t                                         size,
+                                   const std::function<std::span<const std::uint8_t>()>& view,
+                                   GuestBytes&                                           bytes,
+                                   std::string&                                          error,
+                                   ReadResolvedTrace*                                    trace = nullptr);
     ReadResolvedTrace ProbeResolved(std::uint32_t address, std::uint32_t size) const;
     // A view is empty over an unwritten resolve image; callers validate earlier
     // bytes by reading again.
     std::span<const std::uint8_t> ViewResolved(std::uint32_t address, std::uint32_t size, const std::function<std::span<const std::uint8_t>()>& view) const;
-    // The largest small-read size class.
-    static constexpr std::size_t kMirroredReadBytes = kNativeMirroredReadBytes;
+    static constexpr std::size_t  kMirroredReadBytes = kNativeMirroredReadBytes;
 
-    // Without config.surfaces, the family query misses as Unmodeled and never
-    // submits, waits, or peeks.
     std::optional<NativeResolvedTexture> ResolvedTexture(const std::array<std::uint32_t, 6>& fetch, std::uint64_t opMark, NativeResolvedTextureMiss& miss) noexcept;
 
     struct ReadMirrorStats
     {
-        // With config.timing, mirrored reads whose bytes equalled the
-        // previous read of the same range, and those that differed or had none.
-        std::uint64_t hits = 0, misses = 0, hitBytes = 0, missBytes = 0;
-        // The hits a watched range served without a compare.
-        std::uint64_t watchedHits = 0, watchedHitBytes = 0;
-        // Bytes of live mirror buffers, always counted.
-        std::uint64_t retainedBytes = 0;
-        // Timing buckets copied unmirrored reads below 4 KiB, 64 KiB, 256 KiB,
-        // and 1 MiB.
+        std::uint64_t                               hits = 0, misses = 0, hitBytes = 0, missBytes = 0;
+        std::uint64_t                               watchedHits = 0, watchedHitBytes = 0;
+        std::uint64_t                               retainedBytes = 0;
+        std::uint64_t                               mapped = 0, ordered = 0;
         static constexpr std::array<std::size_t, 4> kSmallReadLimits{ std::size_t(4) << 10, std::size_t(64) << 10, std::size_t(256) << 10, kMirroredReadBytes };
         std::array<std::uint64_t, 4>                smallReads{}, smallBytes{};
     };
 
     ReadMirrorStats ReadMirror() const;
+    void            SeamReadMirror(std::size_t bytes) noexcept;
+    void            SeamFailMirrorOrderInsert(bool fail) noexcept;
+
+    // True when no helper runs or its loop returned by the deadline; the destructor still joins the
+    // thread. Irreversible.
+    bool StopFlushWorker(std::chrono::steady_clock::time_point deadline);
+
+    // For a close after the guests stopped and the flush worker stopped: no reader is left for the images.
+    // An image still being taken is left alone. `ok` is false when a hold could not be released.
+    // `failedWrites` counts held images that failed to encode or write, whose debt was retired then.
+    struct HeldRelease
+    {
+        bool          ok           = true;
+        std::size_t   released     = 0;
+        std::uint64_t failedWrites = 0;
+    };
+
+    HeldRelease ReleaseHeldImages() noexcept;
 
     NativeAssembledFrame       Swap(const NativeFrameSwap& swap) noexcept;
     std::optional<std::string> Failure() const;
-    // True once the completion source refused work because it is closing.
-    bool Stopped() const;
+    bool                       Stopped() const;
 
-    // Sequence fence submission uses one off-screen resolve frame or one
-    // segment; unready sources retry and failed submission fails the session.
-    completion::DrawFlush FlushThrough(std::uint64_t sequence) override;
-    // The completion source's value; zero without one.
-    std::uint64_t Completed() const override;
-    // With surfaces and image writes, live unlocked entries stay
-    // unencoded(take.held) until lock, owed ending or read. Older held images
-    // under a new write come first(take.before).
+    completion::DrawFlush      FlushThrough(std::uint64_t sequence) override;
+    std::uint64_t              Completed() const override;
     completion::GuestImageTake TakeGuestImage(std::uint64_t opMark) override;
-    // Held images stay: their records were applied.
-    void          DiscardGuestImagesThrough(std::uint64_t opMark) override;
-    void          GuestImageWritten(std::uint64_t opMark) override;
-    void          GuestImageSkipped(std::uint64_t opMark) override;
-    std::uint64_t LastSubmitted() const override;
+    void                       DiscardGuestImagesThrough(std::uint64_t opMark) override;
+    void                       GuestImageWritten(std::uint64_t opMark) override;
+    void                       GuestImageSkipped(std::uint64_t opMark) override;
+    void                       BindGuestImageDebt(std::shared_ptr<completion::GuestImageDebt> debt) override;
+    std::uint64_t              LastSubmitted() const override;
+#if REREVVED_DEVELOPER
+    bool HostStampsFor(std::uint64_t target, completion::HostStamps& out) const override;
+#endif
     // Lock-free; zero unless the config sets timing.
     NativeResolveGraphStats ResolveGraphStats() const noexcept;
     // The ledger's image-write gate, given once the ledger exists. Without
     // it no image is held. Call before draws start.
-    void SetGuestImageWrites(completion::GuestImageWrites writes);
-    // The ranges its draws' builds read, which a deferred draw captures.
-    GuestReadTemplates& ReadTemplates() const noexcept;
-    // Deferred builds that read outside their snapshot see mutable memory and
-    // are refused before admission.
-    void BeganSequenced(const NativeDrawSubmission& submission, const GuestReadSnapshot* snapshot) noexcept;
-    // Held resolve images beyond these are written when taken.
-    static constexpr std::size_t   kHeldImages = 128;
-    static constexpr std::uint64_t kHeldBytes  = std::uint64_t(128) << 20;
+    void                         SetGuestImageWrites(completion::GuestImageWrites writes);
+    GuestReadTemplates&          ReadTemplates() const noexcept;
+    void                         BeganSequenced(const NativeDrawSubmission& submission, const GuestReadSnapshot* snapshot) noexcept;
+    static constexpr std::size_t kDroppedImages = 16;
 
 private:
     struct State;
     NativeAssembledFrame assemble(const NativeFrameSwap& swap);
-    // Builds this thread's draft and checks the draw against its target.
-    void build(const NativeDrawSubmission& submission) noexcept;
+    void                 build(const NativeDrawSubmission& submission) noexcept;
+    NativeDrawHitMode    hitMode() const noexcept;
+    // It reads guest words and may throw, as inside build's try. `lane` is the scene lane's tail: its
+    // guest thread has no read snapshot, so the depth words may be read as one range.
+    void captureHitTail(NativeDrawHit& hit, const NativeDrawSubmission& submission, bool lane = false);
+    void captureHitBegin(NativeDrawHit& hit, bool lane);
+    void settleChecked(const NativeDrawSubmission& submission, std::shared_ptr<UiHitCheck> check) noexcept;
+    void settle(const NativeDrawSubmission& submission, const GuestWordReader& read, bool captured) noexcept;
+    void admitHit(NativeDrawHit& hit);
+    void beganSplitHit(NativeDrawHit& hit);
+    bool admitJoined(const NativeDrawHit& hit, const NativeDrawHitPrepared& prepared, std::string& detail, std::shared_ptr<const NativeDrawReplayAdmission>& admission, std::shared_ptr<const NativeDrawReplayRecipe>& refused, bool& leaned, std::unique_ptr<NativeDrawReplayRecipe>& rebuilt, bool offTurn = false) const;
+    void takePrepared(NativeDrawHit& hit, NativeDrawHitPrepared& prepared);
+    void verifyDirect(NativeDrawHit& hit, bool leaned, const NativeDrawHitPrepared* prepared);
     // Sets resolveOwed when it submitted a resolve and another through
     // `sequence` remains.
-    std::uint64_t flush(std::uint64_t sequence, std::string& error, bool& retry, bool& resolveOwed);
-    // Under swapMutex. Records the span's fence; `work` is its first operation
-    // with host work, or zero. A closing source sets Stopped and returns zero.
-    std::uint64_t submit(NativeCompletionSpan span, std::uint64_t work, std::string& error);
-    // Census mode, under swapMutex: drops a failed epoch's segment chain and
-    // ends the segments the source still holds with a terminal frame.
-    void abandonEpoch(std::uint64_t epoch);
-    // TakeGuestImage with the registry and the ledger's gate.
+    // `onlyEpoch`: do nothing unless that many epochs have closed and work through `sequence` is owed.
+    std::uint64_t flush(std::uint64_t sequence, std::string& error, bool& retry, bool& resolveOwed, const std::uint64_t* onlyEpoch = nullptr);
+    // Caller holds swapMutex. `work` is the span's first operation with host work, or zero. A closing
+    // source sets Stopped and returns zero.
+    std::uint64_t              submit(NativeCompletionSpan span, std::uint64_t work, std::string& error);
+    void                       abandonEpoch(std::uint64_t epoch);
     completion::GuestImageTake takeHeld(std::uint64_t mark);
     std::unique_ptr<State>     state;
 };
 
-// The M1a panel boundary: 0x826A3568 from its two callers, stride 8.
+// 0x826A3568 from its two callers, stride 8.
 bool ReadSolidPanelInputs(const NativeDrawSubmission& submission, const ReadMemory& read, SolidDrawInputs& inputs, std::string& error);
 bool BuildSolidPanelDraw(const SolidDrawInputs& inputs, const NativeGameplayShaderInterface& shader, NativeDrawReplayRecipe& draw, std::string& detail);
 
 NativeFrameDrawBuilder MakeSolidPanelDrawBuilder(ReadMemory read, std::shared_ptr<const NativeGameplayShaderInterface> shader);
-// Rejected-draw diagnostics:hook/caller, UP stride(indexed r1+84, nonindexed
-// r7), shader objects, PS word digest, texture fetch 0(G+0x480). Name
-// unreadable fields, never guess.
-std::string DescribeNativeDrawSubmission(const NativeDrawSubmission& submission, const ReadMemory& read);
-// Patched VS digest reads required G+0x3198/G+0x3194 objects;
-// native_draw_shader_words.cpp owns the patch model.
-bool ReadNativeDrawShaderWords(const NativeDrawSubmission& submission, const ReadMemory& read, NativeDrawShaderWords& words, std::string& error);
-// Use raw view for virtual ranges or while assembler is null; otherwise
-// physical ranges use ViewResolved. Exceptions from raw return an empty span.
+// Rejected-draw diagnostics: hook, caller, UP stride (indexed r1+84, nonindexed r7), shader objects, PS
+// word digest, texture fetch 0 (G+0x480). Unreadable fields are named, never guessed; without a reader
+// the guest fields are not_read.
+std::string     DescribeNativeDrawSubmission(const NativeDrawSubmission& submission, const ReadMemory& read);
+bool            ReadNativeDrawShaderWords(const NativeDrawSubmission& submission, const ReadMemory& read, NativeDrawShaderWords& words, std::string& error);
 GuestMemoryView MakeResolvedGuestView(std::function<const NativeFrameAssembler*()> assembler, GuestMemoryView raw);
 
-// Virtual guest ranges a draw build read, (address, size), in read order.
 using GuestReadSet = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
 
-// CPU-side build bytes are captured; GPU-lifetime bytes are read physically and
-// not held.
 struct GuestReadSnapshot
 {
     struct Range
@@ -509,10 +493,9 @@ struct GuestReadSnapshot
         std::vector<std::uint8_t> bytes;
     };
 
-    std::vector<Range> ranges; // by address, disjoint
+    std::vector<Range> ranges;
+    std::uint64_t      shaderEpoch = 0;
 
-    // The held bytes of [address, address + size), or an empty span when no
-    // one range holds all of them.
     std::span<const std::uint8_t> Find(std::uint64_t address, std::uint64_t size) const noexcept;
     std::uint64_t                 Bytes() const noexcept;
 };
@@ -528,9 +511,9 @@ public:
     GuestReadSnapshotScope(const GuestReadSnapshotScope&)            = delete;
     GuestReadSnapshotScope& operator=(const GuestReadSnapshotScope&) = delete;
 
-    // A virtual read under the innermost scope: the snapshot's bytes, or
-    // nullopt for guest memory (late when the scope has a snapshot).
     static std::optional<std::span<const std::uint8_t>> View(std::uint64_t address, std::uint64_t size) noexcept;
+    static std::optional<std::span<const std::uint8_t>> Held(std::uint64_t address, std::uint64_t size) noexcept;
+    static std::optional<std::uint64_t>                 CleanEpoch() noexcept;
 
     std::uint64_t Late() const noexcept
     {
@@ -544,33 +527,20 @@ private:
     GuestReadSnapshotScope*  outer;
 };
 
-// `read` with its virtual reads and views served through the scope above;
-// with no scope open it reads as `read` does.
 ReadMemory SnapshotReads(ReadMemory read);
+ReadMemory HeldReads(ReadMemory read);
 
-// Identity(hook/caller/shader/declaration) learns merged ranges for next
-// Capture plus dynamic reads. Excluded/overbound/UP draws never capture; UP
-// builds before guest reuses caller memory.
 class GuestReadTemplates
 {
 public:
     GuestReadTemplates();
     ~GuestReadTemplates();
 
-    // Adds what one build of `submission` read, `late` of them outside its
-    // snapshot; reads inside `dynamic` are left to DynamicReads.
-    void Learn(const NativeDrawSubmission& submission, const GuestReadSet& reads, std::uint64_t late = 0, const GuestReadSet& dynamic = {});
-    // Ends the capture of the identity's draws.
-    void Exclude(const NativeDrawSubmission& submission);
-    // The ranges a draw's own state names, which differ between draws of
-    // one identity: an indexed buffer draw's index buffer header (the
-    // object at G+0x3094). `read` reads one guest word.
+    void                Learn(const NativeDrawSubmission& submission, const GuestReadSet& reads, std::uint64_t late = 0, const GuestReadSet& dynamic = {});
+    void                Exclude(const NativeDrawSubmission& submission);
     static GuestReadSet DynamicReads(const NativeDrawSubmission& submission, const std::function<bool(std::uint32_t, std::uint32_t&)>& read);
-    // Reads deferred builds made outside their snapshots, in all.
-    std::uint64_t LateReads() const noexcept;
-    // False when the identity has no template, outgrew it, or a range has
-    // no view; `snapshot` is then unspecified.
-    bool Capture(const NativeDrawSubmission& submission, const GuestMemoryView& view, GuestReadSnapshot& snapshot) const;
+    std::uint64_t       LateReads() const noexcept;
+    bool                Capture(const NativeDrawSubmission& submission, const GuestMemoryView& view, GuestReadSnapshot& snapshot) const;
 
     static constexpr std::size_t   kMaxRanges  = 64;
     static constexpr std::uint64_t kMaxBytes   = 64 * 1024;

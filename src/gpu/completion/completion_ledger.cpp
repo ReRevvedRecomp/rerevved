@@ -1,7 +1,12 @@
 #include "completion_ledger.h"
 
+#include "gpu/diagnostics/wait_windows.h"
+#include "gpu/guest_d3d/ring_stubs.h"
+
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <format>
 #include <map>
@@ -25,28 +30,28 @@ using guest_d3d::NativeDrawReason;
 struct Record
 {
     ProgressKind   kind     = ProgressKind::Unmodeled;
-    std::uint32_t  address  = 0; // emitter, call site or draw caller
-    std::uint32_t  target   = 0; // physical block or word
-    std::uint32_t  value    = 0; // fence, callback, scratch value, wait reference or resolve destination
-    std::uint32_t  extra    = 0; // fence cursor or callback parameter
-    std::uint32_t  flags    = 0; // normalized 0x8269BF40 flags
-    std::uint32_t  mask     = 0; // callback CPU mask
-    std::uint64_t  sequence = 0; // dispatcher draw sequence
+    std::uint32_t  address  = 0;
+    std::uint32_t  target   = 0;
+    std::uint32_t  value    = 0;
+    std::uint32_t  extra    = 0;
+    std::uint32_t  flags    = 0;
+    std::uint32_t  mask     = 0;
+    std::uint64_t  sequence = 0;
     NativeDrawHook hook     = NativeDrawHook::IndexedBuffer;
-    bool           pending  = false; // a draw without its verdict, or a resolve awaiting its swap
-    bool           skipped  = false; // census mode: unowned, so its guest effect is not applied
+    bool           pending  = false;
+    bool           skipped  = false;
 };
 
 struct Span
 {
     std::uint64_t                  id = 0;
     std::vector<Record>            records;
-    std::optional<std::uint32_t>   writePointer;   // set by the kick that closes the span
-    bool                           sealed = false; // closed by a Silent submit: retires on host completion, no RPTR
-    std::optional<std::uint32_t>   deferred;       // physical segment the worker must submit first
+    std::optional<std::uint32_t>   writePointer;
+    bool                           sealed = false;
+    std::optional<std::uint32_t>   deferred;
     std::uint32_t                  deferredDwords = 0;
-    std::uint64_t                  kickOrder      = 0; // order of the kick that set writePointer
-    std::optional<std::uint64_t>   startsList;         // the tiled list its 0x826AC32C callback starts
+    std::uint64_t                  kickOrder      = 0;
+    std::optional<std::uint64_t>   startsList;
     std::optional<std::thread::id> thread;
     std::uint32_t                  pending = 0;
     std::string                    unowned;
@@ -55,11 +60,16 @@ struct Span
     std::uint64_t                  lastAdmitted = 0, hostTarget = 0;
     bool                           flushed = false;
     std::size_t                    applied = 0;
-    std::string                    flushWait; // why the last flush asked to be retried
-    std::uint8_t                   stage = 0; // callback progress within records[applied]
+    std::string                    flushWait;
+    std::uint8_t                   stage = 0;
+#if REREVVED_DEVELOPER
+    struct Trace
+    {
+        std::uint64_t fenceAt = 0, closed = 0, front = 0, flushed = 0, lastIncomplete = 0, seen = 0, written = 0;
+    } trace;
+#endif
 };
 
-// A submit waiting for the 0x8269B900 kick that follows it on this thread.
 struct PendingSubmit
 {
     std::uint32_t physical = 0, dwords = 0, site = 0;
@@ -71,13 +81,15 @@ struct PendingSubmit
 // thread, so a later thread that reuses a host thread id inherits none of it.
 struct ThreadMarks
 {
-    std::set<std::uint64_t>                replay; // ledgers that saw this thread replay
+    std::set<std::uint64_t>                replay;
     std::map<std::uint64_t, PendingSubmit> pending;
 };
 
 thread_local ThreadMarks threadMarks;
 
 std::atomic<std::uint64_t> nextLedgerId{ 1 };
+std::atomic<bool>          eventSerialOn{ false };
+std::atomic<bool>          drawRunsInUse{ false };
 
 std::string describe(const Record& record)
 {
@@ -86,9 +98,6 @@ std::string describe(const Record& record)
     return std::format("{} at {:#010x}", ProgressKindName(record.kind), record.address);
 }
 
-// Publishes a resolve image: whole when it has no runs, otherwise one write per
-// run so destination padding keeps its old bytes. Runs are checked before the
-// first write; a failing write stops the rest, and earlier runs stay written.
 bool writeGuestImage(IGuestProgressSink& sink, const guest_d3d::GuestResolveImage& image)
 {
     if (image.runs.empty())
@@ -107,8 +116,6 @@ bool writeGuestImage(IGuestProgressSink& sink, const guest_d3d::GuestResolveImag
     return true;
 }
 
-// A census form's key. Decimal counters after these words differ per
-// operation or epoch, so they collapse; every other text stays significant.
 std::string censusKey(const LedgerFailure& failure)
 {
     static constexpr std::string_view kCounters[] = { "op mark ", "discard point ", "epoch ", "recorded ", "through " };
@@ -131,6 +138,68 @@ std::string censusKey(const LedgerFailure& failure)
 }
 
 } // namespace
+
+const char* LedgerSiteName(std::size_t site) noexcept
+{
+    static constexpr const char* kNames[kLedgerSiteCount] = {
+        "Unknown",
+        "CensusDrain",
+        "InvalidateState",
+        "Fence",
+        "Callback",
+        "ScratchWrite",
+        "GpuTimestamp",
+        "GpuWait",
+        "BeginDraw",
+        "ReopenDraw",
+        "FinishDraw",
+        "DetachDraw",
+        "AbandonDraw",
+        "BeginDrawRun",
+        "SealDrawRun",
+        "SettleDrawRunPrefix",
+        "CancelDrawRun",
+        "Resolve",
+        "AwaitingResolveCopy",
+        "FinishResolve",
+        "Clear",
+        "Unmodeled",
+        "Barrier",
+        "Swap",
+        "Kick",
+        "TiledProgress",
+        "TiledSegment",
+        "BeginTiledList",
+        "Defer",
+        "MarkReplayThread",
+        "Suspend",
+        "Resume",
+        "AcquireDevice",
+        "ReleaseDevice",
+        "BeginDeviceOwnerSwap",
+        "EndDeviceOwnerSwap",
+        "ReplaySubmit",
+        "DirectSubmit",
+        "SilentSubmit",
+        "RequestFence",
+        "Fail",
+        "CloseEpoch",
+        "RegisterWriteback",
+        "Pump",
+        "BeginClose",
+        "Close",
+        "WithImageWrites",
+        "Snapshot",
+        "Outstanding",
+        "AwaitingWritebackRegistration",
+        "Failure",
+        "Census",
+        "TrySnapshot",
+        "TryOutstanding",
+        "BeginDetachedDraw"
+    };
+    return site < kLedgerSiteCount ? kNames[site] : "Unknown";
+}
 
 const char* ProgressKindName(ProgressKind kind) noexcept
 {
@@ -162,6 +231,33 @@ const char* ProgressKindName(ProgressKind kind) noexcept
     return "unknown";
 }
 
+constexpr bool invalidatesIdle(LedgerSite site) noexcept
+{
+    switch (site)
+    {
+        case LedgerSite::Pump:
+        case LedgerSite::Snapshot:
+        case LedgerSite::Outstanding:
+        case LedgerSite::TrySnapshot:
+        case LedgerSite::TryOutstanding:
+        case LedgerSite::Failure:
+        case LedgerSite::Census:
+        case LedgerSite::CensusDrain:
+        case LedgerSite::WithImageWrites:
+        case LedgerSite::AwaitingResolveCopy:
+        case LedgerSite::AwaitingWritebackRegistration:
+        case LedgerSite::BeginDraw:
+        case LedgerSite::BeginDetachedDraw:
+        case LedgerSite::ReopenDraw:
+        case LedgerSite::FinishDraw:
+        case LedgerSite::DetachDraw:
+        case LedgerSite::AbandonDraw:
+            return false;
+        default:
+            return true;
+    }
+}
+
 struct CompletionLedger::State
 {
     struct FrontbufferResolve
@@ -171,38 +267,233 @@ struct CompletionLedger::State
         std::uint32_t destination = 0;
     };
 
-    LedgerConfig                                                     config;
-    mutable std::mutex                                               mutex;
-    std::mutex                                                       imageWrites;
-    std::mutex                                                       pumping;
+    LedgerConfig                                                               config;
+    mutable std::mutex                                                         mutex;
+    std::mutex                                                                 imageWrites;
+    std::mutex                                                                 pumping;
+    mutable std::mutex                                                         pollGate;
+    mutable std::atomic<std::uint64_t>                                         pollGateWaits{ 0 };
+    std::atomic<std::uint8_t>                                                  holder{ 0 };
+    std::array<std::atomic<std::uint64_t>, kLedgerSiteCount>                   beginContendedBy{};
+    std::array<std::atomic<std::uint64_t>, kLedgerSiteCount>                   beginWaitNs{};
+    std::atomic<std::uint64_t>                                                 beginContended{ 0 };
+    std::map<std::uint64_t, std::shared_ptr<CompletionLedger::DrawRunControl>> liveRuns;
+    // Spans up to this id are gone to runs: a reset or close dropped them. Read without the lock by a
+    // run draw's settle, so the hit of a dropped run frees without entering the ledger.
+    std::atomic<std::uint64_t> runsDeadThrough{ 0 };
+    std::uint32_t              runGeneration = 0;
+    // The text of the one failure that must not allocate (failBookkeeping): two copies built with the ledger, one
+    // moved into `failure` and one into the raised report.
+    std::string bookkeepingText[2]{ "draw_run_bookkeeping_failed: out of memory", "draw_run_bookkeeping_failed: out of memory" };
+
+    static std::uint64_t runKey(std::uint64_t span, std::size_t index) noexcept
+    {
+        return (span << 32) | static_cast<std::uint64_t>(index & 0xFFFFFFFFU);
+    }
+
+    std::uint64_t   eventSerial = 0;
+    std::thread::id serialThread;
+
+    void bumpEventSerial()
+    {
+        if (eventSerialOn.load(std::memory_order_relaxed)) [[unlikely]]
+            ++eventSerial;
+    }
+
+    void serialsBefore(EventSerials* serials)
+    {
+        if (!serials)
+            return;
+        serials->before = eventSerial;
+        if (serials->trackThread)
+        {
+            const auto self        = std::this_thread::get_id();
+            serials->threadChanged = serialThread != self;
+            serialThread           = self;
+        }
+    }
+
+    std::atomic<std::uint64_t> change{ 0 };
+    std::atomic<std::uint64_t> pumpSkipped{ 0 };
+    // What the last full pass that ended on a host wait saw: a seqlock, written by the thread in
+    // Pump under `pumping`, read by Pump before it takes `pumping`.
+    std::atomic<std::uint64_t> idleSeq{ 0 }, idleTarget{ 0 }, idleChange{ 0 };
+    std::atomic<bool>          idleValid{ false };
+    std::atomic<std::uint64_t> tagBumps{ 0 };
+
+    void bumpChange() noexcept
+    {
+        if (config.pumpIdleSkip)
+            change.fetch_add(1, std::memory_order_release);
+    }
+
+    void setIdle(bool valid, std::uint64_t target, std::uint64_t seen) noexcept
+    {
+        const auto seq = idleSeq.load(std::memory_order_relaxed);
+        idleSeq.store(seq + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        idleValid.store(valid, std::memory_order_relaxed);
+        idleTarget.store(target, std::memory_order_relaxed);
+        idleChange.store(seen, std::memory_order_relaxed);
+        idleSeq.store(seq + 2, std::memory_order_release);
+    }
+
+    bool idleSkippable(std::uint64_t& recordSeq, std::uint64_t& recordChange) const
+    {
+        const auto seq = idleSeq.load(std::memory_order_acquire);
+        if (seq & 1)
+            return false;
+        const bool          valid  = idleValid.load(std::memory_order_relaxed);
+        const std::uint64_t target = idleTarget.load(std::memory_order_relaxed);
+        const std::uint64_t seen   = idleChange.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (!valid || idleSeq.load(std::memory_order_relaxed) != seq || change.load(std::memory_order_acquire) != seen)
+            return false;
+        recordSeq    = seq;
+        recordChange = seen;
+        try
+        {
+            const auto gate = lockGate();
+            return config.draws->Completed() < target;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    // Every ledger-side read of the source's completion count goes through here with the option on, so one poll cannot
+    // take the source's try-lock from another. Lock order: ledger mutex, then pollGate. `held` means the caller owns the gate.
+    std::uint64_t completedGated(bool held = false) const
+    {
+        if (!config.pumpIdleSkip || held)
+            return config.draws->Completed();
+        const auto gate = lockGate();
+        return config.draws->Completed();
+    }
+
+    std::unique_lock<std::mutex> lockGate() const
+    {
+        std::unique_lock gate(pollGate, std::try_to_lock);
+        if (!gate.owns_lock())
+        {
+            pollGateWaits.fetch_add(1, std::memory_order_relaxed);
+            gate.lock();
+        }
+        return gate;
+    }
+
+    // Pump's first step, before `pumping` and pumpOwner, so an epoch close never sees a pump in
+    // progress that is only polling. True when the pass is skipped.
+    bool trySkipPass()
+    {
+        if (!config.pumpIdleSkip)
+            return false;
+#if REREVVED_DEVELOPER
+        const auto passStart = now();
+#endif
+        std::uint64_t recordSeq = 0, recordChange = 0;
+        if (!idleSkippable(recordSeq, recordChange))
+            return false;
+        pumpSkipped.fetch_add(1, std::memory_order_relaxed);
+#if REREVVED_DEVELOPER
+        if (const auto previous = lastPassEnd.load(std::memory_order_relaxed))
+            guest_d3d::CountFenceSleep(lastReason.load(std::memory_order_relaxed), lastEarlier.load(std::memory_order_relaxed), guest_d3d::FenceWaitOverlap(previous, passStart));
+        // Only while the record read is still current, so a poll that raced an epoch drop does not stamp.
+        if (idleSeq.load(std::memory_order_acquire) == recordSeq && change.load(std::memory_order_acquire) == recordChange)
+            skipIncomplete.store(now(), std::memory_order_relaxed);
+        const auto passEnd = now();
+        guest_d3d::CountFencePumpBusy(guest_d3d::FenceWaitOverlap(passStart, passEnd));
+        guest_d3d::CountFenceBlock(lastReason.load(std::memory_order_relaxed), lastEarlier.load(std::memory_order_relaxed), guest_d3d::FenceWaitOpen());
+        lastPassEnd.store(passEnd, std::memory_order_relaxed);
+#endif
+        return true;
+    }
+#if REREVVED_DEVELOPER
+    std::atomic<std::uint64_t> skipIncomplete{ 0 };
+#endif
+
+    struct Tag
+    {
+        State&       state;
+        std::uint8_t previous = 0;
+        const bool   on;
+
+        Tag(State& s, LedgerSite site)
+        : state(s)
+        , on(s.config.beginContention)
+        {
+            if (s.config.pumpIdleSkip && invalidatesIdle(site))
+            {
+                s.change.fetch_add(1, std::memory_order_release);
+                s.tagBumps.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!on)
+                return;
+            previous = state.holder.load(std::memory_order_relaxed);
+            state.holder.store(static_cast<std::uint8_t>(site), std::memory_order_relaxed);
+        }
+
+        ~Tag()
+        {
+            if (on)
+                state.holder.store(previous, std::memory_order_relaxed);
+        }
+    };
+
+    void waitContended(std::unique_lock<std::mutex>& lock)
+    {
+        const auto site = std::min<std::size_t>(holder.load(std::memory_order_relaxed), kLedgerSiteCount - 1);
+        beginContended.fetch_add(1, std::memory_order_relaxed);
+        beginContendedBy[site].fetch_add(1, std::memory_order_relaxed);
+        const auto start = std::chrono::steady_clock::now();
+        lock.lock();
+        const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        beginWaitNs[site].fetch_add(static_cast<std::uint64_t>(waited), std::memory_order_relaxed);
+    }
+
+    // The thread inside Pump, so a re-entrant epoch close never waits for itself.
+    std::atomic<std::thread::id>                                     pumpOwner;
     std::map<std::thread::id, std::pair<std::uint64_t, std::size_t>> openResolves;
-    std::deque<Span>                                                 spans; // back() is the open span
+    std::deque<Span>                                                 spans;
     std::uint64_t                                                    nextSpan = 1;
     std::map<std::thread::id, std::pair<std::uint64_t, std::size_t>> openDraws;
-    std::vector<FrontbufferResolve>                                  frontbuffer;
-    std::uint32_t                                                    writeback    = 0;
-    bool                                                             closed       = false;
-    bool                                                             epochPartial = false;
-    std::optional<LedgerFailure>                                     failure;
+
+    struct DrawSlot
+    {
+        std::thread::id thread;
+        std::uint64_t   span  = 0;
+        std::size_t     index = 0;
+        bool            open  = false;
+    };
+
+    std::vector<DrawSlot>           drawSlots;
+    std::vector<FrontbufferResolve> frontbuffer;
+    std::uint32_t                   writeback = 0;
+    bool                            closed    = false;
+    bool                            closing   = false;
+    bool                            settling  = false;
+    // Held images not yet settled by their holder; the debt survives an epoch
+    // close, since the assembler keeps the images. Shared with the holder.
+    std::shared_ptr<GuestImageDebt> imageDebt    = std::make_shared<GuestImageDebt>();
+    bool                            epochPartial = false;
+    std::optional<LedgerFailure>    failure;
     // The failing record's span; it and every later span never release.
-    std::optional<std::uint64_t> failedSpan;
-    LedgerSnapshot               stats;
-    // Census forms in first-seen order, their index by key, and forms not yet reported.
+    std::optional<std::uint64_t>       failedSpan;
+    LedgerSnapshot                     stats;
     std::vector<CensusForm>            census;
     std::map<std::string, std::size_t> censusIndex;
     std::vector<LedgerFailure>         censusFresh;
+    // Whether censusFresh may be nonempty; written under mutex, read without it.
+    std::atomic<bool> censusPending{ false };
 
-    // A record emitted into an EndTiling side buffer, released with the span
-    // that submits that buffer. The first-pass callback has no buffer until
-    // the 0x826AC32C callback names the worker-kick buffer.
     struct Held
     {
         std::optional<std::uint32_t> buffer;
         Record                       record;
-        std::optional<std::uint64_t> list; // the tiled list a 0x826AC32C callback starts
+        std::optional<std::uint64_t> list;
     };
 
-    // One BeginTiling..EndTiling list: physical segment -> dwords.
     struct TiledList
     {
         std::uint64_t                          id = 0;
@@ -215,27 +506,45 @@ struct CompletionLedger::State
         std::uint64_t order   = 0;
     };
 
-    const std::uint64_t id          = nextLedgerId++;
-    std::uint64_t       submitEpoch = 0; // pending submits from an earlier epoch are void
-    // Lists recorded and not yet retired, oldest first. The worker replays only
-    // the active list: the newest whose callback buffer was submitted.
+    const std::uint64_t          id          = nextLedgerId++;
+    std::uint64_t                submitEpoch = 0;
     std::deque<TiledList>        lists;
     std::optional<std::uint64_t> activeList;
     std::uint64_t                nextList = 1;
     std::vector<Held>            held;
     // The newest replay kick; RPTR may pass it once nothing kicked before it is unreleased.
-    std::optional<ReplayPointer> replayPointer;
-    std::uint64_t                kicks     = 0;
-    std::uint32_t                timestamp = 0;
-    // Between device suspend and resume. The thread in a device-owner swap
-    // records as the device thread; it must swap before the bracket ends.
-    bool                           suspended = false;
-    std::optional<std::thread::id> ownerSwapThread;
-    bool                           ownerSwapSawSwap = false;
-    // The thread between AcquireDevice and ReleaseDevice; unset when released
-    // or before the first acquire.
-    std::optional<std::thread::id> deviceOwner;
-    bool                           epochWork = false; // a draw, clear or resolve since the last swap
+    std::optional<ReplayPointer>                      replayPointer;
+    std::uint64_t                                     kicks     = 0;
+    std::uint32_t                                     timestamp = 0;
+    bool                                              suspended = false;
+    std::optional<std::thread::id>                    ownerSwapThread;
+    bool                                              ownerSwapSawSwap = false;
+    std::optional<std::thread::id>                    deviceOwner;
+    bool                                              epochWork = false;
+    std::shared_ptr<CompletionLedger::DrawRunControl> openRun;
+
+#if REREVVED_DEVELOPER
+    std::array<std::pair<std::uint32_t, std::uint64_t>, 64> fenceSpans{};
+    std::size_t                                             fenceSpanNext = 0, fenceSpanCount = 0;
+    std::atomic<std::uint64_t>                              lastPassEnd{ 0 };
+    std::atomic<guest_d3d::FenceBlock>                      lastReason{ guest_d3d::FenceBlock::State };
+    std::atomic<bool>                                       lastEarlier{ false };
+
+    static std::uint64_t now() noexcept
+    {
+        return diagnostics::WaitWindows::Now();
+    }
+
+    struct ReleasedTrace
+    {
+        Span::Trace   trace;
+        std::uint64_t hostTarget = 0;
+        bool          draws      = false;
+    };
+
+    void                  noteFenceSpan(const ReleasedTrace& span) const;
+    guest_d3d::FenceBlock blockReason(const Span& front, bool hostWait, bool& earlier) const;
+#endif
 
     using Raised = std::optional<LedgerFailure>;
 
@@ -258,19 +567,94 @@ struct CompletionLedger::State
         return !closed && !failure;
     }
 
-    // Spans closed and fully owned before the failing one still release.
     bool releasable(const Span& span) const
     {
         return !closed && (!failedSpan || span.id < *failedSpan);
+    }
+
+    void releaseRunHold(CompletionLedger::DrawRunControl& run)
+    {
+        if (run.released || !(run.word.load(std::memory_order_acquire) & CompletionLedger::DrawRunControl::kSealed) ||
+            run.settled < (run.word.load(std::memory_order_acquire) >> 2))
+            return;
+        run.released = true;
+        if (auto* span = find(run.span); span && run.index < span->records.size() && span->records[run.index].pending)
+        {
+            span->records[run.index].pending = false;
+            --span->pending;
+        }
+    }
+
+    // Every ledger event calls this first, before reading or changing any state.
+    void sealRuns(Raised& raised)
+    {
+        bumpEventSerial();
+        if (!openRun)
+            return;
+        const auto run = std::move(openRun);
+        openRun.reset();
+        using Control = CompletionLedger::DrawRunControl;
+        run->word.fetch_or(Control::kSealed, std::memory_order_acq_rel);
+        if (run->thread != std::this_thread::get_id())
+        {
+            const auto limit    = std::chrono::steady_clock::now() + config.runPublishLimit;
+            bool       timedOut = false;
+            for (unsigned spins = 0; run->word.load(std::memory_order_acquire) & Control::kPublishing; ++spins)
+            {
+                std::this_thread::yield();
+                if ((spins & 0xFF) == 0xFF && std::chrono::steady_clock::now() > limit)
+                {
+                    // The producer may have published during the last yield: only a draw still unpublished now times out.
+                    timedOut = (run->word.load(std::memory_order_acquire) & Control::kPublishing) != 0;
+                    break;
+                }
+            }
+            // The one verdict of the timeout: the event that sealed raises it, like any failure, and
+            // its own notify delivers it after the lock.
+            if (timedOut && (config.failRunPublishTimeout || drawRunsInUse.load(std::memory_order_relaxed)))
+                fail(std::format("draw_run_publish_timeout: {} counted draws, one never published", run->word.load(std::memory_order_acquire) >> 2), ProgressKind::Draw, run->caller, run->span, raised);
+        }
+        releaseRunHold(*run);
     }
 
     void fail(std::string detail, ProgressKind kind, std::uint32_t address, std::uint64_t span, Raised& raised)
     {
         if (failure)
             return;
+        sealRuns(raised);
+        // A seal's own timeout may have failed the session already: that stays its one verdict.
+        if (failure)
+            return;
+        bumpChange();
         failure    = LedgerFailure{ std::move(detail), kind, address };
         failedSpan = span;
-        raised     = failure;
+        // The failure is set, so a throwing copy must still reach the app's callback: it gets the preallocated
+        // report instead of nothing.
+        try
+        {
+            raised = failure;
+        }
+        catch (...)
+        {
+            raised.emplace(LedgerFailure{ std::move(bookkeepingText[1]), kind, address });
+        }
+    }
+
+    // fail() for a run's bookkeeping that could not allocate: no formatting and no allocation, so it cannot itself
+    // fail; the session always ends. Under mutex.
+    void failBookkeeping(std::uint64_t span, std::uint32_t address, Raised& raised) noexcept
+    {
+        if (failure)
+            return;
+        if (openRun)
+        {
+            openRun->word.fetch_or(CompletionLedger::DrawRunControl::kSealed, std::memory_order_acq_rel);
+            openRun.reset();
+        }
+        bumpChange();
+        failure.emplace(LedgerFailure{ std::move(bookkeepingText[0]), ProgressKind::Draw, address });
+        failedSpan = span;
+        raised.emplace(LedgerFailure{ std::move(bookkeepingText[1]), ProgressKind::Draw, address });
     }
 
     bool censusing() const
@@ -278,7 +662,6 @@ struct CompletionLedger::State
         return config.mode == NativeDrawMode::Census;
     }
 
-    // Counts a census failure; a new form is queued for one report.
     void count(LedgerFailure failure)
     {
         auto key   = censusKey(failure);
@@ -294,18 +677,32 @@ struct CompletionLedger::State
             found = censusIndex.emplace(std::move(key), census.size()).first;
             census.push_back({ failure, 0 });
             censusFresh.push_back(std::move(failure));
+            if (config.reservedDrawSlot)
+                censusPending.store(true, std::memory_order_release);
         }
         ++census[found->second].count;
     }
 
-    // Strict mode fails the session at the first unowned record; skip mode
-    // leaves the span blocked for the completion-debt report. Census mode
-    // counts it, marks the record skipped and returns true: the span goes on.
     bool unown(Span& span, std::size_t index, std::string reason, bool alwaysFail, Raised& raised)
     {
+        bumpChange();
+        if (settling)
+        {
+            ++stats.epochSettleFaults;
+            return false;
+        }
         const Record record = index < span.records.size() ? span.records[index] : Record{};
         if (record.kind == ProgressKind::Unmodeled)
             stats.unmodeledEmitter = record.address;
+        if (closing && !alwaysFail)
+        {
+            if (span.unowned.empty())
+            {
+                span.unowned       = std::move(reason);
+                span.unownedRecord = index;
+            }
+            return false;
+        }
         if (!alwaysFail && censusing())
         {
             count({ std::move(reason), record.kind, record.address });
@@ -374,7 +771,6 @@ struct CompletionLedger::State
              raised);
     }
 
-    // Appends, in record order, the held records the submission of `buffer` carries.
     void attachHeld(Span& span, std::uint32_t buffer)
     {
         std::erase_if(held, [&](const Held& entry)
@@ -388,9 +784,6 @@ struct CompletionLedger::State
                       });
     }
 
-    // The submission of a span carrying a 0x826AC32C callback: the worker
-    // finished every older list before that buffer, chained last on the
-    // previous list, or submitted it directly while idle.
     void startList(const Span& span)
     {
         if (!span.startsList)
@@ -409,11 +802,9 @@ struct CompletionLedger::State
         return nullptr;
     }
 
-    // The open span for a guest-thread record. A record from a thread other
-    // than the span's fails the session; AcquireDevice hands the span over.
-    // While an EndTiling side buffer is held, only submissions may proceed.
     Span& admit(Raised& raised, ProgressKind kind, std::uint32_t address, bool allowHeld = false)
     {
+        sealRuns(raised);
         auto&      span   = spans.back();
         const auto thread = std::this_thread::get_id();
         onReplayThread(ProgressKindName(kind), kind, address, raised);
@@ -428,7 +819,6 @@ struct CompletionLedger::State
         return span;
     }
 
-    // Settles a pending draw record with its verdict.
     void settleDraw(Span& span, std::size_t index, std::uint64_t sequence, NativeDrawHook hook, std::uint32_t caller, std::optional<NativeDrawReason> verdict, std::string_view refusal, Raised& raised)
     {
         span.records[index].sequence = sequence;
@@ -437,7 +827,7 @@ struct CompletionLedger::State
         else
         {
             const bool skip = config.mode == NativeDrawMode::Skip;
-            if (config.mode != NativeDrawMode::Strict)
+            if (config.mode != NativeDrawMode::Strict && !closing)
                 ++stats.skipped[static_cast<std::size_t>(*verdict)];
             // Only a raster draw with no native route may be skipped; other
             // reasons carry guest effects or an unknown contract. Its shaders are not
@@ -456,9 +846,6 @@ struct CompletionLedger::State
         }
     }
 
-    // Return the detached pending record, or null when gone/nonpending. After
-    // failure, only spans before it still release and settle records; later
-    // spans clear records and remain held.
     Span* detached(const CompletionLedger::DetachedDraw& draw)
     {
         if (closed)
@@ -473,7 +860,6 @@ struct CompletionLedger::State
         return nullptr;
     }
 
-    // The record of the span's last admitted draw, for failure attribution.
     std::size_t admittedRecord(const Span& span) const
     {
         for (std::size_t index = span.records.size(); index-- > 0;)
@@ -487,6 +873,9 @@ struct CompletionLedger::State
     // thread proves the hook never ran for the open resolve.
     void abandonOpenResolve(Raised& raised)
     {
+        sealRuns(raised);
+        if (config.reservedDrawSlot && openResolves.empty())
+            return;
         const auto open = openResolves.find(std::this_thread::get_id());
         if (open == openResolves.end())
             return;
@@ -500,21 +889,115 @@ struct CompletionLedger::State
         unown(*span, index, "resolve_copy_not_captured", false, raised);
     }
 
+    void abandonStaleDraw(std::thread::id thread, Raised& raised)
+    {
+        const auto abandonStale = [&](std::uint64_t id, std::size_t staleIndex)
+        {
+            if (auto* span = find(id); span && span->records[staleIndex].pending)
+            {
+                span->records[staleIndex].pending = false;
+                --span->pending;
+                unown(*span, staleIndex, "draw_abandoned", false, raised);
+            }
+        };
+        if (config.reservedDrawSlot)
+        {
+            if (const auto stale = takeOpenDraw(thread))
+                abandonStale(stale->first, stale->second);
+        }
+        else if (const auto stale = openDraws.find(thread); stale != openDraws.end())
+        {
+            abandonStale(stale->second.first, stale->second.second);
+            openDraws.erase(stale);
+        }
+    }
+
+    std::optional<std::pair<std::uint64_t, std::size_t>> takeOpenDraw(std::thread::id thread)
+    {
+        if (config.reservedDrawSlot)
+        {
+            for (auto& slot : drawSlots)
+            {
+                if (slot.thread != thread)
+                    continue;
+                if (!slot.open)
+                    return std::nullopt;
+                slot.open = false;
+                return std::pair{ slot.span, slot.index };
+            }
+            return std::nullopt;
+        }
+        const auto found = openDraws.find(thread);
+        if (found == openDraws.end())
+            return std::nullopt;
+        const auto open = found->second;
+        openDraws.erase(found);
+        return open;
+    }
+
+    void beginOpenDraw(std::thread::id thread, std::uint64_t span, std::size_t index)
+    {
+        if (!config.reservedDrawSlot)
+        {
+            openDraws[thread] = { span, index };
+            return;
+        }
+        for (auto& slot : drawSlots)
+        {
+            if (slot.thread == thread)
+            {
+                slot = { thread, span, index, true };
+                return;
+            }
+        }
+        drawSlots.push_back({ thread, span, index, true });
+    }
+
+    bool beginDraw(NativeDrawHook hook, std::uint32_t caller, Raised& raised)
+    {
+        if (!accepting())
+            return false;
+        abandonOpenResolve(raised);
+        const auto thread = std::this_thread::get_id();
+        abandonStaleDraw(thread, raised);
+        auto&      span  = admit(raised, ProgressKind::Draw, caller);
+        const auto index = append(span, { .kind = ProgressKind::Draw, .address = caller, .hook = hook, .pending = true });
+        ++span.pending;
+        beginOpenDraw(thread, span.id, index);
+        return true;
+    }
+
     std::size_t append(Span& span, Record record)
     {
         if (record.kind == ProgressKind::Draw || record.kind == ProgressKind::Clear || record.kind == ProgressKind::Resolve)
             epochWork = true;
+#if REREVVED_DEVELOPER
+        if (record.kind == ProgressKind::Fence)
+        {
+            span.trace.fenceAt        = now();
+            fenceSpans[fenceSpanNext] = { record.value, span.id };
+            fenceSpanNext             = (fenceSpanNext + 1) % fenceSpans.size();
+            fenceSpanCount            = std::min(fenceSpanCount + 1, fenceSpans.size());
+        }
+#endif
         span.records.push_back(record);
+        bumpEventSerial();
         return span.records.size() - 1;
     }
 
-    // Returns the newest dropped Resolve op mark; zero when none was dropped.
-    std::uint64_t drop()
+    std::uint64_t drop(bool count, Raised& raised)
     {
+        sealRuns(raised);
+        bumpChange();
+        liveRuns.clear();
+        runsDeadThrough.store(nextSpan - 1, std::memory_order_release);
+#if REREVVED_DEVELOPER
+        skipIncomplete.store(0, std::memory_order_relaxed);
+#endif
         std::uint64_t resolved = 0;
         for (const auto& span : spans)
         {
-            if (span.writePointer || !span.records.empty())
+            if (count && (span.writePointer || !span.records.empty()))
                 ++stats.spansDropped;
             for (const auto& record : span.records)
                 if (record.kind == ProgressKind::Resolve)
@@ -522,6 +1005,8 @@ struct CompletionLedger::State
         }
         spans.clear();
         openDraws.clear();
+        for (auto& slot : drawSlots)
+            slot.open = false;
         frontbuffer.clear();
         openResolves.clear();
         ++submitEpoch;
@@ -532,6 +1017,38 @@ struct CompletionLedger::State
         epochPartial = false;
         openSpan();
         return resolved;
+    }
+
+    DrainTally unapplied() const
+    {
+        return unapplied(imageDebt->Held());
+    }
+
+    DrainTally unapplied(std::uint64_t images) const
+    {
+        DrainTally tally;
+        tally.replays = replayPointer.has_value();
+        tally.images  = images;
+        for (const auto& entry : held)
+        {
+            tally.callbacks += entry.record.kind == ProgressKind::Callback;
+            tally.resolves += entry.record.kind == ProgressKind::Resolve;
+            tally.held += entry.record.kind != ProgressKind::Callback && entry.record.kind != ProgressKind::Resolve;
+        }
+        for (const auto& span : spans)
+        {
+            if (span.writePointer || !span.records.empty())
+                ++tally.spans;
+            for (auto index = span.applied; index < span.records.size(); ++index)
+            {
+                const auto& record = span.records[index];
+                if (record.skipped)
+                    continue;
+                tally.callbacks += record.kind == ProgressKind::Callback;
+                tally.resolves += record.kind == ProgressKind::Resolve;
+            }
+        }
+        return tally;
     }
 
     // Outside both ledger locks, like FlushThrough: the draws side takes its own.
@@ -562,11 +1079,15 @@ struct CompletionLedger::State
 
     void notify(const Raised& raised)
     {
-        if (censusing() && config.census)
+        const bool skipDrain = config.reservedDrawSlot && !raised && !censusPending.load(std::memory_order_acquire);
+        if (censusing() && config.census && !skipDrain)
         {
             std::vector<LedgerFailure> fresh;
             {
                 std::lock_guard lock(mutex);
+                Tag             tag(*this, LedgerSite::CensusDrain);
+                if (config.reservedDrawSlot)
+                    censusPending.store(false, std::memory_order_relaxed);
                 fresh.swap(censusFresh);
             }
             for (const auto& form : fresh)
@@ -591,8 +1112,133 @@ struct CompletionLedger::State
         }
     }
 
-    // Applies span effects in record order. Returns true when every record is
-    // applied, false while it waits on the guest or after the span became unowned.
+    static bool markSettled(CompletionLedger::DrawRunControl& control, std::uint64_t ordinal)
+    {
+        const auto word = static_cast<std::size_t>(ordinal / 64);
+        if (word >= control.settledBits.size())
+            control.settledBits.resize(word + 1, 0);
+        const auto bit = std::uint64_t{ 1 } << (ordinal % 64);
+        if (control.settledBits[word] & bit)
+            return false;
+        control.settledBits[word] |= bit;
+        ++control.settled;
+        while (control.lowFree / 64 < control.settledBits.size() && ((control.settledBits[control.lowFree / 64] >> (control.lowFree % 64)) & 1))
+            ++control.lowFree;
+        return true;
+    }
+
+    void settleRunDraw(Span& span, CompletionLedger::DrawRunControl& control, std::optional<std::uint64_t> ordinal, const CompletionLedger::DrawRunDraw& draw, bool& applied, Raised& raised)
+    {
+        const auto joined = control.word.load(std::memory_order_acquire) >> 2;
+        const auto number = ordinal ? *ordinal : control.lowFree;
+        bool       fresh  = false;
+        if (number < joined)
+        {
+            try
+            {
+                fresh = markSettled(control, number);
+            }
+            catch (...)
+            {
+                failBookkeeping(span.id, span.records[control.index].address, raised);
+                return;
+            }
+        }
+        if (!fresh)
+        {
+            fail(std::format("draw_run_overrun: draw {} of {} joined {}", number, joined, number < joined ? "settled twice" : "was never joined"), ProgressKind::Draw, span.records[control.index].address, span.id, raised);
+            return;
+        }
+        if (!accepting() && !releasable(span))
+            return;
+        applied      = true;
+        auto& record = span.records[control.index];
+        if (draw.unwound || draw.hook != record.hook || draw.caller != record.address)
+            unown(span, control.index, "draw_abandoned", false, raised);
+        else
+        {
+            settleDraw(span, control.index, draw.sequence, draw.hook, draw.caller, draw.verdict, draw.refusal, raised);
+            if (!draw.verdict)
+            {
+                control.mark   = std::max(control.mark, draw.sequence);
+                control.marked = true;
+            }
+        }
+    }
+
+    void settleRunHandle(const CompletionLedger::DetachedDraw& draw, const CompletionLedger::DrawRunDraw& item, LedgerSite site)
+    {
+        if (draw.span <= runsDeadThrough.load(std::memory_order_acquire))
+            return;
+        Raised raised;
+        bool   wake = false;
+        {
+            std::lock_guard lock(mutex);
+            Tag             tag(*this, site);
+            if (closed)
+                return;
+            const auto index      = draw.index & 0xFFFFFFFFU;
+            const auto generation = static_cast<std::uint32_t>((draw.index >> 32) & 0xFFFU);
+            const auto ordinal    = static_cast<std::uint64_t>((draw.index >> 44) & 0x7FFFFU);
+            const auto found      = liveRuns.find(runKey(draw.span, index));
+            auto*      span       = find(draw.span);
+            if (found == liveRuns.end() || !span || index >= span->records.size())
+                return;
+            const auto control = found->second;
+            if ((control->generation & 0xFFFU) != generation)
+                return;
+            bool applied = false;
+            // The draw is settled once marked: whatever the rest of its effects throws (formatting, census
+            // bookkeeping), the hold is still released below, so the span cannot stay blocked on it.
+            try
+            {
+                settleRunDraw(*span, *control, ordinal, item, applied, raised);
+            }
+            catch (...)
+            {
+                // The verdict's effects are unknown (a refusal that could not be formatted may not have failed the
+                // session): fail it, noexcept, before the hold goes, so nothing orders past this draw.
+                failBookkeeping(span->id, span->records[index].address, raised);
+            }
+            if (control->marked)
+                span->records[index].sequence = control->mark;
+            releaseRunHold(*control);
+            wake = (applied || raised) && detachedWake(*span, raised);
+        }
+        notify(raised);
+        if (wake)
+            wakeWorker();
+    }
+
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> runOwed(std::uint64_t span, std::size_t index) const
+    {
+        const auto found = liveRuns.find(runKey(span, index));
+        if (found == liveRuns.end() || found->second->released)
+            return std::nullopt;
+        const auto joined = found->second->word.load(std::memory_order_acquire) >> 2;
+        return std::pair{ joined - std::min(joined, found->second->settled), joined };
+    }
+
+    bool detachedWake(const Span& span, const Raised& raised) const
+    {
+        if (!config.reservedDrawSlot || raised.has_value() || ((span.writePointer || span.sealed) && !span.pending))
+            return true;
+        return !spans.empty() && spans.front().id != span.id && (spans.front().writePointer || spans.front().sealed);
+    }
+
+    void wakeWorker() const noexcept
+    {
+        if (!config.wake)
+            return;
+        try
+        {
+            config.wake();
+        }
+        catch (...)
+        {
+        }
+    }
+
     bool apply(std::unique_lock<std::mutex>& lock, std::uint64_t id, Raised& raised);
 };
 
@@ -600,16 +1246,110 @@ CompletionLedger::CompletionLedger(LedgerConfig config)
 : state(std::make_unique<State>())
 {
     state->config = std::move(config);
+    if (state->config.draws)
+        state->config.draws->BindGuestImageDebt(state->imageDebt);
+    if (state->config.reservedDrawSlot)
+        state->drawSlots.reserve(8);
     state->openSpan();
 }
 
 CompletionLedger::~CompletionLedger() = default;
+
+void CompletionLedger::SetEventSerial(bool on) noexcept
+{
+    eventSerialOn.store(on, std::memory_order_relaxed);
+}
+
+void CompletionLedger::SetDrawRunsInUse(bool on) noexcept
+{
+    drawRunsInUse.store(on, std::memory_order_relaxed);
+}
+
+void GuestImageDebt::Begin(std::uint64_t opMark) noexcept
+{
+    try
+    {
+        std::lock_guard lock(mutex_);
+        marks_.try_emplace(opMark, Phase::Taking);
+    }
+    catch (...)
+    {
+    }
+}
+
+void GuestImageDebt::End(std::uint64_t opMark, bool held) noexcept
+{
+    try
+    {
+        std::lock_guard lock(mutex_);
+        const auto      found = marks_.find(opMark);
+        if (found == marks_.end())
+        {
+            untracked_ += held;
+            return;
+        }
+        if (found->second == Phase::Held)
+            return;
+        if (held && found->second == Phase::Taking)
+        {
+            found->second = Phase::Held;
+            ++held_;
+        }
+        else
+            marks_.erase(found);
+    }
+    catch (...)
+    {
+    }
+}
+
+void GuestImageDebt::Retire(std::uint64_t opMark) noexcept
+{
+    std::lock_guard lock(mutex_);
+    const auto      found = marks_.find(opMark);
+    if (found == marks_.end())
+        return;
+    if (found->second == Phase::Taking)
+        found->second = Phase::TakingRetired;
+    else if (found->second == Phase::Held)
+    {
+        marks_.erase(found);
+        --held_;
+    }
+}
+
+void GuestImageDebt::Failed(std::uint64_t opMark) noexcept
+{
+    failures_.fetch_add(1, std::memory_order_relaxed);
+    Retire(opMark);
+}
+
+std::uint64_t GuestImageDebt::Held() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return held_ + untracked_;
+}
+
+std::optional<std::uint64_t> GuestImageDebt::TryHeld() const noexcept
+{
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+        return std::nullopt;
+    return held_ + untracked_;
+}
+
+std::size_t GuestImageDebt::Tracked() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return marks_.size();
+}
 
 void CompletionLedger::InvalidateState(std::uint32_t emitter)
 {
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::InvalidateState);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -623,14 +1363,12 @@ void CompletionLedger::Fence(std::uint32_t block, std::uint32_t fence, std::uint
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Fence);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
-        // EndTiling records this fence after holding the worker-kick callback's buffer.
         auto&        span = state->admit(raised, ProgressKind::Fence, 0x8269BCA8, deferredBuffer.has_value());
         const Record record{ .kind = ProgressKind::Fence, .address = 0x8269BCA8, .target = block, .value = fence, .extra = cursor };
-        // EndTiling emits this fence into a side buffer before it kicks the
-        // callback buffer, then submits the side buffer, usually deferred.
         if (deferredBuffer)
         {
             state->held.push_back({ deferredBuffer, { .kind = ProgressKind::InvalidateState, .address = 0x8269BCA8, .value = 0x7FFF } });
@@ -659,10 +1397,10 @@ void CompletionLedger::Callback(std::uint32_t                scratch,
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Callback);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
-        // The emitter's own defaults: flags 2|4 when neither is set, mask 4 when zero.
         if ((flags & 6) == 0)
             flags |= 6;
         std::uint32_t mask = (flags >> 24) & 0x3F;
@@ -682,7 +1420,6 @@ void CompletionLedger::Callback(std::uint32_t                scratch,
             for (auto& entry : state->held)
                 if (!entry.buffer)
                     entry.buffer = sideBuffer;
-            // EndTiling emits this callback for the list BeginTiling started last.
             state->held.push_back({ sideBuffer, record, state->lists.empty() ? std::nullopt : std::optional{ state->lists.back().id } });
         }
         else if (predicateMask)
@@ -698,6 +1435,7 @@ void CompletionLedger::ScratchWrite(std::uint32_t address, std::uint32_t value, 
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::ScratchWrite);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -712,6 +1450,7 @@ void CompletionLedger::GpuTimestamp(std::uint32_t address, std::uint32_t block)
     State::Raised           raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::GpuTimestamp);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -720,7 +1459,6 @@ void CompletionLedger::GpuTimestamp(std::uint32_t address, std::uint32_t block)
             state->fail(std::format("timestamp_address_outside_block {:#010x}", address), ProgressKind::ScratchWrite, kEmitter, span.id, raised);
         else
         {
-            // Readers treat zero as not yet written and handle 32-bit wrap.
             if (++state->timestamp == 0)
                 ++state->timestamp;
             state->append(span, { .kind = ProgressKind::ScratchWrite, .address = kEmitter, .target = address, .value = state->timestamp });
@@ -734,6 +1472,7 @@ void CompletionLedger::GpuWait(std::uint32_t address, std::uint32_t reference, s
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::GpuWait);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -742,49 +1481,72 @@ void CompletionLedger::GpuWait(std::uint32_t address, std::uint32_t reference, s
     state->notify(raised);
 }
 
-void CompletionLedger::BeginDraw(NativeDrawHook hook, std::uint32_t caller)
+void CompletionLedger::BeginDraw(NativeDrawHook hook, std::uint32_t caller, EventSerials* serials)
 {
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
-        if (!state->accepting())
+        State::Tag      tag(*state, LedgerSite::BeginDraw);
+        state->serialsBefore(serials);
+        const bool began = state->beginDraw(hook, caller, raised);
+        if (serials)
+            serials->after = state->eventSerial;
+        if (!began)
             return;
-        state->abandonOpenResolve(raised);
-        const auto thread = std::this_thread::get_id();
-        // A root whose Original unwound never reports a verdict.
-        if (const auto stale = state->openDraws.find(thread); stale != state->openDraws.end())
-        {
-            if (auto* span = state->find(stale->second.first); span && span->records[stale->second.second].pending)
-            {
-                span->records[stale->second.second].pending = false;
-                --span->pending;
-                state->unown(*span, stale->second.second, "draw_abandoned", false, raised);
-            }
-            state->openDraws.erase(stale);
-        }
-        auto&      span  = state->admit(raised, ProgressKind::Draw, caller);
-        const auto index = state->append(span, { .kind = ProgressKind::Draw, .address = caller, .hook = hook, .pending = true });
-        ++span.pending;
-        state->openDraws[thread] = { span.id, index };
     }
     state->notify(raised);
+}
+
+std::optional<CompletionLedger::DetachedDraw> CompletionLedger::BeginDetachedDraw(NativeDrawHook hook, std::uint32_t caller, EventSerials* serials)
+{
+    State::Raised               raised;
+    std::optional<DetachedDraw> detached;
+    {
+        std::unique_lock lock(state->mutex, std::defer_lock);
+        if (!state->config.beginContention)
+            lock.lock();
+        else if (!lock.try_lock())
+            state->waitContended(lock);
+        State::Tag tag(*state, LedgerSite::BeginDetachedDraw);
+        state->serialsBefore(serials);
+        const bool began = state->beginDraw(hook, caller, raised);
+        if (serials)
+            serials->after = state->eventSerial;
+        if (const auto open = state->takeOpenDraw(std::this_thread::get_id()))
+            detached = DetachedDraw{ open->first, open->second };
+        if (!began)
+            return detached;
+    }
+    state->notify(raised);
+    return detached;
+}
+
+void CompletionLedger::ReopenDraw(const DetachedDraw& draw)
+{
+    std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::ReopenDraw);
+    const auto*     span = state->find(draw.span);
+    if (!span || draw.index >= span->records.size() || !span->records[draw.index].pending)
+        return;
+    state->beginOpenDraw(std::this_thread::get_id(), draw.span, draw.index);
 }
 
 void CompletionLedger::FinishDraw(std::uint64_t sequence, NativeDrawHook hook, std::uint32_t caller, std::optional<NativeDrawReason> verdict, std::string_view refusal)
 {
     State::Raised raised;
+    bool          releasable = false;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::FinishDraw);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
         Span*       span  = nullptr;
         std::size_t index = 0;
-        if (const auto open = state->openDraws.find(std::this_thread::get_id()); open != state->openDraws.end())
+        if (const auto open = state->takeOpenDraw(std::this_thread::get_id()))
         {
-            span  = state->find(open->second.first);
-            index = open->second.second;
-            state->openDraws.erase(open);
+            span  = state->find(open->first);
+            index = open->second;
             if (span && (!span->records[index].pending || span->records[index].hook != hook || span->records[index].address != caller))
             {
                 if (span->records[index].pending)
@@ -798,7 +1560,6 @@ void CompletionLedger::FinishDraw(std::uint64_t sequence, NativeDrawHook hook, s
         }
         if (!span)
         {
-            // No matching begin: record the draw where its verdict arrived.
             span  = &state->admit(raised, ProgressKind::Draw, caller);
             index = state->append(*span, { .kind = ProgressKind::Draw, .address = caller, .hook = hook });
         }
@@ -808,26 +1569,32 @@ void CompletionLedger::FinishDraw(std::uint64_t sequence, NativeDrawHook hook, s
             --span->pending;
         }
         state->settleDraw(*span, index, sequence, hook, caller, verdict, refusal, raised);
+        releasable = (span->writePointer || span->sealed) && !span->pending;
     }
     state->notify(raised);
+    if (releasable)
+        state->wakeWorker();
 }
 
 std::optional<CompletionLedger::DetachedDraw> CompletionLedger::DetachDraw()
 {
     std::lock_guard lock(state->mutex);
-    const auto      open = state->openDraws.find(std::this_thread::get_id());
-    if (open == state->openDraws.end())
+    State::Tag      tag(*state, LedgerSite::DetachDraw);
+    const auto      open = state->takeOpenDraw(std::this_thread::get_id());
+    if (!open)
         return std::nullopt;
-    const DetachedDraw draw{ open->second.first, open->second.second };
-    state->openDraws.erase(open);
-    return draw;
+    return DetachedDraw{ open->first, open->second };
 }
 
 void CompletionLedger::FinishDraw(const DetachedDraw& draw, std::uint64_t sequence, NativeDrawHook hook, std::uint32_t caller, std::optional<NativeDrawReason> verdict, std::string_view refusal)
 {
+    if (draw.index & kRunDrawFlag) [[unlikely]]
+        return state->settleRunHandle(draw, { sequence, hook, caller, verdict, refusal, false }, LedgerSite::FinishDraw);
     State::Raised raised;
+    bool          wake = true;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::FinishDraw);
         auto*           span = state->detached(draw);
         if (!span)
             return;
@@ -838,23 +1605,314 @@ void CompletionLedger::FinishDraw(const DetachedDraw& draw, std::uint64_t sequen
             state->unown(*span, draw.index, "draw_abandoned", false, raised);
         else
             state->settleDraw(*span, draw.index, sequence, hook, caller, verdict, refusal, raised);
+        wake = state->detachedWake(*span, raised);
     }
     state->notify(raised);
+    if (wake)
+        state->wakeWorker();
 }
 
 void CompletionLedger::AbandonDraw(const DetachedDraw& draw)
 {
+    if (draw.index & kRunDrawFlag) [[unlikely]]
+    {
+        DrawRunDraw unwound;
+        unwound.unwound = true;
+        return state->settleRunHandle(draw, unwound, LedgerSite::AbandonDraw);
+    }
     State::Raised raised;
+    bool          wake = true;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::AbandonDraw);
         auto*           span = state->detached(draw);
         if (!span)
             return;
         span->records[draw.index].pending = false;
         --span->pending;
         state->unown(*span, draw.index, "draw_abandoned", false, raised);
+        wake = state->detachedWake(*span, raised);
     }
     state->notify(raised);
+    if (wake)
+        state->wakeWorker();
+}
+
+std::optional<CompletionLedger::DrawRun> CompletionLedger::BeginDrawRun(NativeDrawHook hook, std::uint32_t caller, bool published)
+{
+    State::Raised          raised;
+    std::optional<DrawRun> run;
+    auto                   control = std::make_shared<DrawRunControl>();
+    if (published)
+        control->word.store(DrawRunControl::kOne, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::BeginDrawRun);
+        if (!state->accepting())
+            return std::nullopt;
+        // Any throw below fails the session in this same lock hold: after an unlock another thread's kick could
+        // retire the span that holds no record for this draw, and the session would go on without it.
+        std::uint64_t key      = 0;
+        bool          inserted = false;
+        try
+        {
+            state->abandonOpenResolve(raised);
+            const auto thread = std::this_thread::get_id();
+            state->abandonStaleDraw(thread, raised);
+            control->threadBefore    = state->spans.back().thread;
+            control->epochWorkBefore = state->epochWork;
+            auto& span               = state->admit(raised, ProgressKind::Draw, caller);
+            // The table entry first, so an allocation failure leaves no record behind: neither the run nor the
+            // caller's hit would name it, and its span would hold for good.
+            const auto index    = span.records.size();
+            key                 = State::runKey(span.id, index);
+            control->generation = ++state->runGeneration;
+            state->liveRuns.try_emplace(key, control);
+            inserted = true;
+            state->append(span, { .kind = ProgressKind::Draw, .address = caller, .hook = hook, .pending = true });
+            ++span.pending;
+            control->thread = thread;
+            control->ledger = state->id;
+            control->hook   = hook;
+            control->caller = caller;
+            control->span   = span.id;
+            control->index  = index;
+            if (state->accepting())
+                state->openRun = control;
+            else
+                control->word.store(DrawRunControl::kOne | DrawRunControl::kSealed, std::memory_order_relaxed);
+            run = DrawRun{ span.id, index, std::move(control) };
+        }
+        catch (...)
+        {
+            if (inserted)
+                state->liveRuns.erase(key);
+            run.reset();
+            state->failBookkeeping(state->spans.back().id, caller, raised);
+        }
+    }
+    state->notify(raised);
+    return run;
+}
+
+void CompletionLedger::FailRunBookkeeping(std::uint32_t caller) noexcept
+{
+    State::Raised raised;
+    try
+    {
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->closed)
+                return;
+            state->failBookkeeping(state->spans.back().id, caller, raised);
+        }
+        state->notify(raised);
+    }
+    catch (...)
+    {
+    }
+}
+
+bool CompletionLedger::ExtendDrawRun(const DrawRun& run, NativeDrawHook hook, std::uint32_t caller, std::uint64_t* ordinal) const noexcept
+{
+    auto* control = run.control.get();
+    if (!control || control->ledger != state->id || control->thread != std::this_thread::get_id() || control->hook != hook || control->caller != caller)
+        return false;
+    auto word = control->word.load(std::memory_order_acquire);
+    while (!(word & DrawRunControl::kSealed) && (word >> 2) < kMaxRunDraws)
+        if (control->word.compare_exchange_weak(word, (word + DrawRunControl::kOne) | DrawRunControl::kPublishing, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            if (ordinal)
+                *ordinal = word >> 2;
+            return true;
+        }
+    return false;
+}
+
+void CompletionLedger::PublishDrawRun(const DrawRun& run) const noexcept
+{
+    if (auto* control = run.control.get(); control && control->ledger == state->id)
+        control->word.fetch_and(~DrawRunControl::kPublishing, std::memory_order_release);
+}
+
+bool CompletionLedger::SealDrawRun(const DrawRun& run, std::uint64_t drawCount)
+{
+    auto* control = run.control.get();
+    if (!control || control->ledger != state->id)
+        return false;
+    // Before the lock: a sealing event on another thread may hold it, waiting
+    // for this producer to publish. Ending the run publishes its last draw.
+    auto word = control->word.load(std::memory_order_acquire);
+    while (!control->word.compare_exchange_weak(word, (word | DrawRunControl::kSealed) & ~DrawRunControl::kPublishing, std::memory_order_acq_rel, std::memory_order_acquire))
+    {
+    }
+    const auto    joined = word >> 2;
+    State::Raised raised;
+    bool          agreed = false;
+    {
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::SealDrawRun);
+        if (state->closed)
+            return false;
+        if (state->openRun == run.control)
+            state->openRun.reset();
+        auto* span = state->find(run.span);
+        if (!span || run.index >= span->records.size())
+            return false;
+        if (joined != drawCount)
+            state->fail(std::format("draw_run_count_mismatch: sealed {} draws, {} joined", drawCount, joined), ProgressKind::Draw, span->records[run.index].address, span->id, raised);
+        else
+        {
+            state->releaseRunHold(*control);
+            agreed = true;
+        }
+    }
+    state->notify(raised);
+    return agreed;
+}
+
+bool CompletionLedger::SettleDrawRunPrefix(const DrawRun& run, std::span<const DrawRunDraw> draws)
+{
+    State::Raised raised;
+    bool          applied = false;
+    bool          wake    = false;
+    bool          settled = true;
+    {
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::SettleDrawRunPrefix);
+        auto*           control = run.control.get();
+        if (!control || control->ledger != state->id || state->closed || control->released)
+            return false;
+        auto* span = state->find(run.span);
+        if (!span || run.index >= span->records.size())
+            return false;
+        const auto joined = control->word.load(std::memory_order_acquire) >> 2;
+        if (control->settled + draws.size() > joined)
+        {
+            // Raised here, delivered by the notify below: never from inside the lock.
+            state->fail(std::format("draw_run_overrun: settling {} draws after {}, {} joined", draws.size(), control->settled, joined), ProgressKind::Draw, span->records[run.index].address, span->id, raised);
+            settled = false;
+        }
+        else
+        {
+            for (const auto& draw : draws)
+            {
+                try
+                {
+                    state->settleRunDraw(*span, *control, std::nullopt, draw, applied, raised);
+                }
+                catch (...)
+                {
+                    state->failBookkeeping(span->id, span->records[run.index].address, raised);
+                }
+            }
+            if (control->marked)
+                span->records[run.index].sequence = control->mark;
+            state->releaseRunHold(*control);
+            if (applied)
+                wake = state->detachedWake(*span, raised);
+        }
+    }
+    state->notify(raised);
+    if (wake)
+        state->wakeWorker();
+    return settled;
+}
+
+bool CompletionLedger::ReopenDrawRun(const DrawRun& run)
+{
+    auto* control = run.control.get();
+    if (!control || control->ledger != state->id)
+        return false;
+    auto word = control->word.load(std::memory_order_acquire);
+    do
+    {
+        if ((word >> 2) != 1)
+            return false;
+    } while (!control->word.compare_exchange_weak(word, (word | DrawRunControl::kSealed) & ~DrawRunControl::kPublishing, std::memory_order_acq_rel, std::memory_order_acquire));
+    State::Raised raised;
+    bool          reopened = false;
+    {
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::ReopenDraw);
+        if (state->closed || control->released || control->settled != 0)
+            return false;
+        if (state->openRun == run.control)
+            state->openRun.reset();
+        const auto* span = state->find(run.span);
+        if (!span || run.index >= span->records.size() || !span->records[run.index].pending)
+            return false;
+        try
+        {
+            // The slot first: its allocation can throw, which leaves the run as it was.
+            state->beginOpenDraw(std::this_thread::get_id(), run.span, run.index);
+            control->released = true;
+            state->liveRuns.erase(State::runKey(run.span, run.index));
+            reopened = true;
+        }
+        catch (...)
+        {
+            // Failed in this same lock hold, naming the run's own span: the record stays pending with nothing
+            // to settle it, and a later relock could name another thread's span.
+            state->failBookkeeping(run.span, control->caller, raised);
+        }
+    }
+    state->notify(raised);
+    return reopened;
+}
+
+bool CompletionLedger::CancelDrawRun(const DrawRun& run)
+{
+    auto* control = run.control.get();
+    if (!control || control->ledger != state->id)
+        return false;
+    auto word = control->word.load(std::memory_order_acquire);
+    do
+    {
+        if ((word >> 2) != 1)
+            return false;
+    } while (!control->word.compare_exchange_weak(word, (word | DrawRunControl::kSealed) & ~DrawRunControl::kPublishing, std::memory_order_acq_rel, std::memory_order_acquire));
+    bool wake = false;
+    {
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::CancelDrawRun);
+        if (state->closed || control->released || control->settled != 0)
+            return false;
+        if (state->openRun == run.control)
+            state->openRun.reset();
+        auto* span = state->find(run.span);
+        if (!span || run.index >= span->records.size() || !span->records[run.index].pending)
+            return false;
+        control->released = true;
+        state->liveRuns.erase(State::runKey(run.span, run.index));
+        span->records[run.index].pending = false;
+        --span->pending;
+        const bool last = run.index + 1 == span->records.size();
+        if (last)
+            span->records.pop_back();
+        else
+            span->records[run.index].kind = ProgressKind::InvalidateState;
+        if (last && span->records.empty() && span->thread == control->thread)
+            span->thread = control->threadBefore;
+        bool work = control->epochWorkBefore;
+        for (auto it = state->spans.begin() + static_cast<std::ptrdiff_t>(run.span - state->spans.front().id); it != state->spans.end(); ++it)
+        {
+            const std::size_t from = it->id == run.span ? run.index + (last ? 0 : 1) : 0;
+            for (std::size_t i = from; i < it->records.size(); ++i)
+            {
+                const auto kind = it->records[i].kind;
+                if (kind == ProgressKind::Swap)
+                    work = false;
+                else if (kind == ProgressKind::Draw || kind == ProgressKind::Clear || kind == ProgressKind::Resolve)
+                    work = true;
+            }
+        }
+        state->epochWork = work;
+        wake             = state->detachedWake(*span, std::nullopt);
+    }
+    if (wake)
+        state->wakeWorker();
+    return true;
 }
 
 void CompletionLedger::Resolve(std::uint32_t call, std::optional<std::uint32_t> destination)
@@ -862,6 +1920,7 @@ void CompletionLedger::Resolve(std::uint32_t call, std::optional<std::uint32_t> 
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Resolve);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -877,6 +1936,7 @@ void CompletionLedger::Resolve(std::uint32_t call, std::optional<std::uint32_t> 
 bool CompletionLedger::AwaitingResolveCopy() const
 {
     std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::AwaitingResolveCopy);
     return state->accepting() && state->openResolves.contains(std::this_thread::get_id());
 }
 
@@ -885,6 +1945,7 @@ void CompletionLedger::FinishResolve(std::uint64_t opMark, bool frontbuffer, boo
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::FinishResolve);
         if (!state->accepting())
             return;
         const auto open = state->openResolves.find(std::this_thread::get_id());
@@ -921,6 +1982,7 @@ void CompletionLedger::Clear(std::uint64_t opMark, std::string error)
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Clear);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -946,6 +2008,7 @@ void CompletionLedger::Unmodeled(std::uint32_t emitter)
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Unmodeled);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -961,6 +2024,7 @@ void CompletionLedger::Barrier(std::uint32_t emitter)
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Barrier);
         if (!state->accepting())
             return;
         state->abandonOpenResolve(raised);
@@ -975,6 +2039,7 @@ bool CompletionLedger::Swap(std::uint32_t frontbufferPhysical)
     bool          partial = false;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Swap);
         if (!state->accepting())
             return false;
         state->abandonOpenResolve(raised);
@@ -993,7 +2058,7 @@ bool CompletionLedger::Swap(std::uint32_t frontbufferPhysical)
                 state->unown(*span, resolve.index, std::format("frontbuffer_resolve_mismatch: {:#010x} is not swap {:#010x}", resolve.destination, frontbufferPhysical), false, raised);
             else
             {
-                span->records[resolve.index].flags = 1; // Host-only, covered by the swap output.
+                span->records[resolve.index].flags = 1;
                 span->lastAdmitted                 = std::max(span->lastAdmitted, span->records[resolve.index].sequence);
             }
         }
@@ -1008,6 +2073,7 @@ bool CompletionLedger::Swap(std::uint32_t frontbufferPhysical)
             ++state->stats.partialSwaps;
     }
     state->notify(raised);
+    state->wakeWorker();
     return partial;
 }
 
@@ -1016,14 +2082,16 @@ void CompletionLedger::Kick(std::uint32_t writePointer)
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Kick);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         const auto order   = ++state->kicks;
         const auto pending = state->takePending();
         if (pending && pending->worker)
         {
             Span* oldest = nullptr;
-            bool  named  = false; // an unsubmitted deferral names this address
+            bool  named  = false;
             for (auto& span : state->spans)
             {
                 if (!span.deferred || span.writePointer)
@@ -1044,9 +2112,11 @@ void CompletionLedger::Kick(std::uint32_t writePointer)
             {
                 oldest->writePointer = writePointer;
                 oldest->kickOrder    = order;
+#if REREVVED_DEVELOPER
+                oldest->trace.closed = State::now();
+#endif
                 state->startList(*oldest);
             }
-            // An address still deferred is never taken for a replay, whatever its size.
             else if (!named && active && tiled(*active))
             {
                 state->replayPointer = State::ReplayPointer{ writePointer, order };
@@ -1085,11 +2155,15 @@ void CompletionLedger::Kick(std::uint32_t writePointer)
                 state->fail(std::format("main_kick_unattributed {:#010x}", writePointer), ProgressKind::Unmodeled, 0x8269BE5C, span.id, raised);
             span.writePointer = writePointer;
             span.kickOrder    = order;
+#if REREVVED_DEVELOPER
+            span.trace.closed = State::now();
+#endif
             state->startList(span);
             state->openSpan();
         }
     }
     state->notify(raised);
+    state->wakeWorker();
 }
 
 void CompletionLedger::TiledProgress(ProgressKind kind, std::uint32_t site)
@@ -1097,6 +2171,7 @@ void CompletionLedger::TiledProgress(ProgressKind kind, std::uint32_t site)
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::TiledProgress);
         if (!state->accepting())
             return;
         if (!state->onReplayThread(ProgressKindName(kind), kind, site, raised))
@@ -1110,11 +2185,11 @@ void CompletionLedger::TiledSegment(std::uint32_t physical, std::uint32_t dwords
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::TiledSegment);
         if (!state->accepting())
             return;
         if (!state->onReplayThread("tiled_segment", ProgressKind::Unmodeled, 0x8269C4E8, raised))
         {
-            // 0x8269C400 appends only while G+0x33B0 != 0, which BeginTiling sets.
             if (state->lists.empty())
                 state->fail(std::format("tiled_segment_without_list {:#010x}", physical), ProgressKind::Unmodeled, 0x8269C4E8, state->spans.back().id, raised);
             else
@@ -1127,9 +2202,9 @@ void CompletionLedger::TiledSegment(std::uint32_t physical, std::uint32_t dwords
 void CompletionLedger::BeginTiledList()
 {
     std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::BeginTiledList);
     if (!state->accepting())
         return;
-    // Older lists stay until a later list starts: the worker may lag several lists.
     state->lists.push_back({ state->nextList++, {} });
     state->stats.maxTiledLists = std::max<std::uint64_t>(state->stats.maxTiledLists, state->lists.size());
 }
@@ -1139,6 +2214,7 @@ void CompletionLedger::Defer(std::uint32_t physical, std::uint32_t dwords)
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Defer);
         if (!state->accepting())
             return;
         if (!state->onReplayThread("deferred_kick", ProgressKind::Unmodeled, 0x8269BDE8, raised))
@@ -1153,12 +2229,20 @@ void CompletionLedger::Defer(std::uint32_t physical, std::uint32_t dwords)
         }
     }
     state->notify(raised);
+    state->wakeWorker();
 }
 
 void CompletionLedger::MarkReplayThread()
 {
-    std::lock_guard lock(state->mutex);
-    threadMarks.replay.insert(state->id);
+    State::Raised raised;
+    {
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::MarkReplayThread);
+        state->sealRuns(raised);
+        threadMarks.replay.insert(state->id);
+    }
+    if (raised)
+        state->notify(raised);
 }
 
 void CompletionLedger::Suspend()
@@ -1166,8 +2250,10 @@ void CompletionLedger::Suspend()
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Suspend);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         if (state->suspended)
             state->fail("suspend_nested", ProgressKind::Unmodeled, 0x8268CFDC, state->spans.back().id, raised);
         state->suspended = true;
@@ -1181,9 +2267,10 @@ void CompletionLedger::Resume()
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Resume);
         if (!state->accepting())
             return;
-        // Resume takes the section the bracket holds, so it cannot interleave.
+        state->sealRuns(raised);
         if (!state->suspended)
             state->fail("resume_unsuspended", ProgressKind::Unmodeled, 0x8268D060, state->spans.back().id, raised);
         else if (state->ownerSwapThread)
@@ -1199,11 +2286,12 @@ void CompletionLedger::AcquireDevice()
     State::Raised           raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::AcquireDevice);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         const auto thread = std::this_thread::get_id();
         auto&      span   = state->spans.back();
-        // Without the owner's release nothing orders the two threads' records.
         if (state->deviceOwner && *state->deviceOwner != thread)
             state->fail("device_acquired_while_owned", ProgressKind::Unmodeled, kSite, span.id, raised);
         else
@@ -1225,12 +2313,13 @@ void CompletionLedger::ReleaseDevice()
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::ReleaseDevice);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         // A resolve left open here would otherwise wait on a thread that no
         // longer records.
         state->abandonOpenResolve(raised);
-        // Another thread's release orders nothing; the owner keeps the device.
         if (state->deviceOwner == std::this_thread::get_id())
             state->deviceOwner.reset();
     }
@@ -1243,12 +2332,12 @@ void CompletionLedger::BeginDeviceOwnerSwap()
     State::Raised           raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::BeginDeviceOwnerSwap);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         auto&       span = state->spans.back();
         std::string error;
-        // Suspend drained the device, so the bracket starts on an empty open
-        // span with nothing held, and its swap closes an epoch with no work.
         if (state->ownerSwapThread)
             error = "deferred_swap_nested";
         else if (!state->suspended)
@@ -1278,11 +2367,12 @@ void CompletionLedger::EndDeviceOwnerSwap()
     State::Raised           raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::EndDeviceOwnerSwap);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         auto&       span = state->spans.back();
         std::string error;
-        // The swap's own 0x8269C270 kick closes every record of the bracket.
         if (state->ownerSwapThread != std::this_thread::get_id())
             error = "deferred_swap_unopened";
         else if (!span.records.empty())
@@ -1298,6 +2388,7 @@ void CompletionLedger::EndDeviceOwnerSwap()
         }
     }
     state->notify(raised);
+    state->wakeWorker();
 }
 
 void CompletionLedger::ReplaySubmit(std::uint32_t physical, std::uint32_t dwords, std::uint32_t site)
@@ -1305,8 +2396,10 @@ void CompletionLedger::ReplaySubmit(std::uint32_t physical, std::uint32_t dwords
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::ReplaySubmit);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         threadMarks.replay.insert(state->id);
         // 0x8269B900 kicks every packet it writes, so a second submit means a missed kick.
         if (state->hasPending())
@@ -1323,8 +2416,10 @@ void CompletionLedger::DirectSubmit(std::uint32_t physical, std::uint32_t dwords
     State::Raised           raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::DirectSubmit);
         if (!state->accepting())
             return;
+        state->sealRuns(raised);
         if (!state->onReplayThread("direct_submit", ProgressKind::Unmodeled, kSite, raised))
         {
             if (state->hasPending())
@@ -1342,6 +2437,7 @@ void CompletionLedger::SilentSubmit()
     State::Raised           raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::SilentSubmit);
         if (!state->accepting())
             return;
         const auto pending = state->takePending();
@@ -1350,21 +2446,24 @@ void CompletionLedger::SilentSubmit()
         state->abandonOpenResolve(raised);
         auto& span = state->admit(raised, ProgressKind::Unmodeled, kSite, true);
         state->attachHeld(span, pending->physical);
-        // The work recorded so far retires through the normal host-completion path; nothing
-        // is kicked, so the span carries no write pointer and releasing it writes no RPTR.
         if (!span.records.empty())
         {
             span.sealed = true;
+#if REREVVED_DEVELOPER
+            span.trace.closed = State::now();
+#endif
             state->startList(span);
             state->openSpan();
         }
     }
     state->notify(raised);
+    state->wakeWorker();
 }
 
 void CompletionLedger::RequestFence(std::uint32_t fence, std::uint32_t block)
 {
     std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::RequestFence);
     state->stats.requestedFence = fence;
     state->stats.fenceRequested = true;
     if (block)
@@ -1376,6 +2475,7 @@ void CompletionLedger::Fail(std::string detail, ProgressKind kind, std::uint32_t
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Fail);
         if (state->closed)
             return;
         if (state->censusing() && !fatal)
@@ -1384,34 +2484,73 @@ void CompletionLedger::Fail(std::string detail, ProgressKind kind, std::uint32_t
             state->fail(std::move(detail), kind, address, state->spans.back().id, raised);
     }
     state->notify(raised);
+    state->wakeWorker();
 }
 
 void CompletionLedger::CloseEpochWrites()
 {
-    std::uint64_t dropped = 0;
-    {
-        std::lock_guard writes(state->imageWrites);
-        std::lock_guard lock(state->mutex);
-        dropped = state->drop();
-        // The old block is about to be freed; RPTR waits for the next registration,
-        // and the debt view shows no B until the new epoch reveals it.
-        state->writeback        = 0;
-        state->stats.fenceBlock = 0;
-    }
-    state->discard(dropped);
+    CloseEpoch(false);
 }
 
 void CompletionLedger::BeginRingEpoch()
 {
+    CloseEpoch(true);
+}
+
+void CompletionLedger::CloseEpoch(bool begin)
+{
     std::uint64_t dropped = 0;
+    State::Raised raised;
     {
-        std::lock_guard writes(state->imageWrites);
-        std::lock_guard lock(state->mutex);
-        dropped                 = state->drop();
+        std::lock_guard  writes(state->imageWrites);
+        std::unique_lock lock(state->mutex);
+        State::Tag       tag(*state, LedgerSite::CloseEpoch);
+        const bool       live = !state->closed;
+        DrainTally       outstanding;
+        if (live)
+            outstanding = state->unapplied();
+        std::unique_lock serialized(state->pumping, std::defer_lock);
+        const bool       reentrant = state->pumpOwner.load(std::memory_order_acquire) == std::this_thread::get_id();
+        const bool       settle    = !begin && !reentrant && serialized.try_lock();
+        if (live && !begin && !settle)
+            ++state->stats.epochSettleSkipped;
+        if (live && settle && !outstanding.empty())
+        {
+            try
+            {
+                PumpPass(true, &lock);
+            }
+            catch (...)
+            {
+                state->settling = false;
+                if (!lock.owns_lock())
+                    lock.lock();
+                ++state->stats.epochSettleFailed;
+            }
+        }
+        if (serialized.owns_lock())
+            serialized.unlock();
+        if (live)
+        {
+            const auto abandoned = state->unapplied();
+            auto&      stats     = state->stats;
+            ++stats.epochCloses;
+            stats.epochClosesAbandoning += !abandoned.empty();
+            stats.epochOutstanding += outstanding;
+            stats.epochAbandoned += abandoned;
+            stats.epochSettled += outstanding.minus(abandoned);
+        }
+        // The old block is about to be freed; RPTR waits for the next registration,
+        // and the debt view shows no B until the new epoch reveals it. Cleared before
+        // drop(), whose allocation can throw into a hook that swallows it.
         state->writeback        = 0;
         state->stats.fenceBlock = 0;
-        ++state->stats.ringEpoch;
+        if (begin)
+            ++state->stats.ringEpoch;
+        dropped = state->drop(live, raised);
     }
+    if (raised)
+        state->notify(raised);
     state->discard(dropped);
 }
 
@@ -1420,6 +2559,7 @@ void CompletionLedger::RegisterWriteback(std::uint32_t pointer)
     State::Raised raised;
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::RegisterWriteback);
         if (state->closed)
             return;
         state->writeback = pointer;
@@ -1433,6 +2573,7 @@ void CompletionLedger::RegisterWriteback(std::uint32_t pointer)
                                 raised);
     }
     state->notify(raised);
+    state->wakeWorker();
 }
 
 bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uint64_t id, Raised& raised)
@@ -1444,8 +2585,10 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
             return false;
         if (span->applied == span->records.size())
             return true;
-        // Census mode: an unowned record has no effect to apply. A skipped
-        // admitted resolve's image is never written, so its reads stop waiting.
+        // The settle pass never takes an image: a take can hold the resolve for a later
+        // write outside the ledger, and an old image must not land after the close.
+        if (settling && span->records[span->applied].kind == ProgressKind::Resolve)
+            return false;
         if (span->records[span->applied].skipped)
         {
             const auto skipped = span->records[span->applied];
@@ -1490,24 +2633,35 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
                 if (!span || !releasable(*span))
                     return false;
                 lock.unlock();
-                GuestImageTake take;
-                bool           written = false;
+                GuestImageTake               take;
+                bool                         written = false;
+                std::optional<std::uint64_t> writing;
                 try
                 {
                     if (config.draws)
+                    {
+                        imageDebt->Begin(record.sequence);
                         take = config.draws->TakeGuestImage(record.sequence);
-                    // Older held images over this one land first, in op-mark order.
+                        // The holder keeps this image whatever the older writes below decide.
+                        imageDebt->End(record.sequence, take.held);
+                    }
                     for (const auto& [mark, image] : take.before)
                     {
+                        writing = mark;
                         if (take.closing || !config.sink || !writeGuestImage(*config.sink, image))
                         {
                             if (!take.closing)
+                            {
                                 take.error = std::format("held_image_unwritten: op mark {}", mark);
+                                imageDebt->Failed(mark);
+                            }
                             take.image.reset();
                             take.held = false;
                             break;
                         }
                         config.draws->GuestImageWritten(mark);
+                        imageDebt->Retire(mark);
+                        writing.reset();
                     }
                     const auto& image = take.image;
                     written           = !take.closing && take.error.empty() &&
@@ -1517,13 +2671,17 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
                 }
                 catch (...)
                 {
+                    imageDebt->End(record.sequence, false);
+                    if (writing)
+                        imageDebt->Failed(*writing);
+                    else if (config.draws)
+                        imageDebt->Failed(record.sequence);
                     take = { std::nullopt, "guest_image_threw", false };
                 }
                 lock.lock();
                 span = find(id);
                 if (!span || !releasable(*span))
                     return false;
-                // A closing source holds the span; ledger close follows and ends it quietly.
                 if (take.closing)
                     return false;
                 if (!written)
@@ -1541,6 +2699,9 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
                     return failed(record.target + kFenceOffset);
                 stats.lastReleasedFence = record.value;
                 stats.fenceReleased     = true;
+#if REREVVED_DEVELOPER
+                span->trace.written = now();
+#endif
                 break;
             case ProgressKind::ScratchWrite:
                 if (!write(record.target, record.value))
@@ -1561,6 +2722,8 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
             case ProgressKind::Callback:
             {
                 const auto scratch = record.target;
+                if (settling && (record.flags & 2) && span->stage < 2)
+                    return false;
                 if (span->stage == 0)
                 {
                     // SCRATCH_REG4/5 then SCRATCH_REG0, the order 0x8269BF40 writes them.
@@ -1592,7 +2755,6 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
                 }
                 if (record.flags & 4)
                 {
-                    // The GPU waits until every handler cleared its CPU bit.
                     const auto pendingMask = config.sink ? config.sink->ReadPhysical(scratch + kScratchMaskOffset) : std::nullopt;
                     if (!pendingMask)
                     {
@@ -1608,9 +2770,6 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
                 break;
             }
             case ProgressKind::Barrier:
-                // Nothing to write. Effects apply in record order, and apply runs
-                // only after the host fence for every admitted draw in the span,
-                // so all earlier work is complete before any later record.
                 break;
             default:
                 break;
@@ -1621,16 +2780,68 @@ bool CompletionLedger::State::apply(std::unique_lock<std::mutex>& lock, std::uin
 
 bool CompletionLedger::Pump()
 {
+    if (state->trySkipPass())
+        return false;
     std::lock_guard serialized(state->pumping);
-    State::Raised   raised;
-    bool            released = false;
+    state->pumpOwner.store(std::this_thread::get_id(), std::memory_order_release);
+
+    struct Owner
     {
-        std::unique_lock lock(state->mutex);
+        State& state;
+
+        ~Owner()
+        {
+            state.pumpOwner.store({}, std::memory_order_release);
+        }
+    } owner{ *state };
+
+    return PumpPass(false, nullptr);
+}
+
+// `held` is the ledger lock the settle pass already owns; it is never released there.
+bool CompletionLedger::PumpPass(bool settling, std::unique_lock<std::mutex>* held)
+{
+    State::Raised raised;
+    bool          released = false;
+#if REREVVED_DEVELOPER
+    const auto passStart = State::now();
+    if (!settling)
+        if (const auto previous = state->lastPassEnd.load(std::memory_order_relaxed))
+            guest_d3d::CountFenceSleep(state->lastReason.load(std::memory_order_relaxed), state->lastEarlier.load(std::memory_order_relaxed), guest_d3d::FenceWaitOverlap(previous, passStart));
+    bool                                hostWait = false;
+    guest_d3d::FenceBlock               reason   = guest_d3d::FenceBlock::State;
+    bool                                earlier  = false;
+    std::array<State::ReleasedTrace, 8> traces;
+    std::size_t                         traceCount = 0;
+#endif
+    const bool    idleSkip   = state->config.pumpIdleSkip && !settling && !held;
+    bool          idleOnHost = false;
+    std::uint64_t idleTarget = 0, idleChange = 0;
+    if (idleSkip)
+        state->setIdle(false, 0, 0);
+    {
+        std::unique_lock<std::mutex> owned(state->mutex, std::defer_lock);
+        if (!held)
+            owned.lock();
+        auto&      lock = held ? *held : owned;
+        State::Tag tag(*state, LedgerSite::Pump);
+        if (idleSkip)
+            idleChange = state->change.load(std::memory_order_acquire);
+
+        struct SettlingFlag
+        {
+            State& state;
+
+            ~SettlingFlag()
+            {
+                state.settling = false;
+            }
+        } settlingFlag{ *state };
+
+        state->settling = settling;
         while (!state->spans.empty() && state->releasable(state->spans.front()))
         {
             auto* span = &state->spans.front();
-            // Nothing kicked before the newest replay is unreleased, so the GPU
-            // consumed its IB packet; the worker polls RPTR for ring space.
             if (!span->writePointer && state->replayPointer && state->writeback)
             {
                 if (!state->write(state->writeback, state->replayPointer->pointer) &&
@@ -1638,16 +2849,20 @@ bool CompletionLedger::Pump()
                     break;
                 state->replayPointer.reset();
             }
-            // A new epoch's span waits for its writeback registration before any effect.
             if ((!span->writePointer && !span->sealed) || span->pending || !span->unowned.empty() || !state->writeback)
                 break;
+#if REREVVED_DEVELOPER
+            if (!span->trace.front)
+                span->trace.front = State::now();
+#endif
             const auto id = span->id;
             if (span->lastAdmitted)
             {
                 auto* draws = state->config.draws;
                 if (!span->flushed)
                 {
-                    // Census mode releases the span without a host wait.
+                    if (settling)
+                        break;
                     if (!draws)
                     {
                         if (state->unown(*span, state->admittedRecord(*span), "no_draw_completion", false, raised))
@@ -1679,7 +2894,6 @@ bool CompletionLedger::Pump()
                     }
                     if (!flush.fence)
                     {
-                        // Census mode still waits for the work submitted before the failure.
                         if (state->unown(*span, state->admittedRecord(*span), "draw_flush_failed: " + flush.error, false, raised))
                         {
                             span->flushWait.clear();
@@ -1691,38 +2905,181 @@ bool CompletionLedger::Pump()
                     span->flushWait.clear();
                     span->hostTarget = flush.fence;
                     span->flushed    = true;
+#if REREVVED_DEVELOPER
+                    span->trace.flushed = State::now();
+#endif
                 }
-                if (draws->Completed() < span->hostTarget)
+                if (state->completedGated() < span->hostTarget)
+                {
+#if REREVVED_DEVELOPER
+                    span->trace.lastIncomplete = State::now();
+                    state->skipIncomplete.store(0, std::memory_order_relaxed);
+                    hostWait = true;
+#endif
+                    idleOnHost = true;
+                    idleTarget = span->hostTarget;
                     break;
+                }
+#if REREVVED_DEVELOPER
+                const auto polled = state->skipIncomplete.exchange(0, std::memory_order_relaxed);
+                if (!span->trace.seen)
+                {
+                    span->trace.lastIncomplete = std::max(span->trace.lastIncomplete, polled);
+                    span->trace.seen           = State::now();
+                }
+#endif
             }
             if (!state->apply(lock, id, raised))
                 break;
             span = state->find(id);
             if (!span || !state->releasable(*span) || !state->writeback)
                 break;
-            // RPTR last: the span's raw dword write pointer. A sealed span has none.
             if (span->writePointer && !state->write(state->writeback, *span->writePointer) &&
                 !state->unown(*span, span->records.size(), std::format("guest_write_failed at {:#010x}", state->writeback), false, raised))
                 break;
+#if REREVVED_DEVELOPER
+            if (traceCount < traces.size() && span->trace.fenceAt)
+                traces[traceCount++] = { span->trace, span->hostTarget, span->lastAdmitted != 0 };
+#endif
             ++state->stats.spansReleased;
             if (span->partial)
                 ++state->stats.partialSpans;
-            // RPTR now covers a replay kicked before this span.
             if (state->replayPointer && state->replayPointer->order < span->kickOrder)
                 state->replayPointer.reset();
+            if (!state->liveRuns.empty())
+                state->liveRuns.erase(state->liveRuns.lower_bound(State::runKey(span->id, 0)), state->liveRuns.lower_bound(State::runKey(span->id + 1, 0)));
             state->spans.pop_front();
             released = true;
         }
+#if REREVVED_DEVELOPER
+        if (!state->spans.empty())
+            reason = state->blockReason(state->spans.front(), hostWait, earlier);
+#endif
     }
+    if (idleSkip && idleOnHost && !released && state->config.draws && !state->censusing())
+        state->setIdle(true, idleTarget, idleChange);
+    if (settling)
+        return released;
+#if REREVVED_DEVELOPER
+    // Outside the ledger lock: the source's stamps sit behind its own mutex.
+    for (std::size_t i = 0; i < traceCount; ++i)
+        state->noteFenceSpan(traces[i]);
+#endif
     state->notify(raised);
+#if REREVVED_DEVELOPER
+    const auto passEnd = State::now();
+    guest_d3d::CountFencePumpBusy(guest_d3d::FenceWaitOverlap(passStart, passEnd));
+    guest_d3d::CountFenceBlock(reason, earlier, guest_d3d::FenceWaitOpen());
+    state->lastPassEnd.store(passEnd, std::memory_order_relaxed);
+    state->lastReason.store(reason, std::memory_order_relaxed);
+    state->lastEarlier.store(earlier, std::memory_order_relaxed);
+#endif
     return released;
+}
+
+#if REREVVED_DEVELOPER
+void CompletionLedger::State::noteFenceSpan(const ReleasedTrace& span) const
+{
+    const auto& trace = span.trace;
+    if (!trace.fenceAt || !trace.written)
+        return;
+    guest_d3d::FenceSpanLegs out;
+    HostStamps               stamps;
+    out.draws = span.draws;
+    if (out.draws && config.draws && span.hostTarget)
+        out.stamped = config.draws->HostStampsFor(span.hostTarget, stamps);
+    auto       boundary = trace.fenceAt;
+    const auto step     = [&](guest_d3d::FenceLeg leg, std::uint64_t at)
+    {
+        if (at > boundary)
+        {
+            out.legs[static_cast<std::size_t>(leg)] = at - boundary;
+            boundary                                = at;
+        }
+    };
+    step(guest_d3d::FenceLeg::IssueKick, trace.closed);
+    step(guest_d3d::FenceLeg::KickFront, trace.front);
+    step(guest_d3d::FenceLeg::FrontFlush, trace.flushed);
+    step(guest_d3d::FenceLeg::FlushRecord, stamps.recorded);
+    step(guest_d3d::FenceLeg::RecordReach, stamps.reached);
+    step(guest_d3d::FenceLeg::ReachRetire, stamps.retired);
+    step(guest_d3d::FenceLeg::RetireObserve, stamps.observed);
+    step(guest_d3d::FenceLeg::ObserveWrite, trace.written);
+    out.total = trace.written > trace.fenceAt ? trace.written - trace.fenceAt : 0;
+    if (trace.seen > trace.lastIncomplete && trace.lastIncomplete)
+        out.pollBracket = trace.seen - trace.lastIncomplete;
+    guest_d3d::CountFenceSpan(out);
+}
+
+guest_d3d::FenceBlock CompletionLedger::State::blockReason(const Span& front, bool hostWait, bool& earlier) const
+{
+    using guest_d3d::FenceBlock;
+    earlier = false;
+    if (stats.fenceRequested)
+        for (std::size_t back = 1; back <= fenceSpanCount; ++back)
+        {
+            const auto& entry = fenceSpans[(fenceSpanNext + fenceSpans.size() - back) % fenceSpans.size()];
+            if (entry.first == stats.requestedFence)
+            {
+                earlier = entry.second > front.id;
+                break;
+            }
+        }
+    if (!front.writePointer && !front.sealed)
+        return front.deferred ? FenceBlock::ReplayKick : FenceBlock::NotClosed;
+    if (front.pending)
+        return FenceBlock::Pending;
+    if (!releasable(front) || !front.unowned.empty() || !writeback)
+        return FenceBlock::State;
+    if (front.lastAdmitted && !front.flushed)
+        return front.flushWait.empty() ? FenceBlock::State : FenceBlock::FlushRetry;
+    if (hostWait)
+        return FenceBlock::Host;
+    if (front.applied < front.records.size())
+        switch (front.records[front.applied].kind)
+        {
+            case ProgressKind::Callback:
+                return FenceBlock::ApplyCallback;
+            case ProgressKind::GpuWait:
+                return FenceBlock::ApplyGpuWait;
+            default:
+                return FenceBlock::ApplyOther;
+        }
+    return FenceBlock::State;
+}
+#endif
+
+void CompletionLedger::BeginClose()
+{
+    State::Raised raised;
+    {
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::BeginClose);
+        state->sealRuns(raised);
+        state->closing = true;
+    }
+    if (raised)
+        state->notify(raised);
 }
 
 void CompletionLedger::Close()
 {
-    std::lock_guard writes(state->imageWrites);
-    std::lock_guard lock(state->mutex);
-    state->closed = true;
+    State::Raised raised;
+    {
+        std::lock_guard writes(state->imageWrites);
+        std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::Close);
+        state->sealRuns(raised);
+        if (!state->closed)
+        {
+            state->stats.finalAbandoned = state->unapplied();
+            state->stats.closedFinal    = true;
+        }
+        state->closed = true;
+        state->runsDeadThrough.store(~std::uint64_t{ 0 }, std::memory_order_release);
+    }
+    if (raised)
+        state->notify(raised);
 }
 
 bool CompletionLedger::WithImageWrites(const std::function<void(const GuestImageWriter&)>& body)
@@ -1730,6 +3087,7 @@ bool CompletionLedger::WithImageWrites(const std::function<void(const GuestImage
     std::lock_guard writes(state->imageWrites);
     {
         std::lock_guard lock(state->mutex);
+        State::Tag      tag(*state, LedgerSite::WithImageWrites);
         if (state->closed)
             return false;
     }
@@ -1743,7 +3101,59 @@ bool CompletionLedger::WithImageWrites(const std::function<void(const GuestImage
 LedgerSnapshot CompletionLedger::Snapshot() const
 {
     std::lock_guard lock(state->mutex);
-    auto            snapshot  = state->stats;
+    State::Tag      tag(*state, LedgerSite::Snapshot);
+    return SnapshotLocked(true);
+}
+
+void CompletionLedger::WithPollGate(const std::function<void()>& body) const
+{
+    if (!state->config.pumpIdleSkip)
+    {
+        body();
+        return;
+    }
+    const auto gate = state->lockGate();
+    body();
+}
+
+std::uint64_t CompletionLedger::PollGateWaits() const noexcept
+{
+    return state->pollGateWaits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t CompletionLedger::IdleTagBumps() const noexcept
+{
+    return state->tagBumps.load(std::memory_order_relaxed);
+}
+
+std::uint64_t CompletionLedger::BeginContended() const noexcept
+{
+    return state->beginContended.load(std::memory_order_relaxed);
+}
+
+std::optional<LedgerSnapshot> CompletionLedger::TrySnapshot() const
+{
+    std::unique_lock lock(state->mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return std::nullopt;
+    State::Tag tag(*state, LedgerSite::TrySnapshot);
+    return SnapshotLocked(false);
+}
+
+LedgerSnapshot CompletionLedger::SnapshotLocked(bool readCompletion) const
+{
+    auto snapshot = state->stats;
+    if (state->config.pumpIdleSkip)
+        snapshot.pumpPassesSkipped = state->pumpSkipped.load(std::memory_order_relaxed);
+    if (state->config.beginContention)
+    {
+        snapshot.beginContended = state->beginContended.load(std::memory_order_relaxed);
+        for (std::size_t i = 0; i < kLedgerSiteCount; ++i)
+        {
+            snapshot.beginContendedBySite[i] = state->beginContendedBy[i].load(std::memory_order_relaxed);
+            snapshot.beginWaitNsBySite[i]    = state->beginWaitNs[i].load(std::memory_order_relaxed);
+        }
+    }
     snapshot.writebackPointer = state->writeback;
     if (state->failure)
         snapshot.failure = state->failure->detail;
@@ -1758,15 +3168,17 @@ LedgerSnapshot CompletionLedger::Snapshot() const
     snapshot.writePointer = span.writePointer.value_or(0);
     snapshot.unowned      = span.unowned;
     snapshot.hostTarget   = span.hostTarget;
-    if (state->config.draws)
-        snapshot.hostCompleted = state->config.draws->Completed();
+    if (readCompletion && state->config.draws)
+        snapshot.hostCompleted = state->completedGated();
+    const bool idleRun = state->openRun && state->openRun->span == span.id && !state->openRun->released &&
+                         state->openRun->settled == (state->openRun->word.load(std::memory_order_acquire) >> 2);
     if (!span.unowned.empty() && span.unownedRecord < span.records.size())
         snapshot.oldestRecord = describe(span.records[span.unownedRecord]);
-    else if (span.pending)
+    else if (span.pending > (idleRun ? 1U : 0U))
     {
-        const auto                                  holding = std::find_if(span.records.begin(), span.records.end(), [](const Record& record)
+        const auto                                  holding = std::find_if(span.records.begin(), span.records.end(), [&](const Record& record)
                                                                            {
-                                              return record.pending;
+                                              return record.pending && !(idleRun && &record == &span.records[state->openRun->index]);
                                                                            });
         const std::pair<std::uint64_t, std::size_t> key{ span.id, static_cast<std::size_t>(holding - span.records.begin()) };
         const bool                                  copying = std::any_of(state->openResolves.begin(), state->openResolves.end(), [&](const auto& open)
@@ -1774,9 +3186,13 @@ LedgerSnapshot CompletionLedger::Snapshot() const
                                              return open.second == key;
                                                                           });
         if (holding != span.records.end())
-            snapshot.oldestRecord = describe(*holding) + (holding->kind == ProgressKind::Draw ? " awaiting its verdict"
-                                                          : copying                           ? " awaiting its copy words"
-                                                                                              : " awaiting its VdSwap");
+        {
+            const auto owed       = holding->kind == ProgressKind::Draw ? state->runOwed(key.first, key.second) : std::nullopt;
+            snapshot.oldestRecord = describe(*holding) + (owed                                  ? std::format(" awaiting {} of {} run draw verdicts", owed->first, owed->second)
+                                                          : holding->kind == ProgressKind::Draw ? " awaiting its verdict"
+                                                          : copying                             ? " awaiting its copy words"
+                                                                                                : " awaiting its VdSwap");
+        }
     }
     else if (span.deferred && !span.writePointer)
         snapshot.oldestRecord = std::format("awaiting worker submit {:#010x}", *span.deferred);
@@ -1786,16 +3202,130 @@ LedgerSnapshot CompletionLedger::Snapshot() const
         snapshot.oldestRecord = "awaiting writeback registration";
     else if (!span.flushWait.empty())
         snapshot.oldestRecord = "awaiting draw flush: " + span.flushWait;
-    else if (span.lastAdmitted && snapshot.hostCompleted < span.hostTarget)
+    else if (readCompletion && span.lastAdmitted && snapshot.hostCompleted < span.hostTarget)
         snapshot.oldestRecord = "host fence";
     else if (span.applied < span.records.size())
         snapshot.oldestRecord = describe(span.records[span.applied]);
     return snapshot;
 }
 
+LedgerOutstanding CompletionLedger::Outstanding() const
+{
+    std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::Outstanding);
+    return OutstandingLocked(state->imageDebt->Held(), false);
+}
+
+std::optional<LedgerOutstanding> CompletionLedger::TryOutstanding() const
+{
+    std::unique_lock lock(state->mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return std::nullopt;
+    State::Tag tag(*state, LedgerSite::TryOutstanding);
+    // A poll of the source in progress is as busy as the ledger lock: never wait for it.
+    std::unique_lock<std::mutex> gate(state->pollGate, std::defer_lock);
+    if (state->config.pumpIdleSkip && !gate.try_lock())
+        return std::nullopt;
+    // The debt mutex is taken under the ledger lock, as unapplied() takes it; it may be held by
+    // a thread that is suspended, so this one only tries.
+    const auto images = state->imageDebt->TryHeld();
+    if (!images)
+        return std::nullopt;
+    return OutstandingLocked(*images, true);
+}
+
+LedgerOutstanding CompletionLedger::OutstandingLocked(std::uint64_t images, bool gateHeld) const
+{
+    LedgerOutstanding out;
+    out.tally = state->unapplied(images);
+    for (const auto& span : state->spans)
+        out.tally.spans += !span.writePointer && span.records.empty() && span.deferred.has_value();
+    if (state->failure)
+    {
+        out.blocking = "ledger failed: " + state->failure->detail;
+        return out;
+    }
+    if (out.tally.empty())
+        return out;
+    const auto owed = std::find_if(state->spans.begin(), state->spans.end(), [](const Span& span)
+                                   {
+                                       return span.writePointer || !span.records.empty() || span.deferred;
+                                   });
+    if (owed != state->spans.end())
+    {
+        const auto& span = *owed;
+        {
+            const bool idleRun = state->openRun && state->openRun->span == span.id && !state->openRun->released &&
+                                 state->openRun->settled == (state->openRun->word.load(std::memory_order_acquire) >> 2);
+            if (!span.unowned.empty())
+                out.blocking = "unowned record: " + span.unowned;
+            else if (span.pending > (idleRun ? 1U : 0U))
+            {
+                const auto                                  holding = std::find_if(span.records.begin(), span.records.end(), [&](const Record& record)
+                                                                                   {
+                                                      return record.pending && !(idleRun && &record == &span.records[state->openRun->index]);
+                                                                                   });
+                const std::pair<std::uint64_t, std::size_t> key{ span.id, static_cast<std::size_t>(holding - span.records.begin()) };
+                const bool                                  copying = std::any_of(state->openResolves.begin(), state->openResolves.end(), [&](const auto& open)
+                                                                                  {
+                                                     return open.second == key;
+                                                                                  });
+                if (holding != span.records.end() && holding->kind == ProgressKind::Draw)
+                {
+                    const auto owed = state->runOwed(key.first, key.second);
+                    out.blocking    = owed ? std::format("awaiting {} of {} run draw verdicts", owed->first, owed->second) : "awaiting draw verdict";
+                }
+                else
+                    out.blocking = copying ? "awaiting guest copy words" : "awaiting VdSwap";
+            }
+            else if (span.deferred && !span.writePointer)
+                out.blocking = "awaiting worker submit";
+            else if (!span.writePointer && !span.sealed)
+                out.blocking = "awaiting guest kick";
+            else if (!state->writeback)
+                out.blocking = "awaiting writeback registration";
+            else if (!span.flushWait.empty())
+                out.blocking = "awaiting draw flush: " + span.flushWait;
+            else if (span.lastAdmitted && state->config.draws && state->completedGated(gateHeld) < span.hostTarget)
+                out.blocking = "awaiting host fence";
+            else if (span.applied < span.records.size())
+            {
+                switch (span.records[span.applied].kind)
+                {
+                    case ProgressKind::Callback:
+                        out.blocking = "awaiting callback acknowledgement";
+                        break;
+                    case ProgressKind::GpuWait:
+                        out.blocking = "awaiting guest wait word";
+                        break;
+                    default:
+                        out.blocking = "applying " + describe(span.records[span.applied]);
+                        break;
+                }
+            }
+        }
+    }
+    if (out.blocking.empty())
+    {
+        if (out.tally.images)
+        {
+            out.blocking   = "held image";
+            out.imagesOnly = out.tally.guestWorkEmpty();
+        }
+        else if (out.tally.replays)
+            out.blocking = "awaiting worker submit";
+        else if (out.tally.held)
+            out.blocking = "held side-buffer record";
+        else
+            out.blocking = "unapplied records";
+    }
+    return out;
+}
+
 bool CompletionLedger::AwaitingWritebackRegistration() const
 {
     std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::AwaitingWritebackRegistration);
     if (state->writeback || state->spans.empty())
         return false;
     const auto& span = state->spans.front();
@@ -1805,6 +3335,7 @@ bool CompletionLedger::AwaitingWritebackRegistration() const
 std::optional<std::string> CompletionLedger::Failure() const
 {
     std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::Failure);
     if (!state->failure)
         return std::nullopt;
     return state->failure->detail;
@@ -1813,6 +3344,7 @@ std::optional<std::string> CompletionLedger::Failure() const
 std::vector<CensusForm> CompletionLedger::Census() const
 {
     std::lock_guard lock(state->mutex);
+    State::Tag      tag(*state, LedgerSite::Census);
     return state->census;
 }
 

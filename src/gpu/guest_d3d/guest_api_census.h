@@ -7,12 +7,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#include "lean_hooks.h"
 
 namespace rerevved::gpu::guest_d3d
 {
 
-// Roles of the title's statically linked D3D runtime entries. The census
-// counts calls into each table entry by role; every hook still runs Original.
+// Roles of the title's statically linked D3D runtime entries; every hook still runs Original.
 enum class GuestApiRole : std::uint8_t
 {
     Device,
@@ -42,7 +44,6 @@ enum class GuestApiRole : std::uint8_t
 };
 inline constexpr std::size_t kGuestApiRoleCount = static_cast<std::size_t>(GuestApiRole::Other) + 1;
 
-// Timing-line field names, `api_<name>`, indexed by GuestApiRole.
 inline constexpr std::array<std::string_view, kGuestApiRoleCount> kGuestApiRoleNames{
     "device",
     "resource_create",
@@ -75,14 +76,24 @@ struct GuestApiEntry
     std::uint32_t    address = 0;
     GuestApiRole     role    = GuestApiRole::Other;
     std::string_view name;
+    bool             leaf = false; // a CensusLeaf or RouteLeaf row: see leaf_setter_hooks.h
 };
 
-// One line per entry in guest_api_entries.inc.
+#define GUEST_API_LEAF_Census     false
+#define GUEST_API_LEAF_Route      false
+#define GUEST_API_LEAF_Raw        false
+#define GUEST_API_LEAF_CensusLeaf true
+#define GUEST_API_LEAF_RouteLeaf  true
 inline constexpr auto kGuestApiEntries = std::to_array<GuestApiEntry>({
-#define GUEST_API_ENTRY(address, role, name, hook) { 0x##address, GuestApiRole::role, name },
+#define GUEST_API_ENTRY(address, role, name, hook) { 0x##address, GuestApiRole::role, name, GUEST_API_LEAF_##hook },
 #include "guest_api_entries.inc"
 #undef GUEST_API_ENTRY
 });
+#undef GUEST_API_LEAF_Census
+#undef GUEST_API_LEAF_Route
+#undef GUEST_API_LEAF_Raw
+#undef GUEST_API_LEAF_CensusLeaf
+#undef GUEST_API_LEAF_RouteLeaf
 
 constexpr std::optional<GuestApiEntry> FindGuestApiEntry(std::uint32_t address) noexcept
 {
@@ -92,24 +103,50 @@ constexpr std::optional<GuestApiEntry> FindGuestApiEntry(std::uint32_t address) 
     return std::nullopt;
 }
 
+#if REREVVED_DEVELOPER
+
 using GuestApiCounts = std::array<std::uint64_t, kGuestApiRoleCount>;
 
-// Off unless native_frame_timing is on; a disabled hook pays one relaxed load.
-extern std::atomic<bool>                                          guestApiCensusEnabled;
-extern std::array<std::atomic<std::uint64_t>, kGuestApiRoleCount> guestApiCensusCalls;
+extern std::atomic<bool>                           guestApiCensusEnabled;
+extern std::array<LeanCounter, kGuestApiRoleCount> guestApiCensusCalls;
 
-void EnableGuestApiCensus(bool enabled) noexcept;
-// Returns the calls counted since the previous take and resets them; the
-// timing owner takes once per VdSwap.
+void           EnableGuestApiCensus(bool enabled) noexcept;
 GuestApiCounts TakeGuestApiCounts() noexcept;
-// " api_<role>=N" for each role with a nonzero count, in GuestApiRole order.
-std::string FormatGuestApiCounts(const GuestApiCounts& counts);
+std::string    FormatGuestApiCounts(const GuestApiCounts& counts);
 
-// Calls of each role this thread has in progress. A call made inside another
-// call of its role is part of that call and is not counted again.
+// What this thread is doing, for ThreadPcSampler's tag: 0 outside any counted call, the role plus one inside
+// one (the innermost), kSampleTagDrawBuild inside a draw family build. Maintained only while the census is on.
+inline constexpr std::uint8_t kSampleTagDrawBuild = static_cast<std::uint8_t>(kGuestApiRoleCount + 1);
+// Atomic so the stores are never elided or reordered away from the sampler's cross-thread read; relaxed stores
+// are plain byte moves on x64, and the constant initializer keeps it a plain TLS byte.
+inline thread_local std::atomic<std::uint8_t> guestSampleTag{ 0 };
+
+std::vector<std::string> SampleTagNames();
+
+class [[nodiscard]] SampleTagScope
+{
+public:
+    explicit SampleTagScope(std::uint8_t tag) noexcept
+    : previous(guestSampleTag.load(std::memory_order_relaxed))
+    {
+        guestSampleTag.store(tag, std::memory_order_relaxed);
+    }
+
+    ~SampleTagScope()
+    {
+        guestSampleTag.store(previous, std::memory_order_relaxed);
+    }
+
+    SampleTagScope(const SampleTagScope&)            = delete;
+    SampleTagScope& operator=(const SampleTagScope&) = delete;
+
+private:
+    std::uint8_t previous;
+};
+
+// A call made inside another call of its role is part of that call and is not counted again.
 inline thread_local std::array<std::uint32_t, kGuestApiRoleCount> guestApiCallDepth{};
 
-// Held by a hook for the whole guest call, so nested calls see its role.
 class [[nodiscard]] GuestApiCall
 {
 public:
@@ -119,29 +156,33 @@ public:
         {
             index = static_cast<std::size_t>(role);
             if (guestApiCallDepth[index]++ == 0)
-                guestApiCensusCalls[index].fetch_add(1, std::memory_order_relaxed);
+                LeanAdd(guestApiCensusCalls[index], 1);
+            previousTag = guestSampleTag.load(std::memory_order_relaxed);
+            guestSampleTag.store(static_cast<std::uint8_t>(index + 1), std::memory_order_relaxed);
         }
     }
 
     ~GuestApiCall()
     {
         if (index != kGuestApiRoleCount)
+        {
             --guestApiCallDepth[index];
+            guestSampleTag.store(previousTag, std::memory_order_relaxed);
+        }
     }
 
     GuestApiCall(const GuestApiCall&)            = delete;
     GuestApiCall& operator=(const GuestApiCall&) = delete;
 
 private:
-    std::size_t index = kGuestApiRoleCount; // not counting
+    std::size_t  index       = kGuestApiRoleCount; // not counting
+    std::uint8_t previousTag = 0;
 };
 
 struct GuestApiUncounted
 {
 };
 
-// Expands to an empty object for an address outside the table, so shared
-// hook macros cost nothing for every other entry.
 template <std::uint32_t Address>
 [[nodiscard]] auto CountGuestApiCall() noexcept
 {
@@ -150,5 +191,7 @@ template <std::uint32_t Address>
     else
         return GuestApiUncounted{};
 }
+
+#endif
 
 } // namespace rerevved::gpu::guest_d3d

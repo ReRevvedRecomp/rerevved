@@ -998,20 +998,15 @@ NativeFrameSwap swapRecord()
 // The renderer stream as the completion source drives it.
 struct RendererProducer final : INativeFrameProducer
 {
-    NativeRendererD3D12& renderer;
-    ID3D12Fence*         fence = nullptr;
+    NativeRendererD3D12&               renderer;
+    std::shared_ptr<NativeGpuTimeline> timeline;
 
     explicit RendererProducer(NativeRendererD3D12& value)
     : renderer(value)
-    , fence(value.AcquireStreamFence())
+    , timeline(value.AcquireStreamTimeline())
     {
         UNSCOPED_INFO("the started stream exposes its fence");
-        REQUIRE(fence != nullptr);
-    }
-
-    ~RendererProducer() override
-    {
-        fence->Release();
+        REQUIRE(timeline != nullptr);
     }
 
     bool QueueFrame(NativeRenderFrame frame, std::shared_future<NativeDrawReplayResult>& completion, std::string& error) override
@@ -1030,7 +1025,7 @@ struct RendererProducer final : INativeFrameProducer
 
     std::uint64_t CompletedFence() const override
     {
-        return fence->GetCompletedValue();
+        return timeline->Completed();
     }
 };
 

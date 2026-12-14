@@ -1,5 +1,7 @@
 #include "native_completion_source.h"
 
+#include "gpu/diagnostics/wait_windows.h"
+
 #include <rex/logging.h>
 
 #include <algorithm>
@@ -18,9 +20,6 @@ using guest_d3d::NativeCompletionSpan;
 namespace
 {
 
-// Encodes a completed raw readback as the resolve's guest bytes, or names why
-// it cannot be. A graph resolve reads its segment's readback handle, which
-// the segment's fence already covers; a segment result has no raw output.
 void encodeImage(const guest_d3d::GuestResolveCopy&                copy,
                  const std::shared_future<NativeDrawReplayResult>& work,
                  const std::shared_ptr<const NativeRawReadback>&   readback,
@@ -62,7 +61,6 @@ void encodeImage(const guest_d3d::GuestResolveCopy&                copy,
     }
 }
 
-// Times one encode into `counts` when `timed`.
 template <typename Counts>
 void timedEncode(bool timed, Counts& counts, const guest_d3d::GuestResolveCopy& copy, const std::shared_future<NativeDrawReplayResult>& work, const std::shared_ptr<const NativeRawReadback>& readback, completion::GuestImageTake& take)
 {
@@ -77,7 +75,6 @@ void timedEncode(bool timed, Counts& counts, const guest_d3d::GuestResolveCopy& 
     counts.encodes.fetch_add(1, std::memory_order_relaxed);
 }
 
-// The readback a recorded prefix returned for a resolve destination.
 std::shared_ptr<const NativeRawReadback> findReadback(const NativeDrawReplayResult& result, std::uint64_t textureId)
 {
     for (const auto& [id, readback] : result.rawReadbacks)
@@ -88,7 +85,6 @@ std::shared_ptr<const NativeRawReadback> findReadback(const NativeDrawReplayResu
 
 } // namespace
 
-// A taken readback whose encode waits for a guest lock or a flush.
 class D3D12CompletionSource::HeldImage final : public guest_d3d::IHeldGuestImage
 {
 public:
@@ -152,7 +148,6 @@ std::uint64_t D3D12CompletionSource::Submit(NativeCompletionSpan span, std::stri
         return refuse("graph_resolves_outside_segment");
     if (span.guestResolve || !span.resolves.empty())
     {
-        // A cached peek encodes the readback already held under this mark.
         std::vector<std::uint64_t> marks;
         if (span.guestResolve)
             marks.push_back(span.resolveMark);
@@ -164,7 +159,6 @@ std::uint64_t D3D12CompletionSource::Submit(NativeCompletionSpan span, std::stri
                 std::find(marks.begin(), marks.begin() + index, marks[index]) != marks.begin() + index)
                 return refuse("resolve_mark_reused");
     }
-    // Each graph resolve names a pass resolve that reads its destination back.
     for (const auto& resolve : span.resolves)
         if (std::none_of(span.frame->passes.begin(), span.frame->passes.end(), [&](const NativeRenderFramePass& pass)
                          {
@@ -178,7 +172,6 @@ std::uint64_t D3D12CompletionSource::Submit(NativeCompletionSpan span, std::stri
         return refuse("span_epoch_not_increasing");
     if (span.epoch != epoch)
     {
-        // Each epoch's segments end with its final span.
         if (epochPassCount)
             return refuse("segments_without_final_span");
         epoch = span.epoch;
@@ -201,7 +194,6 @@ std::uint64_t D3D12CompletionSource::Submit(NativeCompletionSpan span, std::stri
         auto& frame = *span.frame;
         if (frame.passes.empty())
             return refuse("span_without_passes");
-        // Preserve continues only the target the last recorded segment ended with.
         const auto& first = frame.passes.front();
         if (first.preservePreviousAttachments && (!epochPassCount || !epochLastTarget || *epochLastTarget != GetNativeRenderFrameTarget(first)))
             return refuse("preserve_target_mismatch");
@@ -228,8 +220,6 @@ std::uint64_t D3D12CompletionSource::Submit(NativeCompletionSpan span, std::stri
         }
         else
         {
-            // The terminal carries only its own passes; the renderer joins the
-            // recorded prefix in front of them.
             entry.chained               = epochPassCount != 0;
             frame.continuedPrefixPasses = std::exchange(epochPassCount, 0);
             epochLastTarget.reset();
@@ -272,8 +262,7 @@ std::optional<std::string> D3D12CompletionSource::advance() const
             if (entry.work.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 break;
             const auto& result = entry.work.get();
-            // Census mode completes a failed span without its image.
-            const auto skip = [&](std::string detail)
+            const auto  skip   = [&](std::string detail)
             {
                 skippedFailures.push_back(std::move(detail));
                 completed.store(entry.value, std::memory_order_release);
@@ -308,7 +297,6 @@ std::optional<std::string> D3D12CompletionSource::advance() const
             // A discard may precede the readback; its image is never taken.
             if (entry.guestResolve && entry.resolveMark > discardedThrough)
                 images.insert_or_assign(entry.resolveMark, GuestImage{ *entry.guestResolve, entry.work, {} });
-            // A segment's graph resolves exist once its fence was reached.
             for (const auto& resolve : entry.resolves)
                 if (resolve.mark > discardedThrough)
                     images.insert_or_assign(resolve.mark, GuestImage{ resolve.copy, entry.work, findReadback(result, resolve.textureId) });
@@ -325,6 +313,12 @@ std::optional<std::string> D3D12CompletionSource::advance() const
                                 bytes);
                 }
             }
+#if REREVVED_DEVELOPER
+            const auto observed = diagnostics::WaitWindows::Now();
+            stamped[stampNext]  = { entry.value, { result.recordedNanoseconds, entry.kind == Kind::Prefix ? observed : result.reachedNanoseconds, result.retiredNanoseconds, observed } };
+            stampNext           = (stampNext + 1) % kStampLog;
+            stampCount          = std::min(stampCount + 1, kStampLog);
+#endif
         }
         completed.store(entry.value, std::memory_order_release);
         pending.pop_front();
@@ -336,8 +330,6 @@ completion::GuestImageTake D3D12CompletionSource::TakeGuestImage(std::uint64_t m
 {
     completion::GuestImageTake take;
     GuestImage                 entry;
-    // Ledger application encodes outside both polling and the ledger lock.
-    // The ledger records any error at that Resolve record.
     if (takeImage(mark, take, entry))
         encode(entry, take);
     return take;
@@ -390,7 +382,7 @@ completion::GuestImageTake D3D12CompletionSource::PeekGuestImage(std::uint64_t m
     std::optional<guest_d3d::GuestResolveCopy> copy;
     std::shared_future<NativeDrawReplayResult> work;
     std::shared_ptr<const NativeRawReadback>   readback;
-    bool                                       graph     = false; // from a segment still pending
+    bool                                       graph     = false;
     std::uint64_t                              textureId = 0;
     {
         std::lock_guard lock(pendingMutex);
@@ -427,10 +419,8 @@ completion::GuestImageTake D3D12CompletionSource::PeekGuestImage(std::uint64_t m
             return take;
         }
     }
-    // Cached, closed and missing peeks return above without reading the clock.
     const auto deadline = std::chrono::steady_clock::now() + timeout;
 
-    // native_frame_timing: time the wait on a pending segment, every exit.
     struct PeekWait
     {
         D3D12CompletionSource*                self;
@@ -461,8 +451,6 @@ completion::GuestImageTake D3D12CompletionSource::PeekGuestImage(std::uint64_t m
                                                 std::memory_order_relaxed);
     if (graph && work.get().success)
     {
-        // A pending segment's readback is valid once the stream fence reaches
-        // the value its recording named.
         const auto& result = work.get();
         const auto  fence  = config.producer->WaitFence(result.completionFenceValue, deadline);
         if (fence == std::numeric_limits<std::uint64_t>::max())
@@ -477,7 +465,7 @@ completion::GuestImageTake D3D12CompletionSource::PeekGuestImage(std::uint64_t m
         }
         readback = findReadback(result, textureId);
     }
-    peekWait.finish(); // the encode is timed with the other encodes
+    peekWait.finish();
     encode(GuestImage{ *copy, work, readback }, take);
     if (take.image)
     {
@@ -580,6 +568,27 @@ std::uint64_t D3D12CompletionSource::Completed() const
     }
     return completed.load(std::memory_order_acquire);
 }
+
+#if REREVVED_DEVELOPER
+bool D3D12CompletionSource::HostStampsFor(std::uint64_t value, completion::HostStamps& out) const
+{
+    // Never waits: a diagnostic must not hold up the ledger's worker.
+    std::unique_lock lock(pendingMutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return false;
+    for (std::size_t back = 1; back <= stampCount; ++back)
+    {
+        const auto& entry = stamped[(stampNext + kStampLog - back) % kStampLog];
+        if (entry.first == value)
+        {
+            out = entry.second;
+            return true;
+        }
+    }
+    return false;
+}
+
+#endif
 
 bool D3D12CompletionSource::WaitFor(std::uint64_t value, std::chrono::milliseconds timeout)
 {

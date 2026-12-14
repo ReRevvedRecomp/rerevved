@@ -3,6 +3,8 @@
 #include "native_presentation_fixture.h"
 
 #include "gpu/d3d12/native_renderer_d3d12.h"
+#include "gpu/native_executor.h"
+#include "gpu/native_vulkan_parts.h"
 #include "gpu/present/native_immediate_drawer.h"
 #include "gpu/present/native_presentation.h"
 #include "gpu/present/plume_host.h"
@@ -33,6 +35,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <plume_d3d12.h>
 #include <rex/logging.h>
 #include <wrl/client.h>
 
@@ -375,9 +378,9 @@ public:
             creationFailed(error);
         }
         auto                             publisher = session->Publisher();
-        const NativeTitleOutputPublisher recording = [this, publisher](ID3D12Resource* resource, ID3D12Fence* fence, std::uint64_t value)
+        const NativeTitleOutputPublisher recording = [this, publisher](NativeOutputHandle output, NativeOutputCompletion completion)
         {
-            auto            lease = publisher(resource, fence, value);
+            auto            lease = publisher(output, completion);
             std::lock_guard lock(leaseMutex);
             if (lease)
             {
@@ -389,7 +392,7 @@ public:
         {
             hookDebugMessages(session->Device());
         }
-        const bool succeeded = renderer.StartTitleDrawStream(error, session->Device(), recording);
+        const bool succeeded = renderer.StartTitleDrawStream(error, session->GraphicsDevice(), recording);
         UNSCOPED_INFO(error);
         REQUIRE(succeeded);
     }
@@ -1273,6 +1276,15 @@ ComPtr<ID3D12Resource> makeSourceResource(ID3D12Device* device, std::uint32_t wi
     return resource;
 }
 
+// Offers a raw resource and fence through the neutral publisher.
+std::shared_ptr<NativeOutputLease> offerOutput(const NativeTitleOutputPublisher& offer, ID3D12Resource* resource, ID3D12Fence* fence, std::uint64_t value)
+{
+    if (fence)
+        fence->AddRef(); // The timeline adopts one reference.
+    D3D12GpuTimeline timeline(fence);
+    return offer(resource, NativeOutputCompletion{ fence ? &timeline : nullptr, value });
+}
+
 ComPtr<ID3D12Fence> makeFence(ID3D12Device* device, std::uint64_t signaled)
 {
     ComPtr<ID3D12Fence> fence;
@@ -1310,7 +1322,7 @@ void invalidOfferScenario(Report& report)
     {
         ++expectedRejections;
         UNSCOPED_INFO(why);
-        REQUIRE(!offer(source, completion, value));
+        REQUIRE(!offerOutput(offer, source, completion, value));
     };
     rejects(nullptr, fence.Get(), 5, "a missing resource is rejected");
     rejects(resource.Get(), nullptr, 5, "a missing fence is rejected");
@@ -1337,7 +1349,7 @@ void invalidOfferScenario(Report& report)
     REQUIRE((session->Counters().rejected == expectedRejections && session->Health() == HostHealth::Healthy && session->Counters().offered == 0));
 
     // A valid source of another extent replaces the display texture.
-    auto lease = offer(resource.Get(), fence.Get(), 5);
+    auto lease = offerOutput(offer, resource.Get(), fence.Get(), 5);
     UNSCOPED_INFO("a complete native output is accepted");
     REQUIRE((lease && lease->State() == OutputLeaseState::Published));
     auto deadline = OperationDeadline::After(30s);
@@ -1350,18 +1362,18 @@ void invalidOfferScenario(Report& report)
     REQUIRE(session->DisplayExtent() == SurfaceExtent{ 64, 48 });
 
     // Removal sentinel: queued offers end and admission stops.
-    auto queued = offer(resource.Get(), fence.Get(), 5);
+    auto queued = offerOutput(offer, resource.Get(), fence.Get(), 5);
     UNSCOPED_INFO("an offer waits in the queue");
     REQUIRE((queued && queued->State() == OutputLeaseState::Published));
     auto sentinelFence = makeFence(device, 0);
     if (SUCCEEDED(sentinelFence->Signal(UINT64_MAX)) && sentinelFence->GetCompletedValue() == UINT64_MAX)
     {
         UNSCOPED_INFO("a fence that reports the removal sentinel is never success");
-        REQUIRE(!offer(resource.Get(), sentinelFence.Get(), 3));
+        REQUIRE(!offerOutput(offer, resource.Get(), sentinelFence.Get(), 3));
         UNSCOPED_INFO("device loss cancels pending unclaimed offers");
         REQUIRE(queued->State() == OutputLeaseState::Cancelled);
         UNSCOPED_INFO("admission stops after device loss");
-        REQUIRE(!offer(resource.Get(), fence.Get(), 5));
+        REQUIRE(!offerOutput(offer, resource.Get(), fence.Get(), 5));
         const auto afterLoss = session->PumpOnce(deadline);
         UNSCOPED_INFO("a sentinel reports loss without proving actual device removal");
         REQUIRE((afterLoss.outcome == PresentOutcome::DeviceLost && session->Health() == HostHealth::DeviceLost && session->OwnershipRetained()));
@@ -1385,6 +1397,162 @@ void invalidOfferScenario(Report& report)
     REQUIRE((done.retained == reportedLoss && session->OwnershipRetained() == done.retained));
     UNSCOPED_INFO("shutdown preserves its health report");
     REQUIRE(session->Health() == done.health);
+}
+
+// A timeline that is not a D3D12GpuTimeline: the gate reads it only through
+// the NativeGpuTimeline interface.
+class FakeTimeline final : public NativeGpuTimeline
+{
+public:
+    explicit FakeTimeline(std::uint64_t completed)
+    : completed_(completed)
+    {
+    }
+
+    std::uint64_t Completed() const override
+    {
+        return completed_;
+    }
+
+    std::uint64_t Wait(std::uint64_t, std::chrono::steady_clock::time_point) const override
+    {
+        return completed_;
+    }
+
+private:
+    std::uint64_t completed_;
+};
+
+void neutralTimelineScenario(Report& report)
+{
+    HiddenWindow             window(kSourceWidth, kSourceHeight);
+    NativePresentationConfig config;
+    config.nativeWindow = window.Handle();
+    std::string error;
+    auto        session = NativePresentation::Create(config, error);
+    if (!session)
+    {
+        creationFailed(error);
+    }
+    auto*      device    = session->Device();
+    auto       offer     = session->Publisher();
+    auto       resource  = makeSourceResource(device, 64, 48, DXGI_FORMAT_R10G10B10A2_UNORM);
+    auto       fence     = makeFence(device, 5);
+    const auto offerWith = [&](const NativeGpuTimeline* timeline, std::uint64_t value, NativeOutputKind kind)
+    {
+        return offer(resource.Get(), NativeOutputCompletion{ timeline, value, kind });
+    };
+
+    FakeTimeline complete(7);
+    FakeTimeline incomplete(2);
+    FakeTimeline lost(UINT64_MAX);
+    UNSCOPED_INFO("a kind value the presenter does not know is refused without touching the handle");
+    REQUIRE(!offer(reinterpret_cast<NativeOutputHandle>(std::uintptr_t{ 1 }), NativeOutputCompletion{ &complete, 5, static_cast<NativeOutputKind>(99) }));
+    UNSCOPED_INFO("a Plume offer without a texture is refused");
+    REQUIRE(!offer(nullptr, NativeOutputCompletion{ &complete, 5, NativeOutputKind::PlumeTexture }));
+    UNSCOPED_INFO("a neutral timeline below the value is not publication");
+    REQUIRE(!offerWith(&incomplete, 5, NativeOutputKind::D3D12Resource));
+    UNSCOPED_INFO("a null timeline is refused");
+    REQUIRE(!offerWith(nullptr, 5, NativeOutputKind::D3D12Resource));
+    UNSCOPED_INFO("refusals are counted and leave the host healthy");
+    REQUIRE((session->Counters().rejected == 4 && session->Counters().offered == 0 && session->Health() == HostHealth::Healthy));
+
+    // The kind tag is only a refusal; a real D3D12 timeline with the same
+    // resource is still accepted.
+    auto lease = offerWith(&complete, 5, NativeOutputKind::D3D12Resource);
+    UNSCOPED_INFO("a complete neutral timeline with a D3D12 handle is accepted");
+    REQUIRE((lease && lease->State() == OutputLeaseState::Published));
+    auto       deadline = OperationDeadline::After(30s);
+    const auto shown    = session->PumpOnce(deadline);
+    UNSCOPED_INFO("the neutral-timeline frame is presented");
+    REQUIRE((shown.outcome == PresentOutcome::Presented || shown.outcome == PresentOutcome::Occluded));
+    requireRetired(lease, "neutral timeline");
+    UNSCOPED_INFO("the display texture follows the producer extent");
+    REQUIRE(session->DisplayExtent() == SurfaceExtent{ 64, 48 });
+
+    auto real = offerOutput(offer, resource.Get(), fence.Get(), 5);
+    UNSCOPED_INFO("a D3D12 fence timeline is still accepted");
+    REQUIRE((real && real->State() == OutputLeaseState::Published));
+
+    // A neutral timeline reporting loss ends admission like a fence sentinel.
+    UNSCOPED_INFO("a neutral timeline reporting loss is never success");
+    REQUIRE(!offerWith(&lost, 5, NativeOutputKind::D3D12Resource));
+    UNSCOPED_INFO("loss cancels pending unclaimed offers");
+    REQUIRE(real->State() == OutputLeaseState::Cancelled);
+    UNSCOPED_INFO("admission stops after loss");
+    REQUIRE(!offerWith(&complete, 5, NativeOutputKind::D3D12Resource));
+    report.Add("neutral timeline: kind refused, interface timeline accepted, loss handled");
+
+    session->InjectHostFault(HostOperation::Wait, HostStatus::DeviceLost);
+    auto close = OperationDeadline::After(30s);
+    session->CloseAdmission(close);
+    (void)session->Shutdown(close);
+}
+
+void sharedDeviceScenario(Report& report)
+{
+    HiddenWindow             window(kSourceWidth, kSourceHeight);
+    NativePresentationConfig config;
+    config.nativeWindow = window.Handle();
+    std::string error;
+    auto        session = NativePresentation::Create(config, error);
+    if (!session)
+    {
+        creationFailed(error);
+    }
+    const auto graphics = session->GraphicsDevice();
+    UNSCOPED_INFO("the D3D12 session reports the D3D12 backend with its device and queue");
+    REQUIRE((graphics.backend == NativeGraphicsBackend::D3D12 && graphics.device == session->Device() && graphics.queue != nullptr));
+    UNSCOPED_INFO("the session exposes its Plume device for a Plume executor to share");
+    REQUIRE(graphics.plumeDevice != nullptr);
+    const auto* plumeDevice = dynamic_cast<const plume::D3D12Device*>(graphics.plumeDevice);
+    UNSCOPED_INFO("the Plume device wraps the same D3D12 device the presenter draws on");
+    REQUIRE((plumeDevice != nullptr && static_cast<void*>(plumeDevice->d3d) == graphics.device));
+    UNSCOPED_INFO("an executor can create its own queue on the shared device");
+    auto        executorQueue = graphics.plumeDevice->createCommandQueue(plume::RenderCommandListType::DIRECT);
+    const auto* nativeQueue   = dynamic_cast<const plume::D3D12CommandQueue*>(executorQueue.get());
+    UNSCOPED_INFO("the new queue holds a live D3D12 queue distinct from the presenter's");
+    REQUIRE((nativeQueue != nullptr && nativeQueue->d3d != nullptr && nativeQueue->d3d != graphics.queue));
+    auto deadline = OperationDeadline::After(30s);
+    session->CloseAdmission(deadline);
+    (void)session->Shutdown(deadline);
+    executorQueue.reset();
+
+    // Vulkan is refused before any host exists while the SPIR-V present shaders are missing.
+    // With them built the presenter goes on to a Vulkan host, which this machine may or may
+    // not have; the startup gate still refuses the title's Vulkan route for its other parts.
+    NativePresentationConfig vulkan;
+    vulkan.nativeWindow = window.Handle();
+    vulkan.api          = NativeApi::Vulkan;
+    std::string vulkanError;
+    UNSCOPED_INFO("the display path refuses native_api=vulkan without SPIR-V present shaders");
+    if (!kNativePresentSpirvBuilt)
+    {
+        REQUIRE((NativePresentation::Create(vulkan, vulkanError) == nullptr && vulkanError.find("no SPIR-V present shaders") != std::string::npos));
+    }
+    else
+    {
+        // Either a Vulkan host came up (and is closed by its destructor) or this machine has no
+        // usable Vulkan host. A failure of the presentation shaders, pipeline layout or pipeline
+        // is a defect, not a refusal.
+        const auto vulkanPresentation = NativePresentation::Create(vulkan, vulkanError);
+        if (!vulkanPresentation)
+        {
+            const std::string knownHostRefusals[] = {
+                "no usable Vulkan",
+                "Plume device is not a usable Vulkan device",
+                "the Vulkan device lacks a feature",
+                "the Vulkan device reports API version",
+                "Plume could not create a Vulkan",
+            };
+            bool known = false;
+            for (const std::string& prefix : knownHostRefusals)
+                known = known || vulkanError.rfind(prefix, 0) == 0;
+            UNSCOPED_INFO("Vulkan presentation refused for a reason that is not a missing host: " << vulkanError);
+            CHECK(known);
+        }
+    }
+    report.Add("shared device: Plume device exposed, executor queue created, Vulkan presentation checked");
 }
 
 void copySubmitFailureScenario(Report& report)
@@ -1681,6 +1849,8 @@ void run(const Options& options)
         scenario("quantization", quantizationScenario);
         scenario("nearest", nearestScalingScenario);
         scenario("invalid", invalidOfferScenario);
+        scenario("neutral-timeline", neutralTimelineScenario);
+        scenario("shared-device", sharedDeviceScenario);
         scenario("submit-failure", copySubmitFailureScenario);
         scenario("copy-timeout", copyTimeoutScenario);
         scenario("real-copy-timeout", realCopyTimeoutScenario);
