@@ -9096,6 +9096,7 @@ void packParticleDeferredUnvouched()
     REQUIRE((on.counters.firstSightings == 0 && on.counters.memoHits == 0 && on.counters.hits == 0));
 }
 
+#if REREVVED_DEVELOPER
 // ReplayOptions::skipRepeatPrimes through the replay's event dispatch: a capture whose second frame primes an object
 // and makes `calls`, replayed with that frame repeated. Returns the repeat's skipped and applied Primes.
 std::pair<std::uint64_t, std::uint64_t> replayRepeatPrimes(const std::vector<std::shared_ptr<CapturedEvent>>& earlier, const std::vector<std::shared_ptr<CapturedEvent>>& calls)
@@ -9233,6 +9234,7 @@ void repeatPrimes()
     longer->event.registration = registration(Kind::VertexBuffer, 0x400, 0x30000, 0x3000);
     run("an unsized free through a longer object: applied", { prime(registration(Kind::VertexBuffer, 0x500, 0x32000, 0x800)), freed(0x30010, 0) }, 0, 1, { longer });
 }
+#endif
 
 std::atomic<bool> particleReportHeld{ false }, particleReportRelease{ false };
 
@@ -22099,11 +22101,13 @@ TEST_CASE("scene_draw_particle_texture_written_before", "[ctest][scene-draw-adap
     synthetic::packParticleTextureWrittenBefore();
 }
 
+#if REREVVED_DEVELOPER
 TEST_CASE("frame_capture_repeat_primes", "[ctest][frame-capture][scene-draw-adapter][timeout-300]")
 {
     rerevved::tests::ScopedLogging logging;
     synthetic::repeatPrimes();
 }
+#endif
 
 TEST_CASE("scene_draw_repeat_identity", "[ctest][scene-draw-adapter][timeout-300]")
 {

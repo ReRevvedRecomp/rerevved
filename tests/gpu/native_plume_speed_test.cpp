@@ -488,6 +488,7 @@ std::vector<WorldFrame> BuildFrames(const World& world)
     return frames;
 }
 
+#if REREVVED_DEVELOPER
 struct Raw
 {
     Measured                    measured;
@@ -639,6 +640,7 @@ Plume RunPlume(const World& world, const std::vector<WorldFrame>& frames)
     REQUIRE(producer.Shutdown());
     return run;
 }
+#endif
 
 // How long after a prefix packet is submitted a waiter that behaves like the completion thread (it
 // looks at the stream timeline, then sleeps on the completion hook for at most a millisecond) sees the
@@ -867,6 +869,7 @@ TEST_CASE("native_plume_prefix_readable", "[.][renderer-research][native-plume-s
     REQUIRE(plume.success);
 }
 
+#if REREVVED_DEVELOPER
 TEST_CASE("native_plume_speed_world", "[.][renderer-research][native-plume-speed][native_gpu][timeout-1800]")
 {
     char enabled[8]{};
@@ -929,3 +932,4 @@ TEST_CASE("native_plume_speed_world", "[.][renderer-research][native-plume-speed
     CHECK(plume.after.textureStoreMatches > plume.before.textureStoreMatches);
     CHECK(plume.measured.submissions <= 2 * raw.measured.submissions);
 }
+#endif

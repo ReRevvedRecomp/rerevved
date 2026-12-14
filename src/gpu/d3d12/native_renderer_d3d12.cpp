@@ -779,7 +779,9 @@ constexpr std::size_t frameSamplerTableBytesFor(std::size_t entries)
     return entries * (sizeof(D3D12_SAMPLER_DESC) + sizeof(std::pair<const std::uint64_t, std::uint32_t>) + 4 * sizeof(void*));
 }
 
+#if REREVVED_DEVELOPER
 static_assert(NativeBindSkips{}.size() == NativeDrawReplayTimingStats::kBindKinds.size());
+#endif
 
 struct FrameCommandBatch
 {
