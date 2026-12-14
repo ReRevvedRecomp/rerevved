@@ -4,7 +4,9 @@
 #include "gpu/d3d12/native_gameplay_draw.h"
 #include "gpu/d3d12/native_texture_upload.h"
 #include "gpu/guest_d3d/drain_census.h"
+#if REREVVED_DEVELOPER
 #include "gpu/guest_d3d/frame_capture.h"
+#endif
 #include "gpu/guest_d3d/guest_page_proofs.h"
 #include "gpu/guest_d3d/indexed_buffer_consume.h"
 #include "gpu/guest_d3d/lowerer_consume.h"
@@ -2370,6 +2372,33 @@ void testDrainCensusClasses()
     REQUIRE(censusField(line, "run_draws_since_event") == 3);
 }
 
+// Join on assertion failure as well as on the normal path. These workers do not use stop tokens.
+class ScopedThread
+{
+public:
+    template <class F>
+    explicit ScopedThread(F&& body)
+    : thread(std::forward<F>(body))
+    {
+    }
+
+    ScopedThread(ScopedThread&&) noexcept = default;
+
+    ~ScopedThread()
+    {
+        if (thread.joinable())
+            thread.join();
+    }
+
+    void join()
+    {
+        thread.join();
+    }
+
+private:
+    std::thread thread;
+};
+
 // native_draw_drain_help: a resolve's drain prepares the hits queued behind a held worker, each hit is joined
 // once in post order and prepared once, the worker prepares later hits while a drain holds the one it needs,
 // only the resolve sites help, a throwing callback costs nothing, and the conclusions equal the option-off run's.
@@ -2700,7 +2729,7 @@ void testDrainHelp()
             if (i == 0)
                 REQUIRE(seen->waitFor(seen->workerEntered));
         }
-        std::jthread opener([&]
+        ScopedThread opener([&]
                             {
                                 std::this_thread::sleep_for(50ms);
                                 seen->release(seen->holdWorker);
@@ -2823,7 +2852,7 @@ void testJoinOrder()
     REQUIRE(seen->waitFor(seen->enteredOne));
     for (unsigned i = 0; i < 3; ++i)
         root();
-    std::jthread first([&]
+    ScopedThread first([&]
                        {
                            dispatcher.Drain(NativeDrawDrainSite::Resolve);
                        });
@@ -2834,7 +2863,7 @@ void testJoinOrder()
     REQUIRE(seen->waitFor(seen->enteredTwo));
     root();
     root();
-    std::jthread second([&]
+    ScopedThread second([&]
                         {
                             dispatcher.Drain(NativeDrawDrainSite::Resolve);
                         });
@@ -3389,7 +3418,7 @@ void testPrepareWorker()
                                     return seen->helperExited;
                                 }));
         std::atomic<bool> destroyed{ false };
-        std::jthread      destroyer([&]
+        ScopedThread      destroyer([&]
                                     {
                                    dispatcher.reset();
                                    destroyed = true;
@@ -3568,7 +3597,7 @@ void testPrepareWorker()
             ScopedDispatcher dispatcher(configure(seen, { .worker = true, .spin = 1000, .holdWorker = false }));
             install(dispatcher);
             post(seen, kHits);
-            std::vector<std::jthread> callers;
+            std::vector<ScopedThread> callers;
             std::atomic<unsigned>     timedOut{ 0 };
             for (unsigned i = 0; i < 4; ++i)
                 callers.emplace_back([&]
@@ -3606,7 +3635,7 @@ void testPrepareWorker()
             install(dispatcher);
             post(seen, kHits);
             std::atomic<unsigned>     stopped{ 0 };
-            std::vector<std::jthread> callers;
+            std::vector<ScopedThread> callers;
             std::latch                together(2);
             for (unsigned i = 0; i < 2; ++i)
                 callers.emplace_back([&]
@@ -3636,7 +3665,7 @@ void testPrepareWorker()
             install(dispatcher);
             post(seen, kHits);
             std::latch   held(1), release(1);
-            std::jthread holder([&]
+            ScopedThread holder([&]
                                 {
                                     std::lock_guard lock(rerevved::gpu::NativeConstantFileSupplyMutexForTest());
                                     held.count_down();
@@ -3644,7 +3673,7 @@ void testPrepareWorker()
                                 });
             held.wait();
             std::atomic<bool> done{ false };
-            std::jthread      remover([&]
+            ScopedThread      remover([&]
                                       {
                                      dispatcher.DrainForRemoval(std::chrono::steady_clock::now() + 5s);
                                      done = true;
@@ -3674,7 +3703,7 @@ void testPrepareWorker()
         rerevved::gpu::NativeConstantFileSupplyHoldForTest(
             [](void*)
             {
-                std::jthread closer([]
+                ScopedThread closer([]
                                     {
                                         rerevved::gpu::CloseNativeConstantFileSupply();
                                     });
@@ -3725,7 +3754,7 @@ void testPrepareWorker()
                                     }));
             post(seen, 1);
             seen->holdClaim = true;
-            std::jthread drainer([&]
+            ScopedThread drainer([&]
                                  {
                                      {
                                          std::lock_guard lock(seen->mutex);
@@ -3782,7 +3811,7 @@ void testPrepareWorker()
             ScopedDispatcher dispatcher(configure(seen, { .worker = false, .holdWorker = true, .drainInPrepare = true, .drains = true }));
             install(dispatcher);
             post(seen, kHits);
-            std::jthread drainer([&]
+            ScopedThread drainer([&]
                                  {
                                      dispatcher.Drain(NativeDrawDrainSite::Resolve);
                                  });
@@ -13380,6 +13409,7 @@ void testDrawRunHitLifecycle()
 namespace
 {
 
+#if REREVVED_DEVELOPER
 std::string drainBenchEnvironment(const char* name)
 {
 #ifdef _MSC_VER
@@ -13485,6 +13515,7 @@ struct DrainBenchHitFacts
     std::uint32_t                                   hook = 0, caller = 0;
     NativeDrawHitLedger                             ledger;
 };
+#endif
 
 // The order in which a record meets its texture version objects: a version's identity is its place here, which is
 // the same in every run, so two bindings or a binding and a recipe slot sharing one version differ from two versions.
@@ -13549,6 +13580,7 @@ std::uint64_t drainBenchBindingDigest(const rerevved::gpu::NativeDrawReplayTextu
     return hash;
 }
 
+#if REREVVED_DEVELOPER
 std::uint64_t drainBenchMetadataDigest(const rerevved::gpu::NativeDrawReplayAdmission* admission, const std::shared_ptr<const rerevved::gpu::NativeDrawReplayRecipe>& refused, const std::string& detail, const DrainBenchHitFacts& hit)
 {
     std::uint64_t hash = 0xCBF29CE484222325ULL;
@@ -13892,9 +13924,11 @@ double drainBenchTime(std::size_t blocks, std::size_t calls, Body&& body)
     }
     return drainBenchMedian(std::move(means));
 }
+#endif
 
 } // namespace
 
+#if REREVVED_DEVELOPER
 TEST_CASE("native_draw_drain_help_bench", "[.][renderer-research][native-draw-dispatch][timeout-900]")
 {
     DispatchFixtures fixtures;
@@ -14147,6 +14181,7 @@ TEST_CASE("native_draw_drain_help_bench", "[.][renderer-research][native-draw-di
     if (const auto out = drainBenchEnvironment("REREVVED_BENCH_OUT"); !out.empty())
         std::ofstream(std::filesystem::path(out) / "drain-help-bench.txt", std::ios::binary) << report.str();
 }
+#endif
 
 TEST_CASE("native_draw_drain_help", "[ctest][native-draw-dispatch][timeout-60]")
 {
