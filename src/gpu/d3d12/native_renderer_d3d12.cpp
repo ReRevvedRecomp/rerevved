@@ -1057,13 +1057,15 @@ std::shared_ptr<const NativeRenderFrameTextureVersion> NativeRenderFrameTicket::
 
 struct NativeRendererD3D12::Impl
 {
-    detail::OwnedHeapBudget                                   ownedHeap;
-    std::thread                                               rendererThread;
-    std::mutex                                                stateMutex;
-    std::condition_variable                                   stateCv;
+    detail::OwnedHeapBudget ownedHeap;
+    std::thread             rendererThread;
+    std::mutex              stateMutex;
+    std::condition_variable stateCv;
+#if defined(_WIN32)
     std::atomic<std::shared_ptr<const std::function<void()>>> completionNotify;
 #if REREVVED_DEVELOPER
     std::atomic<std::uint64_t> completionGpuWakes{ 0 }, completionOtherNotifies{ 0 };
+#endif
 #endif
     bool                                                stopRequested           = false;
     bool                                                initializationDone      = false;
@@ -1726,6 +1728,7 @@ struct NativeRendererD3D12::Impl
 #endif
     }
 
+#if defined(_WIN32)
     void notifyCompletion(bool gpuWake = false) noexcept
     {
         try
@@ -1743,7 +1746,6 @@ struct NativeRendererD3D12::Impl
 #endif
     }
 
-#if defined(_WIN32)
     ComPtr<IDXGIFactory6>                                                     factory;
     ComPtr<IDXGIAdapter1>                                                     adapter;
     ComPtr<ID3D12Device>                                                      device;
@@ -11317,7 +11319,11 @@ void NativeRendererD3D12::SetDefaultDirectStream(bool enabled) noexcept
 
 void NativeRendererD3D12::SetCompletionNotify(std::function<void()> notify)
 {
+#if defined(_WIN32)
     impl->completionNotify.store(notify ? std::make_shared<const std::function<void()>>(std::move(notify)) : nullptr, std::memory_order_release);
+#else
+    static_cast<void>(notify);
+#endif
 }
 
 void NativeRendererD3D12::SetDefaultDirectHeldTerminals(std::size_t count) noexcept
