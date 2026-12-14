@@ -1,16 +1,33 @@
 #include "resource_mirror_registry.h"
 
 #include "gpu/d3d12/native_texture_upload.h"
+#include "gpu/guest_d3d/drain_census.h"
 #include "gpu/guest_d3d/guest_resource_observers.h"
+#include "gpu/guest_d3d/scene_input_epoch.h"
+
+#include <rex/logging.h>
 
 #include <algorithm>
 #include <exception>
 #include <format>
+#include <memory>
+#include <new>
 
 namespace rerevved::gpu::guest_d3d
 {
 namespace
 {
+
+template <typename F>
+struct ScopeExit
+{
+    F f;
+
+    ~ScopeExit()
+    {
+        f();
+    }
+};
 
 std::uint32_t word(std::span<const std::uint8_t> bytes, std::size_t offset) noexcept
 {
@@ -28,10 +45,112 @@ constexpr std::array<std::uint32_t, 6> kTextureStorageMask{ 0xFFC00003U, 0xFFFFF
 
 std::mutex                          publishedMutex;
 std::weak_ptr<GuestResourceMirrors> published;
+// Moved under publishedMutex by each publication: a thread's copy of `published` taken at the current
+// generation names the published registry without the lock.
+std::atomic<std::uint64_t> publishedGeneration{ 1 };
+
+struct PublishedCopy
+{
+    std::uint64_t                       generation = 0;
+    std::weak_ptr<GuestResourceMirrors> mirrors;
+};
+
+thread_local PublishedCopy publishedCopy;
+
+struct BindTrace
+{
+    GuestMirrorTapUse tap;
+    GuestMirrorEvent  event;
+
+    explicit BindTrace(const GuestResourceRead& request)
+    {
+        if (!tap)
+            return;
+        event.type          = GuestMirrorEventType::Bind;
+        event.request       = request;
+        event.request.hint  = nullptr;
+        event.request.stamp = nullptr;
+    }
+
+    void Refreshed(std::uint32_t address, std::uint32_t size, const GuestBytes& bytes)
+    {
+        if (!tap)
+            return;
+        event.refreshed      = true;
+        event.refreshAddress = address;
+        event.refreshSize    = size;
+        event.refresh        = bytes;
+    }
+
+    void Send(const std::optional<GuestBytes>& result)
+    {
+        if (!tap)
+            return;
+        event.result = result;
+        tap->Event(std::move(event));
+    }
+};
 
 } // namespace
 
-std::atomic<bool> guestResourceMirrorsEnabled{ false };
+std::atomic<bool>            guestResourceMirrorsEnabled{ false };
+std::atomic<GuestMirrorTap*> guestMirrorTap{ nullptr };
+std::atomic<std::uint32_t>   guestMirrorTapUsers{ 0 };
+
+void WithdrawGuestMirrorTap(GuestMirrorTap* tap)
+{
+    guestMirrorTap.compare_exchange_strong(tap, nullptr, std::memory_order_seq_cst);
+    for (auto users = guestMirrorTapUsers.load(std::memory_order_seq_cst); users != 0;
+         users      = guestMirrorTapUsers.load(std::memory_order_seq_cst))
+    {
+        guestMirrorTapUsers.wait(users, std::memory_order_seq_cst);
+    }
+}
+
+namespace
+{
+
+std::atomic<std::uint64_t>                                          shaderEpoch{ 1 };
+std::array<std::atomic<std::uint64_t>, kGuestShaderEpochCauseCount> shaderEpochCauses{};
+std::atomic<std::uint64_t>                                          shaderEpochSkips{ 0 };
+
+} // namespace
+
+std::uint64_t GuestShaderEpoch() noexcept
+{
+    return shaderEpoch.load(std::memory_order_acquire);
+}
+
+void AdvanceGuestShaderEpoch(GuestShaderEpochCause cause) noexcept
+{
+    NoteDrainCensusEvent(DrainCensusClass::Epoch);
+    // The scene input epoch is in progress across the move of the shader epoch the lane's record checks read.
+    const SceneInputMutation moved(SceneInputSource::Shader);
+    shaderEpochCauses[std::size_t(cause)].fetch_add(1, std::memory_order_relaxed);
+    shaderEpoch.fetch_add(1, std::memory_order_release);
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type  = GuestMirrorEventType::Epoch;
+        event.cause = std::uint8_t(cause);
+        tap->Event(std::move(event));
+    }
+}
+
+std::uint64_t GuestShaderEpochAdvances(GuestShaderEpochCause cause) noexcept
+{
+    return shaderEpochCauses[std::size_t(cause)].load(std::memory_order_relaxed);
+}
+
+void CountGuestShaderEpochSkip() noexcept
+{
+    shaderEpochSkips.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t GuestShaderEpochSkips() noexcept
+{
+    return shaderEpochSkips.load(std::memory_order_relaxed);
+}
 
 std::size_t GuestResourceHeaderBytes(GuestResourceKind kind) noexcept
 {
@@ -134,6 +253,10 @@ std::string FormatGuestResourceMirrorCounts(const GuestResourceMirrorCounts& cou
                               counts.viewEvictions);
     if (counts.freeUnsized)
         fields += std::format(" mirror_free_unsized={}", counts.freeUnsized);
+    if (counts.holdMisses)
+        fields += std::format(" mirror_hold_misses={}", counts.holdMisses);
+    if (counts.sharedReads || counts.shareVerified)
+        fields += std::format(" mirror_shared_reads={} mirror_share_verified={} mirror_share_mismatches={}", counts.sharedReads, counts.shareVerified, counts.shareMismatches);
     for (std::size_t kind = 0; kind < kKinds.size(); ++kind)
         if (counts.locks[kind])
             fields += std::format(" mirror_locks_{}={}", kKinds[kind], counts.locks[kind]);
@@ -148,12 +271,30 @@ GuestResourceMirrors::GuestResourceMirrors(Config config)
             return registries.fetch_add(1, std::memory_order_relaxed) + 1;
         }())
 {
+    if (this->config.shareReadVerify && !this->config.shareRead)
+        shareState = std::make_shared<GuestResourceMirrorShareVerify>();
 }
 
 GuestResourceMirrors::~GuestResourceMirrors()
 {
     // Unregisters the write notice before the maps it reaches are destroyed.
     handle.reset();
+}
+
+void GuestResourceMirrors::touch(Range& range) noexcept
+{
+    if (range.stamp)
+    {
+        const SceneInputMutation moved(SceneInputSource::Mirror);
+        range.stamp->fetch_add(1, std::memory_order_release);
+    }
+}
+
+void GuestResourceMirrors::touchAll() noexcept
+{
+    for (auto& [serial, object] : objects)
+        for (auto& range : object.ranges)
+            touch(range);
 }
 
 void GuestResourceMirrors::Hold(std::shared_ptr<void> held)
@@ -164,27 +305,113 @@ void GuestResourceMirrors::Hold(std::shared_ptr<void> held)
 
 bool GuestResourceMirrors::Holds(GuestResourceKind kind, std::uint32_t header, const std::array<std::uint32_t, 6>& words) const
 {
+    // A thread's snapshot of a header stays exact until the header's epoch moves, and an object's registration
+    // is never edited in place. The asked words are compared on every call, so asking different words of one
+    // header never misses.
+    struct Snapshot
+    {
+        std::uint64_t                token = 0, epoch = 0;
+        std::uint32_t                header = 0;
+        GuestResourceKind            kind   = GuestResourceKind::Texture;
+        bool                         live   = false;
+        std::array<std::uint32_t, 6> words{};
+    };
+
+    struct Set
+    {
+        std::array<Snapshot, kHoldCacheWays> way;
+        std::uint8_t                         victim = 0;
+    };
+
+    thread_local const std::unique_ptr<Set[]> cache(new (std::nothrow) Set[kHoldBuckets]);
+
+    const auto bucket = holdBucket(header);
+    const auto epoch  = holdEpochs[bucket].load(std::memory_order_acquire);
+    Set*       set    = cache.get() ? &cache[bucket] : nullptr;
+    const auto answer = [&](const Snapshot& held)
+    {
+        return held.live && held.kind == kind && GuestResourceWordsMatch(kind, words, held.words);
+    };
+    if (set)
+        for (const auto& held : set->way)
+            if (held.token == token && held.epoch == epoch && held.header == header)
+                return answer(held);
+
     std::lock_guard lock(mutex);
-    const auto      found = headers.find(header);
-    if (found == headers.end())
-        return false;
-    const auto& object = objects.at(found->second);
-    return !object.released && object.registration.kind == kind && GuestResourceWordsMatch(kind, words, object.registration.words);
+    holdMisses.fetch_add(1, std::memory_order_relaxed);
+    Snapshot seen;
+    seen.token  = token;
+    seen.epoch  = holdEpochs[bucket].load(std::memory_order_relaxed);
+    seen.header = header;
+    if (const auto found = headers.find(header); found != headers.end())
+    {
+        const auto& object = objects.at(found->second);
+        seen.live          = !object.released;
+        seen.kind          = object.registration.kind;
+        seen.words         = object.registration.words;
+    }
+    if (set)
+    {
+        Snapshot* slot = nullptr;
+        for (auto& held : set->way)
+            if (held.token == token && held.header == header)
+                slot = &held;
+        if (!slot)
+            for (auto& held : set->way)
+                if (held.token != token || held.epoch != seen.epoch)
+                {
+                    slot = &held;
+                    break;
+                }
+        if (!slot)
+        {
+            slot        = &set->way[set->victim];
+            set->victim = static_cast<std::uint8_t>((set->victim + 1) % kHoldCacheWays);
+        }
+        *slot = seen;
+    }
+    return answer(seen);
 }
 
 std::uint64_t GuestResourceMirrors::Register(const GuestResourceRegistration& registration, bool bound)
 {
+    const bool        sampled = DrainCensusOn();
+    DrainCensusSample census;
+    if (sampled) [[unlikely]]
+        census = SampleDrainCensus();
+    bool overlapping = false;
     if (bound)
         bindRegistrations.fetch_add(1, std::memory_order_relaxed);
-    Retired         retired; // freed after the lock
-    std::lock_guard lock(mutex);
+    const ScopeExit warnAfter{ [this]
+                               {
+                                   logShareWarning();
+                               } };
+    Retired                                                          retired;
+    const std::array<std::shared_ptr<std::atomic<std::uint64_t>>, 2> stamps{ std::make_shared<std::atomic<std::uint64_t>>(0), std::make_shared<std::atomic<std::uint64_t>>(0) };
+    std::lock_guard                                                  lock(mutex);
+    const SceneInputMutation                                         moved(SceneInputSource::Mirror);
     drain(retired);
-    // A new object may be a newer match for any cached bind.
+    bumpHold(registration.header);
     memo.clear();
     ++findGeneration;
-    // Locks opened before this registration, or on the live object it
-    // replaces, stay open until their unlocks. A released object moved its
-    // open locks to the pending set at its release.
+    // Overlap invalidates entries because the new registration can change bind selection.
+    for (const auto& range : registration.ranges)
+    {
+        if (!range.size)
+            continue;
+        const auto first = range.address > longest ? range.address - longest : 0;
+        for (auto it = addresses.lower_bound(first); it != addresses.end() && it->first < std::uint64_t(range.address) + range.size; ++it)
+        {
+            auto& other = objects.at(it->second.first).ranges[it->second.second];
+            if (std::uint64_t(other.range.address) + other.range.size > range.address)
+            {
+                touch(other);
+                overlapping = true;
+            }
+        }
+    }
+    // Locks opened before this registration, or on the live object it replaces, stay open until their
+    // unlocks.
     std::uint32_t open = 0;
     if (const auto pending = pendingLocks.find(registration.header); pending != pendingLocks.end())
     {
@@ -196,7 +423,10 @@ std::uint64_t GuestResourceMirrors::Register(const GuestResourceRegistration& re
         if (const auto& replaced = objects.at(found->second); !replaced.released)
             open += replaced.locks;
         erase(found->second, retired);
+        overlapping = true;
     }
+    if (sampled) [[unlikely]]
+        NoteDrainCensusRegister(census, overlapping);
     const auto serial            = ++serials;
     auto&      object            = objects[serial];
     object.registration          = registration;
@@ -205,16 +435,169 @@ std::uint64_t GuestResourceMirrors::Register(const GuestResourceRegistration& re
     for (std::size_t i = 0; i < object.ranges.size(); ++i)
     {
         object.ranges[i].range = registration.ranges[i];
+        object.ranges[i].stamp = stamps[i];
         if (!registration.ranges[i].size)
             continue;
         addresses.emplace(registration.ranges[i].address, std::pair{ serial, int(i) });
         longest = std::max(longest, registration.ranges[i].size);
     }
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type         = GuestMirrorEventType::Register;
+        event.registry     = token;
+        event.serial       = serial;
+        event.registration = registration;
+        event.bound        = bound;
+        event.locks        = open;
+        tap->Event(std::move(event));
+    }
     return serial;
+}
+
+void GuestResourceMirrors::Restore(const GuestResourceRegistration& registration, std::uint32_t locks, const std::array<bool, 2>& resolved, const std::array<std::shared_ptr<const std::vector<std::uint8_t>>, 2>& kept)
+{
+    const ScopeExit warnAfter{ [this]
+                               {
+                                   logShareWarning();
+                               } };
+    Retired                                                          retired;
+    const std::array<std::shared_ptr<std::atomic<std::uint64_t>>, 2> stamps{ std::make_shared<std::atomic<std::uint64_t>>(0), std::make_shared<std::atomic<std::uint64_t>>(0) };
+    std::lock_guard                                                  lock(mutex);
+    const SceneInputMutation                                         moved(SceneInputSource::Mirror);
+    drain(retired);
+    bumpHold(registration.header);
+    memo.clear();
+    ++findGeneration;
+    if (const auto found = headers.find(registration.header); found != headers.end())
+        erase(found->second, retired);
+    pendingLocks.erase(registration.header);
+    const auto serial            = ++serials;
+    auto&      object            = objects[serial];
+    object.registration          = registration;
+    object.locks                 = locks;
+    headers[registration.header] = serial;
+    for (std::size_t i = 0; i < object.ranges.size(); ++i)
+    {
+        auto& range    = object.ranges[i];
+        range.range    = registration.ranges[i];
+        range.stamp    = stamps[i];
+        range.resolved = resolved[i];
+        if (!registration.ranges[i].size)
+            continue;
+        addresses.emplace(registration.ranges[i].address, std::pair{ serial, int(i) });
+        longest = std::max(longest, registration.ranges[i].size);
+        if (kept[i] && kept[i]->size() == registration.ranges[i].size)
+        {
+            range.bytes    = kept[i];
+            range.captured = range.generation;
+            held += range.bytes->size();
+        }
+    }
+}
+
+GuestMirrorEvent GuestResourceMirrors::primeOf(std::uint64_t serial, const Object& object) const
+{
+    GuestMirrorEvent event;
+    event.type         = GuestMirrorEventType::Prime;
+    event.registry     = token;
+    event.serial       = serial;
+    event.registration = object.registration;
+    event.locks        = object.locks;
+    for (std::size_t i = 0; i < object.ranges.size(); ++i)
+    {
+        const auto& range = object.ranges[i];
+        event.resolved[i] = range.resolved;
+        if (range.bytes && range.captured == range.generation)
+            event.held[i] = range.bytes;
+    }
+    return event;
+}
+
+GuestResourceMirrorShareVerify::Totals GuestResourceMirrorShareVerify::Snapshot() const noexcept
+{
+    Totals totals;
+    totals.open       = open.load(std::memory_order_acquire);
+    totals.compared   = compared.load(std::memory_order_relaxed);
+    totals.mismatched = mismatched.load(std::memory_order_relaxed);
+    totals.skipped    = skipped.load(std::memory_order_relaxed);
+    return totals;
+}
+
+void GuestResourceMirrorShareVerify::Check(const std::vector<std::uint8_t>& retained, const std::vector<std::uint8_t>& copy, std::uint32_t address, std::uint32_t size, bool mayLog) noexcept
+{
+    compared.fetch_add(1, std::memory_order_relaxed);
+    windowCompared.fetch_add(1, std::memory_order_relaxed);
+    if (retained == copy)
+        return;
+    windowMismatched.fetch_add(1, std::memory_order_relaxed);
+    if (mismatched.fetch_add(1, std::memory_order_relaxed) != 0)
+        return;
+    firstAddress.store(address, std::memory_order_relaxed);
+    firstSize.store(size, std::memory_order_relaxed);
+    pendingWarning.store(true, std::memory_order_release);
+    if (mayLog)
+        LogPendingWarning();
+}
+
+void GuestResourceMirrorShareVerify::LogPendingWarning() noexcept
+{
+    if (pendingWarning.exchange(false, std::memory_order_acquire))
+        REXLOG_WARN("Native resource mirror share read: a retained read buffer differed from its copy, first at {:08X} size {}",
+                    firstAddress.load(std::memory_order_relaxed),
+                    firstSize.load(std::memory_order_relaxed));
+}
+
+// A verify copy's deleter: it keeps the retained buffer the copy came from for as long as the copy lives, and
+// compares the two once more at its last release, where the registry holds no lock.
+struct GuestResourceMirrors::SharePair
+{
+    std::shared_ptr<const std::vector<std::uint8_t>> retained;
+    std::shared_ptr<GuestResourceMirrorShareVerify>  counters;
+    std::uint32_t                                    address = 0, size = 0;
+    bool                                             counted = false;
+    std::uint64_t                                    hits    = 0;
+
+    SharePair(std::shared_ptr<const std::vector<std::uint8_t>> retained, std::shared_ptr<GuestResourceMirrorShareVerify> counters, std::uint32_t address, std::uint32_t size) noexcept
+    : retained(std::move(retained))
+    , counters(std::move(counters))
+    , address(address)
+    , size(size)
+    {
+    }
+
+    void check(const std::vector<std::uint8_t>& copy, bool mayLog) noexcept
+    {
+        counters->Check(*retained, copy, address, size, mayLog);
+    }
+
+    void operator()(const std::vector<std::uint8_t>* copy) noexcept
+    {
+        if (counted)
+        {
+            check(*copy, true);
+            counters->open.fetch_sub(1, std::memory_order_release);
+        }
+        delete copy;
+    }
+};
+
+void GuestResourceMirrors::logShareWarning() const noexcept
+{
+    if (shareState)
+        shareState->LogPendingWarning();
+}
+
+std::shared_ptr<GuestResourceMirrorShareVerify> GuestResourceMirrors::ShareVerifyCounters() const noexcept
+{
+    return shareState;
 }
 
 void GuestResourceMirrors::drop(Range& range, Retired& retired) noexcept
 {
+    if (shareState && range.bytes)
+        if (auto* const pair = std::get_deleter<SharePair>(range.bytes))
+            pair->check(*range.bytes, false);
     if (range.bytes)
         held -= range.bytes->size();
     retired.push_back(std::move(range.bytes));
@@ -231,10 +614,13 @@ void GuestResourceMirrors::erase(std::uint64_t serial, Retired& retired)
     const auto found = objects.find(serial);
     if (found == objects.end())
         return;
-    auto& object = found->second;
+    auto&                    object = found->second;
+    const SceneInputMutation moved(SceneInputSource::Mirror);
+    bumpHold(object.registration.header);
     for (std::size_t i = 0; i < object.ranges.size(); ++i)
     {
         auto& range = object.ranges[i];
+        touch(range);
         drop(range, retired);
         if (!range.range.size)
             continue;
@@ -255,11 +641,14 @@ void GuestResourceMirrors::release(std::uint64_t serial, Object& object)
 {
     if (object.released)
         return;
+    const SceneInputMutation moved(SceneInputSource::Mirror);
     object.released = true;
+    bumpHold(object.registration.header);
     releasedQueue.push_back(serial);
-    // Locks still open move to the pending set, where their unlocks go and a
-    // successor with this header inherits them until a free over this
-    // object's storage ends them.
+    for (auto& range : object.ranges)
+        touch(range);
+    // Locks still open move to the pending set, where their unlocks go and a successor with this header inherits
+    // them until a free over this object's storage ends them.
     if (object.locks)
     {
         try
@@ -272,6 +661,9 @@ void GuestResourceMirrors::release(std::uint64_t serial, Object& object)
         catch (const std::exception&)
         {
             degraded = true;
+            touchAll();
+            if (DrainCensusOn()) [[unlikely]]
+                RetireDrainCensusLocks(object.locks);
         }
         object.locks = 0;
     }
@@ -290,7 +682,10 @@ void GuestResourceMirrors::drain(Retired& retired)
 void GuestResourceMirrors::dirty(Object& object) noexcept
 {
     for (auto& range : object.ranges)
+    {
         ++range.generation;
+        touch(range);
+    }
 }
 
 void GuestResourceMirrors::Locked(GuestResourceKind kind, std::uint32_t header) noexcept
@@ -299,22 +694,34 @@ void GuestResourceMirrors::Locked(GuestResourceKind kind, std::uint32_t header) 
     if (!header)
         return;
     std::lock_guard lock(mutex);
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type   = GuestMirrorEventType::Locked;
+        event.kind   = kind;
+        event.header = header;
+        tap->Event(std::move(event));
+    }
     if (const auto found = headers.find(header); found != headers.end() && !objects.at(found->second).released)
     {
         auto& object = objects.at(found->second);
         ++object.locks;
         dirty(object);
+        if (DrainCensusOn()) [[unlikely]]
+            NoteDrainCensusLocked(header);
         return;
     }
-    // A lock before the object's first registration: the registration starts
-    // with it open. One that cannot be recorded makes every bind fall back.
+    // One that cannot be recorded makes every bind fall back.
     try
     {
         ++pendingLocks[header].locks;
+        if (DrainCensusOn()) [[unlikely]]
+            NoteDrainCensusLocked(header);
     }
     catch (const std::exception&)
     {
         degraded = true;
+        touchAll();
     }
 }
 
@@ -323,11 +730,18 @@ void GuestResourceMirrors::Unlocked(std::uint32_t header) noexcept
     if (!header)
         return;
     std::lock_guard lock(mutex);
-    // The same target the lock chose: a live object, else the pending set.
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type   = GuestMirrorEventType::Unlocked;
+        event.header = header;
+        tap->Event(std::move(event));
+    }
     if (const auto found = headers.find(header); found != headers.end() && !objects.at(found->second).released)
     {
-        // The lock window wrote the storage; the next bind captures it.
         auto& object = objects.at(found->second);
+        if (DrainCensusOn()) [[unlikely]]
+            NoteDrainCensusUnlocked(header, object.locks != 0);
         object.locks -= object.locks ? 1 : 0;
         dirty(object);
         return;
@@ -337,6 +751,8 @@ void GuestResourceMirrors::Unlocked(std::uint32_t header) noexcept
         // An unlock closes an inherited lock first, so a free ends only locks
         // that are certainly inherited; the worst case is an extra fallback.
         auto& locks = pending->second;
+        if (DrainCensusOn()) [[unlikely]]
+            NoteDrainCensusUnlocked(header, locks.locks != 0);
         locks.locks -= locks.locks ? 1 : 0;
         locks.inherited -= locks.inherited ? 1 : 0;
         if (!locks.locks)
@@ -347,8 +763,16 @@ void GuestResourceMirrors::Unlocked(std::uint32_t header) noexcept
 void GuestResourceMirrors::Freed(std::uint32_t physical, std::uint32_t size) noexcept
 {
     std::lock_guard lock(mutex);
-    std::uint32_t   begin = physical;
-    std::uint64_t   end   = std::uint64_t(physical) + size;
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type     = GuestMirrorEventType::Freed;
+        event.physical = physical;
+        event.size     = size;
+        tap->Event(std::move(event));
+    }
+    std::uint32_t begin = physical;
+    std::uint64_t end   = std::uint64_t(physical) + size;
     if (!size)
     {
         // No heap extent: the base page or, when longer, the largest
@@ -378,6 +802,8 @@ void GuestResourceMirrors::Freed(std::uint32_t physical, std::uint32_t size) noe
                                                        return range.size && range.address < end && std::uint64_t(range.address) + range.size > begin;
                                                    }))
         {
+            if (DrainCensusOn()) [[unlikely]]
+                RetireDrainCensusLocks(locks.inherited);
             locks.locks -= locks.inherited;
             locks.inherited = 0;
         }
@@ -388,6 +814,13 @@ void GuestResourceMirrors::Freed(std::uint32_t physical, std::uint32_t size) noe
 void GuestResourceMirrors::Released(std::uint32_t header) noexcept
 {
     std::lock_guard lock(mutex);
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type   = GuestMirrorEventType::Released;
+        event.header = header;
+        tap->Event(std::move(event));
+    }
     if (const auto found = headers.find(header); found != headers.end())
         release(found->second, objects.at(found->second));
 }
@@ -395,9 +828,17 @@ void GuestResourceMirrors::Released(std::uint32_t header) noexcept
 void GuestResourceMirrors::ReleasedAll() noexcept
 {
     std::lock_guard lock(mutex);
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type = GuestMirrorEventType::ReleasedAll;
+        tap->Event(std::move(event));
+    }
     for (auto& [serial, object] : objects)
         release(serial, object);
     pendingLocks.clear();
+    if (DrainCensusOn()) [[unlikely]]
+        ClearDrainCensusLocks();
     degraded = false;
 }
 
@@ -406,29 +847,43 @@ void GuestResourceMirrors::Written(std::uint64_t begin, std::uint64_t end, bool 
     written(begin, end, resolve, false);
 }
 
-void GuestResourceMirrors::written(std::uint64_t begin, std::uint64_t end, bool resolve, bool notice) noexcept
+void GuestResourceMirrors::written(std::uint64_t begin, std::uint64_t end, bool resolve, bool notice, bool exact) noexcept
 {
     if (begin >= end)
         return;
     std::lock_guard lock(mutex);
-    const auto      first = std::min<std::uint64_t>(begin - std::min<std::uint64_t>(begin, longest), UINT32_MAX);
+    if (const GuestMirrorTapUse tap; tap)
+    {
+        GuestMirrorEvent event;
+        event.type    = notice ? GuestMirrorEventType::Notice : GuestMirrorEventType::Written;
+        event.begin   = begin;
+        event.end     = end;
+        event.resolve = resolve;
+        tap->Event(std::move(event));
+    }
+    const auto first = std::min<std::uint64_t>(begin - std::min<std::uint64_t>(begin, longest), UINT32_MAX);
+    bool       hit   = false;
     for (auto it = addresses.lower_bound(std::uint32_t(first)); it != addresses.end() && it->first < end; ++it)
     {
         auto& range = objects.at(it->second.first).ranges[it->second.second];
         if (std::uint64_t(range.range.address) + range.range.size <= begin)
             continue;
+        if (notice && !hit && DrainCensusOn()) [[unlikely]]
+            NoteDrainCensusNotice(exact);
+        hit = true;
         // Guest writes reach the watch only outside the lock windows that
         // already dirtied the range.
         if (notice && range.bytes && range.captured == range.generation)
             watchDirty.fetch_add(1, std::memory_order_relaxed);
         ++range.generation;
         range.resolved |= resolve;
+        touch(range);
     }
 }
 
-std::pair<std::uint32_t, std::uint32_t> GuestResourceMirrors::WriteNotice(void* context, std::uint32_t physical, std::uint32_t length, bool) noexcept
+std::pair<std::uint32_t, std::uint32_t> GuestResourceMirrors::WriteNotice(void* context, std::uint32_t physical, std::uint32_t length, bool exact) noexcept
 {
-    static_cast<GuestResourceMirrors*>(context)->written(physical, std::uint64_t(physical) + length, false, true);
+    static_cast<GuestResourceMirrors*>(context)->written(physical, std::uint64_t(physical) + length, false, true, exact);
     return { physical, length };
 }
 
@@ -451,8 +906,6 @@ std::optional<GuestResourceMirrors::Found> GuestResourceMirrors::find(const Gues
     const FindKey key{ request.kind, request.address, request.size, request.header, request.words };
     if (const auto cached = memo.find(key); cached != memo.end())
     {
-        // A released object drops out of the answer; any other change to the
-        // registry that could alter it cleared the memo.
         if (!cached->second || (objects.contains(cached->second->serial) && !objects.at(cached->second->serial).released))
             return cached->second;
     }
@@ -468,8 +921,6 @@ std::optional<GuestResourceMirrors::Found> GuestResourceMirrors::hinted(const Gu
     auto&      hint = *request.hint;
     const bool same = hint.registry == token && hint.generation == findGeneration && hint.kind == request.kind && hint.address == request.address && hint.size == request.size &&
                       hint.header == request.header && hint.words == request.words;
-    // As find's memo: a released object drops out of the answer, and any
-    // other change that could alter it advanced the generation.
     if (same && !hint.found)
         return std::nullopt;
     if (same)
@@ -482,7 +933,6 @@ std::optional<GuestResourceMirrors::Found> GuestResourceMirrors::hinted(const Gu
 
 std::optional<GuestResourceMirrors::Found> GuestResourceMirrors::scan(const GuestResourceRead& request) const
 {
-    // An index buffer draw names its object; binds go by that header.
     if (request.kind == GuestResourceKind::IndexBuffer && request.header)
     {
         const auto found = headers.find(request.header);
@@ -495,8 +945,6 @@ std::optional<GuestResourceMirrors::Found> GuestResourceMirrors::scan(const Gues
             return std::nullopt;
         return Found{ found->second, 0 };
     }
-    // Otherwise by storage: the newest live object whose range holds the
-    // read and whose words name it.
     std::optional<Found> best;
     const auto           first = request.address > longest ? request.address - longest : 0;
     for (auto it = addresses.lower_bound(first); it != addresses.end() && it->first <= request.address; ++it)
@@ -531,7 +979,7 @@ GuestBytes GuestResourceMirrors::view(Object& object, Range& range, const GuestR
             return GuestBytes::Shared(view.bytes);
     // A sub-range, such as an index range or an offset stream, keeps its own
     // copy so later binds share one buffer. The object's oldest view goes when
-    // it holds kMaxObjectViews, or while the budget cannot hold the new one.
+    // it holds kMaxObjectViews.
     const auto evictOldest = [&]
     {
         Range*      owner  = nullptr;
@@ -553,16 +1001,7 @@ GuestBytes GuestResourceMirrors::view(Object& object, Range& range, const GuestR
     };
     if (object.ranges[0].views.size() + object.ranges[1].views.size() >= kMaxObjectViews)
         evictOldest();
-    while (held + request.size > config.budget && evictOldest())
-    {
-    }
     auto bytes = std::make_shared<const std::vector<std::uint8_t>>(range.bytes->begin() + offset, range.bytes->begin() + offset + request.size);
-    if (held + request.size > config.budget)
-    {
-        // Served from the copy, but not kept.
-        viewEvictions.fetch_add(1, std::memory_order_relaxed);
-        return GuestBytes::Shared(std::move(bytes));
-    }
     held += request.size;
     range.views.push_back(View{ offset, request.size, ++object.viewOrder, bytes });
     return GuestBytes::Shared(std::move(bytes));
@@ -570,12 +1009,25 @@ GuestBytes GuestResourceMirrors::view(Object& object, Range& range, const GuestR
 
 std::optional<GuestBytes> GuestResourceMirrors::Bind(const GuestResourceRead& request, const RangeRead& read)
 {
+    if (request.stamp)
+        *request.stamp = {};
+    BindTrace trace(request);
     if (!request.size)
+    {
+        trace.Send(std::nullopt);
         return std::nullopt;
-    Retired            retired; // freed after the lock
+    }
+    const ScopeExit warnAfter{ [this]
+                               {
+                                   logShareWarning();
+                               } };
+    Retired            retired;
     Found              found;
     GuestResourceRange range;
     std::uint64_t      generation = 0;
+    // The stamp as it stood when the range was selected: a change after that,
+    // such as an overlapping registration, is never folded into the capture's.
+    std::uint64_t selected = 0;
     {
         std::lock_guard lock(mutex);
         drain(retired);
@@ -584,72 +1036,111 @@ std::optional<GuestBytes> GuestResourceMirrors::Bind(const GuestResourceRead& re
         if (!bound)
         {
             fallbacks.fetch_add(1, std::memory_order_relaxed);
+            trace.Send(std::nullopt);
             return std::nullopt;
         }
         found        = *bound;
         auto& object = objects.at(found.serial);
         auto& entry  = object.ranges[found.range];
+        if (trace.tap && trace.tap->WantsPrime(token, found.serial))
+            trace.tap->Event(primeOf(found.serial, object));
         if (object.locks)
         {
-            // The guest is writing it; the unlock dirties it again.
             fallbacks.fetch_add(1, std::memory_order_relaxed);
+            trace.Send(std::nullopt);
             return std::nullopt;
         }
         if (entry.resolved)
         {
-            // Resolve destinations stay on the bytes path.
             resolvedReads.fetch_add(1, std::memory_order_relaxed);
+            trace.Send(std::nullopt);
             return std::nullopt;
         }
         if (entry.bytes && entry.captured == entry.generation)
         {
             hits.fetch_add(1, std::memory_order_relaxed);
-            return view(object, entry, request, retired);
+            if (shareState)
+                if (auto* const pair = std::get_deleter<SharePair>(entry.bytes); pair && ++pair->hits % config.shareReadVerify == 0)
+                    pair->check(*entry.bytes, false);
+            auto bytes = view(object, entry, request, retired);
+            if (request.stamp)
+                *request.stamp = { entry.stamp, entry.stamp->load(std::memory_order_relaxed) };
+            trace.Send(bytes);
+            return bytes;
         }
         range      = entry.range;
         generation = entry.generation;
+        selected   = entry.stamp->load(std::memory_order_relaxed);
     }
     // Armed before the read, so a write after it is reported and one before
     // it is in the bytes read.
     if (!config.watch || !config.watch(range.address, range.size))
     {
         fallbacks.fetch_add(1, std::memory_order_relaxed);
+        trace.event.watch = 2;
+        trace.Send(std::nullopt);
         return std::nullopt;
     }
-    auto bytes = read(range.address, range.size);
+    trace.event.watch = 1;
+    auto bytes        = read(range.address, range.size);
+    trace.Refreshed(range.address, range.size, bytes);
     if (bytes.size() != range.size)
     {
         fallbacks.fetch_add(1, std::memory_order_relaxed);
+        trace.Send(std::nullopt);
         return std::nullopt;
     }
-    auto captured = std::make_shared<const std::vector<std::uint8_t>>(std::vector<std::uint8_t>(std::move(bytes)));
+    std::shared_ptr<const std::vector<std::uint8_t>> retained;
+    if (bytes.IsShared() && (config.shareRead || shareState))
+        retained = bytes.Buffer();
+    const bool                                       share = config.shareRead && retained;
+    std::shared_ptr<const std::vector<std::uint8_t>> captured;
+    if (share)
+        captured = retained;
+    else if (retained)
+    {
+        captured = std::shared_ptr<const std::vector<std::uint8_t>>(new std::vector<std::uint8_t>(std::move(bytes)), SharePair(retained, shareState, range.address, range.size));
+        // Counted once the copy exists, so a throw above leaves nothing to undo.
+        shareState->open.fetch_add(1, std::memory_order_relaxed);
+        std::get_deleter<SharePair>(captured)->counted = true;
+    }
+    else
+    {
+        if (shareState)
+            shareState->skipped.fetch_add(1, std::memory_order_relaxed);
+        captured = std::make_shared<const std::vector<std::uint8_t>>(std::vector<std::uint8_t>(std::move(bytes)));
+    }
     {
         std::lock_guard lock(mutex);
         const auto      object = objects.find(found.serial);
         if (object != objects.end() && !object->second.released && !object->second.locks)
         {
-            auto&       entry = object->second.ranges[found.range];
-            std::size_t freed = entry.bytes ? entry.bytes->size() : 0;
-            for (const auto& slot : entry.views)
-                freed += slot.size;
-            if (entry.generation == generation && !entry.resolved && held - freed + range.size <= config.budget)
+            auto& entry = object->second.ranges[found.range];
+            // A stamp that moved was retired by an event the read may not show, so the bytes serve this bind alone.
+            if (entry.generation == generation && entry.stamp->load(std::memory_order_relaxed) == selected && !entry.resolved)
             {
                 drop(entry, retired);
                 entry.bytes = captured;
                 held += range.size;
                 entry.captured = generation;
+                if (share)
+                    sharedReads.fetch_add(1, std::memory_order_relaxed);
                 uploads.fetch_add(1, std::memory_order_relaxed);
                 uploadBytes.fetch_add(range.size, std::memory_order_relaxed);
                 hits.fetch_add(1, std::memory_order_relaxed);
-                return view(object->second, entry, request, retired);
+                auto served = view(object->second, entry, request, retired);
+                if (request.stamp)
+                    *request.stamp = { entry.stamp, selected };
+                trace.Send(served);
+                return served;
             }
         }
     }
-    // The range changed while it was read, or does not fit: the read's bytes
-    // are what the bytes path returns now.
     fallbacks.fetch_add(1, std::memory_order_relaxed);
     const auto offset = request.address - range.address;
-    return GuestBytes(std::vector<std::uint8_t>(captured->begin() + offset, captured->begin() + offset + request.size));
+    GuestBytes fallback(std::vector<std::uint8_t>(captured->begin() + offset, captured->begin() + offset + request.size));
+    trace.Send(fallback);
+    return fallback;
 }
 
 GuestResourceMirrorCounts GuestResourceMirrors::TakeCounts() noexcept
@@ -664,6 +1155,15 @@ GuestResourceMirrorCounts GuestResourceMirrors::TakeCounts() noexcept
     counts.bindRegistrations = bindRegistrations.exchange(0, std::memory_order_relaxed);
     counts.viewEvictions     = viewEvictions.exchange(0, std::memory_order_relaxed);
     counts.freeUnsized       = freeUnsized.exchange(0, std::memory_order_relaxed);
+    counts.holdMisses        = holdMisses.exchange(0, std::memory_order_relaxed);
+    if (config.shareRead)
+        counts.sharedReads = sharedReads.exchange(0, std::memory_order_relaxed);
+    if (shareState)
+    {
+        counts.shareVerified   = shareState->windowCompared.exchange(0, std::memory_order_relaxed);
+        counts.shareMismatches = shareState->windowMismatched.exchange(0, std::memory_order_relaxed);
+        logShareWarning();
+    }
     for (std::size_t kind = 0; kind < counts.locks.size(); ++kind)
         counts.locks[kind] = lockCounts[kind].exchange(0, std::memory_order_relaxed);
     return counts;
@@ -690,23 +1190,32 @@ std::size_t GuestResourceMirrors::HeldBytes() const
     return held;
 }
 
+void GuestResourceMirrors::SeamHeldBytes(std::size_t bytes)
+{
+    std::lock_guard lock(mutex);
+    held += bytes;
+}
+
 std::optional<std::uint64_t> GuestResourceMirrors::SerialOf(std::uint32_t header) const
 {
     std::lock_guard lock(mutex);
     if (const auto found = headers.find(header); found != headers.end())
-        return found->second;
+        if (const auto object = objects.find(found->second); object != objects.end() && !object->second.released)
+            return found->second;
     return std::nullopt;
 }
 
 void PublishGuestResourceMirrors(const std::shared_ptr<GuestResourceMirrors>& mirrors)
 {
-    std::lock_guard lock(publishedMutex);
+    std::lock_guard          lock(publishedMutex);
+    const SceneInputMutation moved(SceneInputSource::Device);
     published = mirrors;
+    publishedGeneration.fetch_add(1, std::memory_order_release);
     guestResourceMirrorsEnabled.store(mirrors != nullptr, std::memory_order_relaxed);
     SetGuestResourceObserver(kGuestResourceMirrors, mirrors != nullptr);
 }
 
-std::shared_ptr<GuestResourceMirrors> PublishedGuestResourceMirrors()
+static std::shared_ptr<GuestResourceMirrors> readPublished(PublishedCopy* copy)
 {
     std::lock_guard lock(publishedMutex);
     auto            mirrors = published.lock();
@@ -715,7 +1224,26 @@ std::shared_ptr<GuestResourceMirrors> PublishedGuestResourceMirrors()
         guestResourceMirrorsEnabled.store(false, std::memory_order_relaxed);
         SetGuestResourceObserver(kGuestResourceMirrors, false);
     }
+    if (copy)
+    {
+        copy->generation = publishedGeneration.load(std::memory_order_relaxed);
+        copy->mirrors    = published;
+    }
     return mirrors;
+}
+
+std::shared_ptr<GuestResourceMirrors> PublishedGuestResourceMirrorsLocked()
+{
+    return readPublished(nullptr);
+}
+
+std::shared_ptr<GuestResourceMirrors> PublishedGuestResourceMirrors()
+{
+    auto& copy = publishedCopy;
+    if (copy.generation == publishedGeneration.load(std::memory_order_acquire))
+        if (auto mirrors = copy.mirrors.lock())
+            return mirrors;
+    return readPublished(&copy);
 }
 
 } // namespace rerevved::gpu::guest_d3d

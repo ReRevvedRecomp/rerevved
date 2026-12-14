@@ -78,14 +78,17 @@ using Lease = Pool::Lease;
 // Mirrors the pool's private entry layout so the bookkeeping charge is exact.
 struct MirrorEntry
 {
-    FakeBuffer    buffer{};
-    std::uint64_t bytes  = 0;
-    bool          pooled = false;
+    FakeBuffer                                            buffer{};
+    std::uint64_t                                         bytes = 0;
+    std::multimap<std::uint64_t, std::uint64_t>::iterator classAt{};
+    std::uint64_t                                         frame = 0;
 };
 
 constexpr std::uint64_t kNodeBytes = 4 * sizeof(void*);
 constexpr std::uint64_t kEntryNode = sizeof(std::pair<const std::uint64_t, MirrorEntry>) + kNodeBytes;
 constexpr std::uint64_t kClassNode = sizeof(std::pair<const std::uint64_t, std::uint64_t>) + kNodeBytes;
+// An idle resource's place in the pool's age order.
+constexpr std::uint64_t kAgeNode = sizeof(std::pair<std::uint64_t, std::uint64_t>) + kNodeBytes;
 
 static_assert(!std::is_copy_constructible_v<Lease> && !std::is_copy_assignable_v<Lease>, "a lease owns its buffer uniquely");
 static_assert(std::is_nothrow_move_constructible_v<Lease> && std::is_nothrow_move_assignable_v<Lease>, "a lease moves without throwing");
@@ -148,7 +151,7 @@ void fencedReuse()
     Pool    pool(factory.bind());
     auto    first = pool.Acquire(100 * KiB, 0);
     UNSCOPED_INFO("a request creates its class");
-    REQUIRE((first && first.pooled() && !first.reused() && first.bytes() == 128 * KiB && factory.sizes.back() == 128 * KiB));
+    REQUIRE((first && !first.reused() && first.bytes() == 128 * KiB && factory.sizes.back() == 128 * KiB));
     const auto* firstId = first.buffer().id.get();
     pool.Retire(std::move(first), 5);
     UNSCOPED_INFO("retiring moves the buffer out of the lease");
@@ -214,40 +217,96 @@ void classSpan()
     REQUIRE((served.bytes() == 128 * KiB && served.reused()));
 }
 
-void newestFirstAndCap()
+void newestFirstAndAge()
 {
     Factory            factory;
-    Pool               pool(factory.bind(), MiB);
+    Pool               pool(factory.bind(), 2);
     std::vector<Lease> leases;
     for (int index = 0; index < 4; ++index)
         leases.push_back(pool.Acquire(300 * KiB, 0));
     for (auto& lease : leases)
         pool.Retire(std::move(lease), 0);
-    // Four 320 KiB buffers exceed the 1 MiB cap: the oldest is released.
-    UNSCOPED_INFO("the oldest idle buffer is evicted over the cap");
-    REQUIRE((factory.made[0].expired() && !factory.made[1].expired()));
+    UNSCOPED_INFO("idle buffers are all kept, however many bytes they total");
+    REQUIRE((!factory.made[0].expired() && !factory.made[1].expired() && !factory.made[2].expired() && !factory.made[3].expired()));
     auto stats = pool.Stats();
-    UNSCOPED_INFO("eviction lowers idle and live bytes");
-    REQUIRE((stats.evictions == 1 && stats.idleBytes == 960 * KiB && stats.liveBytes == 960 * KiB && stats.peakLiveBytes == 1280 * KiB));
+    UNSCOPED_INFO("nothing is evicted by size");
+    REQUIRE((stats.evictions == 0 && stats.idleBytes == 1280 * KiB && stats.liveBytes == 1280 * KiB && stats.peakLiveBytes == 1280 * KiB));
     auto newest = pool.Acquire(300 * KiB, 0);
     UNSCOPED_INFO("the most recently retired buffer is reused first");
     REQUIRE(newest.buffer().id == factory.made[3].lock());
     pool.Discard(std::move(newest));
     UNSCOPED_INFO("discarding releases the buffer");
-    REQUIRE((!newest && factory.made[3].expired() && pool.Stats().liveBytes == 640 * KiB));
+    REQUIRE((!newest && factory.made[3].expired() && pool.Stats().liveBytes == 960 * KiB));
+
+    pool.NextFrame();
+    pool.NextFrame();
+    UNSCOPED_INFO("a buffer idle for as many frames as the limit is kept");
+    REQUIRE((!factory.made[0].expired() && pool.Stats().evictions == 0));
+    auto touched = pool.Acquire(300 * KiB, 0);
+    UNSCOPED_INFO("a use restarts a buffer's idle time");
+    REQUIRE(touched.buffer().id == factory.made[2].lock());
+    pool.Retire(std::move(touched), 0);
+    pool.NextFrame();
+    stats = pool.Stats();
+    UNSCOPED_INFO("a buffer idle for more frames than the limit is released, one used within it is kept");
+    REQUIRE((factory.made[0].expired() && factory.made[1].expired() && !factory.made[2].expired() && stats.evictions == 2 && stats.idleBytes == 320 * KiB && stats.liveBytes == 320 * KiB));
     pool.ReleaseIdle();
     stats = pool.Stats();
-    UNSCOPED_INFO("releasing idle buffers frees them all");
-    REQUIRE((factory.made[1].expired() && factory.made[2].expired() && stats.idleBytes == 0 && stats.liveBytes == 0 && stats.evictions == 3));
+    UNSCOPED_INFO("releasing idle buffers frees the rest");
+    REQUIRE((factory.made[2].expired() && stats.idleBytes == 0 && stats.liveBytes == 0 && stats.evictions == 3));
 }
 
-void bypassAndOrdering()
+// A buffer retired through a fence ages from its last use, not from the reclaim, and a backlog of
+// expired buffers is destroyed a few frames at a time, oldest first, none lost.
+void agesFromLastUseAndDrainsBursts()
+{
+    {
+        Factory factory;
+        Pool    pool(factory.bind(), 2);
+        auto    lease = pool.Acquire(300 * KiB, 0);
+        pool.Retire(std::move(lease), 9);
+        for (int frame = 0; frame < 3; ++frame)
+            pool.NextFrame();
+        UNSCOPED_INFO("a retirement waiting for its fence is not idle, so it is not aged out");
+        REQUIRE((!factory.made[0].expired() && pool.Stats().evictions == 0));
+        pool.Reclaim(9);
+        UNSCOPED_INFO("a late reclaim keeps the frame of the last use: the buffer is past the limit at once");
+        REQUIRE((!factory.made[0].expired() && pool.Stats().idleBytes == 320 * KiB));
+        pool.NextFrame();
+        REQUIRE((factory.made[0].expired() && pool.Stats().evictions == 1));
+    }
+    {
+        Factory            factory;
+        Pool               pool(factory.bind(), 2);
+        constexpr int      kBurst = 40;
+        std::vector<Lease> leases;
+        for (int index = 0; index < kBurst; ++index)
+            leases.push_back(pool.Acquire(64 * KiB, 0));
+        for (auto& lease : leases)
+            pool.Retire(std::move(lease), 0);
+        pool.NextFrame();
+        pool.NextFrame();
+        UNSCOPED_INFO("nothing is past the limit yet");
+        REQUIRE(pool.Stats().evictions == 0);
+        UNSCOPED_INFO("the first expired tick destroys at most the per-frame limit, the oldest first");
+        REQUIRE((pool.NextFrame() && pool.Stats().evictions == kUploadPoolEvictionsPerFrame));
+        bool oldestFirst = true;
+        for (int index = 0; index < kBurst; ++index)
+            oldestFirst = oldestFirst && (factory.made[index].expired() == (index < int(kUploadPoolEvictionsPerFrame)));
+        REQUIRE(oldestFirst);
+        REQUIRE((pool.NextFrame() && pool.Stats().evictions == 2 * kUploadPoolEvictionsPerFrame));
+        UNSCOPED_INFO("the rest follows at the next tick, and no buffer is lost");
+        REQUIRE((!pool.NextFrame() && pool.Stats().evictions == std::uint64_t(kBurst) && pool.Stats().liveBytes == 0 && pool.HeldCount() == 0 && pool.BookkeepingBytes() == 0));
+    }
+}
+
+void anySizeIsPooled()
 {
     Factory factory;
-    Pool    pool(factory.bind(), MiB);
+    Pool    pool(factory.bind(), 2);
     auto    huge = pool.Acquire(3 * MiB, 0);
-    UNSCOPED_INFO("a class above the cap bypasses the pool");
-    REQUIRE((huge && !huge.pooled() && huge.bytes() == 3 * MiB && pool.Stats().bypasses == 1));
+    UNSCOPED_INFO("a large class is pooled like any other");
+    REQUIRE((huge && huge.bytes() == 3 * MiB));
     auto tiny = pool.Acquire(64 * KiB, 0);
     pool.Retire(std::move(huge), 7);
     pool.Retire(std::move(tiny), 3);
@@ -257,13 +316,15 @@ void bypassAndOrdering()
     REQUIRE((!factory.made[0].expired() && stats.idleBytes == 64 * KiB && stats.pendingBytes == 3 * MiB));
     pool.Reclaim(7);
     stats = pool.Stats();
-    UNSCOPED_INFO("a bypass buffer is released after its fence, never kept");
-    REQUIRE((factory.made[0].expired() && stats.idleBytes == 64 * KiB && stats.pendingBytes == 0 && stats.liveBytes == 64 * KiB));
+    UNSCOPED_INFO("the large buffer is kept idle after its fence");
+    REQUIRE((!factory.made[0].expired() && stats.idleBytes == 3 * MiB + 64 * KiB && stats.pendingBytes == 0 && stats.liveBytes == 3 * MiB + 64 * KiB));
     {
         auto dropped = pool.Acquire(2 * MiB, 0);
+        UNSCOPED_INFO("the idle large buffer serves a smaller request within an octave");
+        REQUIRE(dropped.reused());
     }
-    UNSCOPED_INFO("a destroyed bypass lease releases its buffer");
-    REQUIRE((factory.made[2].expired() && pool.Stats().liveBytes == 64 * KiB));
+    UNSCOPED_INFO("a destroyed lease returns its buffer idle");
+    REQUIRE((!factory.made[0].expired() && pool.Stats().idleBytes == 3 * MiB + 64 * KiB));
 }
 
 void failures()
@@ -291,39 +352,7 @@ void failures()
     REQUIRE((!twice && factory.sizes.size() == attempts + 2 && pool.Stats().failures == 2 && pool.Stats().idleBytes == 0));
     UNSCOPED_INFO("zero bytes is no request");
     REQUIRE((!pool.Acquire(0, 0) && pool.Stats().failures == 2));
-    // A budget refuses the first creation until the idle buffer is released.
-    spare = pool.Acquire(64 * KiB, 0);
-    pool.Retire(std::move(spare), 0);
-    std::vector<std::uint64_t> admitted;
-    attempts      = factory.sizes.size();
-    auto budgeted = pool.Acquire(2 * MiB, 0, [&](std::uint64_t bytes)
-                                 {
-                                     admitted.push_back(bytes);
-                                     return pool.Stats().idleBytes == 0;
-                                 });
-    UNSCOPED_INFO("a refused creation releases idle buffers and asks again before creating once");
-    REQUIRE((budgeted && admitted.size() == 2 && admitted[0] == 2 * MiB && factory.sizes.size() == attempts + 1 && pool.Stats().idleBytes == 0));
-    attempts     = factory.sizes.size();
-    auto refused = pool.Acquire(MiB, 0, [](std::uint64_t)
-                                {
-                                    return false;
-                                });
-    UNSCOPED_INFO("a refused creation never reaches the factory");
-    REQUIRE((!refused && factory.sizes.size() == attempts && pool.Stats().failures == 3));
-    // The budget check may itself return a lease and release idle storage.
-    auto       returned = pool.Acquire(512 * KiB, 0);
-    auto       inner    = pool.Acquire(3 * MiB, 0, [&](std::uint64_t)
-                                       {
-                                  returned.reset();
-                                  pool.ReleaseIdle();
-                                  return true;
-                                       });
-    const auto stats    = pool.Stats();
-    UNSCOPED_INFO("an admit that re-enters the pool keeps the counts exact");
-    REQUIRE((inner && !returned && stats.idleBytes == 0 && stats.liveBytes == 4 * MiB + 2 * MiB + 3 * MiB));
     pool.Discard(std::move(retried));
-    pool.Discard(std::move(budgeted));
-    pool.Discard(std::move(inner));
     UNSCOPED_INFO("releasing every lease leaves nothing live");
     REQUIRE((pool.Stats().liveBytes == 0 && pool.HeldCount() == 0 && pool.BookkeepingBytes() == 0));
 }
@@ -338,7 +367,7 @@ void detach()
     auto    lost    = pool.Acquire(320 * KiB, 0);
     pool.Retire(std::move(idle), 0);
     UNSCOPED_INFO("an idle buffer charges its entry and class nodes exactly");
-    REQUIRE(pool.BookkeepingBytes() == kEntryNode + kClassNode);
+    REQUIRE(pool.BookkeepingBytes() == kEntryNode + kClassNode + kAgeNode);
     pool.Retire(std::move(pending), 9);
     std::uint64_t held = 0;
     pool.ForEachHeld([&](const FakeBuffer& buffer, std::uint64_t bytes)
@@ -350,7 +379,7 @@ void detach()
     UNSCOPED_INFO("held buffers are the idle and pending ones");
     REQUIRE((held == 192 * KiB && pool.HeldCount() == 2));
     UNSCOPED_INFO("an idle and a pending buffer charge their entry and class nodes exactly");
-    REQUIRE(pool.BookkeepingBytes() == 2 * kEntryNode + kClassNode);
+    REQUIRE(pool.BookkeepingBytes() == 2 * kEntryNode + kClassNode + kAgeNode);
     std::vector<std::shared_ptr<int>> leaked;
     leaked.reserve(2);
     pool.DetachAll([&](FakeBuffer& buffer) noexcept
@@ -459,8 +488,8 @@ void steadyFrames()
               << " evictions " << stats.evictions << '\n';
     UNSCOPED_INFO("steady frames reuse at least 95 percent of buffers");
     REQUIRE(hitsAfterWarmup * 100 >= (hitsAfterWarmup + createdAfterWarmup) * 95);
-    UNSCOPED_INFO("live bytes stay within two frames plus the idle cap");
-    REQUIRE(stats.peakLiveBytes <= 3 * kUploadPoolIdleCapBytes);
+    UNSCOPED_INFO("live bytes stay near what two frames hold");
+    REQUIRE((stats.peakLiveBytes <= 3 * 192 * MiB && stats.evictions == 0));
 }
 
 // Keyed resources whose releases the test counts.
@@ -481,9 +510,11 @@ using KeyedPool = FencedResourcePool<int, Counted>;
 // Mirrors the keyed pool's private entry layout.
 struct KeyedMirror
 {
-    int           key{};
-    Counted       resource{};
-    std::uint64_t bytes = 0;
+    int                                         key{};
+    Counted                                     resource{};
+    std::uint64_t                               bytes = 0;
+    std::uint64_t                               frame = 0;
+    std::multimap<int, std::uint64_t>::iterator keyAt{};
 };
 
 constexpr std::uint64_t kKeyedEntryNode = sizeof(std::pair<const std::uint64_t, KeyedMirror>) + kNodeBytes;
@@ -497,7 +528,7 @@ Counted counted(int id)
 void keyedExactReuse()
 {
     keyedReleases = 0;
-    KeyedPool pool(4 * MiB);
+    KeyedPool pool;
     UNSCOPED_INFO("an empty keyed pool misses");
     REQUIRE((!pool.Take(1, 0) && pool.Stats().misses == 1));
     pool.Return(1, counted(10), MiB, 0);
@@ -518,7 +549,7 @@ void keyedExactReuse()
 void keyedFence()
 {
     keyedReleases = 0;
-    KeyedPool pool(4 * MiB);
+    KeyedPool pool;
     pool.Return(3, counted(30), MiB, 7);
     UNSCOPED_INFO("a retired resource stays pending until its fence completes");
     REQUIRE((!pool.Take(3, 6) && pool.Stats().pendingBytes == MiB && pool.Stats().idleBytes == 0));
@@ -542,37 +573,83 @@ void keyedFence()
     REQUIRE((keyedReleases == 3 && pool.HeldCount() == 0 && pool.Stats().idleBytes == 0 && pool.Stats().pendingBytes == 0));
 }
 
-void keyedCap()
+void keyedAge()
 {
     keyedReleases = 0;
-    KeyedPool pool(3 * MiB);
+    KeyedPool pool(2);
     for (int id = 0; id < 4; ++id)
         pool.Return(id, counted(id), MiB, 0);
     auto stats = pool.Stats();
-    UNSCOPED_INFO("the oldest idle resource is released over the cap");
-    REQUIRE((keyedReleases == 1 && stats.evictions == 1 && stats.evictedBytes == MiB && stats.idleBytes == 3 * MiB && stats.peakHeldBytes == 3 * MiB));
-    // The taken resource is released with its temporary.
-    UNSCOPED_INFO("eviction removes the oldest key only");
-    REQUIRE((!pool.Take(0, 0) && pool.Take(1, 0)));
-    UNSCOPED_INFO("an idle resource over the idle cap is released at once");
-    REQUIRE((pool.Return(9, counted(9), 4 * MiB, 0) && keyedReleases == 3));
-    auto large = counted(10);
-    UNSCOPED_INFO("a pending resource over the idle cap stays with its owner");
-    REQUIRE((!pool.Return(9, std::move(large), 4 * MiB, 5) && large && *large == 10 && keyedReleases == 3));
+    UNSCOPED_INFO("every idle resource is kept, whatever the idle bytes");
+    REQUIRE((keyedReleases == 0 && stats.evictions == 0 && stats.idleBytes == 4 * MiB && stats.peakHeldBytes == 4 * MiB));
+    UNSCOPED_INFO("a resource larger than any old cap is kept idle and pending");
+    REQUIRE((pool.Return(9, counted(9), 400 * MiB, 0) && pool.Return(10, counted(10), 400 * MiB, 5) && keyedReleases == 0 && pool.Stats().idleBytes == 404 * MiB && pool.Stats().pendingBytes == 400 * MiB));
+    pool.NextFrame();
+    pool.NextFrame();
+    UNSCOPED_INFO("a resource idle for as many frames as the limit is kept");
+    REQUIRE((keyedReleases == 0 && pool.Stats().ageEvictions == 0));
+    UNSCOPED_INFO("a taken resource restarts its idle time when returned");
+    auto taken = pool.Take(3, 0);
+    REQUIRE(bool(taken));
+    pool.Return(3, std::move(taken.resource), MiB, 0);
+    pool.NextFrame();
     stats = pool.Stats();
-    UNSCOPED_INFO("a refused return holds nothing");
-    REQUIRE((stats.idleBytes == 2 * MiB && stats.pendingBytes == 0 && stats.returns == 5));
+    UNSCOPED_INFO("the oldest resources idle past the limit are released, oldest first, and counted by age");
+    REQUIRE((keyedReleases == 4 && stats.ageEvictions == 4 && stats.releaseEvictions == 0 && stats.evictions == 4 && stats.evictedBytes == 403 * MiB && stats.idleBytes == MiB));
+    UNSCOPED_INFO("the released keys miss and the used one is kept");
+    REQUIRE((!pool.Take(0, 0) && !pool.Take(9, 0) && pool.Take(3, 0)));
+    UNSCOPED_INFO("a release counts apart from age evictions, and the total is their sum");
+    pool.Return(11, counted(11), MiB, 0);
+    pool.ReleaseIdle();
+    stats = pool.Stats();
+    REQUIRE((stats.ageEvictions == 4 && stats.releaseEvictions == 1 && stats.evictions == 5));
+}
+
+// The keyed pool ages a late-reclaimed resource from its last use and drains a burst over several frames.
+void keyedAgesFromLastUseAndDrainsBursts()
+{
+    keyedReleases = 0;
+    {
+        KeyedPool pool(2);
+        pool.Return(1, counted(1), MiB, 9);
+        for (int frame = 0; frame < 3; ++frame)
+            pool.NextFrame();
+        UNSCOPED_INFO("a retirement waiting for its fence is not aged out");
+        REQUIRE((keyedReleases == 0 && pool.Stats().evictions == 0));
+        pool.Reclaim(9);
+        REQUIRE((keyedReleases == 0 && pool.Stats().idleBytes == MiB));
+        pool.NextFrame();
+        UNSCOPED_INFO("a late reclaim does not restart the age");
+        REQUIRE((keyedReleases == 1 && pool.Stats().ageEvictions == 1));
+    }
+    keyedReleases = 0;
+    {
+        KeyedPool     pool(2);
+        constexpr int kBurst = 40;
+        for (int id = 0; id < kBurst; ++id)
+            pool.Return(id, counted(id), MiB, 0);
+        pool.NextFrame();
+        pool.NextFrame();
+        REQUIRE(keyedReleases == 0);
+        UNSCOPED_INFO("the first expired tick destroys at most the per-frame limit");
+        REQUIRE((pool.NextFrame() && keyedReleases == int(kPoolEvictionsPerFrame)));
+        UNSCOPED_INFO("the oldest returns went first");
+        REQUIRE((!pool.Take(0, 0) && !pool.Take(int(kPoolEvictionsPerFrame) - 1, 0) && pool.HeldCount() == std::size_t(kBurst) - kPoolEvictionsPerFrame));
+        REQUIRE((pool.NextFrame() && keyedReleases == 2 * int(kPoolEvictionsPerFrame)));
+        UNSCOPED_INFO("the rest follows at the next tick, none lost");
+        REQUIRE((!pool.NextFrame() && keyedReleases == kBurst && pool.Stats().ageEvictions == std::uint64_t(kBurst) && pool.HeldCount() == 0 && pool.BookkeepingBytes() == 0));
+    }
 }
 
 void keyedDetachAndBookkeeping()
 {
     keyedReleases = 0;
-    KeyedPool pool(8 * MiB);
+    KeyedPool pool;
     pool.Return(1, counted(1), MiB, 0);
     pool.Return(1, counted(2), 2 * MiB, 0);
     pool.Return(2, counted(3), MiB, 5);
     UNSCOPED_INFO("bookkeeping charges every tree node");
-    REQUIRE(pool.BookkeepingBytes() == 3 * kKeyedEntryNode + 2 * kKeyedKeyNode);
+    REQUIRE(pool.BookkeepingBytes() == 3 * kKeyedEntryNode + 2 * kKeyedKeyNode + 2 * kAgeNode);
     std::vector<int> visited;
     std::uint64_t    heldBytes = 0;
     pool.ForEachHeld([&](const Counted& resource, std::uint64_t bytes)
@@ -597,7 +674,7 @@ void keyedDetachAndBookkeeping()
 void keyedBookkeepingFailures()
 {
     keyedReleases = 0;
-    KeyedPool  pool(8 * MiB);
+    KeyedPool  pool;
     const auto failNext = [](int succeeding)
     {
         allocationsBeforeFailure.store(succeeding);
@@ -638,7 +715,7 @@ constexpr auto admitAll = [](Counted&) noexcept
 void returnQueueFence()
 {
     keyedReleases = 0;
-    KeyedPool    pool(8 * MiB);
+    KeyedPool    pool;
     KeyedReturns returns;
     auto         first = counted(1), second = counted(2);
     UNSCOPED_INFO("a post takes the resource");
@@ -670,7 +747,7 @@ void returnQueueFence()
 void returnQueueAdmit()
 {
     keyedReleases = 0;
-    KeyedPool    pool(8 * MiB);
+    KeyedPool    pool;
     KeyedReturns returns;
     for (int id = 1; id <= 3; ++id)
     {
@@ -685,8 +762,8 @@ void returnQueueAdmit()
     REQUIRE((pooled == 2 && keyedReleases == 1 && pool.HeldCount() == 2 && !pool.Take(2, 0)));
     auto large = counted(9);
     returns.Post(9, large, 16 * MiB);
-    UNSCOPED_INFO("a drained pending return over the cap is released");
-    REQUIRE((returns.Drain(pool, 5, admitAll) == 0 && keyedReleases == 2 && pool.HeldCount() == 2));
+    UNSCOPED_INFO("a drained pending return of any size is pooled");
+    REQUIRE((returns.Drain(pool, 5, admitAll) == 1 && keyedReleases == 1 && pool.HeldCount() == 3));
 }
 
 // Holders on other threads post while the owner drains.
@@ -695,7 +772,7 @@ void returnQueueThreads()
     keyedReleases = 0;
 
     constexpr int            kPosters = 4, kPosts = 64;
-    KeyedPool                pool(1024 * MiB);
+    KeyedPool                pool;
     KeyedReturns             returns;
     std::atomic<int>         refused{ 0 };
     std::atomic<bool>        start{ false };
@@ -726,7 +803,7 @@ void returnQueueThreads()
 void returnQueueCloseAndDetach()
 {
     keyedReleases = 0;
-    KeyedPool pool(8 * MiB);
+    KeyedPool pool;
     {
         KeyedReturns returns;
         auto         queued = counted(1);
@@ -758,7 +835,7 @@ void returnQueueCloseAndDetach()
 void returnQueueBookkeeping()
 {
     keyedReleases = 0;
-    KeyedPool    pool(8 * MiB);
+    KeyedPool    pool;
     KeyedReturns returns;
     auto         resource = counted(1);
     allocationsBeforeFailure.store(0);
@@ -815,7 +892,7 @@ struct ReportTextureKey
 void keyedReport()
 {
     keyedReleases = 0;
-    KeyedPool pool(2 * MiB);
+    KeyedPool pool(1);
     pool.Return(1, counted(10), MiB, 7);
     UNSCOPED_INFO("a fenced key and an unknown key miss");
     REQUIRE((!pool.Take(1, 6) && !pool.Take(2, 6)));
@@ -823,15 +900,17 @@ void keyedReport()
     UNSCOPED_INFO("the completed retirement is taken");
     REQUIRE(bool(taken));
     pool.Return(1, std::move(taken.resource), MiB, 0);
+    pool.NextFrame();
     pool.Return(3, counted(30), MiB, 0);
+    pool.NextFrame();
     pool.Return(4, counted(40), MiB, 0);
-    UNSCOPED_INFO("the evicted key misses");
+    UNSCOPED_INFO("the key idle past the frame limit was released, and misses");
     REQUIRE((keyedReleases == 1 && !pool.Take(1, 7)));
     const auto stats = pool.Stats();
     UNSCOPED_INFO("only the miss behind a fence is pending");
     REQUIRE((stats.misses == 3 && stats.pendingMisses == 1 && stats.evictions == 1));
     UNSCOPED_INFO("the report splits misses and lists keys by misses, evictions and idle holdings: " + pool.Report());
-    REQUIRE(pool.Report() == "cap_mib=2 hits=1 misses=3 pending_misses=1 absent_misses=2 returns=4 evictions=1 idle_mb=2.0 pending_mb=0.0 keys=4 untracked_events=0"
+    REQUIRE(pool.Report() == "cap_mib=0 idle_frames=1 hits=1 misses=3 pending_misses=1 absent_misses=2 returns=4 evictions=1 idle_mb=2.0 pending_mb=0.0 keys=4 untracked_events=0"
                              " k_1=1/1/1/2/1/0/0.0 k_2=0/0/1/0/0/0/0.0 k_3=0/0/0/1/0/1/1.0 k_4=0/0/0/1/0/1/1.0");
     UNSCOPED_INFO("the report lists at most the requested keys");
     REQUIRE(pool.Report(2).ends_with(" k_2=0/0/1/0/0/0/0.0"));
@@ -894,9 +973,9 @@ void resolveFrameSets()
     for (const auto& target : set)
         setBytes += target.bytes;
     // Heaviest world frame: 52.875 MiB of 64 KiB-aligned resolve destinations.
-    UNSCOPED_INFO("the heaviest frame's set fits the resolve cap");
-    REQUIRE((setBytes == 52 * MiB + 896 * KiB && setBytes <= kResolvePoolIdleCapBytes));
-    KeyedPool     pool(kResolvePoolIdleCapBytes);
+    UNSCOPED_INFO("the heaviest frame's set is counted as 52.875 MiB");
+    REQUIRE(setBytes == 52 * MiB + 896 * KiB);
+    KeyedPool     pool;
     KeyedReturns  returns;
     std::uint64_t hits = 0, created = 0;
     for (std::uint64_t frame = 1; frame <= 10; ++frame)
@@ -963,8 +1042,9 @@ TEST_CASE("native_upload_pool", "[ctest][native-upload-pool][timeout-120]")
     classes();
     fencedReuse();
     classSpan();
-    newestFirstAndCap();
-    bypassAndOrdering();
+    newestFirstAndAge();
+    agesFromLastUseAndDrainsBursts();
+    anySizeIsPooled();
     failures();
     detach();
     bookkeepingFailures();
@@ -972,7 +1052,8 @@ TEST_CASE("native_upload_pool", "[ctest][native-upload-pool][timeout-120]")
     steadyFrames();
     keyedExactReuse();
     keyedFence();
-    keyedCap();
+    keyedAge();
+    keyedAgesFromLastUseAndDrainsBursts();
     keyedDetachAndBookkeeping();
     keyedBookkeepingFailures();
     returnQueueFence();

@@ -4,6 +4,7 @@
 
 #include "gpu/d3d12/native_render_frame.h"
 #include "gpu/d3d12/native_renderer_d3d12.h"
+#include "native_plume_fixture_frames.h"
 
 #include <Windows.h>
 #include <d3d12.h>
@@ -26,86 +27,7 @@ using namespace rerevved::gpu;
 namespace
 {
 
-constexpr std::uint32_t kSize = 1024;
-// Depths whose 24-bit codes neither round nor truncate differently.
-constexpr float kOccluderDepth = 0.625F, kColorDepth = 0.75F;
-// Color codes as UNORM bytes, R G B A.
-constexpr std::array<std::uint8_t, 4> kClearCode{ 51, 102, 153, 204 }, kDrawCode{ 26, 200, 7, 255 };
-
-// Positions as float4 at stride 16, two triangles per quad.
-NativeDrawReplayRecipe quad(float left, float right, float depth)
-{
-    NativeDrawReplayRecipe draw;
-    draw.schemaVersion    = 2;
-    draw.width            = kSize;
-    draw.height           = kSize;
-    draw.sampleCount      = 1;
-    draw.sampleMask       = 1;
-    draw.vertexShaderHash = 1;
-    draw.vertexShaderDxil.assign(4, 0);
-    draw.vertexAttributeCount                           = 1;
-    draw.vertexStrideBytes                              = 16;
-    const std::array<std::array<float, 4>, 4> positions = { { { left, -1, depth, 1 }, { left, 1, depth, 1 }, { right, 1, depth, 1 }, { right, -1, depth, 1 } } };
-    draw.vertexData.resize(sizeof(positions));
-    std::memcpy(draw.vertexData.data(), positions.data(), sizeof(positions));
-    draw.indices    = { 0, 1, 2, 0, 2, 3 };
-    draw.indexCount = 6;
-    draw.vertexConstants.resize(4096);
-    draw.pixelConstants.resize(3584);
-    draw.sharedConstants.resize(336);
-    draw.viewport = { 0, 0, float(kSize), float(kSize), 0, 1 };
-    draw.scissor  = { 0, 0, std::int32_t(kSize), std::int32_t(kSize) };
-    return draw;
-}
-
-// The left half at kOccluderDepth, z:always with depth write and no color.
-NativeDrawReplayRecipe occluder()
-{
-    auto draw               = quad(-1, 0, kOccluderDepth);
-    draw.depthOnly          = true;
-    draw.blend.writeMask    = 0;
-    draw.depth.enabled      = true;
-    draw.depth.writeEnabled = true;
-    draw.depth.compare      = 8;
-    return draw;
-}
-
-// The whole target at kColorDepth under a less-than test.
-NativeDrawReplayRecipe colorDraw()
-{
-    auto draw            = quad(-1, 1, kColorDepth);
-    draw.pixelShaderHash = 2;
-    draw.pixelShaderDxil.assign(4, 0);
-    draw.depth.enabled      = true;
-    draw.depth.writeEnabled = true;
-    draw.depth.compare      = 2;
-    return draw;
-}
-
-NativeRenderFrame frameOf(std::vector<NativeDrawReplayRecipe> draws)
-{
-    NativeRenderFrame frame;
-    frame.textures.push_back({ 1, kSize, kSize, NativeDrawReplayTextureFormat::Rgba8, 1 });
-    NativeRenderFramePass pass;
-    // RT0 k_8_8_8_8 at EDRAM 0 over depth at 0x4C0, as pass 0 binds them.
-    pass.target = { kSize, kSize, 1, NativeDrawReplayTargetFormat::Rgba8, 0, 0x4C0 };
-    NativeRenderFramePass::Clear clear;
-    clear.rectangle = { 0, 0, std::int32_t(kSize), std::int32_t(kSize) };
-    clear.color = clear.depth = clear.stencil = true;
-    for (int c = 0; c < 4; ++c)
-        clear.colorValue[c] = kClearCode[c] / 255.0F;
-    clear.depthValue = 1.0F;
-    pass.clears.push_back(clear);
-    pass.draws = std::move(draws);
-    NativeRenderFrameResolve resolve;
-    resolve.textureId = 1;
-    resolve.width = resolve.height = kSize;
-    pass.resolves.push_back(resolve);
-    frame.passes.push_back(std::move(pass));
-    frame.outputTextureId = 1;
-    frame.retainOnly = frame.returnRawOutput = true;
-    return frame;
-}
+using namespace rerevved::tests::depth_only_frames;
 
 void runValidation()
 {

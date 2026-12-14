@@ -1,6 +1,7 @@
 
 
 #include "developer_checks.hpp"
+#include "gpu/guest_d3d/original_census.h"
 #include "gpu/guest_d3d/ring_stubs.h"
 #include "gpu/guest_d3d/set_predication_consume.h"
 
@@ -23,6 +24,7 @@
 REXCVAR_DECLARE(bool, native_consume_set_predication);
 REXCVAR_DECLARE(bool, native_consume_set_predication_preswap);
 DEV_CVAR_DECLARE(bool, native_set_predication_exit_check);
+DEV_CVAR_DECLARE(bool, native_original_census);
 
 using namespace rerevved::gpu::guest_d3d;
 
@@ -1338,6 +1340,8 @@ void testUnchangedWordsAreNotWritten()
 void testCounts()
 {
     TakeSetPredicationConsumeCounts();
+    DEV_CVAR_SET(native_original_census, true);
+    (void)TakeCensusCounts();
     Fixture f;
     f.old  = 0x10;
     auto m = build(f);
@@ -1384,6 +1388,22 @@ void testCounts()
     REQUIRE(!ConsumeSetPredicationWith(readyState(), readerOf(high), writableOf(high), writerOf(high), kG, 7));
     UNSCOPED_INFO("a refused call stores nothing");
     REQUIRE(untouchedByRefusals == high);
+    UNSCOPED_INFO("a reader that throws before any store");
+    REQUIRE(!ConsumeSetPredicationWith(readyState(), [](std::uint32_t, std::uint32_t&) -> bool
+                                       {
+                                           throw std::runtime_error("read");
+                                       },
+                                       writableOf(m),
+                                       writerOf(m),
+                                       kG,
+                                       0));
+
+    const auto census = TakeCensusCounts();
+    const auto entry  = static_cast<std::size_t>(CensusEntry::SetPredication);
+    UNSCOPED_INFO("the 2 consumes, the 9 refusals and the exception; Enter belongs to the hook");
+    REQUIRE((census.consumed[entry] == 2 && census.fault[entry] == 0 && census.enter[entry] == 0 && census.original[entry][static_cast<std::size_t>(CensusCause::Refused)] == 9 &&
+             census.original[entry][static_cast<std::size_t>(CensusCause::Exception)] == 1 && census.original[entry][static_cast<std::size_t>(CensusCause::Off)] == 0 &&
+             census.original[entry][static_cast<std::size_t>(CensusCause::Lease)] == 0));
 
     const auto counts = TakeSetPredicationConsumeCounts();
     UNSCOPED_INFO("consumed counts");
@@ -1645,6 +1665,15 @@ void testHookEntry()
     ctx.lr     = 0x82500000;
 #if REREVVED_DEVELOPER
     TakeSetPredicationConsumeCounts();
+    DEV_CVAR_SET(native_original_census, true);
+    (void)TakeCensusCounts();
+    const auto requireOriginal = [](CensusCause cause, std::uint64_t calls)
+    {
+        const auto census = TakeCensusCounts();
+        const auto entry  = static_cast<std::size_t>(CensusEntry::SetPredication);
+        UNSCOPED_INFO("every call that left Original running counts its cause once, and nothing else");
+        REQUIRE((census.enter[entry] == 0 && census.consumed[entry] == 0 && census.fault[entry] == 0 && census.original[entry][static_cast<std::size_t>(cause)] == calls));
+    };
     const auto requireQuiet = [](const std::string& message)
     {
         const auto counts = TakeSetPredicationConsumeCounts();
@@ -1661,6 +1690,11 @@ void testHookEntry()
     {
     };
 #endif
+#if !REREVVED_DEVELOPER
+    const auto requireOriginal = [](CensusCause, std::uint64_t)
+    {
+    };
+#endif
 
     // Without published services the hook does nothing, even for a caller that
     // reports the stubs ready, and even with the exit check on.
@@ -1673,6 +1707,7 @@ void testHookEntry()
         requireQuiet("unpublished");
     }
     DEV_CVAR_SET(native_set_predication_exit_check, false);
+    requireOriginal(CensusCause::Off, 6);
 
     // The services are published from here on.
     ringStubsActive.store(true);
@@ -1680,6 +1715,7 @@ void testHookEntry()
     UNSCOPED_INFO("off: Original runs");
     REQUIRE(!ConsumeSetPredication(ctx, true, false));
     requireQuiet("off");
+    requireOriginal(CensusCause::Off, 1);
 
     // With the cvar on and no guest memory behind the reader, the call falls back as unreadable.
     REXCVAR_SET(native_consume_set_predication, true);
@@ -1701,6 +1737,7 @@ void testHookEntry()
     UNSCOPED_INFO("the hook counts each reason once (no memory behind r13: unknown stack bounds)");
     REQUIRE((counts.fallback[static_cast<std::size_t>(SetPredicationFallback::StackOverlap)] == 1 && counts.fallback[static_cast<std::size_t>(SetPredicationFallback::Stubs)] == 1 &&
              counts.fallback[static_cast<std::size_t>(SetPredicationFallback::Diagnostics)] == 1 && counts.fallback[static_cast<std::size_t>(SetPredicationFallback::PreSwap)] == 1));
+    requireOriginal(CensusCause::Refused, 4);
 #endif
     // A withdrawal that lands between the cvar test and the lease: Original runs
     // and no verdict is reached, as if the services had never been published.
@@ -1714,6 +1751,7 @@ void testHookEntry()
     SetRingStubLeaseProbe(nullptr);
     ringStubsActive.store(true);
     requireQuiet("a withdrawal before the lease");
+    requireOriginal(CensusCause::Lease, 1);
     // The stack is tested before any other guest word is read: with no guest memory behind r13 its bounds are unknown.
     ctx.lr      = 0x82500000;
     ctx.r1.u64  = kG + 0x2FA0;

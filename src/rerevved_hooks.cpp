@@ -1,4 +1,3 @@
-// Hooks preserve title behavior unless documented as a compatibility repair.
 
 #include <atomic>
 #include <bit>
@@ -20,6 +19,8 @@
 #include "gpu/completion/guest_progress_hooks.h"
 #include "gpu/diagnostics/native_renderer_guest_state.h"
 #include "gpu/guest_d3d/developer_hooks.h"
+#include "gpu/guest_d3d/hook_stop_scope.h"
+#include "gpu/guest_d3d/producer_park.h"
 #include "gpu/renderer_backend.h"
 #include "rush_cost.h"
 #include "xenos_frame_counter.h"
@@ -190,6 +191,9 @@ void PublishGameplayState()
 {
     rerevved::crossbow_archer_unit::ApplyPendingRecord();
     rerevved::gameplay::PublishFrameSnapshot();
+    // The frame driver 0x82C7DF58 runs on the guest main thread before a frame starts; a committed
+    // close permits parking here when safe.
+    rerevved::gpu::guest_d3d::ParkProducerAtBoundary();
 }
 
 void ApplyAirCombatPaceOverride()
@@ -223,7 +227,6 @@ void ApplyAirCombatPaceOverride()
 
 void ApplyCombatPaceOverride()
 {
-    // Network games keep the native pace, so every peer runs the same presentation.
     if (rerevved::gameplay_session::NetworkGameActive() || REXCVAR_GET(combat_speed) != "fast")
     {
         return;
@@ -314,6 +317,7 @@ void CompatRingInitializeEnd()
 void ObserveNativeDevicePublication(PPCRegister& r11,
                                     PPCRegister& r31)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
 #if REREVVED_DEVELOPER
     if (rerevved::gpu::guest_d3d::CompletionProbeRequested())
         rerevved::gpu::guest_d3d::ObserveCompletionSample(0x826A645C, r31.u32, rerevved::gpu::guest_d3d::CompletionThread(), {}, false, "publication");
@@ -358,6 +362,7 @@ void ObserveNativeDevicePublication(PPCRegister& r11,
 void ObserveNativeTexturePublication(PPCRegister& r22,
                                      PPCRegister& r3)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     if (rerevved::gpu::SelectedRendererBackend() != rerevved::gpu::RendererBackend::Native || r3.u32 == 0)
     {
         return;
@@ -401,6 +406,7 @@ void ObserveNativeTexturePublication(PPCRegister& r22,
 
 void ObserveNativeResolveProviderIdentity(PPCRegister& r3)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     if (rerevved::gpu::SelectedRendererBackend() != rerevved::gpu::RendererBackend::Native)
     {
         return;
@@ -508,6 +514,7 @@ void ObserveNativeExplicitBufferFactoryStore(PPCRegister& r28,
                                              PPCRegister& r30,
                                              PPCRegister& r3)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     if (rerevved::gpu::SelectedRendererBackend() != rerevved::gpu::RendererBackend::Native)
     {
         return;
@@ -570,9 +577,9 @@ void ObserveNativeExplicitBufferFactoryStore(PPCRegister& r28,
     }
 }
 
-// Completion ledger records for renderer=native; inert without a published ledger.
 void RecordGuestClearTarget(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPCRegister& r6, PPCRegister& r7, PPCRegister& r8, PPCRegister& r9, PPCRegister& r10, PPCRegister& r1, PPCRegister& f1)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordGuestClear({ r3.u32, r4.u32, r5.u32, r6.u32, r7.u32, r8.u32, r9.u32, r10.u32 }, r1.u32, f1.f64);
 #if REREVVED_DEVELOPER
     if (const auto harvest = rerevved::gpu::diagnostics::shaderHarvestObserver.load(std::memory_order_acquire)) [[unlikely]]
@@ -580,14 +587,15 @@ void RecordGuestClearTarget(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, P
 #endif
 }
 
-// The exit of the Clear body 0x826A22F8, which closes the native_clear_derive_check and native_clear_effect_check probes.
 void RecordGuestClearReturn(PPCRegister& r1)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordGuestClearReturn(r1.u32);
 }
 
 void RecordGuestResolveWords(PPCRegister& r31, PPCRegister& r1)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordGuestResolveCopy(r31.u32, r1.u32);
 #if REREVVED_DEVELOPER
     if (const auto harvest = rerevved::gpu::diagnostics::shaderHarvestObserver.load(std::memory_order_acquire)) [[unlikely]]
@@ -597,107 +605,107 @@ void RecordGuestResolveWords(PPCRegister& r31, PPCRegister& r1)
 
 void RecordPresentFlipRequest(PPCRegister& r31)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordPresentFlip(r31.u32, true);
 }
 
 void RecordPresentFlipWait(PPCRegister& r31)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordPresentFlip(r31.u32, false);
 }
 
-// 0x8269C8E0 after its drain, before it frees B and S2.
 void CloseGuestRingEpochWrites()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::CloseRingEpochWrites();
 }
 
-// COHER_STATUS_HOST 0x82697CA0 waits on 0xA31 mask 0x80000000 equal 0; it and
-// display waits are GPU ordering barriers with no guest writes. Event writes
-// have no completion model and hold their spans.
 void RecordCoherBarrier82697E28()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordBarrier(0x82697E28);
 }
 
-// 0x826980A0 COHER_STATUS_HOST wait
 void RecordCoherBarrier82698118()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordBarrier(0x82698118);
 }
 
-// 0x8269BAE8 COHER_STATUS_HOST wait
 void RecordCoherBarrier8269BB94()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordBarrier(0x8269BB94);
 }
 
-// 0x8269BAE8 COHER_STATUS_HOST wait
 void RecordCoherBarrier8269BC54()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordBarrier(0x8269BC54);
 }
 
-// 0x826A4458 WAIT_REG_MEM on AVIVO_D1SCL_UPDATE: a GPU-only display wait
 void RecordDisplayWait826A44E0()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordDisplayWait(0x826A44E0);
 }
 
-// 0x826A4458 WAIT_REG_MEM on AVIVO_D1SCL_UPDATE: a GPU-only display wait
 void RecordDisplayWait826A45C8()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordDisplayWait(0x826A45C8);
 }
 
-// 0x826ACD20 COHER_STATUS_HOST wait
 void RecordCoherBarrier826ACD84()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordBarrier(0x826ACD84);
 }
 
-// 0x826A9BA0 EVENT_WRITE_SHD, initiator 0x80000003: r30 = va, r31 = G
 void RecordGpuTimestamp(PPCRegister& r30, PPCRegister& r31)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordGpuTimestamp(r30.u32, r31.u32);
 }
 
-// 0x826A9C30 EVENT_WRITE_SHD, initiator 0x80000003
 void RecordUnmodeledProgress826A9CA8()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordUnmodeled(0x826A9CA8);
 }
 
-// 0x826AB1C0 EVENT_WRITE_SHD
 void RecordUnmodeledProgress826AB268()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordUnmodeled(0x826AB268);
 }
 
-// 0x8269C400 while G+0x33B0 != 0 appends {0x81000000 | r30 dwords, r29 phys}
-// to the tiled list instead of kicking.
+// While G+0x33B0 != 0, 0x8269C400 appends {0x81000000 | r30 dwords, r29 phys} to the tiled list instead of kicking.
 void RecordTiledSegment(PPCRegister& r29, PPCRegister& r30)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordTiledSegment(r29.u32, r30.u32);
 }
 
-// BeginTiling 0x826AC0A8 moves the previous list to G+0x344C and starts a new one.
 void BeginTiledList()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::BeginTiledList();
 }
 
-// 0x8269BD98 under its lock with G+0x2B00 != 0 chains {r28 phys, r27 dwords}
-// onto the worker's list instead of kicking.
+// 0x8269BD98 under its lock with G+0x2B00 != 0 chains {r28 phys, r27 dwords} onto the worker's list.
 void RecordDeferredKick(PPCRegister& r28, PPCRegister& r27)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::guest_d3d::NoteTilingSubmitArm(rerevved::gpu::guest_d3d::TilingArm::Deferred);
     rerevved::gpu::completion::detail::RecordDeferredKick(r28.u32, r27.u32);
 }
 
-// 0x8269BD98 with G+0x2B00 == 0 submits {r28 phys, r27 dwords} through
-// 0x8269B900 after raising G+0x2B00 by its r7 argument.
+// 0x8269BD98 with G+0x2B00 == 0 submits {r28 phys, r27 dwords} through 0x8269B900.
 void RecordDirectSubmit(PPCRegister& r28, PPCRegister& r27)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::guest_d3d::NoteTilingSubmitArm(rerevved::gpu::guest_d3d::TilingArm::Direct);
     rerevved::gpu::completion::detail::RecordDirectSubmit(r28.u32, r27.u32);
 }
@@ -705,38 +713,39 @@ void RecordDirectSubmit(PPCRegister& r28, PPCRegister& r27)
 // 0x826AB740 token 0x81 submits {r10 dwords, r11 phys} through 0x8269B900.
 void RecordReplaySubmit826AB890(PPCRegister& r11, PPCRegister& r10)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordReplaySubmit(r11.u32, r10.u32, 0x826AB890);
 }
 
 // 0x826AB740 token 0x8E on tile 0 submits {r11 dwords, r10 phys} through 0x8269B900.
 void RecordReplaySubmit826AB990(PPCRegister& r10, PPCRegister& r11)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordReplaySubmit(r10.u32, r11.u32, 0x826AB990);
 }
 
-// 0x826ABB90, called only by the worker thread entry 0x826ABEA8.
 void MarkReplayWorker()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
+    // The worker owes its list from here to the interpreter exit; it may park only outside it.
+    rerevved::gpu::guest_d3d::FrameStopScope::Enter();
+    rerevved::gpu::guest_d3d::CloseGate::MarkConsumerThread();
 #if REREVVED_DEVELOPER
     rerevved::gpu::guest_d3d::ObserveTilingInterpreter();
 #endif
     rerevved::gpu::completion::detail::MarkReplayWorker();
 }
 
-// The tile-replay observers below belong to the developer tiling probe and only
-// read the guest. The generated mid-body hooks call them in every build; only a
-// developer build observes.
-
-// The interpreter 0x826ABB90 returns through the branch at 0x826ABC48.
 void ObserveTilingInterpreterExit()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
 #if REREVVED_DEVELOPER
     rerevved::gpu::guest_d3d::ObserveTilingInterpreterExit();
 #endif
+    // The list is replayed: the worker may park until its next list, after this hook returns.
+    rerevved::gpu::guest_d3d::FrameStopScope::Release();
 }
 
-// The interpreter 0x826ABB90 reads the list word at r5 at 0x826ABD0C; at
-// 0x826ABD6C it calls the function in r11 with W = r31.
 void ObserveTilingListWord([[maybe_unused]] PPCRegister& r5)
 {
 #if REREVVED_DEVELOPER
@@ -751,7 +760,6 @@ void ObserveTilingCallback([[maybe_unused]] PPCRegister& r11, [[maybe_unused]] P
 #endif
 }
 
-// 0x826AB740 dispatches the token word r10 at 0x826AB770.
 void ObserveTilingHandlerToken([[maybe_unused]] PPCRegister& r10)
 {
 #if REREVVED_DEVELOPER
@@ -759,7 +767,6 @@ void ObserveTilingHandlerToken([[maybe_unused]] PPCRegister& r10)
 #endif
 }
 
-// The handler follows the link word r10 itself at 0x826AB960.
 void ObserveTilingHandlerLink([[maybe_unused]] PPCRegister& r10)
 {
 #if REREVVED_DEVELOPER
@@ -767,8 +774,6 @@ void ObserveTilingHandlerLink([[maybe_unused]] PPCRegister& r10)
 #endif
 }
 
-// The four list-selected stores: 0x826AB120 writes P+8 for P = r31, the others
-// write 0(r9), 0(r3) and 0(r8).
 void ObserveTilingWrite826AB120([[maybe_unused]] PPCRegister& r31)
 {
 #if REREVVED_DEVELOPER
@@ -797,7 +802,6 @@ void ObserveTilingWrite826AB6FC([[maybe_unused]] PPCRegister& r8)
 #endif
 }
 
-// A worker thread finds its queue empty at 0x826ABF20 and parks: r25 = W.
 void ObserveTilingWorkerIdle([[maybe_unused]] PPCRegister& r25)
 {
 #if REREVVED_DEVELOPER
@@ -805,7 +809,6 @@ void ObserveTilingWorkerIdle([[maybe_unused]] PPCRegister& r25)
 #endif
 }
 
-// EndTiling 0x826AC218 tests the optional submit's guard r6 at 0x826AC348.
 void ObserveTilingSubmitGuard([[maybe_unused]] PPCRegister& r6)
 {
 #if REREVVED_DEVELOPER
@@ -813,7 +816,6 @@ void ObserveTilingSubmitGuard([[maybe_unused]] PPCRegister& r6)
 #endif
 }
 
-// The publisher 0x8269B900 at its entry: r3 = G.
 void ObserveTilingPublisher([[maybe_unused]] PPCRegister& r3)
 {
 #if REREVVED_DEVELOPER
@@ -821,8 +823,20 @@ void ObserveTilingPublisher([[maybe_unused]] PPCRegister& r3)
 #endif
 }
 
-// The watchdog 0x826A5B48: entry (r3 = G), the return at the global gate, the
-// reset path at the G+0x2B00 store and the reread-zero path before the trap.
+void ObserveTilingRootDelivered([[maybe_unused]] PPCRegister& r5, [[maybe_unused]] PPCRegister& r31)
+{
+#if REREVVED_DEVELOPER
+    rerevved::gpu::guest_d3d::ObserveTilingRootDelivered(r31.u32, r5.u32);
+#endif
+}
+
+void ObserveTilingRootSelected([[maybe_unused]] PPCRegister& r4, [[maybe_unused]] PPCRegister& r5, [[maybe_unused]] PPCRegister& r30, [[maybe_unused]] PPCRegister& r31)
+{
+#if REREVVED_DEVELOPER
+    rerevved::gpu::guest_d3d::ObserveTilingRootSelected(r31.u32, r30.u32, r4.u32, r5.u32);
+#endif
+}
+
 void ObserveTilingWatchdogEnter([[maybe_unused]] PPCRegister& r3)
 {
 #if REREVVED_DEVELOPER
@@ -852,53 +866,66 @@ void ObserveTilingWatchdogZero([[maybe_unused]] PPCRegister& r31)
 #endif
 }
 
-// 0x8268CF60 after storing G+0x2ABE |= 2 and the device owner, inside the
-// G+0x3A60 section. Its stwu r1,-112 frame saved lr at r1+104.
 void RecordDeviceSuspend(PPCRegister& r1)
 {
+    // The Leave follows this hook, so a park at its end holds the device section.
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::DeviceSectionHook inSection;
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral  hookStop;
     rerevved::gpu::completion::detail::RecordDeviceSuspend(r1.u32);
 }
 
-// 0x8268CFF8 after clearing G+0x2ABE bit 0x2, inside the G+0x3A60 section.
 void RecordDeviceResume()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::DeviceSectionHook inSection;
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral  hookStop;
     rerevved::gpu::completion::detail::RecordDeviceResume();
 }
 
-// 0x8268CF10 (device acquire) after storing the caller's thread id in the
-// owner G+0x2A88.
 void RecordDeviceAcquire()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordDeviceAcquire();
 }
 
-// 0x8268CF50 (device release) at its store clearing G+0x2A88.
 void RecordDeviceRelease()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordDeviceRelease();
 }
 
-// 0x826ABEA8 found G+0x2ABE bit 0x2 set under G+0x3A60 and calls the
-// pre-swap 0x826A4630 and the swap 0x826A4638 itself: r30 = G.
 void BeginDeferredSwap(PPCRegister& r30)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
+    // The thread owes the bracket and holds the device section until 0x826ABF9C.
+    rerevved::gpu::guest_d3d::FrameStopScope::EnterSection();
     rerevved::gpu::completion::detail::BeginDeferredSwap(r30.u32);
 }
 
-// 0x826ABF94, still under G+0x3A60, after the swap 0x826A4638 or the
-// branch taken when G+0x2ABE bit 0x2 is clear: r30 = G.
 void EndDeferredSwap(PPCRegister& r30)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
+    // Also the flag-clear path, which holds the section without a Begin.
+    rerevved::gpu::guest_d3d::FrameStopScope::EnterSection();
     rerevved::gpu::completion::detail::EndDeferredSwap(r30.u32);
+}
+
+// 0x826ABF9C, after the worker's RtlLeaveCriticalSection of G+0x3A60. The bracket is closed and
+// the section released, so a pending stop parks the worker here, as the hook returns.
+void LeaveDeferredSwapSection()
+{
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
+    rerevved::gpu::guest_d3d::FrameStopScope::LeaveSection();
 }
 
 void TraceResolveReturn(PPCRegister& r1)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     rerevved::gpu::completion::detail::RecordGuestResolveReturn(r1.u32);
 }
 
 void ObserveDecodedSwapInterval(PPCRegister& r11, PPCRegister& r31)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     if (REXCVAR_GET(xenos_frame_counter))
     {
         decodedSwapPolicy.store((uint64_t{ r31.u32 } << 32) | r11.u32, std::memory_order_relaxed);
@@ -907,6 +934,7 @@ void ObserveDecodedSwapInterval(PPCRegister& r11, PPCRegister& r31)
 
 void ObserveRendererSwapSource(PPCRegister&, PPCRegister&, PPCRegister&, PPCRegister& r31)
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     if (REXCVAR_GET(xenos_frame_counter))
     {
         const uint64_t policy = decodedSwapPolicy.load(std::memory_order_relaxed);
@@ -924,6 +952,7 @@ void ObserveRendererSwapSource(PPCRegister&, PPCRegister&, PPCRegister&, PPCRegi
 
 void TraceVdSwapReturn()
 {
+    [[maybe_unused]] const rerevved::gpu::guest_d3d::HookStopDeferral hookStop;
     if (REXCVAR_GET(xenos_frame_counter))
     {
         rerevved::xenos_frames::RecordReturn(attemptedSwapInterval);

@@ -2621,7 +2621,7 @@ int harvest(const std::string& roots, const std::filesystem::path& shaders)
         if (registers[0x2000] != kLabelPresentedForm.surfaceInfo)
         {
             UNSCOPED_INFO(name + " is refused by its surface: " + error);
-            REQUIRE((!ok && error == std::format("label_fixed_state 0x2000: {:#x}", registers[0x2000])));
+            REQUIRE((!ok && error == std::format("label_fixed_state 0x2000: {:#x} depth {:#x} scissor {:#x}", registers[0x2000], registers[0x2002], registers[0x2082])));
             std::cout << std::format("{}: refused {}\n", name, error);
             return "label refused by its surface";
         }

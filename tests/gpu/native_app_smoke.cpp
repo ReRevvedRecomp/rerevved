@@ -239,7 +239,7 @@ int Run(const char* catalog)
         Fail("fixture catalog: " + error);
         return 1;
     }
-    auto session = NativeAppSession::Create(window, std::move(frame), collector, error);
+    auto session = NativeAppSession::Create(window, std::move(frame), collector, {}, error);
     if (!session)
     {
         for (const auto& event : collector->Events())

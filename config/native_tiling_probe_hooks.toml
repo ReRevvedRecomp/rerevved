@@ -63,6 +63,19 @@ address = 0x826AC348
 name = "ObserveTilingSubmitGuard"
 registers = ["r6"]
 
+# 0x826AC020 stores the root in its queue slot: r5 = root, r31 = Q. Observed before the
+# count publishes it, so a running worker cannot select and retire it first.
+[[midasm_hook]]
+address = 0x826AC068
+name = "ObserveTilingRootDelivered"
+registers = ["r5", "r31"]
+
+# 0x826ABB90 chose its cursor: r4 = popped root, r5 = cursor, r30 = Q, r31 = W.
+[[midasm_hook]]
+address = 0x826ABCE0
+name = "ObserveTilingRootSelected"
+registers = ["r4", "r5", "r30", "r31"]
+
 # The publisher 0x8269B900 takes the device in r3 and calls through the sinks
 # G+0x541C and G+0x5B0C when they are set.
 [[midasm_hook]]

@@ -1,0 +1,668 @@
+diff --git a/XenosRecomp/shader_recompiler.h b/XenosRecomp/shader_recompiler.h
+--- a/XenosRecomp/shader_recompiler.h
++++ b/XenosRecomp/shader_recompiler.h
+@@ -2,6 +2,7 @@
+ 
+ #include "shader.h"
+ #include "shader_code.h"
++#include <set>
+ 
+ struct StringBuffer
+ {
+@@ -21,6 +22,36 @@
+     }
+ };
+ 
++// Container-mode input (linkage lists) and the static requirements gathered
++// while emitting: nothing here reads a register snapshot.
++struct ContainerStage
++{
++    struct FetchSite
++    {
++        uint32_t slot;
++        uint32_t words[3];
++    };
++
++    struct ExportSite
++    {
++        uint32_t slot;
++        uint32_t record;
++        uint32_t destination;
++    };
++
++    std::vector<std::vector<uint32_t>> linkageSlots;
++    std::vector<FetchSite> fetchSites;
++    std::set<uint32_t> fetchDestinations;
++    std::vector<ExportSite> exportSites;
++    std::map<uint32_t, uint32_t> textureSlots; // slot -> its TextureDimension value
++    std::set<uint32_t> zeroBiasSlots;
++    bool cubeChain = false;
++    uint32_t colorExports = 0;
++    bool depthExport = false;
++    bool vertexTextureFetch = false;
++    bool usesLoops = false;
++};
++
+ struct ShaderRecompiler : StringBuffer
+ {
+     uint32_t indentation = 0;
+@@ -30,6 +61,9 @@
+     bool rawStructuredControlFlow = false;
+     bool rawClausePredicated = false;
+     const std::vector<uint32_t>* rawRegisters = nullptr;
++    ContainerStage* container = nullptr;
++    uint32_t rawSlot = 0;
++    std::string exportVariable;
+     std::vector<uint32_t> rawLoopIds;
+     bool rawUsesLoops = false;
+     const uint8_t* constantTableData = nullptr;
+@@ -67,9 +101,14 @@
+     void recompile(const VertexFetchInstruction& instr, uint32_t address);
+     void recompile(const TextureFetchInstruction& instr, bool bicubic);
+     void recompile(const AluInstruction& instr);
++    void recompileContainerFetch(const VertexFetchInstruction& instr, uint32_t address);
++    void emitContainerEpilogue();
++    void recompileContainer(const std::vector<uint32_t>& words, bool pixel, const std::string_view& include,
++        const std::vector<uint32_t>& fetches, const std::vector<std::pair<uint32_t, bool>>& instructionOrder,
++        const be<uint32_t>* code);
+ 
+     void recompile(const uint8_t* shaderData, const std::string_view& include);
+     void recompileInstructions(const be<uint32_t>* code, uint32_t codeBytes);
+     void recompileRaw(const std::vector<uint32_t>& words, bool pixel, const std::string_view& include,
+-        const std::vector<uint32_t>* registers = nullptr);
++        const std::vector<uint32_t>* registers = nullptr, ContainerStage* containerStage = nullptr);
+ };
+diff --git a/XenosRecomp/shader_recompiler.cpp b/XenosRecomp/shader_recompiler.cpp
+--- a/XenosRecomp/shader_recompiler.cpp
++++ b/XenosRecomp/shader_recompiler.cpp
+@@ -176,6 +176,12 @@
+ 
+ void ShaderRecompiler::recompile(const VertexFetchInstruction& instr, uint32_t address)
+ {
++    if (container)
++    {
++        recompileContainerFetch(instr, address);
++        return;
++    }
++
+     if (instr.isPredicated)
+     {
+         indent();
+@@ -297,8 +303,167 @@
+     }
+ }
+ 
++// Each executed vertex fetch site reads its source attribute, destination
++// register, destination swizzle and predicate from draw-time controls (the
++// control ABI in the adapter README), because the guest patch model moves
++// whole fetch instructions between sites.
++void ShaderRecompiler::recompileContainerFetch(const VertexFetchInstruction& instr, uint32_t address)
++{
++    if (instr.srcRegisterAm || instr.dstRegisterAam)
++        throw std::runtime_error("unsupported container vertex fetch: relative register");
++
++    size_t site = 0;
++    while (site < container->fetchSites.size() && container->fetchSites[site].slot != address)
++        ++site;
++    if (site == container->fetchSites.size())
++        throw std::runtime_error("container vertex fetch has no site");
++
++    indent();
++    out += "{\n";
++    ++indentation;
++    indent();
++    println("const uint4 fetchControl = g_FetchControl({});", site);
++    indent();
++    out += "float4 fetchValue = 0.0;\n";
++    indent();
++    out += "switch (fetchControl.z)\n";
++    indent();
++    out += "{\n";
++    for (size_t attribute = 0; attribute < container->fetchSites.size(); ++attribute)
++    {
++        indent();
++        println("case {0}u: fetchValue = sintTexcoord(g_SintTexcoords, swapFloats(g_SwappedTexcoords, iTexCoord{0}, {0}), {0}); break;",
++            attribute);
++    }
++    indent();
++    out += "}\n";
++    indent();
++    out += "if ((fetchControl.x & 0x100u) == 0u || (((fetchControl.x >> 9) & 1u) != 0u) == p0)\n";
++    indent();
++    out += "{\n";
++    ++indentation;
++    indent();
++    out += "switch (fetchControl.x & 63u)\n";
++    indent();
++    out += "{\n";
++    for (const uint32_t destination : container->fetchDestinations)
++    {
++        indent();
++        println("case {0}u: r{0} = fetchWrite(r{0}, fetchValue, fetchControl.y); break;", destination);
++    }
++    indent();
++    out += "}\n";
++    --indentation;
++    indent();
++    out += "}\n";
++    --indentation;
++    indent();
++    out += "}\n";
++}
++
++// The container epilogue replaces the snapshot-specialized one: alpha
++// comparison, color scale and stage position offset all read draw-time state.
++void ShaderRecompiler::emitContainerEpilogue()
++{
++    if (isPixelShader)
++    {
++        if (container->colorExports & 1)
++        {
++            indent();
++            out += "[branch] if (g_AlphaTestEnabled)\n";
++            indent();
++            out += "{\n";
++            ++indentation;
++            indent();
++            out += "bool alphaPass = false;\n";
++            indent();
++            out += "switch (g_AlphaFunction)\n";
++            indent();
++            out += "{\n";
++            // Only the comparisons the title has verified are emitted; the
++            // draw refuses every other function (supported_alpha_functions).
++            indent();
++            out += "case 4u: alphaPass = oC0.w > g_AlphaThreshold; break;\n";
++            indent();
++            out += "case 6u: alphaPass = oC0.w >= g_AlphaThreshold; break;\n";
++            indent();
++            out += "}\n";
++            indent();
++            out += "if (!alphaPass) discard;\n";
++            --indentation;
++            indent();
++            out += "}\n";
++            indent();
++            out += "oC0.xy *= g_ColorOutputScale;\n";
++        }
++    }
++    else
++    {
++        out += "	oPos.xy += g_HalfPixelOffset * oPos.w;\n";
++    }
++}
++
+ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicubic)
+ {
++    if (container)
++    {
++        if (instr.opcode != FetchOpcode::TextureFetch && instr.opcode != FetchOpcode::GetTextureWeights &&
++            !(isPixelShader && instr.opcode == FetchOpcode::SetTextureLod))
++            throw std::runtime_error(fmt::format("unsupported container texture fetch opcode {}", uint32_t(instr.opcode)));
++        if (instr.opcode != FetchOpcode::SetTextureLod)
++        {
++            // A 1D fetch is emitted through the 2D helper, so only the plain
++            // pixel fetch has an emitter.
++            if (instr.dimension == TextureDimension::Texture1D &&
++                (!isPixelShader || instr.opcode != FetchOpcode::TextureFetch || instr.useRegLod))
++                throw std::runtime_error("unsupported container texture dimension: 1D");
++            // The emitter does not model these instruction controls, so a
++            // stage that sets one is refused rather than sampled incorrectly.
++            if (instr.srcRegisterAm || instr.dstRegisterAm)
++                throw std::runtime_error("unsupported container texture fetch: relative addressing");
++            // The shared header defines getWeights2D only.
++            if (instr.opcode == FetchOpcode::GetTextureWeights && instr.dimension != TextureDimension::Texture2D)
++                throw std::runtime_error("unsupported container texture fetch: get-weights for 3D or cube");
++            // The SDK returns before sampling when no computed component is
++            // fetched: x to w for a fetch, x and y for 2D get-weights.
++            const auto computed = instr.opcode == FetchOpcode::TextureFetch ? FetchDestinationSwizzle::W : FetchDestinationSwizzle::Y;
++            bool sampled = false;
++            for (size_t i = 0; i < 4; i++)
++                sampled |= getDestSwizzle(instr.dstSwizzle, i) <= computed;
++            if (!sampled)
++                throw std::runtime_error("unsupported container texture fetch: constant-only destination");
++            if (instr.opcode == FetchOpcode::TextureFetch)
++            {
++                if (instr.lodBias != 0)
++                    throw std::runtime_error("unsupported container texture fetch: instruction LOD bias");
++                if (instr.useRegGradients)
++                    throw std::runtime_error("unsupported container texture fetch: register gradients");
++                if (instr.texCoordDenorm)
++                    throw std::runtime_error("unsupported container texture fetch: unnormalized coordinates");
++                // The SDK samples a pixel fetch at an explicit LOD when the
++                // computed-LOD flag is clear or the mip filter is the base map.
++                if (isPixelShader && !instr.useRegLod && (!instr.useCompLod || instr.mipFilter == 2))
++                    throw std::runtime_error("unsupported container texture fetch: explicit LOD without register LOD");
++                // Filters and anisotropy come from the draw's sampler.
++                if (instr.magFilter != 3 || instr.minFilter != 3 || instr.mipFilter != 3 || instr.anisoFilter != 7)
++                    throw std::runtime_error("unsupported container texture fetch: filter override");
++            }
++            const auto [slot, inserted] =
++                container->textureSlots.emplace(instr.constIndex, uint32_t(instr.dimension));
++            if (!inserted && slot->second != uint32_t(instr.dimension))
++                throw std::runtime_error(fmt::format("conflicting texture dimensions for slot {}", uint32_t(instr.constIndex)));
++            // A vertex shader has no screen derivatives: only a normalized
++            // 2D fetch without register LOD, gradients or LOD bias samples at level zero.
++            if (!isPixelShader)
++            {
++                if (instr.opcode != FetchOpcode::TextureFetch || instr.texCoordDenorm || instr.useRegLod ||
++                    instr.useRegGradients || instr.lodBias != 0 || instr.dimension != TextureDimension::Texture2D)
++                    throw std::runtime_error("unsupported vertex texture sampling mode");
++                container->vertexTextureFetch = true;
++            }
++        }
++    }
++
+     const bool registerLodFetch = rawInput && isPixelShader &&
+         instr.opcode == FetchOpcode::TextureFetch && instr.useRegLod;
+     if (rawInput && !isPixelShader && instr.opcode == FetchOpcode::TextureFetch &&
+@@ -368,11 +533,17 @@
+                 if (instr.lodBias != 0 || instr.offsetX != 0 ||
+                     instr.offsetY != 0 || instr.offsetZ != 0)
+                     throw std::runtime_error("unsupported pixel register LOD: bias or offset");
+-                if (!rawRegisters)
+-                    throw std::runtime_error("pixel register LOD fetch has no register snapshot");
+-                const uint32_t descriptor = (*rawRegisters)[0x4800 + instr.constIndex * 6 + 4];
+-                if (((descriptor >> 12) & 0x3FFu) != 0)
+-                    throw std::runtime_error("unsupported pixel register LOD: descriptor bias");
++                if (container)
++                    // The draw checks descriptor LOD bias bits 12..21 of this slot.
++                    container->zeroBiasSlots.insert(instr.constIndex);
++                else
++                {
++                    if (!rawRegisters)
++                        throw std::runtime_error("pixel register LOD fetch has no register snapshot");
++                    const uint32_t descriptor = (*rawRegisters)[0x4800 + instr.constIndex * 6 + 4];
++                    if (((descriptor >> 12) & 0x3FFu) != 0)
++                        throw std::runtime_error("unsupported pixel register LOD: descriptor bias");
++                }
+             }
+             break;
+ 
+@@ -488,7 +659,7 @@
+     switch (instr.dimension)
+     {
+     case TextureDimension::Texture1D:
+-        dimension = "1D";
++        dimension = container ? "2D" : "1D";
+         componentCount = 1;
+         break;
+     case TextureDimension::Texture2D:
+@@ -514,17 +685,40 @@
+ #endif
+ 
+     print("({0}_Texture{1}DescriptorIndex, {0}_SamplerDescriptorIndex, ", constNamePtr, dimension);
++    // As the SDK's DxbcShaderTranslator pads a 1D fetch to 2D array coordinates,
++    // the second coordinate and offset component are zero.
++    const bool oneDimensional = container && instr.dimension == TextureDimension::Texture1D;
++    if (oneDimensional)
++        out += "float2(";
+     printSrcRegister(componentCount);
++    if (oneDimensional)
++        out += ", 0.0)";
++
++    // The SDK adds 1.5 / 1024 texel to every fetch offset, get-weights
++    // included (its extra 0.5 is subtracted by getWeights2D). Eleven decimals
++    // print the sum exactly.
++    auto offsetText = [&](float texels)
++        {
++            return container ? fmt::format("{:.11f}", texels + 1.5f / 1024.0f) : fmt::format("{}", texels);
++        };
+ 
+     switch (instr.dimension)
+     {
++    case TextureDimension::Texture1D:
++        if (container)
++            print(", float2({}, 0.0)", offsetText(instr.offsetX * 0.5f));
++        break;
+     case TextureDimension::Texture2D:
+-        print(", float2({}, {})", instr.offsetX * 0.5f, instr.offsetY * 0.5f);
++        print(", float2({}, {})", offsetText(instr.offsetX * 0.5f), offsetText(instr.offsetY * 0.5f));
+         if (registerLodFetch)
+             out += ", registerLod";
+         break;
+     case TextureDimension::TextureCube:
+         out += ", cubeMapData";
++        // The SDK rounds the face coordinate offsets but not the face offset.
++        if (container)
++            print(", float3({}, {}, {})", offsetText(instr.offsetX * 0.5f), offsetText(instr.offsetY * 0.5f),
++                instr.offsetZ * 0.5f);
+         if (registerLodFetch)
+             out += ", registerLod";
+         break;
+@@ -568,6 +762,22 @@
+ 
+ void ShaderRecompiler::recompile(const AluInstruction& instr)
+ {
++    // A linkage-listed export is skipped whole when its draw-time control
++    // disables it, as the guest replaces that instruction with a no-op.
++    int32_t exportSite = -1;
++    if (container && !isPixelShader)
++        for (size_t i = 0; i < container->exportSites.size(); ++i)
++            if (container->exportSites[i].slot == rawSlot)
++                exportSite = int32_t(i);
++    if (exportSite >= 0)
++    {
++        indent();
++        println("if (g_ExportEnabled({}))", exportSite);
++        indent();
++        out += "{\n";
++        ++indentation;
++    }
++
+     if (instr.isPredicated)
+     {
+         indent();
+@@ -841,13 +1051,36 @@
+ 
+             default:
+             {
++                if (exportSite >= 0)
++                {
++                    exportVariable = fmt::format("exportValue{}", exportSite);
++                    exportRegister = exportVariable;
++                    indent();
++                    println("float4 {} = 0.0;", exportVariable);
++                    indent();
++                    println("switch (g_ExportDestination({}))", exportSite);
++                    indent();
++                    out += "{\n";
++                    for (uint32_t index = 0; index < 16; ++index)
++                    {
++                        indent();
++                        println("case {}u: {} = oTexCoord{}; break;", index, exportVariable, index);
++                    }
++                    indent();
++                    out += "}\n";
++                    break;
++                }
+                 auto findResult = interpolators.find(instr.vectorDest);
++                if (container && findResult == interpolators.end())
++                    throw std::runtime_error(fmt::format("unsupported container export register {}", uint32_t(instr.vectorDest)));
+                 assert(findResult != interpolators.end());
+                 exportRegister = findResult->second;
+                 break;
+             }
+             }
+         }
++        if (container && exportRegister.empty())
++            throw std::runtime_error(fmt::format("unsupported container export register {}", uint32_t(instr.vectorDest)));
+     }
+ 
+     if (instr.vectorOpcode >= AluVectorOpcode::SetpEqPush && instr.vectorOpcode <= AluVectorOpcode::SetpGePush)
+@@ -1380,12 +1613,34 @@
+         out += "}\n";
+     }
+ 
++    if (exportSite >= 0)
++    {
++        indent();
++        println("switch (g_ExportDestination({}))", exportSite);
++        indent();
++        out += "{\n";
++        for (uint32_t index = 0; index < 16; ++index)
++        {
++            indent();
++            println("case {}u: oTexCoord{} = {}; break;", index, index, exportVariable);
++        }
++        indent();
++        out += "}\n";
++    }
++
+     if (instr.isPredicated)
+     {
+         --indentation;
+         indent();
+         out += "}\n";
+     }
++
++    if (exportSite >= 0)
++    {
++        --indentation;
++        indent();
++        out += "}\n";
++    }
+ }
+ 
+ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_view& include)
+@@ -2245,6 +2500,11 @@
+ 
+     const auto emitEndEpilogue = [&]
+     {
++        if (container)
++        {
++            emitContainerEpilogue();
++            return;
++        }
+         if (isPixelShader)
+         {
+             specConstantsMask |= SPEC_CONSTANT_ALPHA_TEST;
+@@ -2567,6 +2827,7 @@
+                 code0 = instructionCode[0];
+                 code1 = instructionCode[1];
+                 code2 = instructionCode[2];
++                rawSlot = address + i;
+             
+                 if ((sequence & 0x1) != 0)
+                 {
+@@ -2701,7 +2962,7 @@
+ }
+ 
+ void ShaderRecompiler::recompileRaw(const std::vector<uint32_t>& words, bool pixel,
+-    const std::string_view& include, const std::vector<uint32_t>* registers)
++    const std::string_view& include, const std::vector<uint32_t>* registers, ContainerStage* containerStage)
+ {
+     if (words.empty() || words.size() > 16384 || words.size() % 3)
+         throw std::runtime_error("raw shader instruction extent is invalid");
+@@ -2711,6 +2972,7 @@
+     rawLoopIds.clear();
+     rawUsesLoops = false;
+     rawRegisters = registers;
++    container = containerStage;
+     std::vector<be<uint32_t>> code(words.size());
+     for (size_t i = 0; i < words.size(); ++i)
+         code[i].value = byteSwap(words[i]);
+@@ -2786,8 +3048,10 @@
+             0x4C400100, 0x000000C6, 0x20000081,
+             0xC8030001, 0x0000C66C, 0xCB010100
+         };
++        // A container has no register snapshot: the draw checks that effective
++        // pixel constant c0.x is 0x3FC00000 (container->cubeChain).
+         bool canonical = ordinal >= 3 && fetch.srcRegister == 1 && fetch.srcSwizzle == 0x31 &&
+-            rawRegisters && (*rawRegisters)[0x4400] == 0x3FC00000;
++            (container || (rawRegisters && (*rawRegisters)[0x4400] == 0x3FC00000));
+         if (canonical)
+             for (size_t step = 0; step < 3; ++step)
+             {
+@@ -2798,9 +3062,16 @@
+             }
+         if (!canonical)
+             throw std::runtime_error("unsupported pixel cube register LOD: canonical chain");
++        if (container)
++            container->cubeChain = true;
+     }
+     if (cubeLodFetches && (cubeLodFetches != 1 || cubeOps != 1))
+         throw std::runtime_error("unsupported pixel cube register LOD: cube operation bound");
++    if (container)
++    {
++        recompileContainer(words, pixel, include, fetches, rawInstructionOrder, code.data());
++        return;
++    }
+     if (!pixel && fetches.empty())
+         throw std::runtime_error("raw vertex shader has no verified inputs");
+     out += include;
+@@ -2864,3 +3135,174 @@
+     out += "\tCubeMapData cubeMapData = (CubeMapData)0;\n";
+     recompileInstructions(code.data(), uint32_t(words.size() * 4));
+ }
++
++// Container mode: the stage interface follows the executed instructions and
++// the title constant ABI; draw-time controls replace the register snapshot.
++void ShaderRecompiler::recompileContainer(const std::vector<uint32_t>& words, bool pixel,
++    const std::string_view& include, const std::vector<uint32_t>& fetches,
++    const std::vector<std::pair<uint32_t, bool>>& instructionOrder, const be<uint32_t>* code)
++{
++    container->usesLoops = rawUsesLoops;
++    for (const uint32_t slot : fetches)
++    {
++        ContainerStage::FetchSite site{ slot, { words[slot * 3], words[slot * 3 + 1], words[slot * 3 + 2] } };
++        container->fetchSites.push_back(site);
++        container->fetchDestinations.insert((site.words[0] >> 12) & 63);
++    }
++
++    // Classify every executed export. Only modeled export registers have an
++    // output; anything else is reported instead of written to a temporary.
++    std::unordered_map<uint32_t, AluInstruction> executedAlu;
++    for (const auto& [index, isFetch] : instructionOrder)
++    {
++        if (isFetch)
++            continue;
++        AluInstruction alu{};
++        std::memcpy(&alu, &words[index * 3], sizeof(alu));
++        executedAlu.emplace(index, alu);
++        if (!alu.exportData)
++            continue;
++        const uint32_t destination = alu.vectorDest;
++        if (pixel)
++        {
++            if (destination < 4)
++                container->colorExports |= 1u << destination;
++            else if (destination == uint32_t(ExportRegister::PSDepth))
++                container->depthExport = true;
++            else
++                throw std::runtime_error(fmt::format("unsupported container export register {}", destination));
++        }
++        else if (destination >= 16 && destination != uint32_t(ExportRegister::VSPosition))
++            throw std::runtime_error(fmt::format("unsupported container export register {}", destination));
++    }
++
++    std::unordered_set<uint32_t> listed;
++    for (uint32_t record = 0; record < container->linkageSlots.size(); ++record)
++    {
++        for (const uint32_t slot : container->linkageSlots[record])
++        {
++            const auto found = executedAlu.find(slot);
++            if (pixel || found == executedAlu.end() || !found->second.exportData || found->second.vectorDest >= 16)
++                throw std::runtime_error(fmt::format("container linkage slot {} is not an executed interpolator export", slot));
++            if (!listed.insert(slot).second)
++                throw std::runtime_error(fmt::format("container linkage slot {} is listed twice", slot));
++            container->exportSites.push_back({ slot, record, uint32_t(found->second.vectorDest) });
++        }
++    }
++    if (container->exportSites.size() > 32)
++        throw std::runtime_error("container export sites exceed the control capacity");
++
++    out += include;
++    out += '\n';
++    println("cbuffer {}ShaderConstants : register(b{}, space4)", pixel ? "Pixel" : "Vertex", pixel ? 1 : 0);
++    out += "{\n\tfloat4 c[256];\n};\n";
++    out += "#define c(INDEX) select(uint(INDEX) < 256u, c[min(uint(INDEX), 255u)], 0.0)\n";
++    out += "cbuffer SharedConstants : register(b2, space4)\n{\n\tDEFINE_SHARED_CONSTANTS();\n";
++    if (rawUsesLoops)
++        out += "\tuint4 g_LoopConstantsArr[8] : packoffset(c21);\n";
++    // Control ABI version 1 begins at c30 (see the adapter README).
++    if (pixel)
++        out += "\tuint4 g_PixelControl : packoffset(c31);\n\tfloat4 g_PixelOutputControl : packoffset(c32);\n";
++    else
++    {
++        if (!container->fetchSites.empty())
++            out += "\tuint4 g_FetchControlArr[16] : packoffset(c33);\n";
++        if (!container->exportSites.empty())
++            out += "\tuint4 g_ExportControlArr[8] : packoffset(c49);\n";
++    }
++    out += "};\n";
++    if (rawUsesLoops)
++        out += "#define g_LoopConstants(i) (g_LoopConstantsArr[(i) / 4][(i) % 4])\n";
++    if (pixel)
++    {
++        out += "#define g_AlphaFunction g_PixelControl.x\n";
++        out += "#define g_AlphaTestEnabled (g_PixelControl.y != 0u)\n";
++        out += "#define g_ColorOutputScale g_PixelOutputControl.x\n";
++        out += "float4 generatedPixelParameter(float4 position, uint face)\n{\n";
++        out += "\tfloat4 value = float4(abs(floor(position.xy)), 0.0, 0.0);\n";
++        out += "\tvalue.x = asfloat(asuint(value.x) | (face ? 0u : 0x80000000u));\n";
++        out += "\treturn value;\n}\n";
++    }
++    else
++    {
++        if (!container->fetchSites.empty())
++        {
++            out += "#define g_FetchControl(i) (g_FetchControlArr[i])\n";
++            out += "float4 fetchWrite(float4 current, float4 value, uint dstSwizzle)\n{\n";
++            out += "\tfloat4 result = current;\n";
++            out += "\t[unroll] for (uint i = 0; i < 4; ++i)\n\t{\n";
++            out += "\t\tconst uint component = (dstSwizzle >> (i * 3)) & 7u;\n";
++            out += "\t\tif (component <= 3u)\n\t\t\tresult[i] = value[component];\n";
++            out += "\t\telse if (component == 4u)\n\t\t\tresult[i] = 0.0;\n";
++            out += "\t\telse if (component == 5u)\n\t\t\tresult[i] = 1.0;\n\t}\n";
++            out += "\treturn result;\n}\n";
++        }
++        if (!container->exportSites.empty())
++        {
++            out += "#define g_ExportControl(i) (g_ExportControlArr[(i) / 4][(i) % 4])\n";
++            out += "#define g_ExportEnabled(i) ((g_ExportControl(i) & 1u) != 0u)\n";
++            out += "#define g_ExportDestination(i) ((g_ExportControl(i) >> 8) & 15u)\n";
++        }
++    }
++    out += "void main(\n";
++    if (pixel)
++    {
++        out += "\tin float4 iPos : SV_Position,\n";
++        for (uint32_t i = 0; i < 16; ++i)
++            println("\tin float4 iTexCoord{} : TEXCOORD{},", i, i);
++        out += "\tin uint iFace : SV_IsFrontFace,\n";
++        for (uint32_t i = 0; i < 4; ++i)
++            if (container->colorExports & (1u << i))
++                println("\tout float4 oC{} : SV_Target{},", i, i);
++        if (container->depthExport)
++            out += "\tout float oDepth : SV_Depth,\n";
++        out += "\tout uint oCoverage : SV_Coverage)\n{\n";
++        for (uint32_t i = 0; i < 4; ++i)
++            if (container->colorExports & (1u << i))
++                println("\toC{} = 0.0;", i);
++        if (container->depthExport)
++            out += "\toDepth = 0.0;\n";
++        out += "\toCoverage = g_PixelControl.z;\n";
++    }
++    else
++    {
++        // The host draw supplies the SDK's post-offset, post-clamp vertex index.
++        out += "\tin uint iVertexId : SV_VertexID,\n";
++        for (uint32_t i = 0; i < container->fetchSites.size(); ++i)
++            println("\tin float4 iTexCoord{} : TEXCOORD{},", i, i);
++        out += "\tout float4 oPos : SV_Position";
++        for (uint32_t i = 0; i < 16; ++i)
++            print(",\n\tout float4 oTexCoord{} : TEXCOORD{}", i, i);
++        out += ")\n{\n\toPos = 0.0;\n";
++        for (uint32_t i = 0; i < 16; ++i)
++        {
++            println("\toTexCoord{} = 0.0;", i);
++            interpolators.emplace(i, fmt::format("oTexCoord{}", i));
++        }
++    }
++    for (uint32_t i = 0; i < 64; ++i)
++    {
++        if (pixel && i < 16)
++            println("\tfloat4 r{} = iTexCoord{};", i, i);
++        else
++            println("\tfloat4 r{} = 0.0;", i);
++    }
++    // DxbcShaderTranslator::StartVertexShader_LoadVertexIndex: r0.x starts as the
++    // vertex index converted to float; the other registers stay zero.
++    if (!pixel)
++        out += "\tr0.x = float(iVertexId);\n";
++    if (pixel)
++    {
++        // The generated pixel parameter replaces one interpolator register
++        // with the integer pixel address and face sign; zero selects none.
++        out += "\t[branch] if (g_PixelControl.w != 0u)\n\t{\n\t\tswitch (g_PixelControl.w - 1u)\n\t\t{\n";
++        for (uint32_t i = 0; i < 16; ++i)
++            println("\t\tcase {0}u: r{0} = generatedPixelParameter(iPos, iFace); break;", i);
++        out += "\t\t}\n\t}\n";
++    }
++    out += "\tint a0 = 0;\n\tint aL = 0;\n\tbool p0 = false;\n\tfloat ps = 0.0;\n";
++    if (pixel)
++        out += "\tfloat registerLod = 0.0;\n";
++    out += "\tCubeMapData cubeMapData = (CubeMapData)0;\n";
++    recompileInstructions(code, uint32_t(words.size() * 4));
++}

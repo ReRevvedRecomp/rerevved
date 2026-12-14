@@ -108,17 +108,24 @@ if(BUILD_TESTING)
         tests/gpu/draw_capture_frame_inputs_test.cpp
         tests/gpu/gamma_observer_test.cpp
         tests/gpu/guest_gpu_service_test.cpp
+        tests/gpu/hook_stop_scope_test.cpp
+        tests/gpu/native_close_sequence_test.cpp
         tests/gpu/guest_memory_test.cpp
+        tests/gpu/ledger_draw_run_bench_test.cpp
+        tests/gpu/page_proof_hosts_test.cpp
+        tests/gpu/hook_shell_test.cpp
         tests/gpu/guest_resolve_encoder_test.cpp
         tests/gpu/lowerer_derive_test.cpp
         tests/gpu/native_completion_source_test.cpp
         tests/gpu/native_draw_dispatch_test.cpp
+        tests/gpu/native_gpu_timeline_test.cpp
         tests/gpu/present_swap_test.cpp
         tests/gpu/resolve_consume_test.cpp
         tests/gpu/resolve_derive_test.cpp
         tests/gpu/resolve_effect_test.cpp
         tests/gpu/resolve_surface_registry_test.cpp
         tests/gpu/resource_mirror_registry_test.cpp
+        tests/gpu/texture_capture_bench_test.cpp
         tests/gpu/ring_stub_route_test.cpp
         tests/gpu/ring_stubs_test.cpp
         tests/gpu/set_predication_test.cpp
@@ -144,8 +151,15 @@ if(BUILD_TESTING)
             tests/support/xenos_frame_reference_variant.cpp
             src/gpu/diagnostics/scene_payload_store.cpp
             src/gpu/diagnostics/scene_target_readback.cpp
+            src/gpu/diagnostics/swap_record.cpp
+            src/gpu/diagnostics/thread_cpu_report.cpp
+            $<$<BOOL:${WIN32}>:src/gpu/diagnostics/thread_pc_sampler.cpp>
+            $<$<BOOL:${WIN32}>:tests/gpu/swap_record_test.cpp>
+            $<$<BOOL:${WIN32}>:tests/gpu/thread_pc_sampler_test.cpp>
             src/gpu/guest_d3d/completion_probe.cpp
             src/gpu/guest_d3d/guest_api_census.cpp
+            src/gpu/guest_d3d/original_census.cpp
+            src/gpu/guest_d3d/tiling_dependency_hooks.cpp
             src/gpu/guest_d3d/tiling_probe.cpp
             src/gpu/guest_d3d/tiling_restore_consume.cpp
             src/gpu/guest_d3d/video_display_mode_stub.cpp
@@ -157,6 +171,7 @@ if(BUILD_TESTING)
             tests/gpu/completion_probe_test.cpp
             tests/gpu/draw_effect_probe_test.cpp
             tests/gpu/guest_api_census_test.cpp
+            tests/gpu/original_census_test.cpp
             tests/gpu/original_residue_probe_test.cpp
             tests/gpu/ring_consume_monitor_test.cpp
             tests/gpu/route_effect_trace_test.cpp
@@ -164,6 +179,7 @@ if(BUILD_TESTING)
             tests/gpu/scene_payload_store_test.cpp
             tests/gpu/scene_resource_hooks_test.cpp
             tests/gpu/scene_resource_test.cpp
+            tests/gpu/thread_cpu_report_test.cpp
             tests/gpu/tiling_probe_test.cpp
             tests/gpu/tiling_restore_test.cpp
             tests/gpu/video_display_mode_stub_test.cpp

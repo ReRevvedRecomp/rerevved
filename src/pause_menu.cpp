@@ -2,6 +2,7 @@
 
 #include "title_text.h"
 
+#include <format>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -93,6 +94,45 @@ void RequestQuit()
     std::lock_guard lock(gHostMutex);
     if (gHost.quit)
         gHost.quit();
+}
+
+bool NativeSessionActive()
+{
+    std::lock_guard lock(gHostMutex);
+    return gHost.nativeSession && gHost.nativeSession();
+}
+
+void ObserveDeviceCriticalSection(const WordReader& read, uint32_t device, QuitThreadObservation& out)
+{
+    out.csReadable = false;
+    if (device == 0 || !read || device > UINT32_MAX - kDeviceCriticalSectionOffset - kCriticalSectionOwner - sizeof(uint32_t))
+        return;
+    const uint32_t section   = device + kDeviceCriticalSectionOffset;
+    const auto     recursion = read(section + kCriticalSectionRecursion);
+    const auto     owner     = read(section + kCriticalSectionOwner);
+    if (!recursion || !owner)
+        return;
+    out.csReadable  = true;
+    out.csOwner     = *owner;
+    out.csRecursion = static_cast<int32_t>(*recursion);
+}
+
+std::string FormatQuitThreadReceipt(const QuitThreadObservation& observation)
+{
+    const std::string thread    = observation.guestThread ? std::format("{:08X}", *observation.guestThread) : std::string("unknown");
+    std::string       owner     = "unreadable";
+    std::string       recursion = "unreadable";
+    if (observation.csReadable)
+    {
+        owner     = observation.csOwner == 0 ? std::string("none") : std::format("{:08X}", observation.csOwner);
+        recursion = std::to_string(observation.csRecursion);
+    }
+    return std::format("Native exit menu thread: guest_thread={} device_cs_owner={} device_cs_recursion={} ring_lease_held=unknown hook_depth_total={} hook_depth_stable={}",
+                       thread,
+                       owner,
+                       recursion,
+                       observation.hookDepthTotal,
+                       observation.hookDepthStable ? 1 : 0);
 }
 
 } // namespace rerevved::pause_menu

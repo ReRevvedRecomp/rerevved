@@ -1,4 +1,6 @@
 #include "native_renderer_d3d12.h"
+#include "native_index_residency.h"
+#include "native_pipeline_hints.h"
 #include "native_resource_pool.h"
 #include "native_sample_coverage.h"
 #include "native_upload_buffer_d3d12.h"
@@ -6,6 +8,7 @@
 #include "native_vertex_residency.h"
 
 #include "gpu/diagnostics/native_renderer_guest_state.h"
+#include "gpu/diagnostics/wait_windows.h"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +28,9 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -43,6 +48,14 @@
 #include <rex/ui/window.h>
 
 #if defined(_WIN32)
+#include "native_backend_formats.h"
+#include "native_d3d12_bindings.h"
+#include "native_d3d12_buffer.h"
+#include "native_d3d12_copy_recorder.h"
+#include "native_d3d12_draw_recorder.h"
+#include "native_d3d12_pipeline.h"
+#include "native_d3d12_texture.h"
+
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -51,13 +64,44 @@
 
 #endif
 
-REXCVAR_DEFINE_BOOL(native_vertex_residency, false, "ReRevved", "Bring-up only for renderer=native: keep immutable shared vertex owners in persistent default-heap chunks and bind them on later draws instead of copying their bytes to upload memory every draw")
+REXCVAR_DEFINE_BOOL(native_vertex_residency, true, "ReRevved", "renderer=native: keep immutable shared vertex owners in persistent default-heap chunks and bind them on later draws instead of copying their bytes to upload memory every draw")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(native_vertex_residency_exact, false, "ReRevved", "With native_vertex_residency: compare the CPU bytes of every resident span with a snapshot before each hit and refuse a changed owner; no effect without native_vertex_residency")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_index_residency, true, "ReRevved", "renderer=native: keep immutable shared index payloads in persistent default-heap chunks and bind them on later draws instead of copying their indices to upload memory every draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_forecast_at_admission, true, "ReRevved", "renderer=native: sum each admitted draw's owner metadata forecast computed at admission instead of walking every draw of the frame")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_forecast_verify, false, "ReRevved", "Developer: also run the per-draw metadata forecast walk and the admission sum for every frame and count the frames whose forecasts differ")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_rtv_write_cache, true, "ReRevved", "renderer=native: skip rewriting a draw or clear color render-target view (slots 0-3) when its descriptor slot already views the same resource")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_srv_table_reuse, true, "ReRevved", "renderer=native: bind the previous frame draw's texture descriptor table in the same command owner recording instead of writing an identical one")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_texture_set_memo, true, "ReRevved", "renderer=native with native_executor=raw: with native_srv_table_reuse, skip resolving a frame draw's texture slots when they name the same resources as the previous draw in the same recording and nothing was uploaded since")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_skip_null_cube_srv, true, "ReRevved", "renderer=native: write a texture slot's null cube view only when the descriptor position does not already hold the same one")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_readback_pool, true, "ReRevved", "renderer=native: reuse resolve readback buffers through a fenced pool once every holder released them, instead of creating and destroying one per readback")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_surface_texture_pool, true, "ReRevved", "renderer=native: reuse the textures of assembled and depth-converted resolve surfaces through a fenced pool once every holder released them, restoring their zeroed start, instead of creating and destroying one per resolve version")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_skip_dead_draw_setup, true, "ReRevved", "renderer=native: omit a frame draw's copy-helper viewport, scissor, root signature and heap binds when no helper pass runs before the draw's own binds")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+#if REREVVED_DEVELOPER && defined(_WIN32)
+#define STREAM_STAGE_JOIN_(a, b)      a##b
+#define STREAM_STAGE_NAME_(line)      STREAM_STAGE_JOIN_(streamStageScope, line)
+#define STREAM_STAGE(renderer, stage) NativeRendererD3D12::Impl::StageScope STREAM_STAGE_NAME_(__LINE__)((renderer), NativeRendererD3D12::Impl::stage)
+#else
+#define STREAM_STAGE(renderer, stage)
+#endif
 
 namespace rerevved::gpu
 {
+
+constexpr std::size_t kMaxFrameCommandBatches     = 4;
+constexpr std::size_t kDefaultFrameCommandBatches = 2;
 
 #if defined(_WIN32)
 
@@ -69,6 +113,31 @@ namespace
 constexpr std::uint32_t kFrameCount         = 2;
 constexpr DWORD         kFenceWaitTimeoutMs = 5000;
 
+// Holds a reference so a recycled pointer cannot match a different resource. Every
+// holder releases it before the target leaves its owner.
+struct ReplayColorRtvCache
+{
+    std::array<ComPtr<ID3D12Resource>, 4> written;
+
+    void Invalidate(std::uint32_t slot) noexcept
+    {
+        written[slot].Reset();
+    }
+
+    void Reset() noexcept
+    {
+        for (auto& resource : written)
+            resource.Reset();
+    }
+
+    // Device loss: leak the references with the objects they name.
+    void Detach() noexcept
+    {
+        for (auto& resource : written)
+            (void)resource.Detach();
+    }
+};
+
 #if REREVVED_DEVELOPER
 using DevClockPoint = std::chrono::steady_clock::time_point;
 
@@ -77,7 +146,6 @@ inline DevClockPoint DevNow() noexcept
     return std::chrono::steady_clock::now();
 }
 #else
-// Timing points of developer-only accounting: shipping reads no clock.
 struct DevClockPoint
 {
 };
@@ -169,104 +237,7 @@ bool equivalentWindowsPath(const std::filesystem::path& left,
                       });
 }
 
-D3D12_BLEND mapBlendFactor(NativeDrawReplayBlendFactor factor)
-{
-    switch (factor)
-    {
-        case NativeDrawReplayBlendFactor::Zero:
-            return D3D12_BLEND_ZERO;
-        case NativeDrawReplayBlendFactor::One:
-            return D3D12_BLEND_ONE;
-        case NativeDrawReplayBlendFactor::SourceColor:
-            return D3D12_BLEND_SRC_COLOR;
-        case NativeDrawReplayBlendFactor::InverseSourceColor:
-            return D3D12_BLEND_INV_SRC_COLOR;
-        case NativeDrawReplayBlendFactor::SourceAlpha:
-            return D3D12_BLEND_SRC_ALPHA;
-        case NativeDrawReplayBlendFactor::InverseSourceAlpha:
-            return D3D12_BLEND_INV_SRC_ALPHA;
-        case NativeDrawReplayBlendFactor::DestinationAlpha:
-            return D3D12_BLEND_DEST_ALPHA;
-        case NativeDrawReplayBlendFactor::InverseDestinationAlpha:
-            return D3D12_BLEND_INV_DEST_ALPHA;
-        case NativeDrawReplayBlendFactor::DestinationColor:
-            return D3D12_BLEND_DEST_COLOR;
-        case NativeDrawReplayBlendFactor::InverseDestinationColor:
-            return D3D12_BLEND_INV_DEST_COLOR;
-        case NativeDrawReplayBlendFactor::SourceAlphaSaturated:
-            return D3D12_BLEND_SRC_ALPHA_SAT;
-        case NativeDrawReplayBlendFactor::BlendFactor:
-            return D3D12_BLEND_BLEND_FACTOR;
-        case NativeDrawReplayBlendFactor::InverseBlendFactor:
-            return D3D12_BLEND_INV_BLEND_FACTOR;
-    }
-    return D3D12_BLEND_ONE;
-}
-
-D3D12_BLEND_OP mapBlendOp(NativeDrawReplayBlendOp op)
-{
-    switch (op)
-    {
-        case NativeDrawReplayBlendOp::Add:
-            return D3D12_BLEND_OP_ADD;
-        case NativeDrawReplayBlendOp::Subtract:
-            return D3D12_BLEND_OP_SUBTRACT;
-        case NativeDrawReplayBlendOp::ReverseSubtract:
-            return D3D12_BLEND_OP_REV_SUBTRACT;
-        case NativeDrawReplayBlendOp::Minimum:
-            return D3D12_BLEND_OP_MIN;
-        case NativeDrawReplayBlendOp::Maximum:
-            return D3D12_BLEND_OP_MAX;
-    }
-    return D3D12_BLEND_OP_ADD;
-}
-
-DXGI_FORMAT mapTextureFormat(NativeDrawReplayTextureFormat format)
-{
-    switch (format)
-    {
-        case NativeDrawReplayTextureFormat::Rgba8:
-            return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case NativeDrawReplayTextureFormat::R8:
-            return DXGI_FORMAT_R8_UNORM;
-        case NativeDrawReplayTextureFormat::Bc1:
-            return DXGI_FORMAT_BC1_UNORM;
-        case NativeDrawReplayTextureFormat::Bc2:
-            return DXGI_FORMAT_BC2_UNORM;
-        case NativeDrawReplayTextureFormat::Bc3:
-            return DXGI_FORMAT_BC3_UNORM;
-        case NativeDrawReplayTextureFormat::Rgba16Float:
-            return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        case NativeDrawReplayTextureFormat::Rg16Float:
-            return DXGI_FORMAT_R16G16_FLOAT;
-        case NativeDrawReplayTextureFormat::R32Float:
-            return DXGI_FORMAT_R32_FLOAT;
-        case NativeDrawReplayTextureFormat::Rgb10a2:
-            return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case NativeDrawReplayTextureFormat::R32Uint:
-            return DXGI_FORMAT_R32_UINT;
-    }
-    return DXGI_FORMAT_UNKNOWN;
-}
-
-DXGI_FORMAT mapTargetFormat(NativeDrawReplayTargetFormat format)
-{
-    switch (format)
-    {
-        case NativeDrawReplayTargetFormat::Rgba8:
-            return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case NativeDrawReplayTargetFormat::Rgb10a2:
-            return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case NativeDrawReplayTargetFormat::Rg16Snorm:
-            return DXGI_FORMAT_R16G16_SNORM;
-    }
-    return DXGI_FORMAT_UNKNOWN;
-}
-
 constexpr std::uint64_t kMaxReplayTextureFootprintBytes = 512ULL * 1024ULL * 1024ULL;
-// GPU bytes the version store keeps: about twice a world frame's decoded
-// texture set (109-119 MiB over 192-229 textures in the world harvests).
-constexpr std::uint64_t kVersionTextureCapBytes = 256ULL * 1024ULL * 1024ULL;
 
 D3D12_RESOURCE_DESC replayTextureDescription(const NativeDrawReplayTextureLayout& texture)
 {
@@ -276,7 +247,7 @@ D3D12_RESOURCE_DESC replayTextureDescription(const NativeDrawReplayTextureLayout
     desc.Height           = texture.height;
     desc.DepthOrArraySize = texture.dimension == NativeDrawReplayTextureDimension::TextureCube ? 6 : 1;
     desc.MipLevels        = static_cast<UINT16>(texture.mipLevels);
-    desc.Format           = mapTextureFormat(texture.format);
+    desc.Format           = NativeTextureFormatD3D12(texture.format);
     desc.SampleDesc.Count = 1;
     return desc;
 }
@@ -470,24 +441,9 @@ float4 resolve_frame(float4 position : SV_Position) : SV_Target0 {
 }
 )hlsl";
 
-// Guest EDRAM resolve decoding/rounding map.
-// Format/path         | Exact arithmetic or source
-// SDK source          | e19035b
-//   src/graphics/shaders/bytecode/d3d12_5_1/resolve_full_32bpp_cs.h.
-// Shader provenance   | resolve_full_32bpp; Xenia resolve.xesli and
-//   pixel_formats.xesli.
-// Color unpack        | Float reciprocals 0x3B808081, 0x3A802008 and
-//   0x3EAAAAAB; host UNORM loads recover exact integers.
-// Color average       | Add two samples, scale by 0.5, saturate, truncate value
-//   * max + 0.5.
-// k_16_16, EDRAM 4    | Unpack signed code with 0x3A800100 (32 / 32767), clamp
-//   below at -1.0; SNORM loads recover the code.
-// k_16_16 destination | Average and store f32tof16 halves, destination format
-//   31.
-// k_24_8 depth view   | DecodeNativeTexture/convertDepthUnorm uses
-//   xenos::UNorm24To32 on bits 8..31 of each word.
-// Depth conversion    | n + (n >> 23), scaled by 2^-24; sum <= 2^24 converts
-//   exactly and the power-of-two scale is exact.
+// Guest EDRAM resolve decode and rounding: SDK e19035b src/graphics/shaders/bytecode/d3d12_5_1/
+// resolve_full_32bpp_cs.h, from Xenia resolve.xesli and pixel_formats.xesli. Colour unpack uses 0x3B808081,
+// 0x3A802008, 0x3EAAAAAB; k_16_16 uses 0x3A800100; k_24_8 depth is n + (n >> 23) scaled by 2^-24.
 constexpr const char* kSurfaceDepthShaderSource = R"hlsl(
 Texture2D<uint> words : register(t0);
 cbuffer GuestWordConstants : register(b0) {
@@ -576,39 +532,25 @@ float4 read_depth(float4 position : SV_Position) : SV_Target0 {
 }
 )hlsl";
 
-bool createReplayUploadBuffer(ID3D12Device*           device,
-                              std::size_t             size,
-                              ComPtr<ID3D12Resource>& resource)
+bool createReplayUploadBuffer(ID3D12Device*                        device,
+                              std::size_t                          size,
+                              ComPtr<ID3D12Resource>&              resource,
+                              const detail::NativeCommandListHook* tap)
 {
     if (size == 0)
     {
         return false;
     }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width            = size;
-    desc.Height           = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels        = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    HRESULT result        = device->CreateCommittedResource(&heap,
-                                                            D3D12_HEAP_FLAG_NONE,
-                                                            &desc,
-                                                            D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                            nullptr,
-                                                            IID_PPV_ARGS(&resource));
-    return SUCCEEDED(result);
+    return SUCCEEDED(CreateD3D12Buffer(device, { size, kNativeUploadBufferUsage, NativeBufferMemory::Upload }, resource, tap));
 }
 
-bool createReplayUploadBuffer(ID3D12Device*           device,
-                              const void*             data,
-                              std::size_t             size,
-                              ComPtr<ID3D12Resource>& resource)
+bool createReplayUploadBuffer(ID3D12Device*                        device,
+                              const void*                          data,
+                              std::size_t                          size,
+                              ComPtr<ID3D12Resource>&              resource,
+                              const detail::NativeCommandListHook* tap)
 {
-    if (!createReplayUploadBuffer(device, size, resource))
+    if (!createReplayUploadBuffer(device, size, resource, tap))
     {
         return false;
     }
@@ -643,8 +585,6 @@ void appendReplayCacheKeyBytes(std::vector<std::uint8_t>&    key,
     key.insert(key.end(), bytes.begin(), bytes.end());
 }
 
-// Whether a key holds exactly these shader runs and state suffix, compared in
-// place so a cache hit builds no key copy of the shader bytes.
 bool replayGuestPipelineKeyMatches(std::span<const std::uint8_t> key,
                                    std::span<const std::uint8_t> vertex,
                                    std::span<const std::uint8_t> pixel,
@@ -663,15 +603,6 @@ bool replayGuestPipelineKeyMatches(std::span<const std::uint8_t> key,
         offset += sizeof(size) + bytes.size();
     }
     return true;
-}
-
-std::size_t replayGuestPipelineKeyCapacity(const NativeDrawReplayRecipe& recipe)
-{
-    return recipe.vertexShaderBytes().size() + recipe.pixelShaderBytes().size() +
-           2 * sizeof(std::uint64_t) + 5 * sizeof(std::uint32_t) +
-           sizeof(NativeDrawReplayBlendState) + sizeof(NativeDrawReplayRasterizer) +
-           sizeof(NativeDrawReplayDepthState) + sizeof(NativeDrawReplayStencilState) +
-           (recipe.extraTargetCount ? 1 + sizeof(recipe.extraTargets) : 0);
 }
 
 struct ReplayHelperPipelineCacheEntry
@@ -699,16 +630,11 @@ struct ReplayHelperPipelineCacheEntry
 
 struct ReplayAttachmentKey
 {
-    // Replay attachments have one mip/layer, quality zero and fixed usage flags.
-    std::uint32_t width, height, samples;
-    DXGI_FORMAT   format;
-    // Color slots 1..3 whose format differs from slot 0, as in an MRT pass.
-    // Unknown means slot 0's format, so single-format keys are unchanged.
+    std::uint32_t              width, height, samples;
+    DXGI_FORMAT                format;
     std::array<DXGI_FORMAT, 3> extraFormats{};
-    // With identityAttachments, presented passes keep attachments apart from
-    // off-screen passes of the same layout, so they can resume after them.
-    bool presented                                    = false;
-    bool operator==(const ReplayAttachmentKey&) const = default;
+    bool                       presented                                    = false;
+    bool                       operator==(const ReplayAttachmentKey&) const = default;
 };
 
 ReplayAttachmentKey replayAttachmentKey(ID3D12Resource* resource)
@@ -719,14 +645,13 @@ ReplayAttachmentKey replayAttachmentKey(ID3D12Resource* resource)
 
 ReplayAttachmentKey replayColorKey(const NativeRenderFramePass::Target& target)
 {
-    ReplayAttachmentKey key{ target.width, target.height, target.sampleCount, mapTargetFormat(target.format) };
+    ReplayAttachmentKey key{ target.width, target.height, target.sampleCount, NativeTargetFormatD3D12(target.format) };
     for (std::uint32_t slot = 1; slot < 4; ++slot)
-        if (const auto format = mapTargetFormat(NativeRenderFrameSlotFormat(target, slot)); format != key.format)
+        if (const auto format = NativeTargetFormatD3D12(NativeRenderFrameSlotFormat(target, slot)); format != key.format)
             key.extraFormats[slot - 1] = format;
     return key;
 }
 
-// The key of the four live color slots; slot 0 must exist.
 ReplayAttachmentKey replayColorKey(const std::array<ComPtr<ID3D12Resource>, 4>& resources)
 {
     auto key = replayAttachmentKey(resources[0].Get());
@@ -747,16 +672,31 @@ struct ReplayDepthAttachment
 {
     ReplayAttachmentKey    key;
     ComPtr<ID3D12Resource> resource;
-    bool                   initialized = false; // as last parked, for a resume
+    bool                   initialized = false;
 };
 
-// A resolve destination copied into a readback buffer by a recorded prefix.
-// The renderer keeps its own reference through the frame's retirement.
+using ReadbackPool    = FencedResourcePool<std::uint64_t, ComPtr<ID3D12Resource>>;
+using ReadbackReturns = ResourceReturnQueue<std::uint64_t, ComPtr<ID3D12Resource>>;
+
+// The renderer keeps its own reference through the frame's retirement. With the pool on, the last
+// holder, on any thread, posts the buffer back to the draw stream's pool; a refused post releases it here.
 struct D3D12RawReadback final : NativeRawReadback
 {
     ComPtr<ID3D12Resource>             buffer;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64                             bytes = 0;
+    std::shared_ptr<ReadbackReturns>   returns;
+
+    D3D12RawReadback() = default;
+
+    ~D3D12RawReadback() override
+    {
+        if (returns && buffer)
+            (void)returns->Post(bytes, buffer, std::max<std::uint64_t>(bytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+    }
+
+    D3D12RawReadback(const D3D12RawReadback&)            = delete;
+    D3D12RawReadback& operator=(const D3D12RawReadback&) = delete;
 
     std::uint64_t Bytes() const noexcept override
     {
@@ -765,9 +705,8 @@ struct D3D12RawReadback final : NativeRawReadback
 
     bool Read(std::vector<std::uint8_t>& texels, std::uint32_t& rowPitch, std::string& error) const override
     {
-        void*             mapped = nullptr;
-        const D3D12_RANGE range{ 0, static_cast<SIZE_T>(bytes) };
-        if (FAILED(buffer->Map(0, &range, &mapped)))
+        const D3D12ReadbackMap mapped(buffer.Get(), { 0, bytes });
+        if (!mapped)
         {
             error = "raw_readback_map_failed";
             return false;
@@ -776,10 +715,8 @@ struct D3D12RawReadback final : NativeRawReadback
         texels.resize(std::size_t(rowPitch) * footprint.Footprint.Height);
         for (UINT y = 0; y < footprint.Footprint.Height; ++y)
             std::memcpy(texels.data() + std::size_t(y) * rowPitch,
-                        static_cast<const std::uint8_t*>(mapped) + footprint.Offset + std::size_t(y) * footprint.Footprint.RowPitch,
+                        mapped.data() + footprint.Offset + std::size_t(y) * footprint.Footprint.RowPitch,
                         rowPitch);
-        const D3D12_RANGE written{ 0, 0 };
-        buffer->Unmap(0, &written);
         return true;
     }
 };
@@ -790,12 +727,11 @@ struct ReplayGuestPipelineCacheEntry
     NativeDrawReplayPipelineStateKey                     state;
     std::shared_ptr<const NativeDrawReplayShaderVersion> shaderVersion;
     ComPtr<ID3D12PipelineState>                          pipeline;
-    std::uint64_t                                        lastUsed = 0; // frame recording that last bound it
+    std::uint64_t                                        lastUsed = 0;
     // The queue signals at least this value after the command list that last
     // bound it, so a completed fence at or above it means the GPU is done.
     std::uint64_t lastUsedFence = 0;
 
-    // The key and the shader version the entry keeps, which may be shared.
     std::uint64_t OwnedBytes() const noexcept
     {
         std::uint64_t bytes = key.capacity();
@@ -809,63 +745,56 @@ struct ReplayGuestPipelineCacheEntry
     }
 };
 
+struct IndexedGuestPipelineEntry : ReplayGuestPipelineCacheEntry
+{
+    std::uint64_t serial = 0;
+};
+
 constexpr std::size_t kMaxReplayHelperPipelineEntries = 8;
 constexpr std::size_t kMaxReplayGuestPipelineEntries  = 32;
 // A guest frame records each off-screen resolve as its own terminal frame,
 // often after the queue drained, so a pipeline survives this many frame
-// recordings without use. Storage pressure still evicts unpinned entries.
+// recordings without use.
 constexpr std::uint64_t kFramePipelineRetention = 64;
 
 // Two independent draw slots bound retained storage while sharing one command list.
 // A slot is rewritten only after the preceding batch fence has completed.
 constexpr std::size_t kReplayBatchDraws = 2;
 
-// A draw slot's views: three color helpers precede two bounded texture-register
-// ranges, and three depth helpers follow. The two ranges use distinct register
-// spaces but share one descriptor table, so each texture descriptor is duplicated.
-constexpr std::size_t kDrawViewRegion = 2 * kNativeDrawReplayTextureSlots + 6;
-
-// Frame chunks alternate owners. An owner's draws take regions of its one view
-// heap, so a chunk ends at this many draws or at the command bound.
-constexpr std::size_t kFrameCommandBatches = 2;
-constexpr std::size_t kFrameCommandDraws   = 1024;
-constexpr std::size_t kFrameBatchDraws     = kFrameCommandDraws * kFrameCommandBatches;
+constexpr std::size_t kFrameCommandDraws = 1024;
 static_assert(kFrameCommandDraws <= NativeRenderBatchCommands);
 static_assert(kFrameCommandDraws * kDrawViewRegion <= D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1);
 
-// Keep aggregate shader-visible sampler storage within one heap's budget,
-// including the standalone replay slots used for final presentation.
-constexpr std::size_t kFrameSamplerEntries = (D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - kReplayBatchDraws * kNativeDrawReplayTextureSlots) / kFrameCommandBatches;
+constexpr std::uint64_t kSurfaceFillBytes = 1ULL << 20;
 
-// The host bytes an owner's sampler tables reach when its heap is full.
-constexpr std::size_t kFrameSamplerTableBytes = kFrameSamplerEntries * (sizeof(D3D12_SAMPLER_DESC) + sizeof(std::pair<const std::uint64_t, std::uint32_t>) + 4 * sizeof(void*));
-
-// An owner's sampler heap of deduplicated draw tables. Entries are append-only
-// while the tables live, so a recorded table stays valid through the owner's
-// fence; prepareFrameCommandBatch starts over only after that wait.
-struct FrameSamplerTables
+constexpr std::size_t frameSamplerEntriesFor(std::size_t owners)
 {
-    std::vector<D3D12_SAMPLER_DESC>                       entries;
-    std::unordered_multimap<std::uint64_t, std::uint32_t> tables; // a table's byte hash to its first entry
-    std::uint32_t                                         lastOffset = 0, lastCount = 0;
+    return (D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - kReplayBatchDraws * kNativeDrawReplayTextureSlots) / owners;
+}
 
-    void clear()
-    {
-        entries.clear();
-        tables.clear();
-        lastOffset = lastCount = 0;
-    }
-};
+static_assert(frameSamplerEntriesFor(kMaxFrameCommandBatches) >= kNativeDrawReplayTextureSlots);
+
+constexpr std::size_t frameSamplerTableBytesFor(std::size_t entries)
+{
+    return entries * (sizeof(D3D12_SAMPLER_DESC) + sizeof(std::pair<const std::uint64_t, std::uint32_t>) + 4 * sizeof(void*));
+}
+
+static_assert(NativeBindSkips{}.size() == NativeDrawReplayTimingStats::kBindKinds.size());
 
 struct FrameCommandBatch
 {
     ComPtr<ID3D12CommandAllocator>              allocator;
     ComPtr<ID3D12GraphicsCommandList>           commandList;
+    const detail::NativeCommandListHook*        tap        = nullptr;
     std::uint64_t                               fenceValue = 0;
     std::vector<ReplayHelperPipelineCacheEntry> helpers;
-    // Bound once per list: every draw slot's view region and the sampler tables.
-    ComPtr<ID3D12DescriptorHeap> viewHeap, samplerHeap;
-    FrameSamplerTables           samplers;
+    ComPtr<ID3D12DescriptorHeap>                viewHeap, samplerHeap;
+    FrameSamplerTables                          samplers;
+    FrameTextureTable                           textureTable;
+    NativeD3D12ListState                        listState;
+#if REREVVED_DEVELOPER
+    int gpuTimeSlot = -1;
+#endif
 };
 
 struct FrameGpuOutputSlot
@@ -880,7 +809,6 @@ struct FrameGpuOutputSlot
 using UploadPool  = FencedUploadPool<NativeUploadBuffer>;
 using UploadLease = UploadPool::Lease;
 
-// Leaks a lease's buffer for a device loss that must not free queue-visible storage.
 void detachUpload(UploadLease& lease) noexcept
 {
     lease.Detach([](NativeUploadBuffer& buffer) noexcept
@@ -889,29 +817,10 @@ void detachUpload(UploadLease& lease) noexcept
                  });
 }
 
-// The allocation a default-heap texture or attachment was created with.
-// GetDesc reports the placement alignment, which requests leave 0, and not
-// the castable formats a guest-word texture was created with.
-struct PooledTextureKey
-{
-    std::uint32_t dimension = 0, height = 0, format = 0, samples = 0, quality = 0, layout = 0, flags = 0;
-    std::uint64_t width            = 0;
-    std::uint16_t depthOrArraySize = 0, mipLevels = 0;
-    bool          castable = false;
-
-    auto operator<=>(const PooledTextureKey&) const = default;
-};
-
-PooledTextureKey pooledTextureKey(const D3D12_RESOURCE_DESC& desc, bool castable = false) noexcept
-{
-    return { static_cast<std::uint32_t>(desc.Dimension), desc.Height, static_cast<std::uint32_t>(desc.Format), desc.SampleDesc.Count, desc.SampleDesc.Quality, static_cast<std::uint32_t>(desc.Layout), static_cast<std::uint32_t>(desc.Flags), desc.Width, desc.DepthOrArraySize, desc.MipLevels, castable };
-}
-
-// Idle CPU textures and resolve destinations rest in shader-read state,
-// color attachments as render targets and depth attachments in depth-write
-// state.
 using TexturePool    = FencedResourcePool<PooledTextureKey, ComPtr<ID3D12Resource>>;
 using TextureReturns = ResourceReturnQueue<PooledTextureKey, ComPtr<ID3D12Resource>>;
+
+std::size_t frameCommandOwnersDefault() noexcept;
 
 void detachPooled(TexturePool& pool) noexcept
 {
@@ -921,7 +830,7 @@ void detachPooled(TexturePool& pool) noexcept
                    });
 }
 
-struct ReplayDrawResources
+struct ReplayDrawResources : D3D12DrawTables
 {
     ComPtr<ID3D12Resource>                                            vertexBuffer;
     ComPtr<ID3D12Resource>                                            indexBuffer;
@@ -931,39 +840,12 @@ struct ReplayDrawResources
     std::array<D3D12_GPU_VIRTUAL_ADDRESS, 5>                          uploadAddresses{};
     std::array<ComPtr<ID3D12Resource>, kNativeDrawReplayTextureSlots> textures;
     std::array<UploadLease, kNativeDrawReplayTextureSlots>            textureUploads;
-    // A standalone slot's own heaps; a frame slot has neither and uses its
-    // owner's view region and sampler tables.
-    ComPtr<ID3D12DescriptorHeap> srvHeap;
-    ComPtr<ID3D12DescriptorHeap> samplerHeap;
-    D3D12_CPU_DESCRIPTOR_HANDLE  viewCpu{};
-    D3D12_GPU_DESCRIPTOR_HANDLE  viewGpu{};
     // Cache eviction must not release a PSO referenced by an unsubmitted draw.
     ComPtr<ID3D12PipelineState> pipeline;
 
-    // The texture descriptors last written to these heaps, so a repeated
-    // binding skips rewriting them. Resource serials are never reused, unlike
-    // addresses; serial 0 marks a descriptor that must be rewritten.
-    struct TextureDescriptor
-    {
-        std::uint64_t                   serial = 0;
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    };
-
-    std::array<TextureDescriptor, kNativeDrawReplayTextureSlots>  textureDescriptors{};
-    std::uint32_t                                                 textureDescriptorCount = 0;
-    std::array<D3D12_SAMPLER_DESC, kNativeDrawReplayTextureSlots> samplerDescriptors{};
-    std::uint64_t                                                 samplerDescriptorMask = 0;
-
-    void forgetDescriptors()
-    {
-        textureDescriptors.fill({});
-        textureDescriptorCount = 0;
-        samplerDescriptorMask  = 0;
-    }
-
     void reset()
     {
-        forgetDescriptors();
+        resetTables();
         vertexBuffer.Reset();
         indexBuffer.Reset();
         vertexConstants.Reset();
@@ -977,16 +859,12 @@ struct ReplayDrawResources
         {
             upload.reset();
         }
-        srvHeap.Reset();
-        samplerHeap.Reset();
-        viewCpu = {};
-        viewGpu = {};
         pipeline.Reset();
     }
 
     void detach()
     {
-        forgetDescriptors();
+        detachTables();
         (void)vertexBuffer.Detach();
         (void)indexBuffer.Detach();
         (void)vertexConstants.Detach();
@@ -1000,22 +878,51 @@ struct ReplayDrawResources
         {
             detachUpload(upload);
         }
-        (void)srvHeap.Detach();
-        (void)samplerHeap.Detach();
-        viewCpu = {};
-        viewGpu = {};
         (void)pipeline.Detach();
     }
 };
 
-// A frame list binds its owner's heaps once after reset; a standalone slot
-// binds its own.
-void bindDrawHeaps(ID3D12GraphicsCommandList* commandList, const ReplayDrawResources& draw)
+// Test-only command list tap, null in a normal run. A tapped list remembers the hook that wrapped it
+// and submits through that hook's unwrap, so replacing the global hook cannot expose a wrapper to the queue.
+std::atomic<const detail::NativeCommandListHook*> commandListHook{ nullptr };
+
+void tapCommandList(ComPtr<ID3D12GraphicsCommandList>& list, const detail::NativeCommandListHook*& tap)
 {
-    if (!draw.srvHeap)
+    tap = nullptr;
+    if (const auto* hook = commandListHook.load(std::memory_order_acquire))
+    {
+        if (auto* wrapped = hook->wrap(hook->user, list.Get()))
+        {
+            list.Attach(wrapped);
+            tap = hook;
+        }
+    }
+}
+
+void executeTappedList(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list, const detail::NativeCommandListHook* tap)
+{
+    if (!tap)
+    {
+        ID3D12CommandList* lists[] = { list };
+        queue->ExecuteCommandLists(1, lists);
         return;
-    ID3D12DescriptorHeap* heaps[] = { draw.srvHeap.Get(), draw.samplerHeap.Get() };
-    commandList->SetDescriptorHeaps(2, heaps);
+    }
+    ID3D12CommandList* lists[] = { tap->unwrap(tap->user, list) };
+    queue->ExecuteCommandLists(1, lists);
+    if (tap->submitted)
+    {
+        tap->submitted(tap->user, list);
+    }
+}
+
+HRESULT signalTapped(ID3D12CommandQueue* queue, ID3D12Fence* fence, std::uint64_t value, const detail::NativeCommandListHook* tap)
+{
+    const HRESULT result = queue->Signal(fence, value);
+    if (SUCCEEDED(result) && tap && tap->signaled)
+    {
+        tap->signaled(tap->user, queue, fence, value);
+    }
+    return result;
 }
 
 bool awaitGpuOutputTicket(const std::shared_ptr<rex::ui::d3d12::GpuGuestOutputTicket>& ticket, bool requireCopy, std::string& error, std::uint64_t* value = nullptr)
@@ -1071,7 +978,7 @@ bool awaitGpuOutputLease(const std::shared_ptr<NativeOutputLease>& lease, bool r
 std::uint64_t resourceStorageBytes(ID3D12Device* device, ID3D12Resource* resource)
 {
     const auto desc = resource->GetDesc();
-    return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc.Width : device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc.Width : D3D12ResourceAllocationBytes(device, desc);
 }
 
 struct ReplayOutputBundleKey
@@ -1090,25 +997,29 @@ struct ReplayOutputBundleKey
 } // namespace
 #endif
 
+#if defined(_WIN32)
+struct SurfaceTextureCounts
+{
+    std::atomic<std::uint64_t> destroyed{ 0 };
+};
+#endif
+
 struct NativeFrameResourceOwner
 {
 #if defined(_WIN32)
-    ComPtr<ID3D12Resource> resource;
-    std::uint64_t          resourceStorageBytes = 0;
-    // Created with RGBA8, R10G10B10A2 and R16G16_FLOAT castable views of its
-    // R32_UINT words.
-    bool castable = false;
-    // Set where the owner creates its resource, which it never replaces; draw
-    // slots keep views of the same serial. Zero rewrites them each draw.
-    std::uint64_t serial = 0;
-    // Set on resolve destinations: the last holder hands the storage back to
-    // the draw stream's pool. A refused post releases it here, as before.
-    std::shared_ptr<TextureReturns> returns;
+    ComPtr<ID3D12Resource>                resource;
+    std::uint64_t                         resourceStorageBytes = 0;
+    bool                                  castable             = false;
+    std::uint64_t                         serial               = 0;
+    std::shared_ptr<TextureReturns>       returns;
+    std::shared_ptr<SurfaceTextureCounts> surfaceCounts;
 
     ~NativeFrameResourceOwner()
     {
         if (returns && resource)
             (void)returns->Post(pooledTextureKey(resource->GetDesc(), castable), resource, resourceStorageBytes);
+        if (surfaceCounts && resource)
+            surfaceCounts->destroyed.fetch_add(1, std::memory_order_relaxed);
     }
 #endif
 };
@@ -1144,10 +1055,14 @@ std::shared_ptr<const NativeRenderFrameTextureVersion> NativeRenderFrameTicket::
 
 struct NativeRendererD3D12::Impl
 {
-    detail::OwnedHeapBudget                             ownedHeap;
-    std::thread                                         rendererThread;
-    std::mutex                                          stateMutex;
-    std::condition_variable                             stateCv;
+    detail::OwnedHeapBudget                                   ownedHeap;
+    std::thread                                               rendererThread;
+    std::mutex                                                stateMutex;
+    std::condition_variable                                   stateCv;
+    std::atomic<std::shared_ptr<const std::function<void()>>> completionNotify;
+#if REREVVED_DEVELOPER
+    std::atomic<std::uint64_t> completionGpuWakes{ 0 }, completionOtherNotifies{ 0 };
+#endif
     bool                                                stopRequested           = false;
     bool                                                initializationDone      = false;
     bool                                                initializationSucceeded = false;
@@ -1195,32 +1110,31 @@ struct NativeRendererD3D12::Impl
 
     static constexpr std::uint64_t kOwnedByteBound      = 512ULL * 1024 * 1024;
     static constexpr std::size_t   kDirectHeldTerminals = 2;
+    std::atomic<std::size_t>       directHeldLimit{ kDirectHeldTerminals };
 
-    // Requests queued behind the slot when the stream holds more than one.
-    // The worker admits each at intake, in order; drawStreamPending covers
-    // the slot and this queue.
     struct QueuedRequest
     {
         NativeRenderFrame                                   frame;
         std::optional<std::promise<NativeDrawReplayResult>> promise;
         std::shared_ptr<TerminalRequest>                    terminal;
         bool                                                prefix = false, allowAppend = false;
-        // native_direct_stream: the bytes charged when the request queued.
-        std::uint64_t directBytes = 0;
+        std::uint64_t                                       directBytes = 0;
     };
 
     std::deque<QueuedRequest> drawStreamQueue;
-    // Requests the stream holds at once, counting the one recording.
-    std::atomic<std::size_t> drawStreamQueueDepth{ 1 };
-    // Guest admissions under way; queued enqueues wait until none remains.
-    std::size_t guestAdmissions = 0;
-    // The prefix chain's state once every taken and queued request succeeds.
-    // Queued enqueues test it; the worker rebuilds it after refusing one.
-    bool queuedPrefixOpen = false;
+    std::atomic<std::size_t>  drawStreamQueueDepth{ 1 };
+    std::size_t               guestAdmissions  = 0;
+    bool                      queuedPrefixOpen = false;
 #if REREVVED_DEVELOPER
-    // Caller time blocked before the stream accepted a request, and blocked
-    // on a synchronous request's own result.
-    std::atomic<std::uint64_t> streamQueueWaits{ 0 }, streamQueueWaitNanoseconds{ 0 }, streamFutureWaits{ 0 }, streamFutureWaitNanoseconds{ 0 };
+    std::atomic<std::uint64_t>                                                             streamQueueWaits{ 0 }, streamQueueWaitNanoseconds{ 0 }, streamFutureWaits{ 0 }, streamFutureWaitNanoseconds{ 0 };
+    std::array<std::atomic<std::uint64_t>, 3>                                              streamQueueCauseWaits{}, streamQueueCauseNanoseconds{};
+    std::array<std::atomic<std::uint64_t>, NativeDrawReplayTimingStats::kSlotHolds.size()> streamSlotHolds{};
+    std::atomic<std::uint64_t>                                                             slotWaitStart{ 0 }, slotWaitEnd{ 0 };
+
+    static std::uint64_t steadyNanoseconds(std::chrono::steady_clock::time_point time) noexcept
+    {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+    }
 #endif
 
     bool drawStreamSlotFilled() const noexcept
@@ -1240,19 +1154,37 @@ struct NativeRendererD3D12::Impl
             queuedPrefixOpen = queued.prefix;
     }
 
-    // Waits until ready; developer builds also time a wait that blocked.
     template <class Ready>
-    void waitCounted(std::unique_lock<std::mutex>& lock, Ready ready)
+    void waitCounted(std::unique_lock<std::mutex>& lock, Ready ready, [[maybe_unused]] std::size_t cause = 2)
     {
         if (ready())
             return;
 #if REREVVED_DEVELOPER
         const auto start = std::chrono::steady_clock::now();
+        if (cause == 0)
+        {
+            std::size_t queuedTerminals = 0;
+            for (const auto& queued : drawStreamQueue)
+                queuedTerminals += std::size_t(!queued.prefix);
+            const std::array<std::size_t, NativeDrawReplayTimingStats::kSlotHolds.size()> held{
+                std::size_t(drawStreamInFlight && directInFlightTerminal), std::size_t(drawStreamInFlight && !directInFlightTerminal), std::size_t(drawStreamSlotFilled() && !drawStreamPrefixRequest), std::size_t(drawStreamSlotFilled() && drawStreamPrefixRequest), queuedTerminals, drawStreamQueue.size() - queuedTerminals
+            };
+            for (std::size_t kind = 0; kind < held.size(); ++kind)
+                streamSlotHolds[kind].fetch_add(held[kind], std::memory_order_relaxed);
+            slotWaitEnd.store(0, std::memory_order_relaxed);
+            slotWaitStart.store(steadyNanoseconds(start), std::memory_order_relaxed);
+        }
 #endif
         stateCv.wait(lock, ready);
 #if REREVVED_DEVELOPER
+        const auto end = std::chrono::steady_clock::now();
+        if (cause == 0)
+            slotWaitEnd.store(steadyNanoseconds(end), std::memory_order_relaxed);
+        const auto waited = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
         streamQueueWaits.fetch_add(1, std::memory_order_relaxed);
-        streamQueueWaitNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+        streamQueueWaitNanoseconds.fetch_add(waited, std::memory_order_relaxed);
+        streamQueueCauseWaits[cause].fetch_add(1, std::memory_order_relaxed);
+        streamQueueCauseNanoseconds[cause].fetch_add(waited, std::memory_order_relaxed);
 #endif
     }
 
@@ -1271,7 +1203,6 @@ struct NativeRendererD3D12::Impl
         return future.get();
     }
 
-    // The terminal frames the stream holds: queued, in the slot or recording.
     std::size_t directHeldTerminals() const noexcept
     {
         std::size_t held = std::size_t(drawStreamInFlight && directInFlightTerminal) + std::size_t(drawStreamSlotFilled() && !drawStreamPrefixRequest);
@@ -1280,9 +1211,8 @@ struct NativeRendererD3D12::Impl
         return held;
     }
 
-    // Wait for queue room and no admission; direct requests also need byte
-    // budget. Set tooLarge if no held charge can release first: a packet's own
-    // chain cannot end before that packet.
+    // Waits for queue room and no admission. Defers an oversized direct request's refusal while an earlier
+    // charge can still be released; sets tooLarge once none can, since a packet's own chain cannot end before it.
     bool awaitQueueRoom(std::unique_lock<std::mutex>& lock, bool packet = false, std::uint64_t directBytes = 0, bool* tooLarge = nullptr)
     {
         const auto unavailable = [&]
@@ -1291,16 +1221,24 @@ struct NativeRendererD3D12::Impl
         };
         const auto slot = [&]
         {
-            return directStream ? packet || directHeldTerminals() < kDirectHeldTerminals : drawStreamHeld() < drawStreamQueueDepth.load(std::memory_order_relaxed);
+            return directStream ? packet || directHeldTerminals() < directHeldLimit.load(std::memory_order_relaxed) : drawStreamHeld() < drawStreamQueueDepth.load(std::memory_order_relaxed);
         };
         const auto stuck = [&]
         {
             return directStream && !directFits(directBytes) && !directReleasePending();
         };
-        waitCounted(lock, [&]
-                    {
-                        return (guestAdmissions == 0 && slot() && (!directStream || directFits(directBytes) || stuck())) || unavailable();
-                    });
+#if REREVVED_DEVELOPER
+        const std::size_t cause = guestAdmissions != 0 ? 2 : !slot() ? 0
+                                                                     : 1;
+#else
+        const std::size_t cause = 2;
+#endif
+        waitCounted(
+            lock, [&]
+            {
+                return (guestAdmissions == 0 && slot() && (!directStream || directFits(directBytes) || stuck())) || unavailable();
+            },
+            cause);
         if (unavailable() || !initialized.load(std::memory_order_acquire))
             return false;
         if (stuck())
@@ -1312,7 +1250,6 @@ struct NativeRendererD3D12::Impl
         return true;
     }
 
-    // Charges a queued direct request's bytes once awaitQueueRoom found room.
     void reserveDirect(std::uint64_t bytes) noexcept
     {
         if (!directStream)
@@ -1321,8 +1258,6 @@ struct NativeRendererD3D12::Impl
         publishDirectCharge();
     }
 
-    // A direct request refused at enqueue breaks the chain it belongs to, as
-    // a refusal at intake does, so the stream stops.
     void refuseDirect(bool breaksChain)
     {
         if (!breaksChain)
@@ -1332,7 +1267,6 @@ struct NativeRendererD3D12::Impl
         cancelQueuedRequests();
     }
 
-    // Settles every queued request once the stream has failed.
     void cancelQueuedRequests()
     {
         NativeDrawReplayResult canceled;
@@ -1364,8 +1298,7 @@ struct NativeRendererD3D12::Impl
     std::shared_ptr<TerminalRequest> recordingTerminalRequest;
     std::shared_ptr<TerminalRequest> activeTerminalRequest;
     std::function<void()>            beforeRequestTestHook;
-    // ownedAdmissionBytes and its high-water mark, for statistics readers.
-    std::atomic<std::uint64_t> ownedChargePublished{ 0 }, ownedChargePeak{ 0 };
+    std::atomic<std::uint64_t>       ownedChargePublished{ 0 }, ownedChargePeak{ 0 };
 
     void publishOwnedCharge() noexcept
     {
@@ -1374,14 +1307,13 @@ struct NativeRendererD3D12::Impl
             ownedChargePeak.store(ownedAdmissionBytes, std::memory_order_relaxed);
     }
 
-    // Published only by the worker before CPU request capacity is released.
-    std::uint64_t                   ownedAdmissionBytes = 0, ownedAdmissionRevision = 0, ownedCapacityRequest = 0;
+    std::uint64_t                   ownedAdmissionBytes = 0, ownedAdmissionRevision = 0;
     std::optional<detail::OwnerSet> ownedAdmissionOwners;
     std::uint64_t                   ownedAdmissionFullCount = 0, ownedScanCeiling = 0, ownedLastScanFullCount = 0, ownedMaintenanceWork = 0;
     bool                            ownedRefreshRequested = false;
     std::string                     ownedCapacityError;
     bool                            ownedAdmissionBusy = false, ownedAdmissionSnapshotValid = false;
-    std::atomic<std::uint64_t>      ownedStateWalks{ 0 }, ownedJoinWalks{ 0 }; // all owned walks, and those in joins
+    std::atomic<std::uint64_t>      ownedStateWalks{ 0 }, ownedJoinWalks{ 0 };
     std::atomic<std::uint64_t>      replayHelperShaderCompilations{ 0 };
     std::atomic<std::uint64_t>      replayRootSignatureCreations{ 0 };
     std::atomic<std::uint64_t>      replayPipelineCreations{ 0 };
@@ -1410,12 +1342,11 @@ struct NativeRendererD3D12::Impl
     std::atomic<std::uint64_t>      replayDepthTargetReuses{ 0 };
     std::atomic<std::uint64_t>      frameAttachmentReuses{ 0 };
     std::atomic<std::uint64_t>      frameAttachmentByteBound{ 0 };
-    // Operation counts behind ReplayCounts, kept in every build.
-    std::atomic<std::uint64_t> replayRecordedDraws{ 0 };
-    std::atomic<std::uint64_t> replayQueueSubmissions{ 0 };
-    std::atomic<std::uint64_t> replayChunkSubmissions{ 0 };
+    std::atomic<std::uint64_t>      attachmentSeamBytes{ 0 };
+    std::atomic<std::uint64_t>      replayRecordedDraws{ 0 };
+    std::atomic<std::uint64_t>      replayQueueSubmissions{ 0 };
+    std::atomic<std::uint64_t>      replayChunkSubmissions{ 0 };
 #if REREVVED_DEVELOPER
-    // Observation behind ReplayTimingStats; shipping keeps none of it.
     std::atomic<std::uint64_t> replayRecordingNanoseconds{ 0 };
     std::atomic<std::uint64_t> replayTextureUploadNanoseconds{ 0 };
     std::atomic<std::uint64_t> replayDrawUploadNanoseconds{ 0 };
@@ -1423,41 +1354,50 @@ struct NativeRendererD3D12::Impl
     std::atomic<std::uint64_t> replayPipelineNanoseconds{ 0 };
     std::atomic<std::uint64_t> surfaceConversions{ 0 }, surfaceConversionNanoseconds{ 0 };
     std::atomic<bool>          replayPipelineTiming{ false };
-    // The stream thread's busy time, and resident geometry bytes by kind.
+    static constexpr UINT      kGpuTimeSlots = 64;
+
+    struct GpuTimePending
+    {
+        UINT          slot       = 0;
+        std::uint64_t fenceValue = 0;
+    };
+
+    ComPtr<ID3D12QueryHeap>                   gpuTimeHeap;
+    ComPtr<ID3D12Resource>                    gpuTimeReadback;
+    UINT64                                    gpuTimeFrequency = 0;
+    UINT                                      gpuTimeNext      = 0;
+    std::deque<GpuTimePending>                gpuTimePending;
+    std::deque<std::uint64_t>                 gpuTimeFrameEnds;
+    std::uint64_t                             gpuTimeLastFence = 0;
+    std::atomic<std::uint64_t>                replayGpuNanoseconds{ 0 }, replayGpuSubmissions{ 0 }, replayGpuFrames{ 0 };
     std::atomic<std::uint64_t>                streamBusyNanoseconds{ 0 };
+    std::atomic<std::uint32_t>                streamThreadId{ 0 };
     std::array<std::atomic<std::uint64_t>, 2> replayResidentGeometryBytes{};
 #endif
-    // The device creates castable resources and casts across the 32-bit
-    // formats (D3D12_OPTIONS12), so packed guest words can be sampled typed.
     std::atomic<bool> castableGuestWords{ false };
-    // Owner cache buckets are reserved by the stream thread; expired owners
-    // leave full tables before eviction.
     using UploadedVertexOwners                              = std::unordered_map<const void*, std::weak_ptr<const std::vector<std::uint8_t>>>;
     static constexpr std::size_t kUploadedVertexOwners      = 4096;
     static constexpr std::size_t kUploadedVertexOwnerBucket = 2 * sizeof(void*);
-    // A node, and the control block an expired owner leaves retained.
-    static constexpr std::size_t kUploadedVertexOwnerBytes = sizeof(UploadedVertexOwners::value_type) + 4 * sizeof(void*) + sizeof(std::vector<std::uint8_t>) + 4 * sizeof(void*);
-    UploadedVertexOwners         uploadedVertexOwners      = []
+    static constexpr std::size_t kUploadedVertexOwnerBytes  = sizeof(UploadedVertexOwners::value_type) + 4 * sizeof(void*) + sizeof(std::vector<std::uint8_t>) + 4 * sizeof(void*);
+    UploadedVertexOwners         uploadedVertexOwners       = []
     {
         UploadedVertexOwners owners;
         owners.reserve(kUploadedVertexOwners);
         return owners;
     }();
 #if REREVVED_DEVELOPER && defined(_WIN32)
-    // While timing is on, the constant block hashes of the current command
-    // chunk, open addressed in place so measuring never allocates; and each
-    // stage's block hash in the chunk's previous draw. Stream thread only.
-    static constexpr std::size_t                   kChunkConstantSlots = 8 * kFrameCommandDraws;
-    std::array<std::uint64_t, kChunkConstantSlots> chunkConstantHashes{};
-    std::size_t                                    chunkConstantCount = 0;
-    std::array<std::uint64_t, 3>                   chunkPreviousConstants{};
-    std::array<std::atomic<std::uint64_t>, 3>      replayConstantRepeatPreviousBytes{}, replayConstantRepeatChunkBytes{};
-    std::atomic<std::uint64_t>                     replayTextureDescriptorReuses{ 0 }, replayTextureSrvWrites{ 0 }, replayRtvWrites{ 0 };
+    static constexpr std::size_t                    kChunkConstantSlots = 8 * kFrameCommandDraws;
+    std::array<std::uint64_t, kChunkConstantSlots>  chunkConstantHashes{};
+    std::size_t                                     chunkConstantCount = 0;
+    std::array<std::uint64_t, 3>                    chunkPreviousConstants{};
+    std::array<const std::vector<std::uint8_t>*, 3> chunkPreviousBlocks{};
+    std::weak_ptr<const std::vector<std::uint8_t>>  lastVertexOwner;
+    const void*                                     lastVertexData = nullptr;
+    std::array<std::atomic<std::uint64_t>, 3>       replayConstantRepeatPreviousBytes{}, replayConstantRepeatChunkBytes{};
+    std::atomic<std::uint64_t>                      replayTextureDescriptorReuses{ 0 }, replayTextureSrvWrites{ 0 }, replayRtvWrites{ 0 }, replaySrvTableReuses{ 0 }, replayTextureSetMemoHits{ 0 };
     static_assert(std::has_single_bit(kChunkConstantSlots));
 #endif
 
-    // native_vertex_residency, sampled when the device initializes; null when
-    // off. Renderer thread only, except the atomics.
     enum ResidencySeam
     {
         SeamInit,
@@ -1468,24 +1408,28 @@ struct NativeRendererD3D12::Impl
     };
 
     std::unique_ptr<vertex_residency::VertexResidency> vertexResidency;
+    std::unique_ptr<vertex_residency::IndexResidency>  indexResidency;
 #if defined(_WIN32)
-    std::array<ComPtr<ID3D12Resource>, 4>    residencyChunks;
-    std::array<D3D12_GPU_VIRTUAL_ADDRESS, 4> residencyChunkAddresses{};
+    std::array<ComPtr<ID3D12Resource>, 4>                                     residencyChunks;
+    std::array<D3D12_GPU_VIRTUAL_ADDRESS, 4>                                  residencyChunkAddresses{};
+    std::array<ComPtr<ID3D12Resource>, vertex_residency::kIndexChunkCount>    indexChunks;
+    std::array<D3D12_GPU_VIRTUAL_ADDRESS, vertex_residency::kIndexChunkCount> indexChunkAddresses{};
 #endif
-    std::uint64_t residencyGeneration = 0;
+    std::uint64_t residencyGeneration = 0, indexResidencyGeneration = 0;
+    bool          indexInitFailed = false;
 #if REREVVED_DEVELOPER
-    // Totals of helpers already released, so the published counters stay
-    // cumulative across a restart.
-    vertex_residency::Counters   residencyRetiredTotals;
-    static constexpr std::size_t kResidencyFallbackReasons = vertex_residency::kReasonCount;
-    // Outcomes of successful recorded draws, published with the timed phases.
+    vertex_residency::Counters                                        residencyRetiredTotals;
+    static constexpr std::size_t                                      kResidencyFallbackReasons = vertex_residency::kReasonCount;
     std::atomic<std::uint64_t>                                        residentHits{ 0 }, residentBytesAvoided{ 0 }, residentMisses{ 0 }, residentCopyBytes{ 0 }, residentFallbacks{ 0 };
     std::array<std::atomic<std::uint64_t>, kResidencyFallbackReasons> residentFallbackReasons{};
-    // Operational events and gauges for ReplayTimingStats.
-    std::atomic<std::uint64_t> residentEvictions{ 0 }, residentExpiries{ 0 }, residentClears{ 0 }, residentUploadFailures{ 0 }, residentInitFailures{ 0 };
-    std::atomic<std::uint64_t> residentFootprint{ 0 }, residentEntries{ 0 }, residentPayloadBytes{ 0 }, residentRetiredBytes{ 0 };
+    std::atomic<std::uint64_t>                                        residentEvictions{ 0 }, residentExpiries{ 0 }, residentClears{ 0 }, residentUploadFailures{ 0 }, residentInitFailures{ 0 };
+    std::atomic<std::uint64_t>                                        residentFootprint{ 0 }, residentEntries{ 0 }, residentPayloadBytes{ 0 }, residentRetiredBytes{ 0 };
+    vertex_residency::Counters                                        indexRetiredTotals;
+    std::atomic<std::uint64_t>                                        residentIndexHits{ 0 }, residentIndexBytesAvoided{ 0 }, residentIndexMisses{ 0 }, residentIndexCopyBytes{ 0 }, residentIndexFallbacks{ 0 };
+    std::array<std::atomic<std::uint64_t>, kResidencyFallbackReasons> residentIndexFallbackReasons{};
+    std::atomic<std::uint64_t>                                        residentIndexEvictions{ 0 }, residentIndexExpiries{ 0 }, residentIndexClears{ 0 }, residentIndexUploadFailures{ 0 }, residentIndexInitFailures{ 0 };
+    std::atomic<std::uint64_t>                                        residentIndexFootprint{ 0 }, residentIndexEntries{ 0 }, residentIndexPayloadBytes{ 0 }, residentIndexRetiredBytes{ 0 };
 #endif
-    // Post-copy transitions recorded, and live entries left by each clear seam.
     std::atomic<std::uint64_t>                        residencyBarriers{ 0 }, residencyAdmissions{ 0 }, residencyPreBarriers{ 0 };
     std::array<std::atomic<std::uint64_t>, SeamCount> residencySeamEntries{ ~std::uint64_t(0), ~std::uint64_t(0), ~std::uint64_t(0), ~std::uint64_t(0) };
     // Faults 1-2 fail metadata/chunk setup; 3-5 fail staging/close/signal, 6
@@ -1514,6 +1458,7 @@ struct NativeRendererD3D12::Impl
             chunkConstantHashes.fill(0);
         chunkConstantCount = 0;
         chunkPreviousConstants.fill(0);
+        chunkPreviousBlocks.fill(nullptr);
     }
 #else
     void resetChunkConstants() noexcept
@@ -1543,22 +1488,19 @@ struct NativeRendererD3D12::Impl
     }
 #endif
 
-    // Every context's FrameCpuTexture::RetainedOwnedBytes, kept with the
-    // payload count; and the guest pipeline caches' entry bytes.
     std::atomic<std::uint64_t> frameCpuTextureOwnedBytes{ 0 }, pipelineCacheBytes{ 0 };
 
-    // native_direct_stream tracks held, synchronous, open-chain, deleter-held,
-    // and worker structure charges separately.
     bool                       directStream = false, directInFlightTerminal = false;
     std::atomic<std::uint64_t> directChargeBytes{ 0 }, directDeleterBytes{ 0 }, directStructureBytes{ 0 };
+    std::atomic<std::uint64_t> ownedSeamBytes{ 0 };
+    std::atomic<std::uint64_t> heapSeamBytes{ 0 };
     std::uint64_t              directAdmittedBytes = 0, directChainBytes = 0;
 
-    // Persistent charges include CPU textures, pipeline bytecode, and
-    // structures; cache/request overlap may overcount.
     std::uint64_t directPersistentBytes() const noexcept
     {
-        return detail::OwnedAdd(detail::OwnedAdd(frameCpuTextureOwnedBytes.load(std::memory_order_relaxed), pipelineCacheBytes.load(std::memory_order_relaxed)),
-                                directStructureBytes.load(std::memory_order_relaxed));
+        return detail::OwnedAdd(detail::OwnedAdd(detail::OwnedAdd(frameCpuTextureOwnedBytes.load(std::memory_order_relaxed), pipelineCacheBytes.load(std::memory_order_relaxed)),
+                                                 directStructureBytes.load(std::memory_order_relaxed)),
+                                ownedSeamBytes.load(std::memory_order_relaxed));
     }
 
     std::uint64_t directOwnedBytes() const noexcept
@@ -1567,14 +1509,11 @@ struct NativeRendererD3D12::Impl
                                 ownedHeap.live.load(std::memory_order_relaxed));
     }
 
-    bool directFits(std::uint64_t bytes) const noexcept
+    static bool directFits(std::uint64_t bytes) noexcept
     {
-        const auto owned = directOwnedBytes();
-        return owned <= kOwnedByteBound && bytes <= kOwnedByteBound - owned;
+        return bytes <= kOwnedByteBound;
     }
 
-    // No request holds the slot or stages an admission, as a synchronous
-    // caller requires before it fills the slot.
     bool directSyncIdle() const noexcept
     {
 #if defined(_WIN32)
@@ -1584,8 +1523,6 @@ struct NativeRendererD3D12::Impl
 #endif
     }
 
-    // A held terminal or a retired frame the deleter has not destroyed yet
-    // will release its charge.
     bool directReleasePending() const noexcept
     {
         return directHeldTerminals() || directDeleterBytes.load(std::memory_order_relaxed);
@@ -1597,7 +1534,6 @@ struct NativeRendererD3D12::Impl
         publishOwnedCharge();
     }
 
-    // The deleter destroyed frames whose charges total bytes.
     void releaseDirect(std::uint64_t bytes)
     {
         {
@@ -1609,8 +1545,6 @@ struct NativeRendererD3D12::Impl
         stateCv.notify_all();
     }
 
-    // Recording time per draw phase, summed over draws, indexed by
-    // RecordingPhase in kRecordingPhases order.
     enum RecordingPhase : std::size_t
     {
         PhaseSetup,
@@ -1630,9 +1564,115 @@ struct NativeRendererD3D12::Impl
     std::array<std::atomic<std::uint64_t>, NativeDrawReplayTimingStats::kRecordingPhases.size()> replayRecordingPhaseNanoseconds{};
     std::array<std::atomic<std::uint64_t>, NativeDrawReplayTimingStats::kDrawUploadKinds.size()> replayDrawUploadBytes{};
     std::atomic<std::uint64_t>                                                                   replayTexturePrepareNanoseconds{ 0 };
-    // Held by a timed draw while it publishes its phases, upload bytes and
-    // texture outcomes with its recording total and by ReplayTimingStats, so a snapshot holds
-    // all of them or none.
+    std::array<std::atomic<std::uint64_t>, NativeDrawReplayTimingStats::kStreamStages.size()>    replayStageNanoseconds{}, replayStageSlotWaitNanoseconds{}, replayStageFenceWaitNanoseconds{};
+    std::array<std::atomic<std::uint64_t>, NativeDrawReplayTimingStats::kUploadSplits.size()>    replayUploadSplitNanoseconds{};
+    std::array<std::atomic<std::uint64_t>, NativeDrawReplayTimingStats::kBindKinds.size()>       replayBindCounts{}, replayBindRepeats{}, replayBindSkips{};
+    std::atomic<std::uint64_t>                                                                   replayPipelineLookups{ 0 }, replayPipelineLookupSteps{ 0 };
+
+    enum StreamStage : std::size_t
+    {
+        StageOther,
+        StageRetire,
+        StageAdmission,
+        StageFrameSetup,
+        StageAttachments,
+        StageCpuTextures,
+        StageUploads,
+        StageAcquire,
+        StageDraw,
+        StageClears,
+        StageResolves,
+        StageSubmit,
+        StagePresent,
+        StageWait,
+        StagePost,
+        StageIdle,
+        StageReadbacks,
+        StagePrefix,
+        StageExport,
+        StagePassLoop,
+        StageForecast,
+        StageIdleGpu,
+    };
+
+    static_assert(StageIdleGpu + 1 == NativeDrawReplayTimingStats::kStreamStages.size());
+#if defined(_WIN32)
+    std::size_t                           stageCurrent = StageOther;
+    std::chrono::steady_clock::time_point stageSince{};
+    std::uint32_t                         stageEpochSeen = 0;
+    std::atomic<std::uint32_t>            stageEpoch{ 1 };
+
+    class StageScope
+    {
+    public:
+        StageScope(Impl& renderer, std::size_t stage) noexcept
+        {
+            if (!renderer.replayPipelineTiming.load(std::memory_order_relaxed) || GetCurrentThreadId() != renderer.streamThreadId.load(std::memory_order_relaxed))
+                return;
+            renderer_      = &renderer;
+            const auto now = std::chrono::steady_clock::now();
+            if (const auto epoch = renderer.stageEpoch.load(std::memory_order_relaxed); renderer.stageEpochSeen != epoch)
+            {
+                renderer.stageEpochSeen = epoch;
+                renderer.stageCurrent   = StageOther;
+                renderer.stageSince     = now;
+            }
+            previous_ = renderer.stageCurrent;
+            renderer.chargeStage(now);
+            renderer.stageCurrent = stage;
+        }
+
+        ~StageScope()
+        {
+            if (!renderer_)
+                return;
+            renderer_->chargeStage(std::chrono::steady_clock::now());
+            renderer_->stageCurrent = previous_;
+        }
+
+        StageScope(const StageScope&)            = delete;
+        StageScope& operator=(const StageScope&) = delete;
+
+    private:
+        Impl*       renderer_ = nullptr;
+        std::size_t previous_ = StageOther;
+    };
+
+    void chargeStage(std::chrono::steady_clock::time_point now) noexcept
+    {
+        replayStageNanoseconds[stageCurrent].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - stageSince).count()), std::memory_order_relaxed);
+        if (const auto waitStart = slotWaitStart.load(std::memory_order_relaxed))
+        {
+            const auto waitEnd = slotWaitEnd.load(std::memory_order_relaxed);
+            const auto from    = std::max(waitStart, steadyNanoseconds(stageSince));
+            const auto to      = waitEnd ? std::min(waitEnd, steadyNanoseconds(now)) : steadyNanoseconds(now);
+            if (to > from)
+                replayStageSlotWaitNanoseconds[stageCurrent].fetch_add(to - from, std::memory_order_relaxed);
+        }
+        if (const auto overlap = diagnostics::fenceWaitWindows.Overlap(steadyNanoseconds(stageSince), steadyNanoseconds(now)))
+            replayStageFenceWaitNanoseconds[stageCurrent].fetch_add(overlap, std::memory_order_relaxed);
+        stageSince = now;
+    }
+
+    struct BindTrack
+    {
+        bool                                     valid = false;
+        const void*                              owner = nullptr;
+        D3D12_VIEWPORT                           viewport{};
+        D3D12_RECT                               scissor{};
+        const void*                              rootSignature = nullptr;
+        const void*                              pipeline      = nullptr;
+        std::array<std::size_t, 4>               targets{};
+        bool                                     depth         = false;
+        std::uint32_t                            stencilRef    = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS                vertexAddress = 0, indexAddress = 0;
+        UINT                                     vertexBytes = 0, vertexStride = 0, indexBytes = 0;
+        std::array<D3D12_GPU_VIRTUAL_ADDRESS, 3> constants{};
+        UINT64                                   textureTable = 0, samplerTable = 0;
+    } bindTrack;
+#endif
+    // Held by a timed draw while it publishes its phases, upload bytes and texture outcomes, so a
+    // ReplayTimingStats snapshot holds all of them or none.
     std::mutex replayTimingMutex;
 #endif
 
@@ -1650,13 +1690,13 @@ struct NativeRendererD3D12::Impl
 #if REREVVED_DEVELOPER
     std::array<std::atomic<std::uint64_t>, NativeDrawReplayTimingStats::kTextureOutcomes.size()> replayTextureOutcomes{}, replayTextureOutcomeBytes{};
 
-    // The renderer thread's latest draw timing decision. Untimed preparation
-    // follows it without loading replayPipelineTiming; timed preparation
-    // reloads it, so a disable stops timing at the next preparation.
     bool recordingTimed = false;
 
+    std::uint32_t recordingSampleSeen = 0, recordingSampleEpoch = 0;
+    std::uint32_t recordingSamplePick  = 0;
+    std::uint64_t recordingSampleState = 0;
+
 #if defined(_WIN32)
-    // Frame CPU texture preparation, timed while recording phases are.
     bool prepareFrameCpuTexturesTimed(const NativeRenderFrame& frame, std::string& error, bool keepUnused, bool preserveRecorded)
     {
         if (!recordingTimed || !(recordingTimed = replayPipelineTiming.load(std::memory_order_relaxed)))
@@ -1684,11 +1724,27 @@ struct NativeRendererD3D12::Impl
 #endif
     }
 
+    void notifyCompletion(bool gpuWake = false) noexcept
+    {
+        try
+        {
+            if (const auto hook = completionNotify.load(std::memory_order_acquire))
+                (*hook)();
+        }
+        catch (...)
+        {
+        }
+#if REREVVED_DEVELOPER
+        (gpuWake ? completionGpuWakes : completionOtherNotifies).fetch_add(1, std::memory_order_relaxed);
+#else
+        static_cast<void>(gpuWake);
+#endif
+    }
+
 #if defined(_WIN32)
-    ComPtr<IDXGIFactory6> factory;
-    ComPtr<IDXGIAdapter1> adapter;
-    ComPtr<ID3D12Device>  device;
-    // Set with castableGuestWords: creates guest-word resolve destinations castable.
+    ComPtr<IDXGIFactory6>                                                     factory;
+    ComPtr<IDXGIAdapter1>                                                     adapter;
+    ComPtr<ID3D12Device>                                                      device;
     ComPtr<ID3D12Device10>                                                    castingDevice;
     ComPtr<ID3D12CommandQueue>                                                queue;
     ComPtr<IDXGISwapChain3>                                                   swapChain;
@@ -1696,7 +1752,10 @@ struct NativeRendererD3D12::Impl
     std::array<ComPtr<ID3D12Resource>, kFrameCount>                           backBuffers;
     std::array<ComPtr<ID3D12CommandAllocator>, kFrameCount>                   allocators;
     ComPtr<ID3D12GraphicsCommandList>                                         commandList;
+    const detail::NativeCommandListHook*                                      tap       = nullptr;
+    const detail::NativeCommandListHook*                                      bufferTap = nullptr;
     ComPtr<ID3D12Fence>                                                       fence;
+    std::shared_ptr<D3D12GpuTimeline>                                         publishTimeline;
     ComPtr<ID3D12Device>                                                      sharedStreamDevice;
     NativeGpuOutputPublisher                                                  streamOutputPublisher;
     NativeTitleOutputPublisher                                                streamTitlePublisher;
@@ -1712,12 +1771,63 @@ struct NativeRendererD3D12::Impl
     HANDLE                                                                    terminalEvent  = nullptr;
     HANDLE                                                                    requestEvent   = nullptr;
     std::mutex                                                                requestEventMutex;
-    std::uint32_t                                                             rtvStride = 0;
-    std::uint32_t                                                             width     = 0;
-    std::uint32_t                                                             height    = 0;
+    // No terminal frame retires a prefix, so this wakes the completion worker when the stream fence reaches a
+    // recorded prefix's value. The event closes with the others, after the drain.
+    HANDLE                                                          gpuWakeEvent  = nullptr;
+    HANDLE                                                          gpuWakeSignal = nullptr;
+    std::thread                                                     gpuWakeThread;
+    std::mutex                                                      gpuWakeMutex;
+    std::deque<std::uint64_t>                                       gpuWakeValues;
+    static constexpr std::size_t                                    kGpuWakeCap = 256;
+    bool                                                            gpuWakeStop = false;
+    void                                                            startGpuWake();
+    void                                                            stopGpuWake() noexcept;
+    void                                                            queueGpuWake(std::uint64_t value) noexcept;
+    void                                                            gpuWakeMain();
+    std::uint32_t                                                   rtvStride       = 0;
+    const ID3D12Device*                                             incrementDevice = nullptr;
+    std::array<std::uint32_t, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES> incrementSizes{};
 
-    // The renderer owns GPU objects through actual completion. Descriptor slots
-    // recycle at an owner fence; frame uploads and resources retire together.
+    void clearDescriptorIncrements() noexcept
+    {
+        incrementDevice = nullptr;
+        incrementSizes.fill(0);
+    }
+
+    std::uint32_t descriptorIncrement(D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
+    {
+        if (incrementDevice != device.Get())
+        {
+            for (std::uint32_t index = 0; index < incrementSizes.size(); ++index)
+                incrementSizes[index] = device->GetDescriptorHandleIncrementSize(static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(index));
+            incrementDevice = device.Get();
+        }
+        return incrementSizes[type];
+    }
+
+    D3D12BindingCounters atomicBindingCounters() noexcept
+    {
+        D3D12BindingCounters counters;
+        counters.heapCreations    = &replayDescriptorHeapCreations;
+        counters.descriptorReuses = &replayDescriptorReuses;
+        counters.samplerTableHits = &replaySamplerTableHits;
+        counters.samplerTables    = &replaySamplerTables;
+        return counters;
+    }
+
+    D3D12Bindings bindings(const D3D12BindingCounters& counters, const detail::NativeCommandListHook* listTap = nullptr) noexcept
+    {
+        return { device.Get(), descriptorIncrement(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), descriptorIncrement(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER), skipNullCubeSrv, counters, listTap };
+    }
+
+    D3D12Bindings bindings() noexcept
+    {
+        return bindings(atomicBindingCounters());
+    }
+
+    std::uint32_t width  = 0;
+    std::uint32_t height = 0;
+
     // Unknown live-device completion detaches every outstanding owner.
     ComPtr<ID3D12RootSignature>                                                  replayCopyRootSignature;
     std::array<ComPtr<ID3D12RootSignature>, kNativeDrawReplayTextureSlots + 1>   replayDrawRootSignatures;
@@ -1732,13 +1842,12 @@ struct NativeRendererD3D12::Impl
     ComPtr<ID3DBlob>                                                             frameResolveShader;
     ComPtr<ID3DBlob>                                                             frameResolveSingleShader;
     std::map<std::pair<std::uint32_t, DXGI_FORMAT>, ComPtr<ID3D12PipelineState>> frameResolvePipelines;
-    // Guest-word resolves: two SRVs (depth and stencil planes) and constants.
-    ComPtr<ID3D12RootSignature>                                           frameGuestWordRootSignature;
-    std::array<ComPtr<ID3DBlob>, 4>                                       frameGuestWordShaders;
-    std::map<std::pair<std::uint32_t, bool>, ComPtr<ID3D12PipelineState>> frameGuestWordPipelines;
-    ComPtr<ID3DBlob>                                                      surfaceDepthShader;
-    ComPtr<ID3D12PipelineState>                                           surfaceDepthPipeline;
-    std::map<std::uint64_t, ComPtr<ID3D12Resource>>                       frameTextures;
+    ComPtr<ID3D12RootSignature>                                                  frameGuestWordRootSignature;
+    std::array<ComPtr<ID3DBlob>, 4>                                              frameGuestWordShaders;
+    std::map<std::pair<std::uint32_t, bool>, ComPtr<ID3D12PipelineState>>        frameGuestWordPipelines;
+    ComPtr<ID3DBlob>                                                             surfaceDepthShader;
+    ComPtr<ID3D12PipelineState>                                                  surfaceDepthPipeline;
+    std::map<std::uint64_t, ComPtr<ID3D12Resource>>                              frameTextures;
 
     struct RetainedFrameTexture
     {
@@ -1770,36 +1879,37 @@ struct NativeRendererD3D12::Impl
         {
         }
 
-        NativeRenderFramePrefixState validation;
-        // The chain's recorded pass count.
-        std::size_t passCount = 0;
-        // The recorded packets' passes, held until a tail terminal joins them
-        // in front of its own or the chain's terminal retires.
+        NativeRenderFramePrefixState          validation;
+        std::size_t                           passCount = 0;
         std::vector<NativeRenderFramePass>    passes;
         std::vector<NativeRenderFrameTexture> textures;
         bool                                  identityAttachments = false, typedGuestWords = false;
-        // A tail terminal took the held passes.
-        bool joined = false;
+        bool                                  joined = false;
     };
 
     std::optional<RecordedRenderPrefix> recordedRenderPrefix;
 
-    // native_direct_stream: retired frames and chains are destroyed on this
-    // thread, off the stream's recording path. Drain joins it.
     struct RetiredDeleter
     {
         struct Retired
         {
             std::optional<NativeRenderFrame>    frame;
             std::optional<RecordedRenderPrefix> prefix;
-            std::uint64_t                       charge = 0; // released once both are destroyed
+            std::uint64_t                       charge   = 0;
+            bool                                terminal = false;
         };
+
+        static_assert(std::is_nothrow_move_assignable_v<Retired>, "Trim moves an entry out of the queue without throwing");
 
         Impl*                   renderer = nullptr;
         std::mutex              mutex;
         std::condition_variable ready;
         std::deque<Retired>     retired;
-        bool                    stopping = false;
+        bool                    stopping   = false;
+        bool                    paused     = false;
+        std::size_t             terminals  = 0;
+        std::size_t             peak       = 0;
+        std::uint64_t           overflowed = 0;
         std::thread             thread;
 
         ~RetiredDeleter()
@@ -1807,8 +1917,10 @@ struct NativeRendererD3D12::Impl
             Drain();
         }
 
-        // A thread that fails to start, or a full queue, leaves value to its
-        // caller's unwinding, which destroys the frame before its charge goes.
+        // Terminal frames waiting are bounded by the terminals a stream holds plus its two frame contexts; past it the
+        // pusher destroys the oldest itself.
+        static constexpr std::size_t kBacklog = 4 + 2;
+
         void Push(Retired value)
         {
             {
@@ -1819,6 +1931,44 @@ struct NativeRendererD3D12::Impl
                                              Run();
                                          });
                 retired.push_back(std::move(value));
+                terminals += retired.back().terminal ? 1 : 0;
+                peak = std::max(peak, retired.size());
+            }
+            ready.notify_one();
+            // The queue owns the charge from here and nothing below throws, so the caller never releases a charge the queue still owns.
+            Trim();
+        }
+
+        void Trim() noexcept
+        {
+            for (;;)
+            {
+                Retired oldest;
+                {
+                    std::lock_guard lock(mutex);
+                    if (terminals <= kBacklog)
+                        return;
+                    oldest = std::move(retired.front());
+                    retired.pop_front();
+                    if (oldest.terminal)
+                    {
+                        --terminals;
+                        ++overflowed;
+                    }
+                }
+                const auto charge = oldest.charge;
+                oldest.frame.reset();
+                oldest.prefix.reset();
+                if (charge)
+                    renderer->releaseDirect(charge);
+            }
+        }
+
+        void Pause(bool value)
+        {
+            {
+                std::lock_guard lock(mutex);
+                paused = value;
             }
             ready.notify_one();
         }
@@ -1844,12 +1994,13 @@ struct NativeRendererD3D12::Impl
             {
                 ready.wait(lock, [&]
                            {
-                               return stopping || !retired.empty();
+                               return stopping || (!retired.empty() && !paused);
                            });
                 if (retired.empty())
                     return;
                 auto batch = std::move(retired);
                 retired.clear();
+                terminals = 0;
                 lock.unlock();
                 std::uint64_t charge = 0;
                 for (const auto& value : batch)
@@ -1865,9 +2016,7 @@ struct NativeRendererD3D12::Impl
     RetiredDeleter                                retiredDeleter{ this };
     std::map<std::uint64_t, RetainedFrameTexture> retainedFrameTextures;
 
-    // Surface store keys keep strong owners beyond frames. Replaced/released
-    // owners retire after the recorded queue fence. Its mutex is a leaf:
-    // admission imports under stateMutex.
+    // Replaced or released owners retire after the recorded queue fence. surfaceMutex is a leaf lock: admission imports under stateMutex.
     struct StoredSurface
     {
         NativeRenderFrameTexture                  descriptor;
@@ -1877,37 +2026,45 @@ struct NativeRendererD3D12::Impl
     mutable std::mutex                                                              surfaceMutex;
     std::map<std::uint64_t, StoredSurface>                                          surfaceStore;
     std::deque<std::pair<std::uint64_t, std::shared_ptr<NativeFrameResourceOwner>>> surfaceRetires;
-    // Set under surfaceMutex while surfaceRetires is not empty, so frame
-    // retirement without stored surfaces takes neither the mutex nor the fence.
-    std::atomic<bool> surfacesRetiring{ false };
-    // Set once surfaceStore first held a surface: without the registry,
-    // accounting and imports never take surfaceMutex.
-    std::atomic<bool>                                                  surfacesUsed{ false };
-    void                                                               storeFrameSurfaces(const NativeRenderFrame& frame);
-    void                                                               retireSurfaces();
-    std::map<std::uint64_t, std::shared_ptr<NativeFrameResourceOwner>> frameTextureOwners;
-    std::map<std::uint32_t, ComPtr<ID3D12Resource>>                    frameColorSnapshots;
-    std::vector<ReplayHelperPipelineCacheEntry>                        replayHelperPipelineCache;
-    std::vector<ReplayGuestPipelineCacheEntry>                         replayGuestPipelineCache;
-    std::vector<ReplayGuestPipelineCacheEntry>                         frameGuestPipelineCache;
-    std::uint64_t                                                      frameRecordings = 0;
-    // Texture uploads and frame arenas lease persistently mapped buffers.
-    UploadPool uploadPool{ [this](std::uint64_t bytes)
-                           {
-                               return CreateNativeUploadBuffer(device.Get(), bytes);
+    std::atomic<bool>                                                               surfacesRetiring{ false };
+    std::atomic<bool>                                                               surfacesUsed{ false };
+    void                                                                            storeFrameSurfaces(const NativeRenderFrame& frame);
+    void                                                                            retireSurfaces();
+    std::map<std::uint64_t, std::shared_ptr<NativeFrameResourceOwner>>              frameTextureOwners;
+    std::map<std::uint32_t, ComPtr<ID3D12Resource>>                                 frameColorSnapshots;
+    std::vector<ReplayHelperPipelineCacheEntry>                                     replayHelperPipelineCache;
+    std::vector<IndexedGuestPipelineEntry>                                          replayGuestPipelineCache;
+    std::vector<IndexedGuestPipelineEntry>                                          frameGuestPipelineCache;
+    GuestPipelineHints                                                              replayGuestPipelineHints;
+    GuestPipelineHints                                                              frameGuestPipelineHints;
+    std::uint64_t                                                                   guestPipelineSerial = 0;
+    std::vector<std::uint8_t>                                                       guestPipelineStateScratch;
+    std::uint64_t                                                                   frameRecordings = 0;
+    UploadPool                                                                      uploadPool{ [this](std::uint64_t bytes)
+                                                                                                {
+                               auto buffer = CreateNativeUploadBuffer(device.Get(), bytes, nullptr);
+                               if (buffer && bufferTap && bufferTap->bufferCreated)
+                                   pendingUploadReports.push_back(bytes);
+                               return buffer;
                            } };
-    // Default-heap CPU textures and frame attachments return here where they
-    // were released, and serve later creations of the same allocation.
-    TexturePool texturePool{ kTexturePoolIdleCapBytes };
-    TexturePool attachmentPool{ kAttachmentPoolIdleCapBytes };
+    std::vector<std::uint64_t> pendingUploadReports;
+
+    void reportPooledUploads()
+    {
+        for (const auto bytes : pendingUploadReports)
+            ReportD3D12BufferCreated(bufferTap, MakeD3D12BufferRequest({ bytes, kNativeUploadBufferUsage, NativeBufferMemory::Upload }));
+        pendingUploadReports.clear();
+    }
+
+    TexturePool                texturePool;
+    TexturePool                attachmentPool;
+    std::atomic<std::uint64_t> attachmentRetainedPeak{ 0 };
 #if REREVVED_DEVELOPER
-    // Attachment pool misses by shape, against the render frames recorded.
     PoolMissLog<PooledTextureKey>                                                                   attachmentMisses;
     std::atomic<std::uint64_t>                                                                      attachmentMissFrames{ 0 };
     std::array<std::atomic<std::uint64_t>, NativeDrawReplayCacheStats::kAttachmentTakeSites.size()> attachmentSiteMisses{};
     std::atomic<std::uint64_t>                                                                      attachmentCreations{ 0 }, attachmentCreateNanoseconds{ 0 };
 
-    // One attachment creation call after a pool miss, started at started.
     void countAttachmentCreate(DevClockPoint started) noexcept
     {
         attachmentCreations.fetch_add(1, std::memory_order_relaxed);
@@ -1920,13 +2077,9 @@ struct NativeRendererD3D12::Impl
     }
 #endif
 
-    // Resolve destinations come back from their owners' last holders, on any
-    // thread; only this thread drains them into resolvePool.
-    TexturePool                     resolvePool{ kResolvePoolIdleCapBytes };
+    TexturePool                     resolvePool;
     std::shared_ptr<TextureReturns> resolveReturns = std::make_shared<TextureReturns>();
 
-    // Everything recorded so far ends with the next signal; a destination
-    // another holder still references is released instead.
     void drainResolveReturns() noexcept
     {
         resolveReturns->Drain(resolvePool, nextFenceValue, [](ComPtr<ID3D12Resource>& resource) noexcept
@@ -1936,30 +2089,93 @@ struct NativeRendererD3D12::Impl
                               });
     }
 
-    // An idle resolve destination of desc's allocation and its size, or none.
-    ComPtr<ID3D12Resource> takeResolvePooled(const D3D12_RESOURCE_DESC& desc, bool castable, std::uint64_t& bytes) noexcept
+    ComPtr<ID3D12Resource> takeResolvePooled(const NativeTextureDesc& desc, std::uint64_t& bytes) noexcept
     {
         drainResolveReturns();
         const auto completed = fence ? fence->GetCompletedValue() : 0;
-        auto       taken     = resolvePool.Take(pooledTextureKey(desc, castable), completed == UINT64_MAX ? 0 : completed);
+        auto       taken     = resolvePool.Take(pooledTextureKey(desc), completed == UINT64_MAX ? 0 : completed);
         bytes                = taken.bytes;
         return std::move(taken.resource);
     }
 
-    // open binds a batch; staged retains its upload through submission, while
-    // unsubmitted entries release on next preparation.
+    TexturePool                           surfacePool;
+    std::shared_ptr<TextureReturns>       surfaceReturns = std::make_shared<TextureReturns>();
+    std::shared_ptr<SurfaceTextureCounts> surfaceCounts  = std::make_shared<SurfaceTextureCounts>();
+    std::atomic<std::uint64_t>            surfaceCreations{ 0 };
+    bool                                  surfacePooling = false;
+    std::atomic<bool>                     surfacePoison{ false };
+    std::array<ComPtr<ID3D12Resource>, 2> surfaceFill;
+
+    void drainSurfaceReturns() noexcept
+    {
+        surfaceReturns->Drain(surfacePool, nextFenceValue, [this](ComPtr<ID3D12Resource>& resource) noexcept
+                              {
+                                  resource->AddRef();
+                                  if (resource->Release() == 1)
+                                      return true;
+                                  surfaceCounts->destroyed.fetch_add(1, std::memory_order_relaxed);
+                                  return false;
+                              });
+    }
+
+    ComPtr<ID3D12Resource> takeSurfacePooled(const NativeTextureDesc& desc, std::uint64_t& bytes) noexcept
+    {
+        drainSurfaceReturns();
+        const auto completed = fence ? fence->GetCompletedValue() : 0;
+        auto       taken     = surfacePool.Take(pooledTextureKey(desc), completed == UINT64_MAX ? 0 : completed);
+        bytes                = taken.bytes;
+        return std::move(taken.resource);
+    }
+
+    bool ensureSurfaceFill(bool poison, const FrameCommandBatch& owner, std::string& error);
+    void recordSurfaceFill(ID3D12GraphicsCommandList* commandList, ID3D12Resource* texture, NativeTextureFormat format, bool poison);
+
+    // A buffer drained now is reused only after the GPU passed every copy into it.
+    ReadbackPool                     readbackPool;
+    std::shared_ptr<ReadbackReturns> readbackReturns = std::make_shared<ReadbackReturns>();
+    bool                             readbackPooling = false;
+    std::atomic<std::uint64_t>       readbackCreations{ 0 };
+
+    void drainReadbackReturns() noexcept
+    {
+        readbackReturns->Drain(readbackPool, nextFenceValue, [](ComPtr<ID3D12Resource>&) noexcept
+                               {
+                                   return true;
+                               });
+    }
+
+    ComPtr<ID3D12Resource> takePooledReadback(UINT64 bytes) noexcept
+    {
+        if (!readbackPooling)
+            return {};
+        drainReadbackReturns();
+        const auto completed = fence ? fence->GetCompletedValue() : 0;
+        return std::move(readbackPool.Take(bytes, completed == UINT64_MAX ? 0 : completed).resource);
+    }
+
+    bool createReadbackBuffer(UINT64 bytes, ComPtr<ID3D12Resource>& buffer, const detail::NativeCommandListHook* tap)
+    {
+        if (FAILED(CreateD3D12Buffer(device.Get(), { bytes, kNativeBufferCopyDest, NativeBufferMemory::Readback }, buffer, tap)))
+            return false;
+        readbackCreations.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    void returnReadbackBuffer(ComPtr<ID3D12Resource>& buffer, UINT64 bytes) noexcept
+    {
+        if (readbackPooling && buffer)
+            (void)readbackPool.Return(bytes, std::move(buffer), std::max<UINT64>(bytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT), 0);
+    }
+
     struct VersionTexture
     {
         std::weak_ptr<const NativeDrawReplayTextureVersion> version;
         ComPtr<ID3D12Resource>                              resource;
-        // The recording that last bound it, so a repeated binding counts as one.
-        std::uint64_t bytes = 0, lastUseFence = 0, lastUse = 0, recording = 0;
-        bool          staged = false, open = false;
-        // Assigned at insert; draw slots keep views of the same serial.
-        std::uint64_t serial = 0;
+        std::uint64_t                                       bytes = 0, lastUseFence = 0, lastUse = 0, recording = 0;
+        bool                                                staged = false, open = false;
+        std::uint64_t                                       serial = 0;
     };
 
-    // Evicted storage the texture pool refused, released once its fence completes.
     struct VersionTextureRelease
     {
         std::uint64_t          fence = 0;
@@ -1971,13 +2187,19 @@ struct NativeRendererD3D12::Impl
     VersionTextures                                    versionTextures;
     std::vector<const NativeDrawReplayTextureVersion*> versionTexturesOpen;
     std::vector<VersionTextureRelease>                 versionTextureReleases;
-    std::uint64_t                                      versionTextureBytes = 0, versionTextureCap = kVersionTextureCapBytes, versionTextureClock = 0;
-    // Tests turn the store off to drive the per-context cache with canonical versions.
+    std::uint64_t                                      versionTextureBytes = 0, versionTextureClock = 0;
+    std::size_t                                        versionTextureEntryLimit = 0;
+    std::uint64_t                                      textureStoreGeneration   = 0;
+#if REREVVED_DEVELOPER
+    std::mutex                                           textureTableTraceMutex;
+    std::atomic<bool>                                    textureTableTraceOn{ false };
+    std::vector<NativeTextureTableTraceEntry>            textureTableTrace;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> textureUploadTrace;
+#endif
     bool                       versionTextureStore = true;
     std::atomic<std::uint64_t> versionTextureHits{ 0 }, versionTextureUploads{ 0 }, versionTextureEvictions{ 0 }, versionTextureHeldBytes{ 0 };
+    std::atomic<std::uint64_t> poolFrameTicks{ 0 };
 
-    // The immutable version a frame draw's CPU texture slot samples whole,
-    // which the store serves, or null for any other slot.
     static const std::shared_ptr<const NativeDrawReplayTextureVersion>* storedVersion(const NativeDrawReplayTexture& texture, const NativeDrawReplayTextureBinding* binding) noexcept
     {
         const auto& version = binding ? binding->textureVersion : texture.textureVersion;
@@ -1997,10 +2219,9 @@ struct NativeRendererD3D12::Impl
         versionTextureHeldBytes.store(versionTextureBytes, std::memory_order_relaxed);
     }
 
-    // Returns an entry's storage to the texture pool, pending its last use's
-    // fence; storage the pool refuses waits for that fence here.
     void evictVersionTexture(VersionTextures::iterator found) noexcept
     {
+        ++textureStoreGeneration;
         auto& entry = found->second;
         versionTextureBytes -= entry.bytes;
         if (entry.resource && !texturePool.Return(pooledTextureKey(entry.resource->GetDesc()), std::move(entry.resource), entry.bytes, entry.lastUseFence))
@@ -2023,8 +2244,6 @@ struct NativeRendererD3D12::Impl
         noteVersionTextureBytes();
     }
 
-    // The entry holding exactly `version`, or none; one an expired version
-    // left at the same address leaves first.
     VersionTexture* findVersionTexture(const std::shared_ptr<const NativeDrawReplayTextureVersion>& version) noexcept
     {
         const auto found = versionTextures.find(version.get());
@@ -2038,8 +2257,6 @@ struct NativeRendererD3D12::Impl
         return nullptr;
     }
 
-    // Marks an entry used by the open batch; throws, failing the recording,
-    // when the list cannot grow.
     void useVersionTexture(const NativeDrawReplayTextureVersion* key, VersionTexture& entry)
     {
         entry.lastUse = ++versionTextureClock;
@@ -2050,7 +2267,6 @@ struct NativeRendererD3D12::Impl
         }
     }
 
-    // The open batch executed: its entries' last use ends with `fenceValue`.
     void publishVersionTextures(std::uint64_t fenceValue) noexcept
     {
         for (const auto* key : versionTexturesOpen)
@@ -2062,9 +2278,9 @@ struct NativeRendererD3D12::Impl
         versionTexturesOpen.clear();
     }
 
-    // A recording ended without submitting its open batch, which never runs.
     void discardVersionTextures() noexcept
     {
+        ++textureStoreGeneration;
         for (const auto* key : versionTexturesOpen)
             if (const auto found = versionTextures.find(key); found != versionTextures.end())
             {
@@ -2080,11 +2296,9 @@ struct NativeRendererD3D12::Impl
         noteVersionTextureBytes();
     }
 
-    // Evicts the least recently used entries no open batch uses until the
-    // store holds at most `cap` bytes.
-    void trimVersionTextures(std::uint64_t cap) noexcept
+    void trimVersionTextures() noexcept
     {
-        while (versionTextureBytes > cap)
+        while (versionTextureEntryLimit && versionTextures.size() > versionTextureEntryLimit)
         {
             auto oldest = versionTextures.end();
             for (auto entry = versionTextures.begin(); entry != versionTextures.end(); ++entry)
@@ -2096,7 +2310,6 @@ struct NativeRendererD3D12::Impl
         }
     }
 
-    // Releases evicted storage the pool refused once its fence completed.
     void releaseVersionTextures() noexcept
     {
         const auto completed = fence ? fence->GetCompletedValue() : 0;
@@ -2107,8 +2320,6 @@ struct NativeRendererD3D12::Impl
                           });
     }
 
-    // Before a recording: refused storage whose fence completed is released,
-    // entries of expired versions leave, then the cap applies.
     void sweepVersionTextures() noexcept
     {
         releaseVersionTextures();
@@ -2117,24 +2328,21 @@ struct NativeRendererD3D12::Impl
                 evictVersionTexture(entry++);
             else
                 ++entry;
-        trimVersionTextures(versionTextureCap);
+        trimVersionTextures();
     }
 
-    // Recorded work not yet signaled, or still in flight, ends with the next signal.
     std::uint64_t pooledReturnFence() const noexcept
     {
         return replaySubmissionInFlight ? nextFenceValue : 0;
     }
 
-    // Hands a resource to the pool; bytes 0 measures it. A pending return the
-    // pool refuses stays with the caller.
     bool holdPooled(TexturePool& pool, ComPtr<ID3D12Resource>& resource, std::uint64_t bytes = 0) noexcept
     {
         if (!resource)
             return true;
         const auto desc = resource->GetDesc();
         if (!bytes)
-            bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+            bytes = D3D12ResourceAllocationBytes(device.Get(), desc);
         const auto key = pooledTextureKey(desc);
 #if REREVVED_DEVELOPER
         if (&pool == &attachmentPool)
@@ -2143,18 +2351,13 @@ struct NativeRendererD3D12::Impl
         return pool.Return(key, std::move(resource), bytes, pooledReturnFence());
     }
 
-    // Returns a resource where its owner released it before pooling, and
-    // releases one the pool refuses there, as before.
     void returnPooled(TexturePool& pool, ComPtr<ID3D12Resource>& resource, std::uint64_t bytes = 0) noexcept
     {
         if (!holdPooled(pool, resource, bytes))
             resource.Reset();
     }
 
-    // An idle resource of desc's allocation and its size, or none. Attachment
-    // misses enter the miss log under their take site, a clear pass's or a
-    // draw replay's.
-    ComPtr<ID3D12Resource> takePooled(TexturePool& pool, const D3D12_RESOURCE_DESC& desc, std::uint64_t* bytes = nullptr, bool clearPass = false) noexcept
+    ComPtr<ID3D12Resource> takePooled(TexturePool& pool, const NativeTextureDesc& desc, std::uint64_t* bytes = nullptr, bool clearPass = false) noexcept
     {
         const auto completed = fence ? fence->GetCompletedValue() : 0;
         const auto key       = pooledTextureKey(desc);
@@ -2165,7 +2368,7 @@ struct NativeRendererD3D12::Impl
         if (!taken.resource && &pool == &attachmentPool)
         {
             attachmentMisses.Missed(key, attachmentMissFrames.load(std::memory_order_relaxed));
-            const std::size_t site = (clearPass ? 0 : 2) + ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? 1 : 0);
+            const std::size_t site = (clearPass ? 0 : 2) + ((desc.usage & kNativeTextureDepthTarget) ? 1 : 0);
             attachmentSiteMisses[site].fetch_add(1, std::memory_order_relaxed);
             // A log failure drops the report; it must not leave this noexcept take.
             if (pool.ReportDue())
@@ -2183,21 +2386,23 @@ struct NativeRendererD3D12::Impl
         return std::move(taken.resource);
     }
 
-    std::array<ReplayDrawResources, kReplayBatchDraws> replayDrawSlots;
-    // Descriptor ranges recycle at their owner fence. Upload extents remain
-    // immutable across all chunks until the complete frame retires.
-    std::vector<ReplayDrawResources>                    frameDrawSlots;
-    std::array<FrameCommandBatch, kFrameCommandBatches> frameCommandBatches;
-    UploadLease                                         frameUploadArena;
-    std::vector<ComPtr<ID3D12Resource>>                 frameRetiredUploads;
-    std::vector<UploadLease>                            frameRetiredUploadLeases;
-    std::uint8_t*                                       frameUploadMapped             = nullptr;
-    std::size_t                                         frameUploadCursor             = 0;
-    bool                                                frameUploadPrepared           = false;
-    std::uint64_t                                       frameCpuTextureFootprintBytes = 0;
-    std::uint64_t                                       frameCpuTexturePayloadBudget  = 0;
-    using FrameCpuTextureLayout                                                       = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, NativeDrawReplayTextureFormat, NativeDrawReplayTextureDimension>;
-    using FrameCpuTextureKey                                                          = std::pair<FrameCpuTextureLayout, std::uintptr_t>;
+    std::array<ReplayDrawResources, kReplayBatchDraws>     replayDrawSlots;
+    std::vector<ReplayDrawResources>                       frameDrawSlots;
+    const std::size_t                                      frameCommandOwners     = frameCommandOwnersDefault();
+    const std::size_t                                      frameBatchDraws        = kFrameCommandDraws * frameCommandOwners;
+    const std::size_t                                      frameSamplerEntries    = frameSamplerEntriesFor(frameCommandOwners);
+    const std::size_t                                      frameSamplerTableBytes = frameSamplerTableBytesFor(frameSamplerEntries);
+    std::array<FrameCommandBatch, kMaxFrameCommandBatches> frameCommandBatches;
+    UploadLease                                            frameUploadArena;
+    std::vector<ComPtr<ID3D12Resource>>                    frameRetiredUploads;
+    std::vector<std::shared_ptr<const D3D12RawReadback>>   frameRetiredReadbacks;
+    std::vector<UploadLease>                               frameRetiredUploadLeases;
+    std::uint8_t*                                          frameUploadMapped             = nullptr;
+    std::size_t                                            frameUploadCursor             = 0;
+    bool                                                   frameUploadPrepared           = false;
+    std::uint64_t                                          frameCpuTextureFootprintBytes = 0;
+    using FrameCpuTextureLayout                                                          = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, NativeDrawReplayTextureFormat, NativeDrawReplayTextureDimension>;
+    using FrameCpuTextureKey                                                             = std::pair<FrameCpuTextureLayout, std::uintptr_t>;
 
     static FrameCpuTextureKey frameCpuTextureKey(const NativeDrawReplayTexture& texture, const NativeDrawReplayTextureBinding* binding = nullptr)
     {
@@ -2217,29 +2422,22 @@ struct NativeRendererD3D12::Impl
         std::shared_ptr<const NativeDrawReplayTextureVersion> uploadedVersion;
         std::shared_ptr<const NativeDrawReplayTextureVersion> reservedRecordingVersion;
         bool                                                  reservationConflict = false;
-        std::uint64_t                                         reservationToken    = 0;
         bool                                                  recorded = false, recordedShared = false;
-        // The context's preceding texture preparation held this payload key;
-        // read only by the texture outcome counters.
-        bool                            priorKey = false;
-        std::unique_ptr<std::uint8_t[]> uploadedBytes;
-        std::size_t                     uploadedSize = 0;
+        bool                                                  priorKey = false;
+        std::unique_ptr<std::uint8_t[]>                       uploadedBytes;
+        std::size_t                                           uploadedSize = 0;
 
         std::uint64_t RetainedPayloadBytes() const noexcept
         {
             return uploadedSize + (uploadedVersion ? uploadedVersion->MetadataBytes() + uploadedVersion->Payload()->size() : 0);
         }
 
-        // The payload with its vector and the device preparation, which may
-        // be shared.
         std::uint64_t RetainedOwnedBytes() const noexcept
         {
             return RetainedPayloadBytes() + (uploadedVersion ? sizeof(std::vector<std::uint8_t>) : 0) + (preparation ? preparation->StorageBytes() : 0);
         }
     };
 
-    // Takes textures about to be destroyed out of the payload and owned
-    // counts, from the active context or a stored one.
     template <class Context>
     void uncountCpuTextures(const Context& context, bool retiredOnly) noexcept
     {
@@ -2259,7 +2457,6 @@ struct NativeRendererD3D12::Impl
     std::vector<FrameCpuTexture>                  frameRetiredCpuTextures;
     ComPtr<ID3D12Resource>                        replayGammaConstants;
 
-    // Whether a texture's retained snapshot of its resource bytes equals a payload.
     static bool retainsPayload(const FrameCpuTexture& texture, std::span<const std::uint8_t> payload)
     {
         if (texture.uploadedVersion)
@@ -2283,17 +2480,22 @@ struct NativeRendererD3D12::Impl
     bool                                  frameAttachmentCaching = false;
     std::vector<ReplayColorAttachments>   frameColorAttachmentCache;
     std::vector<ReplayDepthAttachment>    frameDepthAttachmentCache;
-    // The namespace of the active color and depth attachments.
     bool                                  activeColorPresented = false, activeDepthPresented = false;
     ComPtr<ID3D12DescriptorHeap>          replayDsvHeap;
-    ID3D12Resource*                       replayDsvResource = nullptr; // the depth replayDsvHeap's view names
+    ID3D12Resource*                       replayDsvResource = nullptr;
     std::array<ComPtr<ID3D12Resource>, 2> replayInitialDepth;
     std::array<ComPtr<ID3D12Resource>, 2> replayInitialDepthUpload;
     ComPtr<ID3D12DescriptorHeap>          replayRtvHeap;
+    ReplayColorRtvCache                   replayRtvCache;
+    bool                                  rtvWriteCache   = false;
+    bool                                  srvTableReuse   = false;
+    bool                                  textureSetMemo  = false;
+    bool                                  skipNullCubeSrv = false;
     ComPtr<ID3D12Resource>                replayCopyConstants;
     ComPtr<ID3D12Resource>                replayResolveConstants;
     ComPtr<ID3D12Resource>                replayResolveConstantsSample3;
     ReplayOutputBundleKey                 replayOutputBundleKey;
+    bool                                  skipDeadDrawSetup        = false;
     bool                                  replayOutputBundleValid  = false;
     std::uint64_t                         replayFenceValue         = 0;
     bool                                  replaySubmissionInFlight = false;
@@ -2314,11 +2516,12 @@ struct NativeRendererD3D12::Impl
         std::map<std::uint32_t, ComPtr<ID3D12Resource>>                    frameColorSnapshots;
         UploadLease                                                        frameUploadArena;
         std::vector<ComPtr<ID3D12Resource>>                                frameRetiredUploads;
+        std::vector<std::shared_ptr<const D3D12RawReadback>>               frameRetiredReadbacks;
         std::vector<UploadLease>                                           frameRetiredUploadLeases;
         std::uint8_t*                                                      frameUploadMapped             = nullptr;
         std::size_t                                                        frameUploadCursor             = 0;
         bool                                                               frameUploadPrepared           = false;
-        std::uint64_t                                                      frameCpuTextureFootprintBytes = 0, frameCpuTexturePayloadBudget = 0;
+        std::uint64_t                                                      frameCpuTextureFootprintBytes = 0;
         std::map<FrameCpuTextureKey, FrameCpuTexture>                      frameCpuTextures;
         std::vector<FrameCpuTexture>                                       frameRetiredCpuTextures;
         ComPtr<ID3D12Resource>                                             replayGammaConstants, replayGammaTarget;
@@ -2330,6 +2533,7 @@ struct NativeRendererD3D12::Impl
         std::vector<ReplayDepthAttachment>                                 frameDepthAttachmentCache;
         bool                                                               activeColorPresented = false, activeDepthPresented = false;
         ComPtr<ID3D12DescriptorHeap>                                       replayDsvHeap, replayRtvHeap;
+        ReplayColorRtvCache                                                replayRtvCache;
         ID3D12Resource*                                                    replayDsvResource = nullptr;
         std::array<ComPtr<ID3D12Resource>, 2>                              replayInitialDepth, replayInitialDepthUpload;
         ComPtr<ID3D12Resource>                                             replayCopyConstants, replayResolveConstants, replayResolveConstantsSample3;
@@ -2350,67 +2554,89 @@ struct NativeRendererD3D12::Impl
         std::shared_ptr<TerminalRequest>      request;
         NativeDrawReplayResult                result;
         FrameGpuOutputSlot*                   output = nullptr;
-        // A raw readback copied by this frame, mapped at retirement.
-        ComPtr<ID3D12Resource>             rawReadback;
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT rawFootprint{};
-        UINT64                             rawBytes = 0;
+        ComPtr<ID3D12Resource>                rawReadback;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT    rawFootprint{};
+        UINT64                                rawBytes = 0;
     };
 
-    std::deque<SubmittedFrame> submittedFrames;
-    bool                       deferFrameCompletion   = false;
-    bool                       detachingFrameContexts = false;
-    // During a detach: retired-upload references it leaked, in every context.
-    std::vector<ID3D12Resource*> detachedRetiredUploads;
-    FrameGpuOutputSlot*          submittedGpuOutput = nullptr;
-    // The deferred raw readback executeRenderFrame recorded, for the submission.
+    std::deque<SubmittedFrame>         submittedFrames;
+    bool                               deferFrameCompletion   = false;
+    bool                               detachingFrameContexts = false;
+    std::vector<ID3D12Resource*>       detachedRetiredUploads;
+    FrameGpuOutputSlot*                submittedGpuOutput = nullptr;
     ComPtr<ID3D12Resource>             submittedRawReadback;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT submittedRawFootprint{};
     UINT64                             submittedRawBytes = 0;
 
-    void switchFrameContext(std::size_t index);
-    bool retireSubmittedFrames(bool wait, std::string& error, bool cancelable = false);
-    // Copies a completed raw readback into result.rawOutput.
+    void        switchFrameContext(std::size_t index);
+    bool        retireSubmittedFrames(bool wait, std::string& error, bool cancelable = false);
     static bool mapRawReadback(ID3D12Resource* readback, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, UINT64 bytes, NativeDrawReplayResult& result);
     void        pruneFramePipelines();
     bool        acquireFrameContext(std::string& error);
+
+    void settlePoolReturns() noexcept
+    {
+        drainResolveReturns();
+        drainSurfaceReturns();
+        if (readbackPooling)
+            drainReadbackReturns();
+        if (const auto done = fence ? fence->GetCompletedValue() : 0; done != UINT64_MAX)
+        {
+            uploadPool.Reclaim(done);
+            texturePool.Reclaim(done);
+            attachmentPool.Reclaim(done);
+            resolvePool.Reclaim(done);
+            surfacePool.Reclaim(done);
+            readbackPool.Reclaim(done);
+        }
+    }
+
+    void endPoolFrame() noexcept
+    {
+        poolFrameTicks.fetch_add(1, std::memory_order_relaxed);
+        uploadPool.NextFrame();
+        texturePool.NextFrame();
+        attachmentPool.NextFrame();
+        resolvePool.NextFrame();
+        surfacePool.NextFrame();
+        readbackPool.NextFrame();
+    }
     enum class StorageDomain
     {
         Upload,
         Texture,
         Attachment,
-        CpuTexture,
         Owned
     };
-    const NativeRenderFrame*                recordingFrameLease             = nullptr;
-    const NativeRenderFrame*                recordingCpuReservationLease    = nullptr;
-    std::size_t                             recordingCpuReservationContext  = 0;
-    std::uint64_t                           recordingCpuReservationToken    = 0;
-    std::uint64_t                           ownedRecordingReservation       = 0;
-    std::uint64_t                           ownedRawOwnerOccurrences        = 0;
-    std::size_t                             ownedRecordingLegacyKeyCapacity = 0;
+    const NativeRenderFrame*                recordingFrameLease       = nullptr;
+    std::uint64_t                           ownedRecordingReservation = 0;
+    std::uint64_t                           ownedRawOwnerOccurrences  = 0;
     void                                    visitOwnedBytes(detail::OwnedVisitor visitor, bool stateLocked = false);
     std::pair<std::uint64_t, std::uint64_t> censusOwnedBytes(bool stateLocked = false);
-    bool                                    ensureOwnerHeap(std::uint64_t work, std::string& error, bool stateLocked = false, bool retainGrowth = true);
+    void                                    ensureOwnerHeap(std::uint64_t work, bool stateLocked = false, bool retainGrowth = true);
     void                                    cancelRecordingCpuReservation();
     void                                    reserveRecordingCpuTextures(const NativeRenderFrame& frame);
-    bool                                    recordingCpuVersionReserved(const FrameCpuTexture& texture, const std::shared_ptr<const NativeDrawReplayTextureVersion>& version) const;
-    std::uint64_t                           retainedStorageBytes(StorageDomain domain, detail::OwnerSet* uniqueOwners = nullptr, bool stateLocked = false, bool cpuCandidates = false);
-    bool                                    reserveStorage(StorageDomain domain, std::uint64_t bytes, std::string& error);
+    std::uint64_t                           retainedStorageBytes(StorageDomain domain, detail::OwnerSet* uniqueOwners = nullptr, bool stateLocked = false);
+    void                                    noteAttachmentStorage();
     void                                    refreshOwnedAdmission();
-    void                                    serviceOwnedCapacity(std::uint64_t requested);
+    void                                    serviceOwnedRefresh();
     bool                                    awaitOwnedSnapshot(std::unique_lock<std::mutex>& lock, std::string& error, bool onWorker);
     bool                                    admitTerminalInputs(const NativeRenderFrame& frame, std::unique_lock<std::mutex>& lock, std::string& error, bool onWorker);
-    // onWorker admits a queued request at worker intake: the stream is quiet
-    // by construction, and capacity and refreshes run inline.
-    bool awaitOwnedAdmission(const NativeRenderFrame& frame, FrameImports& imports, std::unique_lock<std::mutex>& lock, std::string& error, bool terminalTicket = false, bool onWorker = false, bool refusePrefix = false);
+    bool                                    awaitOwnedAdmission(const NativeRenderFrame& frame, FrameImports& imports, std::unique_lock<std::mutex>& lock, std::string& error, bool terminalTicket = false, bool onWorker = false, bool refusePrefix = false);
 
     struct FrameOwnerForecast
     {
         std::uint64_t occurrences = 0, cpuKeys = 0, metadata = 0, prefixGrowth = 0, prefixPeak = 0;
-        std::size_t   legacyKeyCapacity = 0;
+        std::size_t   legacyKeyCapacity                           = 0;
+        bool          operator==(const FrameOwnerForecast&) const = default;
     };
 
+    bool forecastAtAdmission = false, forecastVerify = false;
+#if REREVVED_DEVELOPER
+    mutable std::atomic<std::uint64_t> replayForecastVerified{ 0 }, replayForecastMismatches{ 0 };
+#endif
     FrameOwnerForecast                        frameMetadataReservation(const NativeRenderFrame& frame, bool requestOnly = false) const;
+    FrameOwnerForecast                        walkFrameMetadataReservation(const NativeRenderFrame& frame, bool requestOnly, bool fromAdmission) const;
     bool                                      importFrameTexture(const NativeRenderFrameTexture& texture, std::string& error);
     std::shared_ptr<NativeFrameResourceOwner> resolveImportOwner(const NativeRenderFrameTexture& texture, std::string& error);
     bool                                      pinFrameImports(const NativeRenderFrame& frame, FrameImports& imports, std::string& error);
@@ -2438,6 +2664,7 @@ struct NativeRendererD3D12::Impl
         {
             return logDeviceRemoval("fence event", result);
         }
+        STREAM_STAGE(*this, StageWait);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kFenceWaitTimeoutMs);
         for (;;)
         {
@@ -2586,27 +2813,21 @@ struct NativeRendererD3D12::Impl
                                                               const char*       profile,
                                                               ComPtr<ID3DBlob>& bytecode);
     bool                            ensureReplayDescriptorHeaps(ReplayDrawResources& draw);
+    bool                            writeColorRtv(std::uint32_t slot, ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle);
     bool                            clearRenderFramePass(const NativeRenderFramePass& pass, FrameCommandBatch& owner, std::string& error);
     bool                            copyFrameColorBits(std::uint32_t sourcePass, bool restore, FrameCommandBatch& owner, std::string& error);
     ReplayHelperPipelineCacheEntry* getReplayHelperPipelines(
-        std::uint32_t sampleCount,
-        DXGI_FORMAT   colorFormat,
-        std::string&  error);
+        std::uint32_t                        sampleCount,
+        DXGI_FORMAT                          colorFormat,
+        const detail::NativeCommandListHook* listTap,
+        std::string&                         error);
     bool                      ensureReplayDrawRootSignature(std::uint32_t textureCount,
                                                             std::string&  error);
-    std::vector<std::uint8_t> makeReplayGuestPipelineKey(const NativeDrawReplayRecipe& recipe,
-                                                         DXGI_FORMAT                   colorFormat,
-                                                         std::uint32_t                 textureCount) const;
+    std::vector<std::uint8_t> makeReplayGuestPipelineKey(const NativeDrawReplayRecipe& recipe, std::uint32_t textureCount) const;
     void                      clearReplayOutputBundle();
     void                      detachReplayOutputBundle();
     void                      clearReplayCache();
     void                      detachReplayCache();
-
-    // The key's suffix after the two shader byte runs.
-    void appendReplayGuestPipelineState(std::vector<std::uint8_t>&    key,
-                                        const NativeDrawReplayRecipe& recipe,
-                                        DXGI_FORMAT                   colorFormat,
-                                        std::uint32_t                 textureCount) const;
 
     bool                   initializeOnRendererThread(std::uintptr_t nativeWindow,
                                                       std::uint32_t  initialWidth,
@@ -2619,12 +2840,18 @@ struct NativeRendererD3D12::Impl
     NativeDrawReplayResult executeOffscreenReplayOnRendererThread(
         const NativeDrawReplayRecipe& recipe, bool preserveTargets = false, bool readback = true, const std::array<std::uint32_t, 256>* gamma = nullptr, std::vector<std::uint8_t>* outputBytes = nullptr, std::size_t batchSlot = 0, bool finishBatch = true, ReplayDrawResources* frameDraw = nullptr, FrameCommandBatch* frameBatch = nullptr, const NativeDrawReplayAdmission* admission = nullptr, bool recordingRecipeCharged = false);
     bool prepareFrameCommandBatch(FrameCommandBatch& batch, std::string& error);
+#if REREVVED_DEVELOPER
+    void beginGpuTime(FrameCommandBatch& batch);
+    void endGpuTime(FrameCommandBatch& batch);
+    void markGpuTimeFrame();
+    void harvestGpuTimes();
+#endif
     bool submitFrameCommandBatch(FrameCommandBatch& batch, std::string& error);
     bool completeFrameCommands(std::string& error);
     bool prepareFrameUploads(const NativeRenderFrame& frame, std::string& error, bool terminal = true, std::size_t firstPass = 0);
     bool readReplayOutput(const NativeDrawReplayRecipe& recipe, bool gamma, std::vector<std::uint8_t>& output, std::string& error);
     void detachReplayGpuObjects();
-    bool ensureFrameGuestWordPipeline(std::uint32_t sampleCount, bool depth, std::string& error);
+    bool ensureFrameGuestWordPipeline(std::uint32_t sampleCount, bool depth, const detail::NativeCommandListHook* listTap, std::string& error);
     bool resolveFrameTexture(const NativeRenderFrameResolve& resolve,
                              const NativeRenderFrameTexture& destination,
                              ReplayDrawResources&            resources,
@@ -2636,6 +2863,8 @@ struct NativeRendererD3D12::Impl
 
     void initializeVertexResidency();
     void releaseVertexResidency();
+    void initializeIndexResidency();
+    void releaseIndexResidency();
     void clearVertexResidency(ResidencySeam seam);
 #if REREVVED_DEVELOPER
     void publishVertexResidency();
@@ -2648,33 +2877,19 @@ struct NativeRendererD3D12::Impl
     void          endResidencyPacket(bool success);
     std::uint64_t residencyCompleted() const;
 
-    // Frame owner batches: when a chunk ends, a frame draw slot's view region,
-    // and a deduplicated sampler table in the owner's heap.
     bool                 frameBatchFull(const FrameCommandBatch& owner, std::size_t ownerSlots, std::size_t ownerCommands, std::size_t commands, bool descriptors);
     ReplayDrawResources& frameDrawSlot(FrameCommandBatch& owner, std::size_t ownerIndex, std::size_t slot);
-    bool                 frameSamplerTable(FrameCommandBatch& owner, const D3D12_SAMPLER_DESC* table, std::uint32_t count, D3D12_GPU_DESCRIPTOR_HANDLE& handle);
 
-    // A resume restores the depth initialization the entry was parked with.
-    void activateFrameDepthAttachment(const ReplayAttachmentKey& key, bool restoreInitialized = false);
-    bool recordRawReadback(std::uint64_t textureId, FrameCommandBatch& owner, std::string& error);
-    // Copies the just-resolved `tile` into the stored texture `surface`
-    // assembles, creating that texture at its first tile.
-    bool recordSurfaceAssembly(const NativeRenderFrameSurface& surface, const NativeRenderFrameTexture& tile, FrameCommandBatch& owner, std::string& error);
-    bool ensureFrameGuestWordRootSignature(std::string& error);
-    // Writes the R32Float conversion of the just-resolved depth words `tile`
-    // into the stored texture `surface.depthKey` names, at the tile's place,
-    // creating that texture at its first tile.
-    bool recordSurfaceConversion(const NativeRenderFrameSurface& surface, const NativeRenderFrameTexture& tile, ReplayDrawResources& resources, FrameCommandBatch& owner, std::string& error);
-    // The views castable guest-word storage is created with.
-    static constexpr std::array<DXGI_FORMAT, 4> kGuestWordCastFormats{ DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_FLOAT };
-    // Set while a frame recording runs: its identityAttachments setting, the
-    // current pass's namespace, and the prefix readbacks it recorded.
+    void                                                                           activateFrameDepthAttachment(const ReplayAttachmentKey& key, bool restoreInitialized = false);
+    bool                                                                           recordRawReadback(std::uint64_t textureId, FrameCommandBatch& owner, std::string& error);
+    bool                                                                           recordSurfaceAssembly(const NativeRenderFrameSurface& surface, const NativeRenderFrameTexture& tile, FrameCommandBatch& owner, std::string& error);
+    bool                                                                           ensureFrameGuestWordRootSignature(std::string& error);
+    bool                                                                           recordSurfaceConversion(const NativeRenderFrameSurface& surface, const NativeRenderFrameTexture& tile, ReplayDrawResources& resources, FrameCommandBatch& owner, std::string& error);
     bool                                                                           frameIdentityAttachments = false;
     bool                                                                           framePassPresented       = false;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<const D3D12RawReadback>>> recordingRawReadbacks;
-    // Readbacks handed to callers, counted as attachment storage while held.
-    mutable std::mutex                                 rawReadbackMutex;
-    std::vector<std::weak_ptr<const D3D12RawReadback>> liveRawReadbacks;
+    mutable std::mutex                                                             rawReadbackMutex;
+    std::vector<std::weak_ptr<const D3D12RawReadback>>                             liveRawReadbacks;
 
     ReplayAttachmentKey frameKey(ReplayAttachmentKey key) const
     {
@@ -2700,6 +2915,7 @@ struct NativeRendererD3D12::Impl
     void                   holdRecordedPrefixPasses(NativeRenderFrame& packet, NativeDrawReplayResult& result);
     bool                   joinRecordedPrefix(NativeRenderFrame& tail, std::unique_lock<std::mutex>& lock, std::string& error);
     bool                   matchesRenderFramePrefix(const NativeRenderFrame& frame, std::string& error);
+    bool                   refusesRenderFrame(const NativeRenderFrame& frame, std::string& error);
     bool                   recordRenderFramePasses(const NativeRenderFrame& frame, std::size_t firstPass, FrameCommandBatch*& owner, std::size_t& ownerIndex, std::size_t& ownerSlots, std::size_t& ownerCommands, std::string& error);
     NativeDrawReplayResult executeRenderFrame(const NativeRenderFrame& frame);
     bool                   awaitGpuOutput(bool requireCopy, std::string& error, std::uint64_t* value = nullptr);
@@ -2733,6 +2949,16 @@ bool NativeRendererD3D12::Impl::compileCachedReplayShader(const char*       sour
     return compileReplayShader(source, entryPoint, profile, bytecode);
 }
 
+bool NativeRendererD3D12::Impl::writeColorRtv(std::uint32_t slot, ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+{
+    if (rtvWriteCache && resource && replayRtvCache.written[slot].Get() == resource)
+        return false;
+    device->CreateRenderTargetView(resource, nullptr, handle);
+    if (rtvWriteCache)
+        replayRtvCache.written[slot] = resource;
+    return true;
+}
+
 bool NativeRendererD3D12::Impl::ensureReplayDescriptorHeaps(ReplayDrawResources& draw)
 {
     if (!replayRtvHeap)
@@ -2747,46 +2973,14 @@ bool NativeRendererD3D12::Impl::ensureReplayDescriptorHeaps(ReplayDrawResources&
         }
         ++replayDescriptorHeapCreations;
     }
-    // A frame slot's region lives in its owner's view heap.
-    if (draw.viewCpu.ptr && !draw.srvHeap)
-        return true;
-    if (!draw.srvHeap)
-    {
-        D3D12_DESCRIPTOR_HEAP_DESC desc{};
-        desc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        desc.NumDescriptors = kDrawViewRegion;
-        desc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        HRESULT result      = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&draw.srvHeap));
-        if (FAILED(result))
-        {
-            return false;
-        }
-        draw.forgetDescriptors();
-        draw.viewCpu = draw.srvHeap->GetCPUDescriptorHandleForHeapStart();
-        draw.viewGpu = draw.srvHeap->GetGPUDescriptorHandleForHeapStart();
-        ++replayDescriptorHeapCreations;
-    }
-    if (!draw.samplerHeap)
-    {
-        D3D12_DESCRIPTOR_HEAP_DESC desc{};
-        desc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-        desc.NumDescriptors = kNativeDrawReplayTextureSlots;
-        desc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        HRESULT result      = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&draw.samplerHeap));
-        if (FAILED(result))
-        {
-            return false;
-        }
-        draw.samplerDescriptorMask = 0;
-        ++replayDescriptorHeapCreations;
-    }
-    return true;
+    return bindings().EnsureDrawHeaps(draw);
 }
 
 ReplayHelperPipelineCacheEntry* NativeRendererD3D12::Impl::getReplayHelperPipelines(
-    std::uint32_t sampleCount,
-    DXGI_FORMAT   colorFormat,
-    std::string&  error)
+    std::uint32_t                        sampleCount,
+    DXGI_FORMAT                          colorFormat,
+    const detail::NativeCommandListHook* listTap,
+    std::string&                         error)
 {
     for (auto& entry : replayHelperPipelineCache)
     {
@@ -2920,12 +3114,13 @@ ReplayHelperPipelineCacheEntry* NativeRendererD3D12::Impl::getReplayHelperPipeli
     {
         copyPso.RTVFormats[index] = colorFormat;
     }
-    const auto createPipeline = [this](const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
-                                       ComPtr<ID3D12PipelineState>&              pipeline)
+    const auto createPipeline = [this, listTap](const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                                ComPtr<ID3D12PipelineState>&              pipeline)
     {
         const HRESULT result = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
         if (SUCCEEDED(result))
         {
+            detail::ReportNativePipelineCreated(listTap, desc, detail::kNativeHelperPipeline);
             ++replayPipelineCreations;
             return true;
         }
@@ -3009,139 +3204,20 @@ bool NativeRendererD3D12::Impl::ensureReplayDrawRootSignature(std::uint32_t text
     {
         return true;
     }
-    D3D12_ROOT_PARAMETER1 parameters[5]{};
-    parameters[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    parameters[0].ShaderVisibility          = D3D12_SHADER_VISIBILITY_VERTEX;
-    parameters[0].Descriptor.ShaderRegister = 0;
-    parameters[0].Descriptor.RegisterSpace  = 4;
-    parameters[1].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    parameters[1].ShaderVisibility          = D3D12_SHADER_VISIBILITY_PIXEL;
-    parameters[1].Descriptor.ShaderRegister = 1;
-    parameters[1].Descriptor.RegisterSpace  = 4;
-    parameters[2].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    parameters[2].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[2].Descriptor.ShaderRegister = 2;
-    parameters[2].Descriptor.RegisterSpace  = 4;
-    D3D12_DESCRIPTOR_RANGE1 textureRanges[2]{};
-    textureRanges[0].RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    textureRanges[0].NumDescriptors                    = textureCount;
-    textureRanges[0].BaseShaderRegister                = 0;
-    textureRanges[0].RegisterSpace                     = 0;
-    textureRanges[0].Flags                             = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC;
-    textureRanges[1].RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    textureRanges[1].NumDescriptors                    = textureCount;
-    textureRanges[1].BaseShaderRegister                = 0;
-    textureRanges[1].RegisterSpace                     = 2;
-    textureRanges[1].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-    textureRanges[1].Flags                             = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC;
-    D3D12_DESCRIPTOR_RANGE1 samplerRange{};
-    samplerRange.RangeType         = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-    samplerRange.NumDescriptors    = textureCount;
-    samplerRange.RegisterSpace     = 3;
-    parameters[3].ParameterType    = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[3].DescriptorTable  = { 2, textureRanges };
-    parameters[4].ParameterType    = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[4].DescriptorTable  = { 1, &samplerRange };
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootDesc{};
-    rootDesc.Version                = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rootDesc.Desc_1_1.NumParameters = textureCount ? 5 : 3;
-    rootDesc.Desc_1_1.pParameters   = parameters;
-    rootDesc.Desc_1_1.Flags         = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-    ComPtr<ID3DBlob> serialized;
-    ComPtr<ID3DBlob> errors;
-    HRESULT          result = D3D12SerializeVersionedRootSignature(&rootDesc, &serialized, &errors);
-    if (FAILED(result))
-    {
-        error = "could not serialize replay draw root signature";
+    if (!CreateNativeReplayDrawRootSignature(device.Get(), textureCount, replayDrawRootSignatures[textureCount], error))
         return false;
-    }
-    result = device->CreateRootSignature(0,
-                                         serialized->GetBufferPointer(),
-                                         serialized->GetBufferSize(),
-                                         IID_PPV_ARGS(&replayDrawRootSignatures[textureCount]));
-    if (FAILED(result))
-    {
-        error = "could not create replay draw root signature";
-        return false;
-    }
     ++replayRootSignatureCreations;
     return true;
 }
 
-std::vector<std::uint8_t> NativeRendererD3D12::Impl::makeReplayGuestPipelineKey(
-    const NativeDrawReplayRecipe& recipe,
-    DXGI_FORMAT                   colorFormat,
-    std::uint32_t                 textureCount) const
+std::vector<std::uint8_t> NativeRendererD3D12::Impl::makeReplayGuestPipelineKey(const NativeDrawReplayRecipe& recipe, std::uint32_t textureCount) const
 {
     std::vector<std::uint8_t> key;
-    key.reserve(replayGuestPipelineKeyCapacity(recipe));
+    key.reserve(NativeDrawReplayLegacyKeyCapacity(recipe));
     appendReplayCacheKeyBytes(key, recipe.vertexShaderBytes());
     appendReplayCacheKeyBytes(key, recipe.pixelShaderBytes());
-    appendReplayGuestPipelineState(key, recipe, colorFormat, textureCount);
+    AppendNativeGuestPipelineStateKey(key, recipe, textureCount);
     return key;
-}
-
-void NativeRendererD3D12::Impl::appendReplayGuestPipelineState(
-    std::vector<std::uint8_t>&    key,
-    const NativeDrawReplayRecipe& recipe,
-    DXGI_FORMAT                   colorFormat,
-    std::uint32_t                 textureCount) const
-{
-    appendReplayCacheKeyScalar(key, recipe.sampleMask);
-    appendReplayCacheKeyScalar(key, recipe.sampleCount);
-    appendReplayCacheKeyScalar(key, recipe.vertexAttributeCount);
-    appendReplayCacheKeyScalar(key, textureCount);
-    appendReplayCacheKeyScalar(key, static_cast<std::uint32_t>(colorFormat));
-    const auto appendBool = [&key](bool value)
-    {
-        appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(value ? 1 : 0));
-    };
-    appendBool(recipe.blend.enabled);
-    appendBool(recipe.blend.alphaToCoverage);
-    appendBool(recipe.blend.logicOpEnabled);
-    appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(recipe.blend.sourceColor));
-    appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(recipe.blend.destinationColor));
-    appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(recipe.blend.colorOp));
-    appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(recipe.blend.sourceAlpha));
-    appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(recipe.blend.destinationAlpha));
-    appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(recipe.blend.alphaOp));
-    appendReplayCacheKeyScalar(key, recipe.blend.writeMask);
-    appendReplayCacheKeyScalar(key, recipe.rasterizer.cull);
-    appendBool(recipe.rasterizer.frontCounterClockwise);
-    appendBool(recipe.rasterizer.depthClip);
-    appendBool(recipe.depth.enabled);
-    appendBool(recipe.depth.writeEnabled);
-    appendReplayCacheKeyScalar(key, recipe.depth.compare);
-    appendBool(recipe.stencil.enabled);
-    appendReplayCacheKeyScalar(key, recipe.stencil.readMask);
-    appendReplayCacheKeyScalar(key, recipe.stencil.writeMask);
-    for (const auto& face : { recipe.stencil.front, recipe.stencil.back })
-    {
-        appendReplayCacheKeyScalar(key, face.compare);
-        appendReplayCacheKeyScalar(key, face.fail);
-        appendReplayCacheKeyScalar(key, face.depthFail);
-        appendReplayCacheKeyScalar(key, face.pass);
-    }
-    if (recipe.extraTargetCount)
-    {
-        appendReplayCacheKeyScalar(key, recipe.extraTargetCount);
-        for (const auto& extra : recipe.extraTargets)
-        {
-            appendReplayCacheKeyScalar(key, static_cast<std::uint32_t>(mapTargetFormat(extra.format)));
-            appendBool(extra.blend.enabled);
-            appendBool(extra.blend.alphaToCoverage);
-            appendBool(extra.blend.logicOpEnabled);
-            appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(extra.blend.sourceColor));
-            appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(extra.blend.destinationColor));
-            appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(extra.blend.colorOp));
-            appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(extra.blend.sourceAlpha));
-            appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(extra.blend.destinationAlpha));
-            appendReplayCacheKeyScalar(key, static_cast<std::uint8_t>(extra.blend.alphaOp));
-            appendReplayCacheKeyScalar(key, extra.blend.writeMask);
-        }
-    }
 }
 
 void NativeRendererD3D12::Impl::clearReplayOutputBundle()
@@ -3182,8 +3258,11 @@ void NativeRendererD3D12::Impl::clearReplayCache()
     replayHelperPipelineCache.clear();
     replayGuestPipelineCache.clear();
     frameGuestPipelineCache.clear();
+    replayGuestPipelineHints.Clear();
+    frameGuestPipelineHints.Clear();
     pipelineCacheBytes.store(0, std::memory_order_relaxed);
     replayRtvHeap.Reset();
+    replayRtvCache.Reset();
     replayDsvHeap.Reset();
     replayDsvResource = nullptr;
     replayCopyConstants.Reset();
@@ -3220,13 +3299,13 @@ void NativeRendererD3D12::Impl::detachReplayCache()
         (void)entry.pipeline.Detach();
     }
     (void)replayRtvHeap.Detach();
+    replayRtvCache.Detach();
     (void)replayCopyConstants.Detach();
     detachReplayOutputBundle();
     (void)replayResolveConstants.Detach();
     (void)replayResolveConstantsSample3.Detach();
 }
 
-// The queue's completed fence value, or 0 where it proves nothing.
 std::uint64_t NativeRendererD3D12::Impl::residencyCompleted() const
 {
     const auto completed = fence ? fence->GetCompletedValue() : 0;
@@ -3234,12 +3313,26 @@ std::uint64_t NativeRendererD3D12::Impl::residencyCompleted() const
 }
 
 #if REREVVED_DEVELOPER
-// Publishes the gauge group and the cumulative event totals together, under
-// the lock ReplayTimingStats reads them with.
 void NativeRendererD3D12::Impl::publishVertexResidency()
 {
     std::lock_guard timingLock(replayTimingMutex);
-    auto            counters = residencyRetiredTotals;
+    {
+        auto indexCounters = indexRetiredTotals;
+        if (indexResidency)
+        {
+            indexCounters.evictions += indexResidency->counters().evictions;
+            indexCounters.expiries += indexResidency->counters().expiries;
+            indexCounters.clears += indexResidency->counters().clears;
+        }
+        residentIndexFootprint.store(indexResidency ? indexResidency->FootprintBytes() : 0, std::memory_order_relaxed);
+        residentIndexEntries.store(indexResidency ? indexResidency->Entries() : 0, std::memory_order_relaxed);
+        residentIndexPayloadBytes.store(indexResidency ? indexResidency->PayloadBytes() : 0, std::memory_order_relaxed);
+        residentIndexRetiredBytes.store(indexResidency ? indexResidency->RetiredBytes() : 0, std::memory_order_relaxed);
+        residentIndexEvictions.store(indexCounters.evictions, std::memory_order_relaxed);
+        residentIndexExpiries.store(indexCounters.expiries, std::memory_order_relaxed);
+        residentIndexClears.store(indexCounters.clears, std::memory_order_relaxed);
+    }
+    auto counters = residencyRetiredTotals;
     if (!vertexResidency)
     {
         for (auto* gauge : { &residentFootprint, &residentEntries, &residentPayloadBytes, &residentRetiredBytes })
@@ -3279,9 +3372,10 @@ void NativeRendererD3D12::Impl::releaseVertexResidency()
     publishVertexResidency();
 }
 
-// Removes every live key at a seam, and records what that seam left.
 void NativeRendererD3D12::Impl::clearVertexResidency(ResidencySeam seam)
 {
+    if (indexResidency)
+        indexResidency->ClearLive();
     if (vertexResidency)
         vertexResidency->ClearLive();
     residencySeamEntries[seam].store(vertexResidency ? vertexResidency->Entries() : 0, std::memory_order_relaxed);
@@ -3290,21 +3384,34 @@ void NativeRendererD3D12::Impl::clearVertexResidency(ResidencySeam seam)
 
 void NativeRendererD3D12::Impl::beginResidencyPacket()
 {
+    if (indexResidency)
+    {
+        if (residencyClearFault.load(std::memory_order_relaxed))
+            indexResidency->ClearLive();
+        indexResidency->BeginPacket(residencyCompleted());
+    }
     if (vertexResidency)
     {
-        // Test seam: drop every live key as an eviction would, before the packet.
         if (residencyClearFault.exchange(0, std::memory_order_relaxed))
             vertexResidency->ClearLive();
         vertexResidency->BeginPacket(residencyCompleted());
     }
 }
 
-// A packet that recorded stays resident. One that failed leaves nothing
-// addressable; its chunks retire through their pins and fences.
 void NativeRendererD3D12::Impl::endResidencyPacket(bool success)
 {
+    if (indexResidency)
+    {
+        if (success)
+            indexResidency->EndPacket(residencyCompleted());
+        else
+            indexResidency->FailPacket();
+    }
     if (!vertexResidency)
+    {
+        publishVertexResidency();
         return;
+    }
     if (success)
         vertexResidency->EndPacket(residencyCompleted());
     else
@@ -3315,8 +3422,6 @@ void NativeRendererD3D12::Impl::endResidencyPacket(bool success)
     publishVertexResidency();
 }
 
-// Creates the residency table and its fixed chunks for a new device. A
-// refusal leaves residency off and counts an initialization failure.
 void NativeRendererD3D12::Impl::initializeVertexResidency()
 {
     clearVertexResidency(SeamInit);
@@ -3336,24 +3441,19 @@ void NativeRendererD3D12::Impl::initializeVertexResidency()
     {
         if (fault == 1)
             throw std::bad_alloc{};
-        vertexResidency = std::make_unique<vertex_residency::VertexResidency>(REXCVAR_GET(native_vertex_residency_exact) ? vertex_residency::Mode::Exact : vertex_residency::Mode::Owner);
+        vertex_residency::Limits limits;
+        limits.batches  = static_cast<std::uint32_t>(frameCommandOwners);
+        vertexResidency = std::make_unique<vertex_residency::VertexResidency>(REXCVAR_GET(native_vertex_residency_exact) ? vertex_residency::Mode::Exact : vertex_residency::Mode::Owner, limits);
         vertexResidency->SetGeneration(++residencyGeneration);
     }
     catch (const std::bad_alloc&)
     {
         return fail("metadata allocation failed");
     }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width     = vertexResidency->limits().chunkBytes;
-    desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
-    desc.Layout                                                                  = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const NativeBufferDesc chunk{ vertexResidency->limits().chunkBytes, kNativeBufferVertex | kNativeBufferIndex | kNativeBufferCopyDest, NativeBufferMemory::DeviceLocal };
     for (std::uint32_t index = 0; index < vertexResidency->chunkCount(); ++index)
     {
-        // Default-heap buffers promote from COMMON at their first copy or read.
-        if (fault == 2 || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&residencyChunks[index]))))
+        if (fault == 2 || FAILED(CreateD3D12Buffer(device.Get(), chunk, residencyChunks[index], bufferTap)))
             return fail("chunk creation failed");
         residencyChunks[index]->SetName(L"ReRevved native resident vertex chunk");
         residencyChunkAddresses[index] = residencyChunks[index]->GetGPUVirtualAddress();
@@ -3361,10 +3461,75 @@ void NativeRendererD3D12::Impl::initializeVertexResidency()
     publishVertexResidency();
 }
 
+void NativeRendererD3D12::Impl::releaseIndexResidency()
+{
+#if REREVVED_DEVELOPER
+    if (indexResidency)
+    {
+        indexRetiredTotals.evictions += indexResidency->counters().evictions;
+        indexRetiredTotals.expiries += indexResidency->counters().expiries;
+        indexRetiredTotals.clears += indexResidency->counters().clears;
+    }
+#endif
+    indexResidency.reset();
+    for (auto& chunk : indexChunks)
+        chunk.Reset();
+    indexChunkAddresses.fill(0);
+    publishVertexResidency();
+}
+
+void NativeRendererD3D12::Impl::initializeIndexResidency()
+{
+    if (indexResidency)
+        indexResidency->ClearLive();
+    releaseIndexResidency();
+    indexInitFailed = false;
+    if (!REXCVAR_GET(native_index_residency))
+        return;
+    const auto fail = [&](const char* what)
+    {
+        releaseIndexResidency();
+        indexInitFailed = true;
+#if REREVVED_DEVELOPER
+        residentIndexInitFailures.fetch_add(1, std::memory_order_relaxed);
+#endif
+        REXLOG_WARN("Native index residency is off: {}", what);
+    };
+    try
+    {
+        indexResidency = std::make_unique<vertex_residency::IndexResidency>(vertex_residency::Mode::Owner, vertex_residency::IndexLimits(static_cast<std::uint32_t>(frameCommandOwners)));
+        indexResidency->SetGeneration(++indexResidencyGeneration);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return fail("metadata allocation failed");
+    }
+    const NativeBufferDesc chunk{ indexResidency->limits().chunkBytes, kNativeBufferIndex | kNativeBufferCopyDest, NativeBufferMemory::DeviceLocal };
+    for (std::uint32_t index = 0; index < indexResidency->chunkCount(); ++index)
+    {
+        if (FAILED(CreateD3D12Buffer(device.Get(), chunk, indexChunks[index], bufferTap)))
+            return fail("chunk creation failed");
+        indexChunks[index]->SetName(L"ReRevved native resident index chunk");
+        indexChunkAddresses[index] = indexChunks[index]->GetGPUVirtualAddress();
+    }
+    publishVertexResidency();
+}
+
 bool NativeRendererD3D12::Impl::initializeDeviceAndCommandObjects(bool replayDiagnostics)
 {
     clearReplayCache();
-    HRESULT result = S_OK;
+    clearDescriptorIncrements();
+    rtvWriteCache       = REXCVAR_GET(native_rtv_write_cache);
+    srvTableReuse       = REXCVAR_GET(native_srv_table_reuse);
+    textureSetMemo      = REXCVAR_GET(native_texture_set_memo);
+    skipNullCubeSrv     = REXCVAR_GET(native_skip_null_cube_srv);
+    readbackPooling     = REXCVAR_GET(native_readback_pool);
+    bufferTap           = detail::NativeCommandListHookForTesting();
+    surfacePooling      = REXCVAR_GET(native_surface_texture_pool);
+    forecastAtAdmission = REXCVAR_GET(native_forecast_at_admission);
+    forecastVerify      = REXCVAR_GET(native_forecast_verify);
+    skipDeadDrawSetup   = REXCVAR_GET(native_skip_dead_draw_setup);
+    HRESULT result      = S_OK;
     if (sharedStreamDevice)
     {
         device = sharedStreamDevice;
@@ -3483,14 +3648,21 @@ bool NativeRendererD3D12::Impl::initializeDeviceAndCommandObjects(bool replayDia
     {
         return logFailure("initial command list close", result);
     }
+    tapCommandList(commandList, tap);
     result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
     if (FAILED(result))
     {
         return logFailure("fence creation", result);
     }
     fence->SetName(L"ReRevved native frame fence");
+    {
+        ComPtr<ID3D12Fence> held = fence;
+        publishTimeline          = std::make_shared<D3D12GpuTimeline>(held.Get());
+        held.Detach();
+    }
     fenceEvent    = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     terminalEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    gpuWakeEvent  = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     {
         std::lock_guard eventLock(requestEventMutex);
         requestEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -3502,6 +3674,7 @@ bool NativeRendererD3D12::Impl::initializeDeviceAndCommandObjects(bool replayDia
         return false;
     }
     initializeVertexResidency();
+    initializeIndexResidency();
     return true;
 }
 
@@ -3670,23 +3843,16 @@ bool NativeRendererD3D12::Impl::presentOnRendererThread()
         return false;
     }
 
-    D3D12_RESOURCE_BARRIER toRenderTarget{};
-    toRenderTarget.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    toRenderTarget.Transition.pResource   = backBuffers[frameIndex].Get();
-    toRenderTarget.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    toRenderTarget.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-    toRenderTarget.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    commandList->ResourceBarrier(1, &toRenderTarget);
+    NativeD3D12CopyRecorder copies(commandList.Get());
+    const NativeTextureRef  backBuffer{ backBuffers[frameIndex].Get() };
+    copies.TransitionTexture(backBuffer, NativeTextureUse::Present, NativeTextureUse::ColorTarget);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += static_cast<SIZE_T>(frameIndex) * rtvStride;
     constexpr float clearColor[4] = { 0.015F, 0.02F, 0.04F, 1.0F };
     commandList->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
 
-    D3D12_RESOURCE_BARRIER toPresent = toRenderTarget;
-    toPresent.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    toPresent.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
-    commandList->ResourceBarrier(1, &toPresent);
+    copies.TransitionTexture(backBuffer, NativeTextureUse::ColorTarget, NativeTextureUse::Present);
 
     result = commandList->Close();
     if (FAILED(result))
@@ -3694,11 +3860,10 @@ bool NativeRendererD3D12::Impl::presentOnRendererThread()
         logFailure("command list close", result);
         return false;
     }
-    ID3D12CommandList* lists[] = { commandList.Get() };
-    queue->ExecuteCommandLists(1, lists);
+    executeTappedList(queue.Get(), commandList.Get(), tap);
 
     const std::uint64_t fenceValue = nextFenceValue++;
-    result                         = queue->Signal(fence.Get(), fenceValue);
+    result                         = signalTapped(queue.Get(), fence.Get(), fenceValue, tap);
     if (FAILED(result))
     {
         logDeviceRemoval("frame signal", result);
@@ -3736,13 +3901,18 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         const auto future              = detail::OwnedAdd(current, detail::OwnedAdd(incoming, 6));
         const auto storage             = detail::ForecastOwnerSet(future);
         const auto snapshot            = ownedAdmissionOwners ? detail::OwnerSetBytes(ownedAdmissionOwners->size(), ownedAdmissionOwners->bucket_count()) : 0;
-        if (!ensureOwnerHeap(detail::OwnedAdd(storage.peak, storage.bytes > snapshot ? storage.bytes - snapshot : 0), result.error))
-            return result;
+        ensureOwnerHeap(detail::OwnedAdd(storage.peak, storage.bytes > snapshot ? storage.bytes - snapshot : 0));
         std::lock_guard lock(stateMutex);
         ownedScanCeiling = std::max(ownedScanCeiling, future);
     }
-    auto& commandList = frameBatch ? frameBatch->commandList : this->commandList;
-    auto& allocator   = frameBatch ? frameBatch->allocator : allocators[0];
+    auto&                       commandList = frameBatch ? frameBatch->commandList : this->commandList;
+    auto&                       allocator   = frameBatch ? frameBatch->allocator : allocators[0];
+    NativeD3D12ListState* const listState   = frameBatch ? &frameBatch->listState : nullptr;
+    const auto                  forgetList  = [listState]
+    {
+        if (listState)
+            listState->Reset();
+    };
 
     if (!frameAttachmentCaching)
     {
@@ -3752,27 +3922,54 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     }
     auto& draw = frameDraw ? *frameDraw : replayDrawSlots[batchSlot];
 #if REREVVED_DEVELOPER
-    const auto recordingStart = std::chrono::steady_clock::now();
-    auto       phaseStart     = recordingStart;
     const bool phaseTiming    = replayPipelineTiming.load(std::memory_order_relaxed);
+    auto       recordingStart = phaseTiming ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
     recordingTimed            = phaseTiming;
-    // Phases publish together with the total, so a recorded draw's phases sum
-    // to it; a failed draw publishes neither. A boundary may reuse a clock
-    // read the recording already takes.
+    bool clockTiming          = false;
+    if (phaseTiming)
+    {
+        if (const auto epoch = stageEpoch.load(std::memory_order_relaxed); recordingSampleEpoch != epoch)
+        {
+            recordingSampleEpoch = epoch;
+            recordingSampleSeen  = 0;
+            recordingSampleState = static_cast<std::uint64_t>(epoch) * 0x9E3779B97F4A7C15ULL;
+        }
+        constexpr auto every = NativeDrawReplayTimingStats::kRecordingSampleEvery;
+        if (recordingSampleSeen % every == 0)
+        {
+            recordingSampleState = recordingSampleState * 6364136223846793005ULL + 1442695040888963407ULL;
+            recordingSamplePick  = static_cast<std::uint32_t>((recordingSampleState >> 33) % every);
+        }
+        clockTiming = recordingSampleSeen++ % every == recordingSamplePick;
+        if (clockTiming)
+            recordingStart = std::chrono::steady_clock::now();
+    }
+    const bool                                                                      readClock     = clockTiming || !phaseTiming;
+    constexpr std::uint64_t                                                         kSampleWeight = NativeDrawReplayTimingStats::kRecordingSampleEvery;
+    auto                                                                            phaseStart    = recordingStart;
     std::array<std::uint64_t, NativeDrawReplayTimingStats::kRecordingPhases.size()> phaseNanoseconds{};
     std::array<std::uint64_t, NativeDrawReplayTimingStats::kDrawUploadKinds.size()> drawUploadBytes{};
-    // Timed repeat, resident and view write counts publish with them too.
-    std::array<std::uint64_t, NativeDrawReplayTimingStats::kConstantStages.size()> repeatPreviousBytes{}, repeatChunkBytes{};
-    std::array<std::uint64_t, 2>                                                   residentBytes{};
-    std::uint64_t                                                                  textureViewReuses = 0, textureSrvWrites = 0, drawRtvWrites = 0;
-    const auto                                                                     phaseEnd = [&](std::size_t phase, std::chrono::steady_clock::time_point now = {})
+    std::array<std::uint64_t, NativeDrawReplayTimingStats::kConstantStages.size()>  repeatPreviousBytes{}, repeatChunkBytes{};
+    std::array<std::uint64_t, 2>                                                    residentBytes{};
+    std::uint64_t                                                                   textureViewReuses = 0, textureSrvWrites = 0, drawRtvWrites = 0, srvTableReuses = 0, textureSetMemoHits = 0;
+    std::array<std::uint64_t, NativeDrawReplayTimingStats::kBindKinds.size()>       bindCounts{}, bindRepeats{};
+    NativeBindSkips                                                                 bindSkips{};
+    std::uint64_t                                                                   pipelineLookupSteps = 0;
+    const auto                                                                      phaseEnd            = [&](std::size_t phase, std::chrono::steady_clock::time_point now = {})
     {
-        if (!phaseTiming)
+        if (!clockTiming)
             return;
         if (now == std::chrono::steady_clock::time_point{})
             now = std::chrono::steady_clock::now();
-        phaseNanoseconds[phase] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - phaseStart).count());
+        phaseNanoseconds[phase] += kSampleWeight * static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - phaseStart).count());
         phaseStart = now;
+    };
+    const auto phaseExact = [&](std::size_t phase, std::uint64_t nanoseconds, std::chrono::steady_clock::time_point end)
+    {
+        if (!phaseTiming)
+            return;
+        phaseNanoseconds[phase] += nanoseconds;
+        phaseStart = end;
     };
 #else
     constexpr bool phaseTiming = false;
@@ -3786,8 +3983,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     replayInitialSample1Upload.Reset();
     if (!preserveTargets)
     {
-        // Allocation lifetime spans frames; depth contents start at first use.
-        // A cached attachment of another key parks with its own state first.
         if (frameAttachmentCaching)
             activateFrameDepthAttachment(frameKey({ recipe.width, recipe.height, recipe.sampleCount, DXGI_FORMAT_R24G8_TYPELESS }));
         replayDepthInitialized = false;
@@ -3805,18 +4000,17 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     {
         return fail("could not create replay descriptor heaps");
     }
-    const std::uint32_t replayRtvStride =
-        device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const std::uint32_t replayRtvStride = descriptorIncrement(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
-    const UINT          textureCount = std::popcount(recipe.textureMask);
-    const UINT          depthSrvBase = 3 + 2 * textureCount;
-    const std::uint32_t replaySrvStride =
-        device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    std::uint64_t replayTextureFootprintBytes = 0;
-    std::string   helperError;
-    auto*         helper = getReplayHelperPipelines(recipe.sampleCount,
-                                                    mapTargetFormat(recipe.targetFormat),
-                                                    helperError);
+    const UINT          textureCount                = std::popcount(recipe.textureMask);
+    const UINT          depthSrvBase                = 3 + 2 * textureCount;
+    const std::uint32_t replaySrvStride             = descriptorIncrement(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    std::uint64_t       replayTextureFootprintBytes = 0;
+    std::string         helperError;
+    auto*               helper = getReplayHelperPipelines(recipe.sampleCount,
+                                                          NativeTargetFormatD3D12(recipe.targetFormat),
+                                                          frameBatch ? frameBatch->tap : tap,
+                                                          helperError);
     if (!helper)
     {
         return fail(std::move(helperError));
@@ -3828,43 +4022,33 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                                    }))
         frameBatch->helpers.push_back(*helper);
 
-    const DXGI_FORMAT colorFormat   = mapTargetFormat(recipe.targetFormat);
-    const auto        drawTarget    = NativeRenderFrameDrawTarget(recipe);
-    const auto        createTexture = [&](D3D12_RESOURCE_FLAGS     flags,
-                                          std::uint32_t            sampleCount,
-                                          D3D12_RESOURCE_STATES    initialState,
-                                          const D3D12_CLEAR_VALUE* clearValue,
-                                          ComPtr<ID3D12Resource>&  resource,
-                                          DXGI_FORMAT              format     = DXGI_FORMAT_UNKNOWN,
-                                          bool                     attachment = false)
+    const DXGI_FORMAT colorFormat     = NativeTargetFormatD3D12(recipe.targetFormat);
+    const auto        drawTarget      = NativeRenderFrameDrawTarget(recipe);
+    const auto        colorTexture    = NativeTextureFormatOf(recipe.targetFormat);
+    const auto        describeTexture = [&](std::uint8_t usage, std::uint32_t sampleCount, NativeTextureFormat format = NativeTextureFormat::Unknown)
     {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width            = recipe.width;
-        desc.Height           = recipe.height;
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels        = 1;
-        desc.Format           = format == DXGI_FORMAT_UNKNOWN ? colorFormat : format;
-        desc.SampleDesc       = { sampleCount, 0 };
-        desc.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        desc.Flags            = flags;
-        if (!reserveStorage(StorageDomain::Attachment, device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes, result.error))
-            return E_OUTOFMEMORY;
+        NativeTextureDesc desc;
+        desc.width       = recipe.width;
+        desc.height      = recipe.height;
+        desc.format      = format == NativeTextureFormat::Unknown ? colorTexture : format;
+        desc.sampleCount = sampleCount;
+        desc.usage       = usage;
+        desc.initialUse  = NativeTextureInitialUse::ColorTarget;
+        return desc;
+    };
+    const auto createTexture = [&](const NativeTextureDesc& desc, ComPtr<ID3D12Resource>& resource, bool attachment = false)
+    {
+        const auto request = MakeD3D12TextureRequest(desc);
+        noteAttachmentStorage();
         const auto    started = DevNow();
-        const HRESULT created = device->CreateCommittedResource(&heap,
-                                                                D3D12_HEAP_FLAG_NONE,
-                                                                &desc,
-                                                                initialState,
-                                                                clearValue,
-                                                                IID_PPV_ARGS(&resource));
+        const HRESULT created = CreateD3D12Texture(device.Get(), castingDevice.Get(), request, resource, nullptr);
         if (attachment)
             countAttachmentCreate(started);
+        if (SUCCEEDED(created))
+            ReportD3D12TextureCreated(frameBatch ? frameBatch->tap : tap, request);
         return created;
     };
     D3D12_CLEAR_VALUE clearValue{};
-    clearValue.Format = colorFormat;
     for (std::size_t component = 0; component < 4; ++component)
     {
         clearValue.Color[component] = recipe.clearColor[component] / 255.0F;
@@ -3874,7 +4058,8 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     for (std::uint32_t slot = 0; slot < replayColorTargets.size(); ++slot)
     {
         auto&      target     = replayColorTargets[slot];
-        const auto slotFormat = mapTargetFormat(NativeRenderFrameSlotFormat(drawTarget, slot));
+        const auto slotTarget = NativeRenderFrameSlotFormat(drawTarget, slot);
+        const auto slotFormat = NativeTargetFormatD3D12(slotTarget);
         if (preserveTargets)
         {
             continue;
@@ -3888,29 +4073,17 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                 ++replayColorTargetReuses;
                 continue;
             }
+            replayRtvCache.Invalidate(slot);
             returnPooled(attachmentPool, target);
         }
-        D3D12_RESOURCE_DESC slotDesc{};
-        slotDesc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        slotDesc.Width            = recipe.width;
-        slotDesc.Height           = recipe.height;
-        slotDesc.DepthOrArraySize = slotDesc.MipLevels = 1;
-        slotDesc.Format                                = slotFormat;
-        slotDesc.SampleDesc                            = { recipe.sampleCount, 0 };
-        slotDesc.Flags                                 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        const auto slotDesc = describeTexture(kNativeTextureColorTarget, recipe.sampleCount, NativeTextureFormatOf(slotTarget));
         if ((target = takePooled(attachmentPool, slotDesc)))
         {
             ++replayColorTargetReuses;
             continue;
         }
         // Clear colors vary per frame and do not constrain allocation reuse.
-        hr = createTexture(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                           recipe.sampleCount,
-                           D3D12_RESOURCE_STATE_RENDER_TARGET,
-                           nullptr,
-                           target,
-                           slotFormat,
-                           true);
+        hr = createTexture(slotDesc, target, true);
         if (FAILED(hr))
         {
             return fail("could not create replay multisample render target");
@@ -3942,34 +4115,17 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         else
         {
             clearReplayOutputBundle();
-            hr = createTexture(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                               1,
-                               D3D12_RESOURCE_STATE_RENDER_TARGET,
-                               &clearValue,
-                               replayResolvedTarget);
+            auto resolvedDesc          = describeTexture(kNativeTextureColorTarget, 1);
+            resolvedDesc.hasClearColor = true;
+            std::copy(std::begin(clearValue.Color), std::end(clearValue.Color), resolvedDesc.clearColor.begin());
+            hr = createTexture(resolvedDesc, replayResolvedTarget);
             if (FAILED(hr))
             {
                 return fail("could not create replay resolved target");
             }
 
-            D3D12_HEAP_PROPERTIES readbackHeap{};
-            readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
-            D3D12_RESOURCE_DESC readbackDesc{};
-            readbackDesc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-            readbackDesc.Width            = readbackBytes;
-            readbackDesc.Height           = 1;
-            readbackDesc.DepthOrArraySize = 1;
-            readbackDesc.MipLevels        = 1;
-            readbackDesc.SampleDesc.Count = 1;
-            readbackDesc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            if (!reserveStorage(StorageDomain::Attachment, readbackBytes, result.error))
-                return result;
-            hr = device->CreateCommittedResource(&readbackHeap,
-                                                 D3D12_HEAP_FLAG_NONE,
-                                                 &readbackDesc,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST,
-                                                 nullptr,
-                                                 IID_PPV_ARGS(&replayReadback));
+            noteAttachmentStorage();
+            hr = CreateD3D12Buffer(device.Get(), { readbackBytes, kNativeBufferCopyDest, NativeBufferMemory::Readback }, replayReadback, frameBatch ? frameBatch->tap : tap);
             if (FAILED(hr))
             {
                 return fail("could not create replay readback buffer");
@@ -3977,12 +4133,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
 
             if (gamma)
             {
-                if (!reserveStorage(StorageDomain::Upload, sizeof(*gamma), result.error))
-                    return result;
                 if (!createReplayUploadBuffer(device.Get(),
                                               gamma->data(),
                                               sizeof(*gamma),
-                                              replayGammaConstants))
+                                              replayGammaConstants,
+                                              frameBatch ? frameBatch->tap : tap))
                 {
                     return fail("could not prepare native frame gamma pass");
                 }
@@ -4008,18 +4163,12 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                 replayGammaTarget = recordingGpuOutput->resource;
             if (!replayGammaTarget)
             {
-                auto gammaDesc   = replayResolvedTarget->GetDesc();
-                gammaDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-                if (!reserveStorage(StorageDomain::Attachment, device->GetResourceAllocationInfo(0, 1, &gammaDesc).SizeInBytes, result.error))
-                    return result;
-                D3D12_HEAP_PROPERTIES gammaHeap{};
-                gammaHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-                hr             = device->CreateCommittedResource(&gammaHeap,
-                                                                 D3D12_HEAP_FLAG_NONE,
-                                                                 &gammaDesc,
-                                                                 D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                                                 nullptr,
-                                                                 IID_PPV_ARGS(&replayGammaTarget));
+                auto gammaDesc          = *NativeTextureDescOf(replayResolvedTarget->GetDesc());
+                gammaDesc.format        = NativeTextureFormat::Rgb10a2;
+                gammaDesc.initialUse    = NativeTextureInitialUse::ColorTarget;
+                const auto gammaRequest = MakeD3D12TextureRequest(gammaDesc);
+                noteAttachmentStorage();
+                hr = CreateD3D12Texture(device.Get(), castingDevice.Get(), gammaRequest, replayGammaTarget, frameBatch ? frameBatch->tap : tap);
                 if (FAILED(hr))
                 {
                     return fail("could not create native frame gamma target");
@@ -4056,33 +4205,23 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                         source.data() + static_cast<std::size_t>(row) * recipe.width * 4U,
                         static_cast<std::size_t>(recipe.width) * 4U);
         }
-        if (!createReplayUploadBuffer(device.Get(), rows.data(), rows.size(), upload))
+        if (!createReplayUploadBuffer(device.Get(), rows.data(), rows.size(), upload, frameBatch ? frameBatch->tap : tap))
         {
             return false;
         }
-        hr = createTexture(D3D12_RESOURCE_FLAG_NONE,
-                           1,
-                           D3D12_RESOURCE_STATE_COPY_DEST,
-                           nullptr,
-                           texture);
+        auto uploadDesc       = describeTexture(kNativeTextureSampled | kNativeTextureCopyDest, 1);
+        uploadDesc.initialUse = NativeTextureInitialUse::CopyDestination;
+        hr                    = createTexture(uploadDesc, texture);
         if (FAILED(hr))
         {
             return false;
         }
-        D3D12_TEXTURE_COPY_LOCATION destination{};
-        destination.pResource        = texture.Get();
-        destination.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        destination.SubresourceIndex = 0;
-        D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
-        sourceLocation.pResource                          = upload.Get();
-        sourceLocation.Type                               = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        sourceLocation.PlacedFootprint.Offset             = 0;
-        sourceLocation.PlacedFootprint.Footprint.Format   = colorFormat;
-        sourceLocation.PlacedFootprint.Footprint.Width    = recipe.width;
-        sourceLocation.PlacedFootprint.Footprint.Height   = recipe.height;
-        sourceLocation.PlacedFootprint.Footprint.Depth    = 1;
-        sourceLocation.PlacedFootprint.Footprint.RowPitch = rowPitch;
-        commandList->CopyTextureRegion(&destination, 0, 0, 0, &sourceLocation, nullptr);
+        NativeBufferTextureCopy copy;
+        copy.texture = { texture.Get() };
+        copy.buffer  = { upload.Get() };
+        copy.layout  = { 0, recipe.width, recipe.height, 1, rowPitch, NativeTextureFormatOf(recipe.targetFormat) };
+        forgetList();
+        NativeD3D12CopyRecorder(commandList.Get()).CopyBufferToTexture(copy);
         return true;
     };
 
@@ -4099,27 +4238,74 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
 
     phaseEnd(PhaseSetup);
 #if REREVVED_DEVELOPER
-    // Published with the phases, only for a recorded draw.
     std::array<std::uint64_t, NativeDrawReplayTimingStats::kTextureOutcomes.size()> outcomeCounts{}, outcomeBytes{};
-    const auto                                                                      countTexture = [&](TextureOutcome outcome, std::uint64_t bytes)
+    const auto                                                                      countTexture = [&](TextureOutcome outcome, std::uint64_t bytes, std::uint64_t slots = 1)
     {
         if (!phaseTiming)
             return;
-        ++outcomeCounts[outcome];
+        outcomeCounts[outcome] += slots;
         outcomeBytes[outcome] += bytes;
     };
 #else
-    const auto countTexture = [](TextureOutcome, std::uint64_t)
+    const auto countTexture = [](TextureOutcome, std::uint64_t, std::uint64_t = 1)
     {
     };
 #endif
-    // The cube range starts after textureCount views, and depth helpers follow it.
     if (draw.textureDescriptorCount != textureCount)
     {
         draw.textureDescriptors.fill({});
         draw.textureDescriptorCount = textureCount;
     }
-    for (UINT slot = 0; slot < textureCount; ++slot)
+
+    std::array<D3D12TextureView, kNativeDrawReplayTextureSlots>    pendingViews;
+    const bool                                                     tableRecorded = srvTableReuse && frameDraw && frameBatch && textureCount;
+    std::array<FrameTextureSlotKey, kNativeDrawReplayTextureSlots> slotKeys;
+    bool                                                           keysComplete = tableRecorded && textureSetMemo, memoHit = false, slotUploaded = false;
+    std::array<void*, kNativeDrawReplayTextureSlots>               storedEntries{};
+    std::uint32_t                                                  storedSlots = 0;
+    if (keysComplete)
+    {
+        for (UINT slot = 0; keysComplete && slot < textureCount; ++slot)
+        {
+            const auto& texture = recipe.textures[slot];
+            const auto* binding = admission ? &admission->TextureBindings()[slot] : nullptr;
+            if (binding ? binding->frameTextureId : texture.frameTextureId)
+            {
+                keysComplete = false;
+                break;
+            }
+            const auto  payload = texture.payloadBytes();
+            const auto& layout  = binding ? binding->ResourceLayout() : NativeDrawReplayTextureLayout{ texture.width, texture.height, texture.format, texture.mipLevels, texture.dimension };
+            const auto& swizzle = binding ? binding->swizzle : texture.swizzle;
+            slotKeys[slot]      = { binding ? binding->textureVersion.get() : texture.textureVersion.get(),
+                                    texture.textureVersion.get(),
+                                    payload.data(),
+                                    texture.sharedBytes ? static_cast<const void*>(texture.sharedBytes.get()) : static_cast<const void*>(&texture.bytes),
+                                    payload.size(),
+                                    layout.width,
+                                    layout.height,
+                                    layout.mipLevels,
+                                    layout.format,
+                                    layout.dimension,
+                                    swizzle };
+        }
+        if (keysComplete)
+        {
+            const auto& previous = frameBatch->textureTable;
+            memoHit              = previous.keysValid && previous.generation == textureStoreGeneration && previous.recording == frameRecordings && previous.count == textureCount && std::equal(slotKeys.begin(), slotKeys.begin() + textureCount, previous.keys.begin());
+        }
+    }
+    if (memoHit)
+    {
+        const auto& previous = frameBatch->textureTable;
+        replayTextureReuses.fetch_add(textureCount, std::memory_order_relaxed);
+        if (previous.storedSlots)
+            versionTextureHits.fetch_add(previous.storedSlots, std::memory_order_relaxed);
+        for (std::uint32_t index = 0; index < previous.storedSlots; ++index)
+            static_cast<VersionTexture*>(previous.storedEntries[index])->lastUse = ++versionTextureClock;
+        countTexture(TextureRepeat, 0, textureCount);
+    }
+    for (UINT slot = 0; !memoHit && slot < textureCount; ++slot)
     {
         const auto&      texture        = recipe.textures[slot];
         const auto*      binding        = admission ? &admission->TextureBindings()[slot] : nullptr;
@@ -4131,7 +4317,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         {
             cached = &frameCpuTextures.at(frameCpuTextureKey(texture, binding));
         }
-        // A stored version's upload, storage and lease, until the store takes them.
         ComPtr<ID3D12Resource> storeTexture;
         UploadLease            storeUpload;
         std::uint64_t          storeBytes          = 0;
@@ -4149,8 +4334,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             phaseEnd(PhaseTextures);
             frameCpuTexturePayloadBytes.fetch_sub(cached->RetainedPayloadBytes(), std::memory_order_relaxed);
             frameCpuTextureOwnedBytes.fetch_sub(cached->RetainedOwnedBytes(), std::memory_order_relaxed);
-            // Counts what the entry holds on every exit, including an
-            // allocation failure part way through.
             struct Recount
             {
                 Impl&                  renderer;
@@ -4166,37 +4349,12 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             const auto reusableSize  = cached->uploadedSize;
             cached->uploadedSize     = 0;
             cached->uploadedVersion.reset();
-            const bool reservedCpu  = recordingCpuVersionReserved(*cached, version);
-            const auto retained     = reservedCpu ? 0 : retainedStorageBytes(StorageDomain::CpuTexture);
-            const auto cpuAvailable = reservedCpu ? kMaxReplayTextureFootprintBytes : retained < kMaxReplayTextureFootprintBytes ? kMaxReplayTextureFootprintBytes - retained
-                                                                                                                                 : 0;
-            const auto versionBytes = version ? version->MetadataBytes() + version->Payload()->size() : 0;
-            // The exact recording recipe's immutable version and payload were
-            // charged with its strong frame lease. Another cache ref adds no bytes.
-            bool          sharedVersion  = reservedCpu || (version && recordingRecipeCharged && recordingFrameLease);
-            std::uint64_t ownedAvailable = 0;
-            if (directStream)
-            {
-                const auto owned = directOwnedBytes();
-                ownedAvailable   = owned < kMaxReplayTextureFootprintBytes ? kMaxReplayTextureFootprintBytes - owned : 0;
-            }
-            else if (!sharedVersion || versionBytes > cpuAvailable)
-            {
-                std::string metadataError;
-                if (!ensureOwnerHeap(detail::ForecastOwnerSet(ownedScanCeiling).peak, metadataError))
-                    throw std::bad_alloc{};
-                detail::OwnerSet retainedOwners(detail::OwnedAllocator<const void*>{ &ownedHeap });
-                const auto       owned = retainedStorageBytes(StorageDomain::Owned, &retainedOwners);
-                ownedAvailable         = owned < kMaxReplayTextureFootprintBytes ? kMaxReplayTextureFootprintBytes - owned : 0;
-                sharedVersion          = version && retainedOwners.contains(version.get()) && retainedOwners.contains(version->Payload().get());
-            }
-            const auto available = std::min(cpuAvailable, ownedAvailable);
-            if (version && versionBytes <= cpuAvailable && (sharedVersion || versionBytes <= ownedAvailable))
+            if (version)
             {
                 reusableBytes.reset();
                 cached->uploadedVersion = version;
             }
-            else if (payload.size() <= available)
+            else
             {
                 if (reusableBytes && reusableSize == payload.size())
                     cached->uploadedBytes = std::move(reusableBytes);
@@ -4218,11 +4376,10 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             if (found == frameTextures.end())
                 return fail("draw references a frame texture with no native producer");
             const auto produced = found->second->GetDesc();
-            // A typed view of packed words needs storage created castable.
-            const auto owner = frameTextureOwners.find(frameTextureId);
-            const bool typed = produced.Format == DXGI_FORMAT_R32_UINT &&
-                               (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM || desc.Format == DXGI_FORMAT_R16G16_FLOAT) &&
-                               owner != frameTextureOwners.end() && owner->second && owner->second->castable;
+            const auto owner    = frameTextureOwners.find(frameTextureId);
+            const bool typed    = produced.Format == DXGI_FORMAT_R32_UINT &&
+                                  (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM || desc.Format == DXGI_FORMAT_R16G16_FLOAT) &&
+                                  owner != frameTextureOwners.end() && owner->second && owner->second->castable;
             if (produced.Width != desc.Width || produced.Height != desc.Height || (produced.Format != desc.Format && !typed) ||
                 produced.MipLevels != 1 || produced.DepthOrArraySize != 1 || produced.SampleDesc.Count != 1)
                 return fail("draw frame texture reference has incompatible storage");
@@ -4236,6 +4393,9 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             useVersionTexture(storeVersion->get(), *stored);
             textureResource = stored->resource.Get();
             viewSerial      = stored->serial;
+            if (keysComplete)
+                storedEntries[storedSlots] = stored;
+            ++storedSlots;
             versionTextureHits.fetch_add(1, std::memory_order_relaxed);
             replayTextureReuses.fetch_add(1, std::memory_order_relaxed);
             if (std::exchange(stored->recording, frameRecordings) == frameRecordings)
@@ -4272,8 +4432,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                      return equal;
                  }())
         {
-            // Changed versions and external shared owners still require exact
-            // bytes from the preceding completed resource's private snapshot.
             countTexture(TextureMatch, 0);
             textureResource        = cached->resource.Get();
             cached->recorded       = true;
@@ -4291,7 +4449,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                          : cached->priorKey                                                       ? TextureChanged
                                                                                                   : TextureNew,
                          payload.size());
-            // A stored version prepares its own layout, which its binding names.
             NativeDrawReplayTexture described;
             if (storeVersion)
             {
@@ -4337,17 +4494,19 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                     return fail("frame CPU texture uploads exceed the footprint bound");
                 frameCpuTextureFootprintBytes += totalBytes;
             }
-            // One pair per slot stays bounded by recipe and footprint admission.
-            // A retained texture ended its prior completed draw in shader-read state.
-            const auto previous      = replayTexture ? replayTexture->GetDesc() : D3D12_RESOURCE_DESC{};
-            const bool reusedTexture = replayTexture && previous.Width == desc.Width &&
-                                       previous.Dimension == desc.Dimension &&
-                                       previous.Height == desc.Height &&
-                                       previous.MipLevels == desc.MipLevels &&
-                                       previous.DepthOrArraySize == desc.DepthOrArraySize &&
-                                       previous.Format == desc.Format;
-            // An idle pooled texture of the same allocation rests in shader-read
-            // state, like a retained one; its charge is already in the census.
+            const auto previous             = replayTexture ? replayTexture->GetDesc() : D3D12_RESOURCE_DESC{};
+            const bool reusedTexture        = replayTexture && previous.Width == desc.Width &&
+                                              previous.Dimension == desc.Dimension &&
+                                              previous.Height == desc.Height &&
+                                              previous.MipLevels == desc.MipLevels &&
+                                              previous.DepthOrArraySize == desc.DepthOrArraySize &&
+                                              previous.Format == desc.Format;
+            const auto replayTextureRequest = [&]()
+            {
+                auto request  = *NativeTextureDescOf(desc);
+                request.usage = kNativeTextureSampled | kNativeTextureCopyDest;
+                return request;
+            };
             bool pooledTexture = false;
             if (!reusedTexture)
             {
@@ -4359,7 +4518,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                         cached->resourceStorageBytes = 0;
                     }
                     std::uint64_t pooledBytes = 0;
-                    replayTexture             = takePooled(texturePool, desc, &pooledBytes);
+                    replayTexture             = takePooled(texturePool, replayTextureRequest(), &pooledBytes);
                     pooledTexture             = bool(replayTexture);
                     storeBytes                = pooledBytes;
                     if (pooledTexture && cached)
@@ -4373,11 +4532,8 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             }
             if (!reusedTexture && !pooledTexture)
             {
-                if (!reserveStorage(StorageDomain::Texture, device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes, result.error))
-                    return result;
-                D3D12_HEAP_PROPERTIES heap{};
-                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-                hr        = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&replayTexture));
+                const auto request = MakeD3D12TextureRequest(replayTextureRequest());
+                hr                 = CreateD3D12Texture(device.Get(), castingDevice.Get(), request, replayTexture, frameBatch ? frameBatch->tap : tap);
                 if (FAILED(hr))
                 {
                     return fail("could not create replay texture");
@@ -4402,33 +4558,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             if (!reusedUpload)
             {
                 replayTextureUpload.reset();
-                // Both domains charge the lease. An idle buffer is already
-                // charged as Upload, so only a creation reserves Upload.
-                std::string admitError;
-                replayTextureUpload = uploadPool.Acquire(totalBytes, 0, [&](std::uint64_t classBytes)
-                                                         {
-                                                             return reserveStorage(StorageDomain::Upload, classBytes, admitError);
-                                                         });
+                replayTextureUpload = uploadPool.Acquire(totalBytes, 0);
                 if (!replayTextureUpload)
-                {
-                    if (!admitError.empty())
-                    {
-                        result.error = std::move(admitError);
-                        return result;
-                    }
                     return fail("could not create replay texture upload");
-                }
-                // CpuTexture is checked against the buffer actually leased: an
-                // idle one may span up to twice the request's class. A frame
-                // texture's lease is already in that census.
-                if (!reserveStorage(StorageDomain::CpuTexture, cached || storeVersion ? 0 : replayTextureUpload.bytes(), result.error))
-                {
-                    replayTextureUpload.reset();
-                    return result;
-                }
                 pooledUpload = replayTextureUpload.reused();
             }
-            // Refresh the complete footprint, including padding, after this slot's fence.
             auto* uploadBytes = replayTextureUpload.buffer().mapped;
             std::memset(uploadBytes, 0, static_cast<std::size_t>(totalBytes));
             std::size_t sourceOffset = 0;
@@ -4444,39 +4578,42 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                     sourceOffset += static_cast<std::size_t>(rowBytes[subresource]);
                 }
             }
+#if REREVVED_DEVELOPER
+            if (textureTableTraceOn.load(std::memory_order_relaxed))
+            {
+                std::uint64_t hash = 14695981039346656037ULL;
+                for (std::size_t at = 0; at < static_cast<std::size_t>(totalBytes); ++at)
+                    hash = (hash ^ uploadBytes[at]) * 1099511628211ULL;
+                std::lock_guard lock(textureTableTraceMutex);
+                textureUploadTrace.emplace_back(totalBytes, hash);
+            }
+#endif
             (reusedUpload || pooledUpload ? replayTextureUploadReuses : replayTextureUploadCreations).fetch_add(1, std::memory_order_relaxed);
             const auto uploadEnd = DevNow();
 #if REREVVED_DEVELOPER
-            replayTextureUploadNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(uploadEnd - uploadStart).count()), std::memory_order_relaxed);
+            const auto uploadSpan = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(uploadEnd - uploadStart).count());
+            replayTextureUploadNanoseconds.fetch_add(uploadSpan, std::memory_order_relaxed);
+            phaseExact(PhaseTextureUpload, uploadSpan, uploadEnd);
 #endif
-            phaseEnd(PhaseTextureUpload, uploadEnd);
-            const auto             shaderReadState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition.pResource   = replayTexture.Get();
-            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            slotUploaded = true;
+            reportPooledUploads();
+            forgetList();
+            NativeD3D12CopyRecorder copies(commandList.Get());
+            const NativeTextureRef  uploadTarget{ replayTexture.Get() };
             if (reusedTexture || pooledTexture)
-            {
-                barrier.Transition.StateBefore = shaderReadState;
-                barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
-                commandList->ResourceBarrier(1, &barrier);
-            }
-            D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
-            sourceLocation.pResource = replayTextureUpload.buffer().resource.Get();
-            sourceLocation.Type      = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            D3D12_TEXTURE_COPY_LOCATION destination{};
-            destination.pResource = replayTexture.Get();
-            destination.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                copies.TransitionTexture(uploadTarget, NativeTextureUse::ShaderRead, NativeTextureUse::CopyDestination);
+            NativeBufferTextureCopy copy;
+            copy.texture          = uploadTarget;
+            copy.buffer           = { replayTextureUpload.buffer().resource.Get() };
+            copy.mipLevels        = preparation->description.MipLevels;
+            const auto copyFormat = NativeResourceFormatFromD3D12(preparation->description.Format);
             for (UINT subresource = 0; subresource < subresourceCount; ++subresource)
             {
-                sourceLocation.PlacedFootprint = footprints[subresource];
-                destination.SubresourceIndex   = subresource;
-                commandList->CopyTextureRegion(&destination, 0, 0, 0, &sourceLocation, nullptr);
+                copy.layout      = NativeCopyLayoutOf(footprints[subresource], copyFormat);
+                copy.subresource = subresource;
+                copies.CopyBufferToTexture(copy);
             }
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-            barrier.Transition.StateAfter  = shaderReadState;
-            commandList->ResourceBarrier(1, &barrier);
+            copies.TransitionTexture(uploadTarget, NativeTextureUse::CopyDestination, NativeTextureUse::ShaderRead);
             textureResource = replayTexture.Get();
             if (cached)
             {
@@ -4486,8 +4623,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             }
             else if (storeVersion)
             {
-                // The lease outlives the copy with the frame; the entry is
-                // staged until its batch submits. A throw fails the recording.
                 frameRetiredUploadLeases.push_back(std::move(storeUpload));
                 const auto* key = storeVersion->get();
                 versionTexturesOpen.push_back(key);
@@ -4502,8 +4637,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                     versionTexturesOpen.pop_back();
                     throw;
                 }
-                // An open entry an expired version left at this address keeps
-                // its key; this upload's storage then lives with the frame.
                 if (!inserted)
                 {
                     versionTexturesOpen.pop_back();
@@ -4516,12 +4649,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                     versionTextureBytes += storeBytes;
                 }
                 versionTextureUploads.fetch_add(1, std::memory_order_relaxed);
-                trimVersionTextures(versionTextureCap);
+                trimVersionTextures();
                 noteVersionTextureBytes();
             }
         }
 
-        // Zeroed whole so a repeated binding compares equal bytewise.
         D3D12_SHADER_RESOURCE_VIEW_DESC srv;
         std::memset(&srv, 0, sizeof(srv));
         srv.Format                        = desc.Format;
@@ -4544,43 +4676,29 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         {
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         }
-        // Cached, stored and owned frame textures carry serials; other
-        // resources rewrite their views each draw.
-        auto&      written = draw.textureDescriptors[slot];
         const auto serial  = cached ? cached->resourceSerial : viewSerial;
-        if (serial && written.serial == serial && std::memcmp(&written.srv, &srv, sizeof(srv)) == 0)
-        {
-            replayDescriptorReuses.fetch_add(1, std::memory_order_relaxed);
+        pendingViews[slot] = { textureResource, srv, serial, desc.MipLevels, desc.DepthOrArraySize == 6 };
+    }
+    D3D12BindingCounters counters = atomicBindingCounters();
 #if REREVVED_DEVELOPER
-            ++textureViewReuses;
+    counters.textureViewReuses  = &textureViewReuses;
+    counters.textureSrvWrites   = &textureSrvWrites;
+    counters.srvTableReuses     = &srvTableReuses;
+    counters.textureSetMemoHits = &textureSetMemoHits;
 #endif
-            continue;
-        }
-#if REREVVED_DEVELOPER
-        textureSrvWrites += 2;
-#endif
-        written.serial     = serial;
-        written.srv        = srv;
-        auto textureHandle = draw.viewCpu;
-        textureHandle.ptr += static_cast<SIZE_T>(3 + slot) * replaySrvStride;
-        device->CreateShaderResourceView(textureResource, &srv, textureHandle);
-
-        auto cubeHandle = draw.viewCpu;
-        cubeHandle.ptr += static_cast<SIZE_T>(3 + textureCount + slot) * replaySrvStride;
-        D3D12_SHADER_RESOURCE_VIEW_DESC cubeSrv = srv;
-        cubeSrv.ViewDimension                   = D3D12_SRV_DIMENSION_TEXTURECUBE;
-        cubeSrv.TextureCube.MostDetailedMip     = 0;
-        cubeSrv.TextureCube.MipLevels           = desc.MipLevels;
-        cubeSrv.TextureCube.ResourceMinLODClamp = 0.0F;
-        if (desc.DepthOrArraySize == 6)
+    const auto                        descriptors  = bindings(counters, frameBatch ? frameBatch->tap : tap);
+    const D3D12_GPU_DESCRIPTOR_HANDLE textureTable = descriptors.BindTextureTable(draw, tableRecorded ? &frameBatch->textureTable : nullptr, pendingViews.data(), textureCount, memoHit);
+    if (tableRecorded && textureSetMemo)
+    {
+        auto& previous     = frameBatch->textureTable;
+        previous.keysValid = keysComplete && !slotUploaded && previous.count == textureCount;
+        if (previous.keysValid && !memoHit)
         {
-            device->CreateShaderResourceView(textureResource, &cubeSrv, cubeHandle);
-        }
-        else
-        {
-            // A null cube SRV keeps the space-2 range bounded and valid for
-            // 2D recipes; the shader never samples that unused dimension.
-            device->CreateShaderResourceView(nullptr, &cubeSrv, cubeHandle);
+            std::copy(slotKeys.begin(), slotKeys.begin() + textureCount, previous.keys.begin());
+            previous.storedSlots   = storedSlots;
+            previous.storedEntries = storedEntries;
+            previous.generation    = textureStoreGeneration;
+            previous.recording     = frameRecordings;
         }
     }
     phaseEnd(PhaseTextures);
@@ -4590,7 +4708,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         const auto& state   = admission ? admission->TextureBindings()[slot].sampler : recipe.samplers.empty() ? recipe.sampler
                                                                                                                : recipe.samplers[slot];
         auto&       sampler = samplers[slot];
-        // Zeroed whole so equal tables compare equal bytewise.
         std::memset(&sampler, 0, sizeof(sampler));
         if (state.anisotropy != 0)
         {
@@ -4616,27 +4733,10 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         std::copy(state.border.begin(), state.border.end(), sampler.BorderColor);
     }
     D3D12_GPU_DESCRIPTOR_HANDLE samplerTable{};
-    if (frameBatch && textureCount && !frameSamplerTable(*frameBatch, samplers.data(), textureCount, samplerTable))
+    if (frameBatch && textureCount && !descriptors.BindFrameSamplerTable(frameBatch->samplers, frameBatch->samplerHeap.Get(), frameSamplerEntries, samplers.data(), textureCount, samplerTable))
         return fail("native frame sampler tables exceed their owner heap");
     if (!frameBatch && textureCount)
-    {
-        const auto samplerStride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-        for (UINT slot = 0; slot < textureCount; ++slot)
-        {
-            const auto bit = std::uint64_t(1) << slot;
-            if ((draw.samplerDescriptorMask & bit) && std::memcmp(&draw.samplerDescriptors[slot], &samplers[slot], sizeof(samplers[slot])) == 0)
-            {
-                replayDescriptorReuses.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            draw.samplerDescriptors[slot] = samplers[slot];
-            draw.samplerDescriptorMask |= bit;
-            auto handle = draw.samplerHeap->GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += static_cast<SIZE_T>(slot) * samplerStride;
-            device->CreateSampler(&samplers[slot], handle);
-        }
-        samplerTable = draw.samplerHeap->GetGPUDescriptorHandleForHeapStart();
-    }
+        samplerTable = descriptors.BindDrawSamplerTable(draw, samplers.data(), textureCount);
 
     // Upload extents stay aligned through last use; arena or slot rewrites wait
     // for their fence.
@@ -4661,7 +4761,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                 return false;
             auto* mapped = frameUploadMapped + frameUploadCursor;
             write(mapped);
-            // Geometry views expose only current bytes; root CBVs have no size.
             if (inputSlot < 3)
                 std::memset(mapped + size, 0, capacity - size);
             countDrawUpload(inputSlot, inputSlot < 3 ? capacity : size);
@@ -4673,7 +4772,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         if (!reused)
         {
             resource.Reset();
-            if (!reserveStorage(StorageDomain::Upload, size, result.error) || !createReplayUploadBuffer(device.Get(), size, resource))
+            if (!createReplayUploadBuffer(device.Get(), size, resource, frameBatch ? frameBatch->tap : tap))
                 return false;
         }
         const auto        capacity = static_cast<std::size_t>(resource->GetDesc().Width);
@@ -4694,22 +4793,49 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         return true;
     };
     phaseEnd(PhaseSamplers);
+
+    enum UploadSplit : std::size_t
+    {
+        SplitConstants,
+        SplitDiagnostics,
+        SplitResidency,
+        SplitVertex,
+        SplitIndex,
+    };
 #if REREVVED_DEVELOPER
-    const auto drawUploadStart = std::chrono::steady_clock::now();
+    const auto                                                                   drawUploadStart = readClock ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::array<std::uint64_t, NativeDrawReplayTimingStats::kUploadSplits.size()> uploadSplit{};
+    auto                                                                         splitClock = drawUploadStart;
+    const auto                                                                   splitMark  = [&](std::size_t kind)
+    {
+        if (!clockTiming)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        uploadSplit[kind] += kSampleWeight * static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - splitClock).count());
+        splitClock = now;
+    };
+#else
+    const auto splitMark = [](std::size_t)
+    {
+    };
+#endif
+#if REREVVED_DEVELOPER
+    std::array<const std::vector<std::uint8_t>*, 3> equalPreviousBlocks{};
 #endif
     const auto makeConstantBuffer = [&](const std::vector<std::uint8_t>& bytes,
                                         ComPtr<ID3D12Resource>&          resource,
                                         std::size_t                      inputSlot)
     {
-        const std::uint32_t size = alignConstantBytes(bytes.size());
-        // A frame draw whose block equals the previous frame draw's, byte for
-        // byte, binds that upload; its zeroed tail matches for an equal size.
-        auto& uploaded = uploadedConstants[inputSlot];
+        const std::uint32_t size     = alignConstantBytes(bytes.size());
+        auto&               uploaded = uploadedConstants[inputSlot];
         if (frameDraw && uploaded.source && uploaded.epoch == frameUploadEpoch && uploaded.source->size() == bytes.size() &&
             (bytes.empty() || std::memcmp(uploaded.source->data(), bytes.data(), bytes.size()) == 0))
         {
             draw.uploadAddresses[inputSlot] = uploaded.address;
-            uploaded.source                 = &bytes;
+#if REREVVED_DEVELOPER
+            equalPreviousBlocks[inputSlot] = uploaded.source;
+#endif
+            uploaded.source = &bytes;
             return true;
         }
         if (!updateDrawUpload(size, [&](std::uint8_t* mapped)
@@ -4729,47 +4855,57 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     if (phaseTiming && frameDraw && recipe.sharedVertexData)
     {
         const auto& owner = recipe.sharedVertexData;
-        // Erasing never rehashes, and a quarter of the table frees each time
-        // it fills, so an insert stays within the reserved buckets.
-        if (uploadedVertexOwners.size() >= kUploadedVertexOwners && !uploadedVertexOwners.contains(owner.get()))
+        if (owner.get() == lastVertexData && !lastVertexOwner.owner_before(owner) && !owner.owner_before(lastVertexOwner))
+            residentGeometry = true;
+        else
         {
-            std::erase_if(uploadedVertexOwners, [](const auto& seen)
-                          {
-                              return seen.second.expired();
-                          });
-            for (auto seen = uploadedVertexOwners.begin(); uploadedVertexOwners.size() > kUploadedVertexOwners * 3 / 4;)
-                seen = uploadedVertexOwners.erase(seen);
+            if (uploadedVertexOwners.size() >= kUploadedVertexOwners && !uploadedVertexOwners.contains(owner.get()))
+            {
+                std::erase_if(uploadedVertexOwners, [](const auto& seen)
+                              {
+                                  return seen.second.expired();
+                              });
+                for (auto seen = uploadedVertexOwners.begin(); uploadedVertexOwners.size() > kUploadedVertexOwners * 3 / 4;)
+                    seen = uploadedVertexOwners.erase(seen);
+            }
+            auto [entry, inserted] = uploadedVertexOwners.try_emplace(owner.get(), owner);
+            const bool sameOwner   = !inserted && !entry->second.owner_before(owner) && !owner.owner_before(entry->second);
+            residentGeometry       = sameOwner;
+            if (!inserted && !sameOwner)
+                entry->second = owner;
+            lastVertexOwner = owner;
+            lastVertexData  = owner.get();
         }
-        auto [entry, inserted] = uploadedVertexOwners.try_emplace(owner.get(), owner);
-        const bool sameOwner   = !inserted && !entry->second.owner_before(owner) && !owner.owner_before(entry->second);
-        residentGeometry       = sameOwner;
-        if (!inserted && !sameOwner)
-            entry->second = owner;
     }
 #endif
+    splitMark(SplitDiagnostics);
     if (!makeConstantBuffer(recipe.vertexConstants, draw.vertexConstants, 0) ||
         !makeConstantBuffer(recipe.pixelConstants, draw.pixelConstants, 1) ||
         !makeConstantBuffer(recipe.sharedConstants, draw.sharedConstants, 2))
     {
         return fail("could not update replay stage constant buffers");
     }
+    splitMark(SplitConstants);
 #if REREVVED_DEVELOPER
     if (phaseTiming && frameDraw && frameBatch)
     {
         const std::array<const std::vector<std::uint8_t>*, 3> blocks{ &recipe.vertexConstants, &recipe.pixelConstants, &recipe.sharedConstants };
         for (std::size_t stage = 0; stage < blocks.size(); ++stage)
         {
-            // Salted by stage and kept nonzero, the table's empty mark.
             const auto& bytes = *blocks[stage];
-            const auto  hash  = (XXH3_64bits(bytes.data(), bytes.size()) ^ ((stage + 1) * 0x9E3779B97F4A7C15ULL)) | 1;
+            const auto  hash  = equalPreviousBlocks[stage] && equalPreviousBlocks[stage] == chunkPreviousBlocks[stage] && chunkPreviousConstants[stage]
+                                    ? chunkPreviousConstants[stage]
+                                    : (XXH3_64bits(bytes.data(), bytes.size()) ^ ((stage + 1) * 0x9E3779B97F4A7C15ULL)) | 1;
             const auto  size  = alignConstantBytes(bytes.size());
             if (chunkPreviousConstants[stage] == hash)
                 repeatPreviousBytes[stage] += size;
             if (noteChunkConstant(hash))
                 repeatChunkBytes[stage] += size;
             chunkPreviousConstants[stage] = hash;
+            chunkPreviousBlocks[stage]    = &bytes;
         }
     }
+    splitMark(SplitDiagnostics);
 #endif
 
     // The draw's residency outcome publishes with its recording, but the
@@ -4780,14 +4916,19 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         bool          hit = false, miss = false, copied = false, published = false;
         std::uint64_t bytes    = 0;
         int           fallback = -1;
+        bool          indexHit = false, indexMiss = false, indexCopied = false;
+        std::uint64_t indexBytes    = 0;
+        int           indexFallback = -1;
 
         ~ResidencyDraw()
         {
 #if REREVVED_DEVELOPER
             if (copied && !published)
                 renderer.residentUploadFailures.fetch_add(1, std::memory_order_relaxed);
+            if (indexCopied && !published)
+                renderer.residentIndexUploadFailures.fetch_add(1, std::memory_order_relaxed);
 #endif
-            if (renderer.vertexResidency)
+            if (renderer.vertexResidency || renderer.indexResidency)
                 renderer.publishVertexResidency();
         }
     } residency{ *this };
@@ -4825,9 +4966,9 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         else if (residencyPlan.kind == vertex_residency::Decision::Kind::Fallback)
             residency.fallback = static_cast<int>(residencyPlan.reason);
     }
+    splitMark(SplitResidency);
     if (!residency.hit)
     {
-        // The staging write is the ordinary upload; a miss then copies it.
         const auto stagingOffset   = frameUploadCursor;
         auto*      stagingResource = frameUploadArena ? frameUploadArena.buffer().resource.Get() : nullptr;
         const bool staged          = !(residencyPlan.kind == vertex_residency::Decision::Kind::Miss && residencyStagingFault.exchange(0, std::memory_order_relaxed)) &&
@@ -4837,6 +4978,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                                                       },
                                                       draw.vertexBuffer,
                                                       3);
+        splitMark(SplitVertex);
         if (!staged)
         {
             if (residencyPlan.kind == vertex_residency::Decision::Kind::Miss)
@@ -4850,13 +4992,12 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         }
         if (residencyPlan.kind == vertex_residency::Decision::Kind::Miss)
         {
-            ID3D12Resource* chunk      = residencyChunks[residencyPlan.where.chunk].Get();
-            const auto      transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after, bool postCopy = false)
+            const NativeBufferRef chunk{ residencyChunks[residencyPlan.where.chunk].Get() };
+            forgetList();
+            NativeD3D12CopyRecorder copies(commandList.Get());
+            const auto              transition = [&](NativeBufferUse before, NativeBufferUse after, bool postCopy = false)
             {
-                D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition = { chunk, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
-                commandList->ResourceBarrier(1, &barrier);
+                copies.TransitionBuffer(chunk, before, after);
                 if (postCopy)
                     residencyBarriers.fetch_add(1, std::memory_order_relaxed);
             };
@@ -4864,11 +5005,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             // read or wrote must transition first.
             if (vertexResidency->NeedsPreCopyBarrier(vertexBatch, residencyPlan.where.chunk))
             {
-                transition(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+                transition(NativeBufferUse::VertexConstant, NativeBufferUse::CopyDestination);
                 residencyPreBarriers.fetch_add(1, std::memory_order_relaxed);
             }
-            commandList->CopyBufferRegion(chunk, residencyPlan.where.offset, stagingResource, stagingOffset, residencyPlan.length);
-            transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
+            copies.CopyBuffer({ chunk, { stagingResource }, residencyPlan.where.offset, stagingOffset, residencyPlan.length });
+            transition(NativeBufferUse::CopyDestination, NativeBufferUse::VertexConstant, true);
             residency.copied = true;
             if (vertexResidency->Commit(residencyPlan, vertexBatch))
             {
@@ -4879,31 +5020,89 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             }
         }
     }
-    const auto indexByteCount = recipe.indexSpan().size() * sizeof(std::uint32_t);
-    if (!updateDrawUpload(indexByteCount, [&](std::uint8_t* mapped)
-                          {
-                              if constexpr (std::endian::native == std::endian::little)
-                                  std::memcpy(mapped, recipe.indexSpan().data(), indexByteCount);
-                              else
-                                  for (std::size_t index = 0; index < recipe.indexSpan().size(); ++index)
-                                  {
-                                      const std::uint32_t value = recipe.indexSpan()[index];
-                                      mapped[index * 4 + 0]     = static_cast<std::uint8_t>(value);
-                                      mapped[index * 4 + 1]     = static_cast<std::uint8_t>(value >> 8);
-                                      mapped[index * 4 + 2]     = static_cast<std::uint8_t>(value >> 16);
-                                      mapped[index * 4 + 3]     = static_cast<std::uint8_t>(value >> 24);
-                                  }
-                          },
-                          draw.indexBuffer,
-                          4))
+    splitMark(SplitResidency);
+    const auto                 indexByteCount = recipe.indexSpan().size() * sizeof(std::uint32_t);
+    vertex_residency::Decision indexPlan;
+    if (indexResidency)
     {
-        return fail("could not update replay index buffer");
+        vertex_residency::IndexRequest request;
+        request.owner      = recipe.sharedIndices ? &recipe.sharedIndices : nullptr;
+        request.length     = indexByteCount;
+        request.generation = indexResidencyGeneration;
+        request.variant    = vertex_residency::kIndexVariantR32Little;
+        request.batch      = vertexBatch;
+        request.frameDraw  = frameDraw != nullptr;
+        request.frameBatch = frameBatch != nullptr;
+        indexPlan          = indexResidency->Plan(request, [this]
+                                                  {
+                                             return residencyCompleted();
+                                                  });
+        if (indexPlan.kind == vertex_residency::Decision::Kind::Hit)
+        {
+            draw.uploadAddresses[4] = indexChunkAddresses[indexPlan.where.chunk] + indexPlan.where.offset;
+            residency.indexHit      = true;
+            residency.indexBytes    = indexPlan.length;
+        }
+        else if (indexPlan.kind == vertex_residency::Decision::Kind::Fallback)
+            residency.indexFallback = static_cast<int>(indexPlan.reason);
     }
+    else if (indexInitFailed)
+        residency.indexFallback = static_cast<int>(vertex_residency::Reason::DisabledAfterInitFailure);
+    if (!residency.indexHit)
+    {
+        const auto stagingOffset   = frameUploadCursor;
+        auto*      stagingResource = frameUploadArena ? frameUploadArena.buffer().resource.Get() : nullptr;
+        if (!updateDrawUpload(indexByteCount, [&](std::uint8_t* mapped)
+                              {
+                                  if constexpr (std::endian::native == std::endian::little)
+                                      std::memcpy(mapped, recipe.indexSpan().data(), indexByteCount);
+                                  else
+                                      for (std::size_t index = 0; index < recipe.indexSpan().size(); ++index)
+                                      {
+                                          const std::uint32_t value = recipe.indexSpan()[index];
+                                          mapped[index * 4 + 0]     = static_cast<std::uint8_t>(value);
+                                          mapped[index * 4 + 1]     = static_cast<std::uint8_t>(value >> 8);
+                                          mapped[index * 4 + 2]     = static_cast<std::uint8_t>(value >> 16);
+                                          mapped[index * 4 + 3]     = static_cast<std::uint8_t>(value >> 24);
+                                      }
+                              },
+                              draw.indexBuffer,
+                              4))
+        {
+            if (indexPlan.kind == vertex_residency::Decision::Kind::Miss)
+            {
+                indexResidency->Abandon(indexPlan);
+#if REREVVED_DEVELOPER
+                residentIndexUploadFailures.fetch_add(1, std::memory_order_relaxed);
+#endif
+            }
+            return fail("could not update replay index buffer");
+        }
+        if (indexPlan.kind == vertex_residency::Decision::Kind::Miss)
+        {
+            const NativeBufferRef chunk{ indexChunks[indexPlan.where.chunk].Get() };
+            forgetList();
+            NativeD3D12CopyRecorder copies(commandList.Get());
+            if (indexResidency->NeedsPreCopyBarrier(vertexBatch, indexPlan.where.chunk))
+                copies.TransitionBuffer(chunk, NativeBufferUse::Index, NativeBufferUse::CopyDestination);
+            copies.CopyBuffer({ chunk, { stagingResource }, indexPlan.where.offset, stagingOffset, indexPlan.length });
+            copies.TransitionBuffer(chunk, NativeBufferUse::CopyDestination, NativeBufferUse::Index);
+            residency.indexCopied = true;
+            if (indexResidency->Commit(indexPlan, vertexBatch))
+            {
+                draw.uploadAddresses[4] = indexChunkAddresses[indexPlan.where.chunk] + indexPlan.where.offset;
+                residency.indexMiss     = true;
+                residency.indexBytes    = indexPlan.length;
+            }
+        }
+    }
+    splitMark(SplitIndex);
 
 #if REREVVED_DEVELOPER
     if (residentGeometry)
         residentBytes = { recipe.vertexBytes().size(), indexByteCount };
-    replayDrawUploadNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - drawUploadStart).count()), std::memory_order_relaxed);
+    if (readClock)
+        replayDrawUploadNanoseconds.fetch_add((phaseTiming ? kSampleWeight : 1) * static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - drawUploadStart).count()), std::memory_order_relaxed);
 #endif
     phaseEnd(PhaseDrawUpload);
 
@@ -4928,10 +5127,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                 sizeof(resolveSample3Constants));
     if (!replayCopyConstants)
     {
-        if (!reserveStorage(StorageDomain::Upload, initConstantBytes.size(), result.error) || !createReplayUploadBuffer(device.Get(),
-                                                                                                                        initConstantBytes.data(),
-                                                                                                                        initConstantBytes.size(),
-                                                                                                                        replayCopyConstants))
+        if (!createReplayUploadBuffer(device.Get(),
+                                      initConstantBytes.data(),
+                                      initConstantBytes.size(),
+                                      replayCopyConstants,
+                                      frameBatch ? frameBatch->tap : tap))
         {
             return fail("could not create replay copy constants");
         }
@@ -4939,10 +5139,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     }
     if (readback && !replayResolveConstants)
     {
-        if (!reserveStorage(StorageDomain::Upload, resolveConstantBytes.size(), result.error) || !createReplayUploadBuffer(device.Get(),
-                                                                                                                           resolveConstantBytes.data(),
-                                                                                                                           resolveConstantBytes.size(),
-                                                                                                                           replayResolveConstants))
+        if (!createReplayUploadBuffer(device.Get(),
+                                      resolveConstantBytes.data(),
+                                      resolveConstantBytes.size(),
+                                      replayResolveConstants,
+                                      frameBatch ? frameBatch->tap : tap))
         {
             return fail("could not create replay resolve constants");
         }
@@ -4950,10 +5151,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     }
     if (readback && !replayResolveConstantsSample3)
     {
-        if (!reserveStorage(StorageDomain::Upload, resolveSample3ConstantBytes.size(), result.error) || !createReplayUploadBuffer(device.Get(),
-                                                                                                                                  resolveSample3ConstantBytes.data(),
-                                                                                                                                  resolveSample3ConstantBytes.size(),
-                                                                                                                                  replayResolveConstantsSample3))
+        if (!createReplayUploadBuffer(device.Get(),
+                                      resolveSample3ConstantBytes.data(),
+                                      resolveSample3ConstantBytes.size(),
+                                      replayResolveConstantsSample3,
+                                      frameBatch ? frameBatch->tap : tap))
         {
             return fail("could not create replay sample-3 constants");
         }
@@ -4966,11 +5168,11 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     {
         D3D12_CPU_DESCRIPTOR_HANDLE handle = rtvStart;
         handle.ptr += static_cast<SIZE_T>(index) * replayRtvStride;
-        device->CreateRenderTargetView(replayColorTargets[index].Get(), nullptr, handle);
-    }
+        [[maybe_unused]] const bool written = writeColorRtv(static_cast<std::uint32_t>(index), replayColorTargets[index].Get(), handle);
 #if REREVVED_DEVELOPER
-    drawRtvWrites += replayColorTargets.size();
+        drawRtvWrites += written ? 1 : 0;
 #endif
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE resolvedRtv = rtvStart;
     resolvedRtv.ptr += static_cast<SIZE_T>(4) * replayRtvStride;
     if (readback)
@@ -4985,12 +5187,13 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     initialSrv.Texture2D.MipLevels     = 1;
     D3D12_CPU_DESCRIPTOR_HANDLE srvStart =
         draw.viewCpu;
-    // Helper views are written only for the helper passes that bind them.
     if (initializeFromSamples)
     {
+        descriptors.ObserveHelperView(draw, srvStart, replayInitialSample0.Get(), &initialSrv);
         device->CreateShaderResourceView(replayInitialSample0.Get(), &initialSrv, srvStart);
         D3D12_CPU_DESCRIPTOR_HANDLE sample1Srv = srvStart;
         sample1Srv.ptr += static_cast<SIZE_T>(replaySrvStride);
+        descriptors.ObserveHelperView(draw, sample1Srv, replayInitialSample1.Get(), &initialSrv);
         device->CreateShaderResourceView(replayInitialSample1.Get(), &initialSrv, sample1Srv);
     }
     if (readback || gamma)
@@ -5003,29 +5206,25 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         msaaSrv.Shader4ComponentMapping       = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         D3D12_CPU_DESCRIPTOR_HANDLE targetSrv = srvStart;
         targetSrv.ptr += static_cast<SIZE_T>(2) * replaySrvStride;
+        descriptors.ObserveHelperView(draw, targetSrv, replayColorTargets[0].Get(), &msaaSrv);
         device->CreateShaderResourceView(replayColorTargets[0].Get(), &msaaSrv, targetSrv);
     }
 
-    const auto transitionTexture = [&](ID3D12Resource*       resource,
-                                       D3D12_RESOURCE_STATES before,
-                                       D3D12_RESOURCE_STATES after)
+    NativeD3D12CopyRecorder copies(commandList.Get());
+    const auto              transitionTexture = [&](ID3D12Resource*  resource,
+                                                    NativeTextureUse before,
+                                                    NativeTextureUse after)
     {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource   = resource;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore = before;
-        barrier.Transition.StateAfter  = after;
-        commandList->ResourceBarrier(1, &barrier);
+        copies.TransitionTexture({ resource }, before, after);
     };
     if (initializeFromSamples)
     {
         transitionTexture(replayInitialSample0.Get(),
-                          D3D12_RESOURCE_STATE_COPY_DEST,
-                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                          NativeTextureUse::CopyDestination,
+                          NativeTextureUse::PixelShaderRead);
         transitionTexture(replayInitialSample1.Get(),
-                          D3D12_RESOURCE_STATE_COPY_DEST,
-                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                          NativeTextureUse::CopyDestination,
+                          NativeTextureUse::PixelShaderRead);
     }
 
     D3D12_VIEWPORT fullTargetViewport{ 0.0F,
@@ -5048,10 +5247,24 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                                   recipe.scissor.top,
                                   recipe.scissor.right,
                                   recipe.scissor.bottom };
-    commandList->RSSetViewports(1, &fullTargetViewport);
-    commandList->RSSetScissorRects(1, &fullTargetScissor);
-    commandList->SetGraphicsRootSignature(replayCopyRootSignature.Get());
-    bindDrawHeaps(commandList.Get(), draw);
+    const bool     helperPass = initializeFromSamples || ((recipe.depth.enabled || recipe.stencil.enabled) && !replayDepthInitialized && !recipe.depth.initialSamples.empty());
+    if (helperPass || readback || gamma != nullptr)
+        draw.nullCubeViews.fill({});
+    if (!skipDeadDrawSetup || helperPass)
+    {
+        forgetList();
+        commandList->RSSetViewports(1, &fullTargetViewport);
+        commandList->RSSetScissorRects(1, &fullTargetScissor);
+        commandList->SetGraphicsRootSignature(replayCopyRootSignature.Get());
+    }
+    if (!skipDeadDrawSetup || helperPass || draw.srvHeap)
+    {
+        if (draw.srvHeap && listState)
+            listState->InvalidateRootArguments();
+        bindDrawHeaps(commandList.Get(), draw);
+    }
+    if (!preserveTargets)
+        forgetList();
     D3D12_CPU_DESCRIPTOR_HANDLE targetRtvs[4];
     for (std::size_t index = 0; index < 4; ++index)
     {
@@ -5091,16 +5304,18 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                     return fail("could not create replay DSV heap");
                 ++replayDescriptorHeapCreations;
             }
-            D3D12_RESOURCE_DESC desc = replayColorTargets[0]->GetDesc();
-            desc.Format              = DXGI_FORMAT_R24G8_TYPELESS;
-            desc.Flags               = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            auto desc              = *NativeTextureDescOf(replayColorTargets[0]->GetDesc());
+            desc.format            = NativeTextureFormat::Depth24Stencil8;
+            desc.usage             = kNativeTextureDepthTarget;
+            desc.initialUse        = NativeTextureInitialUse::DepthTarget;
+            const auto depthFormat = NativeResourceFormatD3D12(desc.format);
             if (frameAttachmentCaching)
-                activateFrameDepthAttachment(frameKey({ recipe.width, recipe.height, recipe.sampleCount, desc.Format }));
+                activateFrameDepthAttachment(frameKey({ recipe.width, recipe.height, recipe.sampleCount, depthFormat }));
             if (replayDepthTarget)
             {
                 const auto previous = replayDepthTarget->GetDesc();
-                if (previous.Width != desc.Width || previous.Height != desc.Height ||
-                    previous.Format != desc.Format || previous.SampleDesc.Count != desc.SampleDesc.Count)
+                if (previous.Width != desc.width || previous.Height != desc.height ||
+                    previous.Format != depthFormat || previous.SampleDesc.Count != desc.sampleCount)
                 {
                     returnPooled(attachmentPool, replayDepthTarget);
                 }
@@ -5113,13 +5328,13 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             }
             else
             {
-                D3D12_HEAP_PROPERTIES heap{};
-                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-                if (!reserveStorage(StorageDomain::Attachment, device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes, result.error))
-                    return result;
+                const auto request = MakeD3D12TextureRequest(desc);
+                noteAttachmentStorage();
                 const auto started = DevNow();
-                hr                 = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&replayDepthTarget));
+                hr                 = CreateD3D12Texture(device.Get(), castingDevice.Get(), request, replayDepthTarget, nullptr);
                 countAttachmentCreate(started);
+                if (SUCCEEDED(hr))
+                    ReportD3D12TextureCreated(frameBatch ? frameBatch->tap : tap, request);
                 if (FAILED(hr))
                 {
                     return fail("could not create replay D24 depth target");
@@ -5132,6 +5347,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             depthDsv          = replayDsvHeap->GetCPUDescriptorHandleForHeapStart();
             device->CreateDepthStencilView(replayDepthTarget.Get(), &dsv, depthDsv);
             replayDsvResource = replayDepthTarget.Get();
+            forgetList();
             commandList->ClearDepthStencilView(depthDsv,
                                                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
                                                recipe.depth.initialClear,
@@ -5163,6 +5379,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             depthSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             auto handle                      = srvStart;
             handle.ptr += static_cast<SIZE_T>(depthSrvBase + 2) * replaySrvStride;
+            descriptors.ObserveHelperView(draw, handle, replayDepthTarget.Get(), &depthSrv);
             device->CreateShaderResourceView(replayDepthTarget.Get(), &depthSrv, handle);
         }
 
@@ -5170,6 +5387,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         {
             if (!helper->depthCopy[0] || !helper->depthCopy[1])
                 return fail("could not create replay depth initialization pipeline");
+            forgetList();
             commandList->OMSetRenderTargets(0, nullptr, FALSE, &depthDsv);
             for (std::size_t plane = 0; plane < 2; ++plane)
             {
@@ -5177,9 +5395,10 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
                 const std::vector<std::uint8_t> bytes(first, first + outputPlaneBytes);
                 if (!makeRowUpload(bytes, replayInitialDepth[plane], replayInitialDepthUpload[plane]))
                     return fail("could not upload replay initial depth samples");
-                transitionTexture(replayInitialDepth[plane].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                transitionTexture(replayInitialDepth[plane].Get(), NativeTextureUse::CopyDestination, NativeTextureUse::PixelShaderRead);
                 auto handle = srvStart;
                 handle.ptr += (depthSrvBase + plane) * replaySrvStride;
+                descriptors.ObserveHelperView(draw, handle, replayInitialDepth[plane].Get(), &initialSrv);
                 device->CreateShaderResourceView(replayInitialDepth[plane].Get(), &initialSrv, handle);
                 auto gpuHandle = draw.viewGpu;
                 gpuHandle.ptr += (depthSrvBase + plane) * replaySrvStride;
@@ -5198,156 +5417,90 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
 
     const auto*               preparedState = admission && recipe.shaderVersion ? &admission->PipelineStateKey() : nullptr;
     std::vector<std::uint8_t> guestPipelineKey;
+    auto&                     guestPipelineState = guestPipelineStateScratch;
+    guestPipelineState.clear();
     if (!preparedState)
+        AppendNativeGuestPipelineStateKey(guestPipelineState, recipe, textureCount);
+    ID3D12PipelineState*                 guestPipeline  = nullptr;
+    auto&                                guestPipelines = frameDraw ? frameGuestPipelineCache : replayGuestPipelineCache;
+    auto&                                guestHints     = frameDraw ? frameGuestPipelineHints : replayGuestPipelineHints;
+    std::optional<GuestPipelineIdentity> identity;
+    if (!preparedState && recipe.sharedVertexShaderDxil && (recipe.sharedPixelShaderDxil || recipe.pixelShaderDxil.empty()))
+        identity = GuestPipelineIdentity{ GuestPipelineHints::Tag(recipe.sharedVertexShaderDxil.get(), recipe.sharedPixelShaderDxil.get(), XXH3_64bits(guestPipelineState.data(), guestPipelineState.size())), &recipe.sharedVertexShaderDxil, &recipe.sharedPixelShaderDxil };
+    const auto hinted = [&](const IndexedGuestPipelineEntry& entry)
     {
-        const auto keyCapacity = replayGuestPipelineKeyCapacity(recipe);
-        // The packet keeps its peak temporary key charged even after a miss
-        // moves a key into the cache. Synthetic helpers may exceed that peak.
-        const bool reservedKey = frameDraw && recordingFrameLease && keyCapacity <= ownedRecordingLegacyKeyCapacity;
-        if (!reservedKey && !reserveStorage(StorageDomain::Owned, keyCapacity, result.error))
-            return result;
-    }
-    std::vector<std::uint8_t> guestPipelineState;
-    if (!preparedState)
-        appendReplayGuestPipelineState(guestPipelineState, recipe, colorFormat, textureCount);
-    ID3D12PipelineState* guestPipeline  = nullptr;
-    auto&                guestPipelines = frameDraw ? frameGuestPipelineCache : replayGuestPipelineCache;
-    for (auto& entry : guestPipelines)
+        return !entry.shaderVersion && entry.key.size() == 2 * sizeof(std::uint64_t) + recipe.vertexShaderBytes().size() + recipe.pixelShaderBytes().size() + guestPipelineState.size() &&
+               std::equal(guestPipelineState.begin(), guestPipelineState.end(), entry.key.end() - guestPipelineState.size());
+    };
+    const auto matches = [&](const IndexedGuestPipelineEntry& entry)
     {
-        bool matches = false;
-        if (preparedState)
-        {
-            if (entry.shaderVersion && entry.state == *preparedState)
-            {
-                const auto& vertex       = recipe.shaderVersion->VertexBytecode();
-                const auto& pixel        = recipe.shaderVersion->PixelBytecode();
-                const auto& cachedVertex = entry.shaderVersion->VertexBytecode();
-                const auto& cachedPixel  = entry.shaderVersion->PixelBytecode();
-                matches                  = (vertex == cachedVertex && pixel == cachedPixel) ||
-                                           (*vertex == *cachedVertex && *pixel == *cachedPixel);
-            }
-        }
-        else
-            matches = !entry.shaderVersion && replayGuestPipelineKeyMatches(entry.key, recipe.vertexShaderBytes(), recipe.pixelShaderBytes(), guestPipelineState);
-        if (matches)
-        {
-            guestPipeline       = entry.pipeline.Get();
-            entry.lastUsed      = frameRecordings;
-            entry.lastUsedFence = nextFenceValue;
-            break;
-        }
+        if (!preparedState)
+            return !entry.shaderVersion && replayGuestPipelineKeyMatches(entry.key, recipe.vertexShaderBytes(), recipe.pixelShaderBytes(), guestPipelineState);
+        if (!entry.shaderVersion || !(entry.state == *preparedState))
+            return false;
+        const auto& vertex       = recipe.shaderVersion->VertexBytecode();
+        const auto& pixel        = recipe.shaderVersion->PixelBytecode();
+        const auto& cachedVertex = entry.shaderVersion->VertexBytecode();
+        const auto& cachedPixel  = entry.shaderVersion->PixelBytecode();
+        return (vertex == cachedVertex && pixel == cachedPixel) || (*vertex == *cachedVertex && *pixel == *cachedPixel);
+    };
+    std::uint64_t lookupSteps = 0;
+    const auto    found       = FindGuestPipelineEntry(guestPipelines, guestHints, identity ? &*identity : nullptr, hinted, matches, lookupSteps);
+#if REREVVED_DEVELOPER
+    pipelineLookupSteps += lookupSteps;
+#endif
+    if (found != kNoGuestPipelineEntry)
+    {
+        auto& entry         = guestPipelines[found];
+        guestPipeline       = entry.pipeline.Get();
+        entry.lastUsed      = frameRecordings;
+        entry.lastUsedFence = nextFenceValue;
     }
     if (!guestPipeline)
     {
         if (!preparedState)
-            guestPipelineKey = makeReplayGuestPipelineKey(recipe, colorFormat, textureCount);
-        std::uint64_t ownerGrowth = 0;
-        if (recipe.shaderVersion && !(recordingRecipeCharged && recordingFrameLease) && !directStream)
-        {
-            if (!ensureOwnerHeap(detail::ForecastOwnerSet(ownedScanCeiling).peak, result.error))
-                return result;
-            detail::OwnerSet owners(detail::OwnedAllocator<const void*>{ &ownedHeap });
-            retainedStorageBytes(StorageDomain::Owned, &owners);
-            detail::OwnedCollector collector{ owners, nullptr, ownedScanCeiling };
-            collector(recipe.shaderVersion.get(), sizeof(NativeDrawReplayShaderVersion));
-            for (const auto& bytecode : { recipe.shaderVersion->VertexBytecode(), recipe.shaderVersion->PixelBytecode() })
-                collector(bytecode.get(), sizeof(*bytecode) + bytecode->capacity());
-            ownerGrowth = collector.bytes;
-        }
-        const auto growth = guestPipelines.size() == guestPipelines.capacity()
-                                ? (guestPipelines.size() + 1) * sizeof(ReplayGuestPipelineCacheEntry)
-                                : 0;
-        if (!reserveStorage(StorageDomain::Owned, detail::OwnedAdd(ownerGrowth, detail::OwnedAdd(guestPipelineKey.capacity(), growth)), result.error))
-            return result;
+            guestPipelineKey = makeReplayGuestPipelineKey(recipe, textureCount);
         if (guestPipelines.size() == guestPipelines.capacity())
             guestPipelines.reserve(guestPipelines.size() + 1);
-        std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements(recipe.vertexAttributeCount);
-        for (std::uint32_t attribute = 0; attribute < recipe.vertexAttributeCount; ++attribute)
-        {
-            inputElements[attribute] = { "TEXCOORD", attribute, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, attribute * 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
-        }
-        D3D12_BLEND_DESC drawBlend{};
-        drawBlend.AlphaToCoverageEnable  = recipe.blend.alphaToCoverage ? TRUE : FALSE;
-        drawBlend.IndependentBlendEnable = recipe.extraTargetCount ? TRUE : FALSE;
-        // A single-target draw repeats RT0's blend; an MRT draw blends RT1..
-        // from its extras and leaves the scratch slots unwritten.
-        NativeDrawReplayBlendState unusedBlend;
-        unusedBlend.writeMask = 0;
-        for (std::size_t index = 0; index < std::size(drawBlend.RenderTarget); ++index)
-        {
-            const auto& blend                 = !recipe.extraTargetCount || index == 0 ? recipe.blend
-                                                : index <= recipe.extraTargetCount     ? recipe.extraTargets[index - 1].blend
-                                                                                       : unusedBlend;
-            auto&       targetBlend           = drawBlend.RenderTarget[index];
-            targetBlend.BlendEnable           = blend.enabled ? TRUE : FALSE;
-            targetBlend.SrcBlend              = mapBlendFactor(blend.sourceColor);
-            targetBlend.DestBlend             = mapBlendFactor(blend.destinationColor);
-            targetBlend.BlendOp               = mapBlendOp(blend.colorOp);
-            targetBlend.SrcBlendAlpha         = mapBlendFactor(blend.sourceAlpha);
-            targetBlend.DestBlendAlpha        = mapBlendFactor(blend.destinationAlpha);
-            targetBlend.BlendOpAlpha          = mapBlendOp(blend.alphaOp);
-            targetBlend.RenderTargetWriteMask = blend.writeMask;
-        }
-        D3D12_RASTERIZER_DESC drawRaster{};
-        drawRaster.FillMode              = D3D12_FILL_MODE_SOLID;
-        drawRaster.CullMode              = static_cast<D3D12_CULL_MODE>(recipe.rasterizer.cull + 1);
-        drawRaster.FrontCounterClockwise = recipe.rasterizer.frontCounterClockwise;
-        drawRaster.DepthClipEnable       = recipe.rasterizer.depthClip ? TRUE : FALSE;
-        drawRaster.MultisampleEnable     = TRUE;
-        D3D12_DEPTH_STENCIL_DESC drawDepth{};
-        drawDepth.DepthEnable      = recipe.depth.enabled;
-        drawDepth.DepthWriteMask   = recipe.depth.writeEnabled ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-        drawDepth.DepthFunc        = static_cast<D3D12_COMPARISON_FUNC>(recipe.depth.compare);
-        drawDepth.StencilEnable    = recipe.stencil.enabled;
-        drawDepth.StencilReadMask  = recipe.stencil.readMask;
-        drawDepth.StencilWriteMask = recipe.stencil.writeMask;
-        const auto stencilFace     = [](const NativeDrawReplayStencilState::Face& face)
-        {
-            return D3D12_DEPTH_STENCILOP_DESC{ static_cast<D3D12_STENCIL_OP>(face.fail),
-                                               static_cast<D3D12_STENCIL_OP>(face.depthFail),
-                                               static_cast<D3D12_STENCIL_OP>(face.pass),
-                                               static_cast<D3D12_COMPARISON_FUNC>(face.compare) };
-        };
-        drawDepth.FrontFace = stencilFace(recipe.stencil.front);
-        drawDepth.BackFace  = stencilFace(recipe.stencil.back);
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC drawPso{};
-        drawPso.pRootSignature = replayDrawRootSignatures[textureCount].Get();
-        drawPso.VS             = { recipe.vertexShaderBytes().data(), recipe.vertexShaderBytes().size() };
-        // A depth-only recipe binds no pixel shader; its color writes are masked.
-        if (!recipe.depthOnly)
-            drawPso.PS = { recipe.pixelShaderBytes().data(), recipe.pixelShaderBytes().size() };
-        drawPso.BlendState            = drawBlend;
-        drawPso.SampleMask            = NativeRasterSampleMask(recipe.schemaVersion, recipe.sampleCount, recipe.sampleMask);
-        drawPso.RasterizerState       = drawRaster;
-        drawPso.DepthStencilState     = drawDepth;
-        drawPso.DSVFormat             = recipe.depth.enabled || recipe.stencil.enabled ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
-        drawPso.InputLayout           = { inputElements.data(), static_cast<UINT>(inputElements.size()) };
-        drawPso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        drawPso.NumRenderTargets      = 4;
-        drawPso.SampleDesc            = { recipe.sampleCount, 0 };
-        for (auto& format : drawPso.RTVFormats)
-        {
-            format = DXGI_FORMAT_UNKNOWN;
-        }
-        for (std::uint32_t index = 0; index < 4; ++index)
-        {
-            drawPso.RTVFormats[index] = mapTargetFormat(NativeRenderFrameSlotFormat(drawTarget, index));
-        }
+        std::array<NativeDrawReplayTargetFormat, 4> slotFormats;
+        for (std::uint32_t index = 0; index < slotFormats.size(); ++index)
+            slotFormats[index] = NativeRenderFrameSlotFormat(drawTarget, index);
+        const auto                  pipelineState = MakeNativeGuestPipelineDesc(recipe, textureCount, slotFormats);
+        NativeD3D12GraphicsPipeline pipelineDescription;
+        BuildNativeGraphicsPipelineD3D12(replayDrawRootSignatures[textureCount].Get(), pipelineState, pipelineDescription);
         if (replayInfoQueue)
         {
             replayInfoQueue->ClearStoredMessages();
         }
         ComPtr<ID3D12PipelineState> pipeline;
 #if REREVVED_DEVELOPER
-        if (replayPipelineTiming.load(std::memory_order_relaxed))
         {
             const auto pipelineStart = std::chrono::steady_clock::now();
-            hr                       = device->CreateGraphicsPipelineState(&drawPso, IID_PPV_ARGS(&pipeline));
-            replayPipelineNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pipelineStart).count()), std::memory_order_relaxed);
+            hr                       = CreateNativeGraphicsPipelineD3D12(device.Get(), pipelineDescription, pipeline);
+            const auto elapsed       = std::chrono::steady_clock::now() - pipelineStart;
+            if (replayPipelineTiming.load(std::memory_order_relaxed))
+                replayPipelineNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()), std::memory_order_relaxed);
+            if (elapsed > std::chrono::milliseconds(20))
+            {
+                const auto hash = [](std::span<const std::uint8_t> bytes)
+                {
+                    std::uint64_t value = 1469598103934665603ULL;
+                    for (const auto byte : bytes)
+                        value = (value ^ byte) * 1099511628211ULL;
+                    return value;
+                };
+                REXLOG_INFO("Native pipeline creation {:.1f} ms: vs={:016x} ({} B) ps={:016x} ({} B) textures={}",
+                            std::chrono::duration<double, std::milli>(elapsed).count(),
+                            hash(recipe.vertexShaderBytes()),
+                            recipe.vertexShaderBytes().size(),
+                            recipe.depthOnly ? 0 : hash(recipe.pixelShaderBytes()),
+                            recipe.depthOnly ? 0 : recipe.pixelShaderBytes().size(),
+                            textureCount);
+            }
         }
-        else
+#else
+        hr = CreateNativeGraphicsPipelineD3D12(device.Get(), pipelineDescription, pipeline);
 #endif
-            hr = device->CreateGraphicsPipelineState(&drawPso, IID_PPV_ARGS(&pipeline));
         if (FAILED(hr))
         {
             REXLOG_ERROR("Native D3D12 replay guest-DXIL pipeline creation failed: "
@@ -5356,52 +5509,145 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             drainReplayInfoQueue("guest-DXIL PSO");
             return fail("could not create replay guest-DXIL pipeline");
         }
+        detail::ReportNativePipelineCreated(frameBatch ? frameBatch->tap : tap, pipelineDescription.pso, textureCount);
         ++replayPipelineCreations;
         if (!frameDraw && guestPipelines.size() >= kMaxReplayGuestPipelineEntries)
         {
             pipelineCacheBytes.fetch_sub(guestPipelines.front().OwnedBytes(), std::memory_order_relaxed);
             guestPipelines.erase(guestPipelines.begin());
         }
-        guestPipelines.push_back({ std::move(guestPipelineKey),
-                                   preparedState ? *preparedState : NativeDrawReplayPipelineStateKey{},
-                                   preparedState ? recipe.shaderVersion : nullptr,
-                                   std::move(pipeline),
-                                   frameRecordings,
-                                   nextFenceValue });
+        guestPipelines.push_back({ { std::move(guestPipelineKey),
+                                     preparedState ? *preparedState : NativeDrawReplayPipelineStateKey{},
+                                     preparedState ? recipe.shaderVersion : nullptr,
+                                     std::move(pipeline),
+                                     frameRecordings,
+                                     nextFenceValue },
+                                   ++guestPipelineSerial });
         pipelineCacheBytes.fetch_add(guestPipelines.back().OwnedBytes(), std::memory_order_relaxed);
         guestPipeline = guestPipelines.back().pipeline.Get();
+        if (identity)
+            guestHints.Store(identity->tag, *identity->vertex, *identity->pixel, guestPipelines.back().serial, static_cast<std::uint32_t>(guestPipelines.size() - 1));
     }
     phaseEnd(PhasePipeline);
-    commandList->RSSetViewports(1, &replayViewport);
-    commandList->RSSetScissorRects(1, &replayScissor);
-    commandList->SetGraphicsRootSignature(replayDrawRootSignatures[textureCount].Get());
-    draw.pipeline = guestPipeline;
-    commandList->SetPipelineState(draw.pipeline.Get());
-    commandList->OMSetRenderTargets(4, targetRtvs, FALSE, recipe.depth.enabled || recipe.stencil.enabled ? &depthDsv : nullptr);
-    commandList->OMSetStencilRef(recipe.stencil.reference);
-    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    D3D12_VERTEX_BUFFER_VIEW vertexView{};
-    vertexView.BufferLocation = draw.uploadAddresses[3];
-    vertexView.SizeInBytes    = static_cast<UINT>(recipe.vertexBytes().size());
-    vertexView.StrideInBytes  = recipe.vertexStrideBytes;
-    commandList->IASetVertexBuffers(0, 1, &vertexView);
-    D3D12_INDEX_BUFFER_VIEW indexView{};
-    indexView.BufferLocation = draw.uploadAddresses[4];
-    indexView.SizeInBytes    = static_cast<UINT>(indexByteCount);
-    indexView.Format         = DXGI_FORMAT_R32_UINT;
-    commandList->IASetIndexBuffer(&indexView);
-    commandList->SetGraphicsRootConstantBufferView(0, draw.uploadAddresses[0]);
-    commandList->SetGraphicsRootConstantBufferView(1, draw.uploadAddresses[1]);
-    commandList->SetGraphicsRootConstantBufferView(2, draw.uploadAddresses[2]);
+#if REREVVED_DEVELOPER
+    if (phaseTiming && frameDraw && frameBatch)
+    {
+        BindTrack now;
+        now.valid         = true;
+        now.owner         = frameBatch;
+        now.viewport      = replayViewport;
+        now.scissor       = replayScissor;
+        now.rootSignature = replayDrawRootSignatures[textureCount].Get();
+        now.pipeline      = guestPipeline;
+        for (std::size_t index = 0; index < now.targets.size(); ++index)
+            now.targets[index] = targetRtvs[index].ptr;
+        now.depth         = recipe.depth.enabled || recipe.stencil.enabled;
+        now.stencilRef    = recipe.stencil.reference;
+        now.vertexAddress = draw.uploadAddresses[3];
+        now.vertexBytes   = static_cast<UINT>(recipe.vertexBytes().size());
+        now.vertexStride  = recipe.vertexStrideBytes;
+        now.indexAddress  = draw.uploadAddresses[4];
+        now.indexBytes    = static_cast<UINT>(indexByteCount);
+        for (std::size_t index = 0; index < now.constants.size(); ++index)
+            now.constants[index] = draw.uploadAddresses[index];
+        now.textureTable                                                            = recipe.textureMask ? textureTable.ptr : 0;
+        now.samplerTable                                                            = recipe.textureMask ? samplerTable.ptr : 0;
+        const auto&                                                            last = bindTrack;
+        const bool                                                             same = last.valid && last.owner == now.owner;
+        const std::array<bool, NativeDrawReplayTimingStats::kBindKinds.size()> equal{
+            same && std::memcmp(&last.viewport, &now.viewport, sizeof(now.viewport)) == 0,
+            same && std::memcmp(&last.scissor, &now.scissor, sizeof(now.scissor)) == 0,
+            same && last.rootSignature == now.rootSignature,
+            same && last.pipeline == now.pipeline,
+            same && last.targets == now.targets && last.depth == now.depth,
+            same && last.stencilRef == now.stencilRef,
+            same,
+            same && last.vertexAddress == now.vertexAddress && last.vertexBytes == now.vertexBytes && last.vertexStride == now.vertexStride,
+            same && last.indexAddress == now.indexAddress && last.indexBytes == now.indexBytes,
+            same && last.constants[0] == now.constants[0],
+            same && last.constants[1] == now.constants[1],
+            same && last.constants[2] == now.constants[2],
+            same && last.textureTable == now.textureTable,
+            same && last.samplerTable == now.samplerTable,
+        };
+        for (std::size_t kind = 0; kind < equal.size(); ++kind)
+        {
+            ++bindCounts[kind];
+            bindRepeats[kind] += equal[kind];
+        }
+        bindTrack = now;
+    }
+    else
+        bindTrack.valid = false;
+#endif
+    draw.pipeline            = guestPipeline;
+    const bool     drawDepth = recipe.depth.enabled || recipe.stencil.enabled;
+    NativeDrawPlan drawPlan;
+    drawPlan.viewport     = { replayViewport.TopLeftX, replayViewport.TopLeftY, replayViewport.Width, replayViewport.Height, replayViewport.MinDepth, replayViewport.MaxDepth };
+    drawPlan.scissor      = { replayScissor.left, replayScissor.top, replayScissor.right, replayScissor.bottom };
+    drawPlan.stencilRef   = recipe.stencil.reference;
+    drawPlan.vertexStride = recipe.vertexStrideBytes;
+    drawPlan.indexCount   = recipe.indexCount;
+    drawPlan.vertex       = { draw.uploadAddresses[3], recipe.vertexBytes().size() };
+    drawPlan.index        = { draw.uploadAddresses[4], indexByteCount };
+    for (std::size_t slot = 0; slot < drawPlan.cbv.size(); ++slot)
+        drawPlan.cbv[slot] = { draw.uploadAddresses[slot], 0 };
+    NativeD3D12DrawRecorder::Objects recorderObjects;
+    recorderObjects.list          = commandList.Get();
+    recorderObjects.rootSignature = replayDrawRootSignatures[textureCount].Get();
+    recorderObjects.pipeline      = draw.pipeline.Get();
+    recorderObjects.renderTargets = targetRtvs;
+    recorderObjects.targetCount   = 4;
+    recorderObjects.depthStencil  = &depthDsv;
+    recorderObjects.textureTable  = textureTable;
+    recorderObjects.samplerTable  = samplerTable;
+    recorderObjects.state         = listState;
+#if REREVVED_DEVELOPER
+    recorderObjects.skipped = phaseTiming ? &bindSkips : nullptr;
+#endif
+    NativeD3D12DrawRecorder recorder(recorderObjects);
+    recorder.SetViewport(drawPlan.viewport);
+    recorder.SetScissor(drawPlan.scissor);
+    recorder.SetLayout(textureCount);
+    recorder.SetPipeline(drawPlan);
+    recorder.BindTarget(0, drawDepth);
+    recorder.SetStencil(drawPlan.stencilRef);
+    recorder.SetTopology();
+    recorder.SetVertex(drawPlan);
+    recorder.SetIndex(drawPlan);
+    for (std::uint32_t slot = 0; slot < 3; ++slot)
+        recorder.SetConstants(slot, drawPlan.cbv[slot]);
     if (recipe.textureMask)
     {
+        if (draw.srvHeap && listState)
+            listState->InvalidateRootArguments();
         bindDrawHeaps(commandList.Get(), draw);
-        auto textureHandle = draw.viewGpu;
-        textureHandle.ptr += static_cast<UINT64>(3) * replaySrvStride;
-        commandList->SetGraphicsRootDescriptorTable(3, textureHandle);
-        commandList->SetGraphicsRootDescriptorTable(4, samplerTable);
+#if REREVVED_DEVELOPER
+        if (frameDraw && textureTableTraceOn.load(std::memory_order_relaxed))
+        {
+            NativeTextureTableTraceEntry entry;
+            entry.table          = reinterpret_cast<const void*>(textureTable.ptr);
+            entry.samplers       = reinterpret_cast<const void*>(samplerTable.ptr);
+            entry.count          = textureCount;
+            const auto& previous = frameBatch->textureTable;
+            for (UINT slot = 0; slot < textureCount; ++slot)
+            {
+                const auto& serial = memoHit ? previous.serials[slot] : pendingViews[slot].serial;
+                const auto& view   = memoHit ? previous.views[slot] : pendingViews[slot].srv;
+                if (slot < entry.serials.size())
+                    entry.serials[slot] = serial;
+                entry.viewHash    = (entry.viewHash ^ serial) * 1099511628211ULL;
+                const auto* bytes = reinterpret_cast<const unsigned char*>(&view);
+                for (std::size_t at = 0; at < sizeof(view); ++at)
+                    entry.viewHash = (entry.viewHash ^ bytes[at]) * 1099511628211ULL;
+            }
+            std::lock_guard lock(textureTableTraceMutex);
+            textureTableTrace.push_back(entry);
+        }
+#endif
+        recorder.SetTables(drawPlan);
     }
-    commandList->DrawIndexedInstanced(recipe.indexCount, 1, 0, 0, 0);
+    recorder.Draw(drawPlan);
     phaseEnd(PhaseDraw);
 
     if (readback || gamma)
@@ -5409,17 +5655,18 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         for (auto& target : replayColorTargets)
         {
             transitionTexture(target.Get(),
-                              D3D12_RESOURCE_STATE_RENDER_TARGET,
-                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                              NativeTextureUse::ColorTarget,
+                              NativeTextureUse::PixelShaderRead);
         }
         // The final gamma pass leaves the resolved target in render-target state;
         // without gamma, the final sample copy leaves it in copy-source state.
         if (reusedOutputBundle && !gamma)
         {
             transitionTexture(replayResolvedTarget.Get(),
-                              D3D12_RESOURCE_STATE_COPY_SOURCE,
-                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+                              NativeTextureUse::CopySource,
+                              NativeTextureUse::ColorTarget);
         }
+        forgetList();
         commandList->RSSetViewports(1, &fullTargetViewport);
         commandList->RSSetScissorRects(1, &fullTargetScissor);
         commandList->SetGraphicsRootSignature(replayCopyRootSignature.Get());
@@ -5430,39 +5677,25 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
         commandList->SetGraphicsRootDescriptorTable(0, targetSrvGpu);
         if (readback)
             commandList->OMSetRenderTargets(1, &resolvedRtv, FALSE, nullptr);
-        D3D12_TEXTURE_COPY_LOCATION readbackLocation{};
-        readbackLocation.pResource                          = replayReadback.Get();
-        readbackLocation.Type                               = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        readbackLocation.PlacedFootprint.Offset             = 0;
-        readbackLocation.PlacedFootprint.Footprint.Format   = colorFormat;
-        readbackLocation.PlacedFootprint.Footprint.Width    = recipe.width;
-        readbackLocation.PlacedFootprint.Footprint.Height   = recipe.height;
-        readbackLocation.PlacedFootprint.Footprint.Depth    = 1;
-        readbackLocation.PlacedFootprint.Footprint.RowPitch = outputRowPitch;
-        D3D12_TEXTURE_COPY_LOCATION resolvedLocation{};
-        resolvedLocation.pResource        = replayResolvedTarget.Get();
-        resolvedLocation.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        resolvedLocation.SubresourceIndex = 0;
-        const auto recordSampleReadback   = [&](ID3D12Resource* constants,
-                                                std::uint64_t   outputOffset)
+        NativeBufferTextureCopy readbackCopy;
+        readbackCopy.texture            = { replayResolvedTarget.Get() };
+        readbackCopy.buffer             = { replayReadback.Get() };
+        readbackCopy.layout             = { 0, recipe.width, recipe.height, 1, outputRowPitch, NativeTextureFormatOf(recipe.targetFormat) };
+        const auto recordSampleReadback = [&](ID3D12Resource* constants,
+                                              std::uint64_t   outputOffset)
         {
             commandList->SetGraphicsRootConstantBufferView(1, constants->GetGPUVirtualAddress());
             commandList->DrawInstanced(3, 1, 0, 0);
             transitionTexture(replayResolvedTarget.Get(),
-                              D3D12_RESOURCE_STATE_RENDER_TARGET,
-                              D3D12_RESOURCE_STATE_COPY_SOURCE);
-            readbackLocation.PlacedFootprint.Offset = outputOffset;
-            commandList->CopyTextureRegion(&readbackLocation,
-                                           0,
-                                           0,
-                                           0,
-                                           &resolvedLocation,
-                                           nullptr);
+                              NativeTextureUse::ColorTarget,
+                              NativeTextureUse::CopySource);
+            readbackCopy.layout.offset = outputOffset;
+            copies.CopyTextureToBuffer(readbackCopy);
             if (outputOffset + outputPlaneStride < readbackBytes)
             {
                 transitionTexture(replayResolvedTarget.Get(),
-                                  D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                  D3D12_RESOURCE_STATE_RENDER_TARGET);
+                                  NativeTextureUse::CopySource,
+                                  NativeTextureUse::ColorTarget);
             }
         };
         if (readback)
@@ -5471,7 +5704,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             recordSampleReadback(replayResolveConstantsSample3.Get(), outputPlaneStride);
             if (recipe.depth.enabled)
             {
-                transitionTexture(replayDepthTarget.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                transitionTexture(replayDepthTarget.Get(), NativeTextureUse::DepthWrite, NativeTextureUse::PixelShaderRead);
                 commandList->SetPipelineState(helper->depthRead.Get());
                 auto depthGpu = draw.viewGpu;
                 depthGpu.ptr += static_cast<UINT64>(depthSrvBase + 2) * replaySrvStride;
@@ -5485,8 +5718,8 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             if (recordingGpuOutput ? recordingGpuOutput->initialized : reusedOutputBundle)
             {
                 transitionTexture(replayGammaTarget.Get(),
-                                  D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                  D3D12_RESOURCE_STATE_RENDER_TARGET);
+                                  NativeTextureUse::CopySource,
+                                  NativeTextureUse::ColorTarget);
             }
             auto gammaRtv = rtvStart;
             gammaRtv.ptr += static_cast<SIZE_T>(5) * replayRtvStride;
@@ -5496,73 +5729,109 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
             commandList->SetGraphicsRootConstantBufferView(1, replayGammaConstants->GetGPUVirtualAddress());
             commandList->OMSetRenderTargets(1, &gammaRtv, FALSE, nullptr);
             commandList->DrawInstanced(3, 1, 0, 0);
-            transitionTexture(replayGammaTarget.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transitionTexture(replayGammaTarget.Get(), NativeTextureUse::ColorTarget, NativeTextureUse::CopySource);
             if (recordingGpuOutput)
                 recordingGpuOutput->initialized = true;
             if (readback)
             {
-                readbackLocation.PlacedFootprint.Offset           = (outputPlaneCount - 1) * outputPlaneStride;
-                readbackLocation.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-                auto gammaSource                                  = resolvedLocation;
-                gammaSource.pResource                             = replayGammaTarget.Get();
-                commandList->CopyTextureRegion(&readbackLocation, 0, 0, 0, &gammaSource, nullptr);
+                readbackCopy.layout.offset = (outputPlaneCount - 1) * outputPlaneStride;
+                readbackCopy.layout.format = NativeTextureFormat::Rgb10a2;
+                readbackCopy.texture       = { replayGammaTarget.Get() };
+                copies.CopyTextureToBuffer(readbackCopy);
             }
         }
-        // Ordered draws leave attachments in writable state for subsequent work.
         for (auto& target : replayColorTargets)
         {
-            transitionTexture(target.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            transitionTexture(target.Get(), NativeTextureUse::PixelShaderRead, NativeTextureUse::ColorTarget);
         }
         if (readback && recipe.depth.enabled)
         {
-            transitionTexture(replayDepthTarget.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            transitionTexture(replayDepthTarget.Get(), NativeTextureUse::PixelShaderRead, NativeTextureUse::DepthWrite);
         }
     }
+#if REREVVED_DEVELOPER
+    const auto recordingEnd = readClock ? DevNow() : DevClockPoint{};
+#else
     const auto recordingEnd = DevNow();
+#endif
     phaseEnd(PhaseTail, recordingEnd);
     const auto publishRecording = [&]
     {
 #if REREVVED_DEVELOPER
         residency.published = true;
-        replayRecordingNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(recordingEnd - recordingStart).count()), std::memory_order_relaxed);
+        const auto total    = phaseTiming ? std::accumulate(phaseNanoseconds.begin(), phaseNanoseconds.end(), std::uint64_t{ 0 })
+                                          : static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(recordingEnd - recordingStart).count());
+        replayRecordingNanoseconds.fetch_add(total, std::memory_order_relaxed);
 #endif
         ++replayRecordedDraws;
     };
 #if REREVVED_DEVELOPER
     if (phaseTiming)
     {
+        const auto add = [](std::atomic<std::uint64_t>& counter, std::uint64_t value)
+        {
+            if (value)
+                counter.fetch_add(value, std::memory_order_relaxed);
+        };
         std::lock_guard timingLock(replayTimingMutex);
         for (std::size_t phase = 0; phase < phaseNanoseconds.size(); ++phase)
-            replayRecordingPhaseNanoseconds[phase].fetch_add(phaseNanoseconds[phase], std::memory_order_relaxed);
+            add(replayRecordingPhaseNanoseconds[phase], phaseNanoseconds[phase]);
         for (std::size_t kind = 0; kind < drawUploadBytes.size(); ++kind)
-            replayDrawUploadBytes[kind].fetch_add(drawUploadBytes[kind], std::memory_order_relaxed);
+            add(replayDrawUploadBytes[kind], drawUploadBytes[kind]);
         for (std::size_t outcome = 0; outcome < outcomeCounts.size(); ++outcome)
         {
-            replayTextureOutcomes[outcome].fetch_add(outcomeCounts[outcome], std::memory_order_relaxed);
-            replayTextureOutcomeBytes[outcome].fetch_add(outcomeBytes[outcome], std::memory_order_relaxed);
+            add(replayTextureOutcomes[outcome], outcomeCounts[outcome]);
+            add(replayTextureOutcomeBytes[outcome], outcomeBytes[outcome]);
         }
         for (std::size_t stage = 0; stage < repeatPreviousBytes.size(); ++stage)
         {
-            replayConstantRepeatPreviousBytes[stage].fetch_add(repeatPreviousBytes[stage], std::memory_order_relaxed);
-            replayConstantRepeatChunkBytes[stage].fetch_add(repeatChunkBytes[stage], std::memory_order_relaxed);
+            add(replayConstantRepeatPreviousBytes[stage], repeatPreviousBytes[stage]);
+            add(replayConstantRepeatChunkBytes[stage], repeatChunkBytes[stage]);
         }
         for (std::size_t kind = 0; kind < residentBytes.size(); ++kind)
-            replayResidentGeometryBytes[kind].fetch_add(residentBytes[kind], std::memory_order_relaxed);
+            add(replayResidentGeometryBytes[kind], residentBytes[kind]);
         if (vertexResidency)
         {
-            residentHits.fetch_add(residency.hit, std::memory_order_relaxed);
-            residentBytesAvoided.fetch_add(residency.hit ? residency.bytes : 0, std::memory_order_relaxed);
-            residentMisses.fetch_add(residency.miss, std::memory_order_relaxed);
-            residentCopyBytes.fetch_add(residency.miss ? residency.bytes : 0, std::memory_order_relaxed);
+            add(residentHits, residency.hit);
+            add(residentBytesAvoided, residency.hit ? residency.bytes : 0);
+            add(residentMisses, residency.miss);
+            add(residentCopyBytes, residency.miss ? residency.bytes : 0);
             if (residency.fallback >= 0)
             {
-                residentFallbacks.fetch_add(1, std::memory_order_relaxed);
-                residentFallbackReasons[residency.fallback].fetch_add(1, std::memory_order_relaxed);
+                add(residentFallbacks, 1);
+                add(residentFallbackReasons[residency.fallback], 1);
             }
         }
-        replayTextureDescriptorReuses.fetch_add(textureViewReuses, std::memory_order_relaxed);
-        replayTextureSrvWrites.fetch_add(textureSrvWrites, std::memory_order_relaxed);
-        replayRtvWrites.fetch_add(drawRtvWrites, std::memory_order_relaxed);
+        if (indexResidency || indexInitFailed)
+        {
+            add(residentIndexHits, residency.indexHit);
+            add(residentIndexBytesAvoided, residency.indexHit ? residency.indexBytes : 0);
+            add(residentIndexMisses, residency.indexMiss);
+            add(residentIndexCopyBytes, residency.indexMiss ? residency.indexBytes : 0);
+            if (residency.indexFallback >= 0)
+            {
+                add(residentIndexFallbacks, 1);
+                add(residentIndexFallbackReasons[residency.indexFallback], 1);
+            }
+        }
+        add(replayTextureDescriptorReuses, textureViewReuses);
+        add(replayTextureSrvWrites, textureSrvWrites);
+        add(replayRtvWrites, drawRtvWrites);
+        add(replaySrvTableReuses, srvTableReuses);
+        add(replayTextureSetMemoHits, textureSetMemoHits);
+        for (std::size_t kind = 0; kind < uploadSplit.size(); ++kind)
+            add(replayUploadSplitNanoseconds[kind], uploadSplit[kind]);
+        for (std::size_t kind = 0; kind < bindCounts.size(); ++kind)
+        {
+            add(replayBindCounts[kind], bindCounts[kind]);
+            add(replayBindRepeats[kind], bindRepeats[kind]);
+            add(replayBindSkips[kind], bindSkips[kind]);
+        }
+        if (frameDraw)
+        {
+            add(replayPipelineLookups, 1);
+            add(replayPipelineLookupSteps, pipelineLookupSteps);
+        }
         publishRecording();
     }
     else
@@ -5578,11 +5847,10 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeOffscreenReplayOnRender
     {
         return fail("could not close replay command list");
     }
-    ID3D12CommandList* lists[] = { commandList.Get() };
-    queue->ExecuteCommandLists(1, lists);
+    executeTappedList(queue.Get(), commandList.Get(), frameBatch ? frameBatch->tap : tap);
     replayFenceValue = nextFenceValue++;
     ++replayQueueSubmissions;
-    hr                       = queue->Signal(fence.Get(), replayFenceValue);
+    hr                       = signalTapped(queue.Get(), fence.Get(), replayFenceValue, frameBatch ? frameBatch->tap : tap);
     replaySubmissionInFlight = SUCCEEDED(hr);
     if (FAILED(hr))
     {
@@ -5642,10 +5910,8 @@ bool NativeRendererD3D12::Impl::readReplayOutput(const NativeDrawReplayRecipe& r
     const std::uint32_t outputPlaneCount  = (recipe.depth.enabled ? 4U : 2U) + (gamma ? 1U : 0U);
     const auto          readbackBytes     = outputPlaneStride * outputPlaneCount;
     output.resize(static_cast<std::size_t>(outputPlaneBytes * outputPlaneCount));
-    D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(readbackBytes) };
-    void*       mapped = nullptr;
-    const auto  hr     = replayReadback->Map(0, &readRange, &mapped);
-    if (FAILED(hr))
+    const D3D12ReadbackMap mapped(replayReadback.Get(), { 0, readbackBytes });
+    if (!mapped)
     {
         error = "could not map replay readback";
         return false;
@@ -5656,13 +5922,11 @@ bool NativeRendererD3D12::Impl::readReplayOutput(const NativeDrawReplayRecipe& r
         {
             std::memcpy(output.data() + plane * static_cast<std::size_t>(outputPlaneBytes) +
                             static_cast<std::size_t>(row) * recipe.width * 4U,
-                        static_cast<const std::uint8_t*>(mapped) + plane * outputPlaneStride +
+                        mapped.data() + plane * outputPlaneStride +
                             static_cast<std::size_t>(row) * outputRowPitch,
                         static_cast<std::size_t>(recipe.width) * 4U);
         }
     }
-    D3D12_RANGE writtenRange{ 0, 0 };
-    replayReadback->Unmap(0, &writtenRange);
 
     return true;
 }
@@ -5682,12 +5946,12 @@ void NativeRendererD3D12::Impl::switchFrameContext(std::size_t index)
         FRAME_FIELD(frameColorSnapshots);
         FRAME_FIELD(frameUploadArena);
         FRAME_FIELD(frameRetiredUploads);
+        FRAME_FIELD(frameRetiredReadbacks);
         FRAME_FIELD(frameRetiredUploadLeases);
         FRAME_FIELD(frameUploadMapped);
         FRAME_FIELD(frameUploadCursor);
         FRAME_FIELD(frameUploadPrepared);
         FRAME_FIELD(frameCpuTextureFootprintBytes);
-        FRAME_FIELD(frameCpuTexturePayloadBudget);
         FRAME_FIELD(frameCpuTextures);
         FRAME_FIELD(frameRetiredCpuTextures);
         FRAME_FIELD(replayGammaConstants);
@@ -5709,6 +5973,7 @@ void NativeRendererD3D12::Impl::switchFrameContext(std::size_t index)
         FRAME_FIELD(replayDsvHeap);
         FRAME_FIELD(replayDsvResource);
         FRAME_FIELD(replayRtvHeap);
+        FRAME_FIELD(replayRtvCache);
         FRAME_FIELD(replayInitialDepth);
         FRAME_FIELD(replayInitialDepthUpload);
         FRAME_FIELD(replayCopyConstants);
@@ -5758,6 +6023,10 @@ void NativeRendererD3D12::Impl::visitOwnedBytes(detail::OwnedVisitor visitor, bo
     scalar(attachmentPool.BookkeepingBytes());
     scalar(resolvePool.BookkeepingBytes());
     scalar(resolveReturns->BookkeepingBytes());
+    scalar(surfacePool.BookkeepingBytes());
+    scalar(surfaceReturns->BookkeepingBytes());
+    scalar(readbackPool.BookkeepingBytes());
+    scalar(readbackReturns->BookkeepingBytes());
     scalar(versionTextures.size(), sizeof(VersionTextures::value_type) + 4 * sizeof(void*));
     scalar(versionTexturesOpen.capacity(), sizeof(void*));
     scalar(versionTextureReleases.capacity(), sizeof(VersionTextureRelease));
@@ -5768,13 +6037,14 @@ void NativeRendererD3D12::Impl::visitOwnedBytes(detail::OwnedVisitor visitor, bo
         scalar(vertexResidency->MetadataBytes());
         scalar(vertexResidency->SnapshotCeilingBytes());
     }
+    if (indexResidency)
+        scalar(indexResidency->MetadataBytes());
     scalar(replayHelperPipelineCache.capacity(), sizeof(ReplayHelperPipelineCacheEntry));
     for (const auto& batch : frameCommandBatches)
     {
         scalar(batch.helpers.capacity(), sizeof(ReplayHelperPipelineCacheEntry));
-        // Sampler tables grow within the owner's heap during recording.
         if (batch.samplerHeap)
-            scalar(kFrameSamplerTableBytes);
+            scalar(frameSamplerTableBytes);
     }
     const auto proof = [&](const auto& version)
     {
@@ -5804,6 +6074,7 @@ void NativeRendererD3D12::Impl::visitOwnedBytes(detail::OwnedVisitor visitor, bo
         scalar(frame.frameColorSnapshots.size(), sizeof(typename decltype(frame.frameColorSnapshots)::value_type) + 4 * sizeof(void*));
         scalar(frame.frameRetiredCpuTextures.capacity(), sizeof(FrameCpuTexture));
         scalar(frame.frameRetiredUploads.capacity(), sizeof(ComPtr<ID3D12Resource>));
+        scalar(frame.frameRetiredReadbacks.capacity(), sizeof(std::shared_ptr<const D3D12RawReadback>));
         scalar(frame.frameRetiredUploadLeases.capacity(), sizeof(UploadLease));
         scalar(frame.frameColorAttachmentCache.capacity(), sizeof(ReplayColorAttachments));
         scalar(frame.frameDepthAttachmentCache.capacity(), sizeof(ReplayDepthAttachment));
@@ -5915,7 +6186,7 @@ void NativeRendererD3D12::Impl::visitOwnedBytes(detail::OwnedVisitor visitor, bo
                     visitor.Add(bytecode.get(), detail::OwnedAdd(sizeof(*bytecode), bytecode->capacity()));
         }
     }
-    visitor.Add(nullptr, owned);
+    visitor.Add(nullptr, detail::OwnedAdd(owned, ownedSeamBytes.load(std::memory_order_relaxed)));
 }
 
 std::pair<std::uint64_t, std::uint64_t> NativeRendererD3D12::Impl::censusOwnedBytes(bool stateLocked)
@@ -5928,25 +6199,17 @@ std::pair<std::uint64_t, std::uint64_t> NativeRendererD3D12::Impl::censusOwnedBy
                                     });
 }
 
-bool NativeRendererD3D12::Impl::ensureOwnerHeap(std::uint64_t work, std::string& error, bool stateLocked, bool retainGrowth)
+void NativeRendererD3D12::Impl::ensureOwnerHeap(std::uint64_t work, bool stateLocked, bool retainGrowth)
 {
     const auto live = ownedHeap.live.load(std::memory_order_relaxed);
-    // A direct stream's heap is funded to the bound when it starts.
     if (directStream)
-    {
-        if (live <= ownedHeap.limit && work <= ownedHeap.limit - live)
-            return true;
-        error = "native renderer owner metadata peak exceeds the byte bound";
-        return false;
-    }
+        return;
     if (live <= ownedHeap.limit && work <= ownedHeap.limit - live && (!retainGrowth || work <= ownedMaintenanceWork))
-        return true;
+        return;
     std::uint64_t physical, count;
     const auto    fundedScan = detail::ForecastOwnerSet(ownedScanCeiling).peak;
     if (live <= ownedHeap.limit && fundedScan <= ownedHeap.limit - live)
     {
-        // Extend a funded packet with its existing linear Owned walk. Its table
-        // dies before publishing another domain's larger scratch allowance.
         detail::OwnerSet       owners(detail::OwnedAllocator<const void*>{ &ownedHeap });
         detail::OwnedCollector collector{ owners, nullptr, ownedScanCeiling };
         visitOwnedBytes(collector.Visitor(), stateLocked);
@@ -5955,14 +6218,9 @@ bool NativeRendererD3D12::Impl::ensureOwnerHeap(std::uint64_t work, std::string&
     }
     else
         std::tie(physical, count) = censusOwnedBytes(stateLocked);
-    const auto              extension = retainGrowth && work > ownedMaintenanceWork ? work - ownedMaintenanceWork : 0;
-    const auto              next      = std::max(detail::OwnedAdd(live, work), detail::OwnedAdd(ownedHeap.limit, extension));
-    constexpr std::uint64_t bound     = 512ULL * 1024 * 1024;
-    if (physical > bound || next > bound - physical)
-    {
-        error = "native renderer owner metadata peak exceeds the byte bound";
-        return false;
-    }
+    const auto extension = retainGrowth && work > ownedMaintenanceWork ? work - ownedMaintenanceWork : 0;
+    const auto next      = std::max(detail::OwnedAdd(live, work), detail::OwnedAdd(ownedHeap.limit, extension));
+    static_cast<void>(physical);
     std::unique_lock lock(stateMutex, std::defer_lock);
     if (!stateLocked)
         lock.lock();
@@ -5974,10 +6232,9 @@ bool NativeRendererD3D12::Impl::ensureOwnerHeap(std::uint64_t work, std::string&
         ownedAdmissionBytes = detail::OwnedAdd(ownedAdmissionBytes, ownedHeap.limit - prior);
     ownedScanCeiling = std::max(ownedScanCeiling, count);
     publishOwnedCharge();
-    return true;
 }
 
-std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain domain, detail::OwnerSet* uniqueOwners, bool stateLocked, bool cpuCandidates)
+std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain domain, detail::OwnerSet* uniqueOwners, bool stateLocked)
 {
     if (domain == StorageDomain::Owned)
     {
@@ -5994,8 +6251,7 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
         }
         const auto peak             = detail::ForecastOwnerSet(ownedScanCeiling).peak;
         const auto alreadyAllocated = uniqueOwners ? detail::OwnerSetBytes(uniqueOwners->size(), uniqueOwners->bucket_count()) : 0;
-        if (!ensureOwnerHeap(peak > alreadyAllocated ? peak - alreadyAllocated : 0, error, stateLocked))
-            throw std::bad_alloc{};
+        ensureOwnerHeap(peak > alreadyAllocated ? peak - alreadyAllocated : 0, stateLocked);
         std::optional<detail::OwnerSet> local;
         if (!uniqueOwners)
         {
@@ -6029,15 +6285,13 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
         }
         return detail::OwnedAdd(collector.bytes, ownedHeap.limit);
     }
-    std::uint64_t resourceOccurrences = 0, metadataOccurrences = 0;
-    const auto    countContext = [&](const auto& context)
+    std::uint64_t resourceOccurrences = 0;
+    const auto    countContext        = [&](const auto& context)
     {
         const auto entries  = detail::OwnedAdd(context.frameCpuTextures.size(), context.frameRetiredCpuTextures.size());
         resourceOccurrences = detail::OwnedAdd(resourceOccurrences, entries);
-        if (domain == StorageDomain::CpuTexture)
-            metadataOccurrences = detail::OwnedAdd(metadataOccurrences, detail::OwnedMultiply(entries, 5));
         if (domain == StorageDomain::Upload)
-            resourceOccurrences = detail::OwnedAdd(resourceOccurrences, detail::OwnedAdd(9, detail::OwnedAdd(context.frameRetiredUploads.size(), context.frameRetiredUploadLeases.size())));
+            resourceOccurrences = detail::OwnedAdd(resourceOccurrences, detail::OwnedAdd(9, detail::OwnedAdd(context.frameRetiredUploads.size(), detail::OwnedAdd(context.frameRetiredReadbacks.size(), context.frameRetiredUploadLeases.size()))));
         if (domain == StorageDomain::Texture)
             resourceOccurrences = detail::OwnedAdd(resourceOccurrences, detail::OwnedAdd(context.frameTextures.size(), context.frameColorSnapshots.size()));
         if (domain == StorageDomain::Attachment)
@@ -6047,9 +6301,9 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
     for (const auto& context : frameContexts)
         countContext(context);
     if (domain == StorageDomain::Upload)
-        resourceOccurrences = detail::OwnedAdd(resourceOccurrences, uploadPool.HeldCount());
+        resourceOccurrences = detail::OwnedAdd(resourceOccurrences, detail::OwnedAdd(uploadPool.HeldCount(), surfaceFill.size()));
     if (domain == StorageDomain::Texture)
-        resourceOccurrences = detail::OwnedAdd(resourceOccurrences, detail::OwnedAdd(texturePool.HeldCount(), detail::OwnedAdd(resolvePool.HeldCount(), resolveReturns->QueuedCount())));
+        resourceOccurrences = detail::OwnedAdd(resourceOccurrences, detail::OwnedAdd(texturePool.HeldCount(), detail::OwnedAdd(resolvePool.HeldCount(), detail::OwnedAdd(resolveReturns->QueuedCount(), detail::OwnedAdd(surfacePool.HeldCount(), surfaceReturns->QueuedCount())))));
     if (domain == StorageDomain::Texture)
         resourceOccurrences = detail::OwnedAdd(resourceOccurrences, detail::OwnedAdd(versionTextures.size(), versionTextureReleases.size()));
     if (domain == StorageDomain::Attachment)
@@ -6083,11 +6337,8 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
         for (const auto& draw : replayDrawSlots)
             countDraw(draw);
     }
-    std::string metadataError;
-    if (!ensureOwnerHeap(detail::OwnedAdd(detail::ForecastOwnerSet(resourceOccurrences).peak, detail::ForecastOwnerSet(metadataOccurrences).peak), metadataError, stateLocked))
-        throw std::bad_alloc{};
+    ensureOwnerHeap(detail::ForecastOwnerSet(resourceOccurrences).peak, stateLocked);
     detail::OwnedSet<ID3D12Resource*> resources(detail::OwnedAllocator<ID3D12Resource*>{ &ownedHeap });
-    detail::OwnerSet                  metadata(detail::OwnedAllocator<const void*>{ &ownedHeap });
     std::uint64_t                     bytes = 0;
     const auto                        add   = [&](const auto& resource, std::uint64_t knownBytes = 0)
     {
@@ -6099,8 +6350,6 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
             return;
         bytes = detail::OwnedAdd(bytes, knownBytes ? knownBytes : resourceStorageBytes(device.Get(), resource.Get()));
     };
-    // A pooled buffer's class is a whole number of 64 KiB placement units,
-    // which is its allocation size.
     const auto lease = [&](const UploadLease& held)
     {
         if (held)
@@ -6112,21 +6361,6 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
             lease(texture.upload);
         if (domain == StorageDomain::Texture)
             add(texture.resource, texture.resourceStorageBytes);
-        if (domain == StorageDomain::CpuTexture)
-        {
-            lease(texture.upload);
-            if (texture.preparation && metadata.insert(texture.preparation.get()).second)
-                bytes = detail::OwnedAdd(bytes, texture.preparation->StorageBytes());
-            bytes = detail::OwnedAdd(bytes, texture.uploadedSize);
-            for (const auto& version : { texture.uploadedVersion, (cpuCandidates || recordingCpuReservationLease) ? texture.reservedRecordingVersion : nullptr })
-                if (version)
-                {
-                    if (metadata.insert(version.get()).second)
-                        bytes = detail::OwnedAdd(bytes, version->MetadataBytes() - (version->Payload()->capacity() - version->Payload()->size()));
-                    if (metadata.insert(version->Payload().get()).second)
-                        bytes = detail::OwnedAdd(bytes, version->Payload()->capacity());
-                }
-        }
     };
     const auto context = [&](const auto& frame)
     {
@@ -6139,6 +6373,8 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
             lease(frame.frameUploadArena);
             for (const auto& resource : frame.frameRetiredUploads)
                 add(resource);
+            for (const auto& readback : frame.frameRetiredReadbacks)
+                add(readback->buffer);
             for (const auto& retired : frame.frameRetiredUploadLeases)
                 lease(retired);
             for (const auto& resource : frame.replayInitialDepthUpload)
@@ -6175,10 +6411,14 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
     for (const auto& frame : frameContexts)
         context(frame);
     if (domain == StorageDomain::Upload)
+    {
         uploadPool.ForEachHeld([&](const NativeUploadBuffer& buffer, std::uint64_t held)
                                {
                                    add(buffer.resource, held);
                                });
+        for (const auto& fill : surfaceFill)
+            add(fill);
+    }
     if (domain == StorageDomain::Texture || domain == StorageDomain::Attachment)
         (domain == StorageDomain::Texture ? texturePool : attachmentPool).ForEachHeld([&](const ComPtr<ID3D12Resource>& resource, std::uint64_t held)
                                                                                       {
@@ -6192,6 +6432,8 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
         };
         resolvePool.ForEachHeld(pooled);
         resolveReturns->ForEachQueued(pooled);
+        surfacePool.ForEachHeld(pooled);
+        surfaceReturns->ForEachQueued(pooled);
         for (const auto& [key, entry] : versionTextures)
             add(entry.resource, entry.bytes);
         for (const auto& release : versionTextureReleases)
@@ -6226,15 +6468,17 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
     {
         for (const auto& slot : frameGpuOutputs)
             add(slot.resource);
-        // Readbacks held for retirement, and one recorded but not yet queued.
         for (const auto& submitted : submittedFrames)
             add(submitted.rawReadback);
         add(submittedRawReadback);
-        // Prefix readbacks a caller still holds.
-        std::lock_guard lock(rawReadbackMutex);
-        for (const auto& weak : liveRawReadbacks)
-            if (const auto readback = weak.lock())
-                add(readback->buffer);
+        {
+            std::lock_guard lock(rawReadbackMutex);
+            for (const auto& weak : liveRawReadbacks)
+                if (const auto readback = weak.lock())
+                    add(readback->buffer);
+        }
+        const auto pooled = readbackPool.Stats();
+        bytes             = detail::OwnedAdd(bytes, detail::OwnedAdd(detail::OwnedAdd(pooled.idleBytes, pooled.pendingBytes), readbackReturns->QueuedBytes()));
     }
     const auto draw = [&](const ReplayDrawResources& owner)
     {
@@ -6253,15 +6497,13 @@ std::uint64_t NativeRendererD3D12::Impl::retainedStorageBytes(StorageDomain doma
         draw(owner);
     for (const auto& owner : replayDrawSlots)
         draw(owner);
-    // The resident chunks are a fixed footprint, charged whatever they hold.
     if (domain == StorageDomain::Texture && vertexResidency)
         bytes = detail::OwnedAdd(bytes, vertexResidency->FootprintBytes());
+    if (domain == StorageDomain::Texture && indexResidency)
+        bytes = detail::OwnedAdd(bytes, indexResidency->FootprintBytes());
     return bytes;
 }
 
-// Count container sizes/fixed owners, not cached payloads already charged.
-// Worker refreshes before retirement reaches deleter; request metadata charge
-// covers growth until then.
 void NativeRendererD3D12::Impl::refreshDirectStructure()
 {
     std::uint64_t bytes = 0;
@@ -6270,13 +6512,10 @@ void NativeRendererD3D12::Impl::refreshDirectStructure()
         bytes = detail::OwnedAdd(bytes, detail::OwnedMultiply(count, width));
     };
     constexpr std::uint64_t proof = sizeof(NativeRenderFrameTextureVersion) + sizeof(NativeRenderFrameTextureVersion::Impl);
-    // A request's forecast leaves the first batch's slots and sampler tables
-    // to this bound.
-    add(std::max<std::size_t>(frameDrawSlots.capacity(), kFrameBatchDraws), sizeof(ReplayDrawResources));
-    add(kFrameCommandBatches, kFrameSamplerTableBytes);
+    add(std::max<std::size_t>(frameDrawSlots.capacity(), frameBatchDraws), sizeof(ReplayDrawResources));
+    add(frameCommandOwners, frameSamplerTableBytes);
     add(uploadPool.BookkeepingBytes());
     add(texturePool.BookkeepingBytes());
-    // The table's whole capacity, so its growth needs no request charge.
     add(uploadedVertexOwners.bucket_count(), kUploadedVertexOwnerBucket);
     add(kUploadedVertexOwners, kUploadedVertexOwnerBytes);
     if (vertexResidency)
@@ -6284,9 +6523,15 @@ void NativeRendererD3D12::Impl::refreshDirectStructure()
         add(vertexResidency->MetadataBytes());
         add(vertexResidency->SnapshotCeilingBytes());
     }
+    if (indexResidency)
+        add(indexResidency->MetadataBytes());
     add(attachmentPool.BookkeepingBytes());
     add(resolvePool.BookkeepingBytes());
     add(resolveReturns->BookkeepingBytes());
+    add(surfacePool.BookkeepingBytes());
+    add(surfaceReturns->BookkeepingBytes());
+    add(readbackPool.BookkeepingBytes());
+    add(readbackReturns->BookkeepingBytes());
     add(versionTextures.size(), sizeof(VersionTextures::value_type) + 4 * sizeof(void*));
     add(versionTexturesOpen.capacity(), sizeof(void*));
     add(versionTextureReleases.capacity(), sizeof(VersionTextureRelease));
@@ -6301,6 +6546,7 @@ void NativeRendererD3D12::Impl::refreshDirectStructure()
         add(frame.frameColorSnapshots.size(), sizeof(typename decltype(frame.frameColorSnapshots)::value_type) + 4 * sizeof(void*));
         add(frame.frameRetiredCpuTextures.capacity(), sizeof(FrameCpuTexture));
         add(frame.frameRetiredUploads.capacity(), sizeof(ComPtr<ID3D12Resource>));
+        add(frame.frameRetiredReadbacks.capacity(), sizeof(std::shared_ptr<const D3D12RawReadback>));
         add(frame.frameRetiredUploadLeases.capacity(), sizeof(UploadLease));
         add(frame.frameColorAttachmentCache.capacity(), sizeof(ReplayColorAttachments));
         add(frame.frameDepthAttachmentCache.capacity(), sizeof(ReplayDepthAttachment));
@@ -6358,9 +6604,7 @@ void NativeRendererD3D12::Impl::refreshOwnedAdmission()
         {
             if (!ownedScanCeiling)
                 ownedScanCeiling = censusOwnedBytes(true).second;
-            std::string error;
-            if (!ensureOwnerHeap(detail::ForecastOwnerSet(ownedScanCeiling).peak, error, true))
-                throw std::bad_alloc{};
+            ensureOwnerHeap(detail::ForecastOwnerSet(ownedScanCeiling).peak, true);
             std::optional<detail::OwnerSet> replacement;
             detail::OwnerSet*               output;
             if (ownedAdmissionOwners)
@@ -6382,9 +6626,8 @@ void NativeRendererD3D12::Impl::refreshOwnedAdmission()
             ownedAdmissionSnapshotImports = admissionImports;
             ownedAdmissionSnapshotValid   = true;
             ownedRefreshRequested         = false;
-            // The peak keeps the rescanned charge before an idle collapse.
             publishOwnedCharge();
-            if (submittedFrames.empty() && !drawStreamHasPrefix && !drawStreamPending && !drawStreamInFlight && !admissionImports && !ownedCapacityRequest)
+            if (submittedFrames.empty() && !drawStreamHasPrefix && !drawStreamPending && !drawStreamInFlight && !admissionImports)
             {
                 const auto live = ownedHeap.live.load(std::memory_order_relaxed);
                 ownedAdmissionBytes -= ownedHeap.limit - live;
@@ -6404,14 +6647,11 @@ void NativeRendererD3D12::Impl::refreshOwnedAdmission()
     stateCv.notify_all();
 }
 
-void NativeRendererD3D12::Impl::serviceOwnedCapacity(std::uint64_t requested)
+void NativeRendererD3D12::Impl::serviceOwnedRefresh()
 {
-    std::string capacityError;
-    if (requested)
-        reserveStorage(StorageDomain::Owned, requested, capacityError);
     {
         std::lock_guard lock(stateMutex);
-        ownedCapacityError = std::move(capacityError);
+        ownedCapacityError.clear();
     }
     refreshOwnedAdmission();
 }
@@ -6426,7 +6666,7 @@ bool NativeRendererD3D12::Impl::awaitOwnedSnapshot(std::unique_lock<std::mutex>&
         if (onWorker)
         {
             lock.unlock();
-            serviceOwnedCapacity(0);
+            serviceOwnedRefresh();
             lock.lock();
         }
         else
@@ -6457,7 +6697,6 @@ bool NativeRendererD3D12::Impl::admitTerminalInputs(const NativeRenderFrame& fra
 try
 {
     constexpr std::uint64_t bound = 512ULL * 1024 * 1024;
-    // A direct stream bounds the frame when its owned admission charges it.
     if (directStream)
         return true;
     if (!onWorker)
@@ -6476,29 +6715,17 @@ try
     }
     if (!awaitOwnedSnapshot(lock, error, onWorker))
         return false;
-    const auto    forecast = frameMetadataReservation(frame);
-    const auto    peak     = detail::ForecastOwnerSet(forecast.occurrences).peak;
-    const auto    live     = ownedHeap.live.load(std::memory_order_relaxed);
-    const auto    limit    = std::max(ownedHeap.limit, detail::OwnedAdd(live, peak));
-    std::uint64_t inputBytes;
-    if (ownedAdmissionBytes <= bound && limit - ownedHeap.limit <= bound - ownedAdmissionBytes)
-    {
-        ownedAdmissionBytes += limit - ownedHeap.limit;
-        ownedHeap.limit = limit;
-        publishOwnedCharge();
-        detail::OwnerSet       owners(detail::OwnedAllocator<const void*>{ &ownedHeap });
-        detail::OwnedCollector collector{ owners, nullptr, forecast.occurrences };
-        detail::VisitNativeRenderFrameOwnedBytes(frame, collector.Visitor());
-        inputBytes = collector.bytes;
-    }
-    else
-    {
-        inputBytes = detail::CensusOwnedBytes([&](detail::OwnedVisitor visitor)
-                                              {
-                                                  detail::VisitNativeRenderFrameOwnedBytes(frame, visitor);
-                                              })
-                         .first;
-    }
+    const auto forecast = frameMetadataReservation(frame);
+    const auto peak     = detail::ForecastOwnerSet(forecast.occurrences).peak;
+    const auto live     = ownedHeap.live.load(std::memory_order_relaxed);
+    const auto limit    = std::max(ownedHeap.limit, detail::OwnedAdd(live, peak));
+    ownedAdmissionBytes += limit - ownedHeap.limit;
+    ownedHeap.limit = limit;
+    publishOwnedCharge();
+    detail::OwnerSet       owners(detail::OwnedAllocator<const void*>{ &ownedHeap });
+    detail::OwnedCollector collector{ owners, nullptr, forecast.occurrences };
+    detail::VisitNativeRenderFrameOwnedBytes(frame, collector.Visitor());
+    const std::uint64_t inputBytes = collector.bytes;
     if (inputBytes > bound)
     {
         error = "native render frame retained input capacities exceed the owned byte bound";
@@ -6512,9 +6739,6 @@ catch (const std::bad_alloc&)
     return false;
 }
 
-// A direct request's own owners, counted once each within the frame, and
-// its metadata; the stream's state is not walked. Past the bound when the
-// owners do not fit the owner heap.
 std::uint64_t NativeRendererD3D12::Impl::directFrameBytes(const NativeRenderFrame& frame)
 try
 {
@@ -6533,8 +6757,6 @@ catch (const std::bad_alloc&)
     return kOwnedByteBound + 1;
 }
 
-// Under stateMutex, a quiet stream refuses a prefix that cannot append after
-// waiting.
 bool NativeRendererD3D12::Impl::admitDirect(const NativeRenderFrame& frame, FrameImports& imports, std::unique_lock<std::mutex>& lock, std::string& error, bool charge, bool refusePrefix)
 {
     const auto bytes = charge ? directFrameBytes(frame) : 0;
@@ -6552,8 +6774,6 @@ bool NativeRendererD3D12::Impl::admitDirect(const NativeRenderFrame& frame, Fram
     return true;
 }
 
-// A raw draw frame's own owners, counted once each, as directFrameBytes
-// counts a frame's.
 std::uint64_t NativeRendererD3D12::Impl::directDrawBytes(const std::vector<NativeDrawReplayRecipe>& draws)
 try
 {
@@ -6569,8 +6789,6 @@ catch (const std::bad_alloc&)
     return kOwnedByteBound + 1;
 }
 
-// Only one synchronous caller fills a released slot before unlocking
-// stateMutex.
 bool NativeRendererD3D12::Impl::awaitDirectFit(std::uint64_t bytes, std::unique_lock<std::mutex>& lock, std::string& error)
 {
     waitCounted(lock, [&]
@@ -6590,7 +6808,6 @@ bool NativeRendererD3D12::Impl::awaitDirectFit(std::uint64_t bytes, std::unique_
     return true;
 }
 
-// The worker takes a synchronous request's charge with it from the slot.
 void NativeRendererD3D12::Impl::chargeDirectAdmission(std::uint64_t bytes)
 {
     directChargeBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -6601,7 +6818,6 @@ void NativeRendererD3D12::Impl::chargeDirectAdmission(std::uint64_t bytes)
 bool NativeRendererD3D12::Impl::awaitOwnedAdmission(const NativeRenderFrame& frame, FrameImports& imports, std::unique_lock<std::mutex>& lock, std::string& error, bool terminalTicket, bool onWorker, bool refusePrefix)
 try
 {
-    constexpr std::uint64_t bound = 512ULL * 1024 * 1024;
     if (!onWorker)
         stateCv.wait(lock, [&]
                      {
@@ -6613,7 +6829,6 @@ try
         return false;
     }
 
-    // A guest admission needs the stream quiet; queued enqueues wait it out.
     struct GuestAdmission
     {
         Impl* renderer;
@@ -6649,20 +6864,39 @@ try
     const auto stageGrowth       = stage.bytes > snapshotBytes ? stage.bytes - snapshotBytes : 0;
     const auto preflight         = std::max(detail::OwnedAdd(projectionPeak, pinBytes), detail::OwnedAdd(stage.peak, stageGrowth));
     const auto initialLimit      = std::max(priorLimit, detail::OwnedAdd(persistent, preflight));
-    if (ownedAdmissionBytes > bound || initialLimit - priorLimit > bound - ownedAdmissionBytes)
-    {
-        error = "native renderer admission metadata peak exceeds the byte bound";
-        return false;
-    }
+    const auto priorScan         = ownedScanCeiling;
     ownedAdmissionBytes += initialLimit - priorLimit;
     ownedHeap.limit      = initialLimit;
     ownedMaintenanceWork = std::max(priorWork, stage.peak);
     ownedScanCeiling     = std::max(ownedScanCeiling, stageCeiling);
     publishOwnedCharge();
+    if (!terminalTicket)
+    {
+        bool over = false;
+        try
+        {
+            detail::OwnerSet       owners(detail::OwnedAllocator<const void*>{ &ownedHeap });
+            detail::OwnedCollector collector{ owners, nullptr, projectionCeiling };
+            detail::VisitNativeRenderFrameOwnedBytes(frame, collector.Visitor());
+            over = collector.bytes > kOwnedByteBound;
+        }
+        catch (const std::bad_alloc&)
+        {
+            over = true;
+        }
+        if (over)
+        {
+            ownedAdmissionBytes -= initialLimit - priorLimit;
+            ownedHeap.limit      = priorLimit;
+            ownedMaintenanceWork = priorWork;
+            ownedScanCeiling     = priorScan;
+            publishOwnedCharge();
+            error = "native render frame retained input capacities exceed the owned byte bound";
+            return false;
+        }
+    }
     if (!pinFrameImports(frame, imports, error))
         return false;
-    // This caller owns the single admission slot. Its local map stays alive
-    // while capacity eviction and quiet FIFO retirement run on the worker.
     admissionImports = &imports;
 
     struct ReleaseAdmission
@@ -6676,13 +6910,10 @@ try
             renderer.ownedAdmissionSnapshotValid   = false;
             if (renderer.ownedAdmissionOwners)
                 renderer.ownedAdmissionOwners->clear();
-            renderer.ownedCapacityRequest = 0;
             renderer.notifyStream();
         }
     } release{ *this };
 
-    std::string capacityError;
-    for (;;)
     {
         if (!onWorker)
             stateCv.wait(lock, [&]
@@ -6699,17 +6930,13 @@ try
             error = ownedCapacityError.empty() ? "native renderer owner metadata refresh exceeds the byte bound" : ownedCapacityError;
             return false;
         }
-        std::uint64_t stagedBytes = 0;
-        std::uint64_t requested   = 0;
         {
-            if (!ensureOwnerHeap(projectionPeak, error, true, false))
-                return false;
+            ensureOwnerHeap(projectionPeak, true, false);
             detail::OwnerSet       owners(detail::OwnedAllocator<const void*>{ &ownedHeap });
             detail::OwnedCollector collector{ owners, &*ownedAdmissionOwners, projectionCeiling };
             if (ownedAdmissionSnapshotImports != &imports)
             {
-                stagedBytes = detail::OwnedMultiply(imports.size(), sizeof(FrameImports::value_type) + 4 * sizeof(void*));
-                collector(nullptr, stagedBytes);
+                collector(nullptr, detail::OwnedMultiply(imports.size(), sizeof(FrameImports::value_type) + 4 * sizeof(void*)));
                 for (const auto& [id, imported] : imports)
                 {
                     if (imported.owner)
@@ -6717,7 +6944,6 @@ try
                     if (imported.descriptor.producerVersion)
                         collector(imported.descriptor.producerVersion.get(), sizeof(NativeRenderFrameTextureVersion) + sizeof(NativeRenderFrameTextureVersion::Impl));
                 }
-                stagedBytes = collector.bytes;
             }
             detail::VisitNativeRenderFrameOwnedBytes(frame, collector.Visitor());
             for (const auto& texture : frame.textures)
@@ -6725,8 +6951,6 @@ try
                 if (texture.producerVersion)
                     collector(texture.producerVersion.get(), sizeof(NativeRenderFrameTextureVersion) + sizeof(NativeRenderFrameTextureVersion::Impl));
             }
-            auto bytes                 = detail::OwnedAdd(collector.bytes, terminalTicket ? sizeof(TerminalRequest) + sizeof(NativeRenderFrameTicket) + 2 * (sizeof(NativeDrawReplayResult) + 4 * sizeof(void*)) : sizeof(NativeDrawReplayResult) + 4 * sizeof(void*));
-            bytes                      = detail::OwnedAdd(bytes, forecast.metadata);
             const auto count           = detail::OwnedAdd(ownedAdmissionFullCount, detail::OwnedAdd(owners.size(), detail::OwnedAdd(detail::OwnedMultiply(2, forecast.cpuKeys), detail::OwnedAdd(detail::OwnedMultiply(2, frame.textures.size()), 6))));
             const auto future          = detail::ForecastOwnerSet(count);
             const auto currentSnapshot = detail::OwnerSetBytes(ownedAdmissionOwners->size(), ownedAdmissionOwners->bucket_count());
@@ -6736,52 +6960,13 @@ try
             const auto envelope        = std::max(projectionPeak, detail::OwnedAdd(work, growth));
             const auto nextLimit       = detail::OwnedAdd(persistentHeap, envelope);
             const auto baseline        = ownedAdmissionBytes - ownedHeap.limit;
-            if (baseline <= bound && bytes <= bound - baseline && nextLimit <= bound - baseline - bytes)
-            {
-                ownedAdmissionBytes  = detail::OwnedAdd(baseline, nextLimit);
-                ownedHeap.limit      = nextLimit;
-                ownedScanCeiling     = count;
-                ownedMaintenanceWork = work;
-                publishOwnedCharge();
-                return true;
-            }
-            requested = detail::OwnedAdd(bytes - stagedBytes, nextLimit > ownedHeap.limit ? nextLimit - ownedHeap.limit : 0);
-        }
-        // Recompute unique owners after a worker refresh before accepting its
-        // scalar failure: staged pins may already be included in the snapshot.
-        if (!capacityError.empty())
-        {
-            error = std::move(capacityError);
-            return false;
-        }
-        const auto revision      = ownedAdmissionRevision;
-        const auto live          = ownedHeap.live.load(std::memory_order_relaxed);
-        const auto retainedLimit = std::max(priorLimit, detail::OwnedAdd(live, detail::OwnedAdd(stage.peak, stageGrowth)));
-        if (retainedLimit < ownedHeap.limit)
-        {
-            ownedAdmissionBytes -= ownedHeap.limit - retainedLimit;
-            ownedHeap.limit      = retainedLimit;
-            ownedMaintenanceWork = priorWork;
+            ownedAdmissionBytes        = detail::OwnedAdd(baseline, nextLimit);
+            ownedHeap.limit            = nextLimit;
+            ownedScanCeiling           = count;
+            ownedMaintenanceWork       = work;
             publishOwnedCharge();
+            return true;
         }
-        ownedCapacityError.clear();
-        if (onWorker)
-        {
-            lock.unlock();
-            serviceOwnedCapacity(requested);
-            lock.lock();
-        }
-        else
-        {
-            ownedCapacityRequest  = requested;
-            ownedRefreshRequested = true;
-            notifyStream();
-            stateCv.wait(lock, [&]
-                         {
-                             return ownedAdmissionRevision != revision || stopRequested || runtimeFailed;
-                         });
-        }
-        capacityError = ownedCapacityError;
     }
 }
 
@@ -6791,23 +6976,38 @@ catch (const std::bad_alloc&)
     return false;
 }
 
-// requestOnly reads no renderer state, for callers off the worker: it charges
-// no first batch of draw slots, which a direct stream's structure bound
-// holds, and forecasts the prefix state as fresh.
 NativeRendererD3D12::Impl::FrameOwnerForecast NativeRendererD3D12::Impl::frameMetadataReservation(const NativeRenderFrame& frame, bool requestOnly) const
 {
-    // Reserve upcoming nodes and worst retained vector growth before recording.
-    // Payloads are charged by the unique-owner scanner, independently of nodes.
-    FrameOwnerForecast forecast;
-    const auto         textureNodes = sizeof(RetainedFrameTexture) * 2 + sizeof(NativeRenderFrameTexture) * 4 +
-                                      sizeof(NativeRenderFrameTextureVersion) + sizeof(NativeRenderFrameTextureVersion::Impl) +
-                                      sizeof(NativeFrameResourceOwner) + 24 * sizeof(void*);
-    std::uint64_t      bytes        = sizeof(SubmittedFrame) + sizeof(TerminalRequest) + sizeof(NativeRenderFrameTicket) +
-                                      2 * (sizeof(NativeDrawReplayResult) + 4 * sizeof(void*)) +
-                                      (requestOnly || frameDrawSlots.capacity() ? 0 : kFrameBatchDraws * sizeof(ReplayDrawResources) + kFrameCommandBatches * kFrameSamplerTableBytes);
-    bytes                           = detail::OwnedAdd(bytes, detail::OwnedMultiply(frame.textures.size(), textureNodes));
-    bytes                           = detail::OwnedAdd(bytes, detail::OwnedMultiply(frame.passes.size(), 2 * sizeof(std::string) + 80));
-    const auto attachment           = [&]()
+#if REREVVED_DEVELOPER
+    if (forecastVerify)
+    {
+        const auto walked = walkFrameMetadataReservation(frame, requestOnly, false);
+        const auto summed = walkFrameMetadataReservation(frame, requestOnly, true);
+        replayForecastVerified.fetch_add(1, std::memory_order_relaxed);
+        if (!(walked == summed))
+            replayForecastMismatches.fetch_add(1, std::memory_order_relaxed);
+        return forecastAtAdmission ? summed : walked;
+    }
+#endif
+    return walkFrameMetadataReservation(frame, requestOnly, forecastAtAdmission);
+}
+
+NativeRendererD3D12::Impl::FrameOwnerForecast NativeRendererD3D12::Impl::walkFrameMetadataReservation(const NativeRenderFrame& frame, bool requestOnly, bool fromAdmission) const
+{
+    FrameOwnerForecast      forecast;
+    constexpr std::uint64_t ownerNodeBytes   = sizeof(std::shared_ptr<const void>) + 8 * sizeof(void*);
+    constexpr std::uint64_t cpuKeyBytes      = sizeof(FrameCpuTextureKey) + 2 * sizeof(FrameCpuTexture) + 4 * sizeof(void*) + sizeof(ReplayTexturePreparation);
+    constexpr std::uint64_t subresourceBytes = sizeof(D3D12_PLACED_SUBRESOURCE_FOOTPRINT) + sizeof(UINT) + sizeof(UINT64);
+    std::uint64_t           admittedDraws = 0, admittedTextures = 0, admittedOwners = 0, admittedCpuKeys = 0, admittedSubresources = 0;
+    const auto              textureNodes = sizeof(RetainedFrameTexture) * 2 + sizeof(NativeRenderFrameTexture) * 4 +
+                                           sizeof(NativeRenderFrameTextureVersion) + sizeof(NativeRenderFrameTextureVersion::Impl) +
+                                           sizeof(NativeFrameResourceOwner) + 24 * sizeof(void*);
+    std::uint64_t           bytes        = sizeof(SubmittedFrame) + sizeof(TerminalRequest) + sizeof(NativeRenderFrameTicket) +
+                                           2 * (sizeof(NativeDrawReplayResult) + 4 * sizeof(void*)) +
+                                           (requestOnly || frameDrawSlots.capacity() ? 0 : frameBatchDraws * sizeof(ReplayDrawResources) + frameCommandOwners * frameSamplerTableBytes);
+    bytes                                = detail::OwnedAdd(bytes, detail::OwnedMultiply(frame.textures.size(), textureNodes));
+    bytes                                = detail::OwnedAdd(bytes, detail::OwnedMultiply(frame.passes.size(), 2 * sizeof(std::string) + 80));
+    const auto attachment                = [&]()
     {
         bytes = detail::OwnedAdd(bytes, 2 * sizeof(ReplayColorAttachments) + 2 * sizeof(ReplayDepthAttachment));
     };
@@ -6816,14 +7016,12 @@ NativeRendererD3D12::Impl::FrameOwnerForecast NativeRendererD3D12::Impl::frameMe
     for (const auto& pass : frame.passes)
     {
         attachment();
-        bytes = detail::OwnedAdd(bytes, detail::OwnedMultiply(pass.resolves.size(), 2 * sizeof(std::pair<std::uint32_t, std::uint32_t>)));
-        // Forecast physical storage without validating it. Queued prefixes
-        // report malformed draw storage through their recording future.
+        bytes              = detail::OwnedAdd(bytes, detail::OwnedMultiply(pass.resolves.size(), 2 * sizeof(std::pair<std::uint32_t, std::uint32_t>)));
         const auto addDraw = [&](const NativeDrawReplayRecipe& draw, const NativeDrawReplayAdmission* admission)
         {
             forecast.occurrences = detail::OwnedAdd(forecast.occurrences, detail::OwnedAdd((admission ? 7 : 6) + (draw.sharedIndices ? 1 : 0), detail::OwnedMultiply(3, draw.textures.size())));
             if (!admission || !draw.shaderVersion)
-                forecast.legacyKeyCapacity = std::max(forecast.legacyKeyCapacity, replayGuestPipelineKeyCapacity(draw));
+                forecast.legacyKeyCapacity = std::max(forecast.legacyKeyCapacity, NativeDrawReplayLegacyKeyCapacity(draw));
             const auto node = [&](const void* owner)
             {
                 if (owner)
@@ -6850,16 +7048,54 @@ NativeRendererD3D12::Impl::FrameOwnerForecast NativeRendererD3D12::Impl::frameMe
         for (const auto& draw : pass.draws)
             addDraw(draw, nullptr);
         for (const auto& admission : pass.admittedDraws)
-            if (admission)
+        {
+            if (!admission)
+                continue;
+            if (!fromAdmission)
+            {
                 addDraw(admission->Recipe(), admission.get());
+                continue;
+            }
+            const auto& counts         = admission->Forecast();
+            forecast.occurrences       = detail::OwnedAdd(forecast.occurrences, counts.occurrences);
+            forecast.legacyKeyCapacity = std::max(forecast.legacyKeyCapacity, counts.legacyKeyCapacity);
+            forecast.cpuKeys           = detail::OwnedAdd(forecast.cpuKeys, counts.cpuKeys);
+            admittedOwners             = detail::OwnedAdd(admittedOwners, counts.owners);
+            admittedCpuKeys            = detail::OwnedAdd(admittedCpuKeys, counts.cpuKeys);
+            admittedSubresources       = detail::OwnedAdd(admittedSubresources, counts.subresources);
+            admittedDraws              = detail::OwnedAdd(admittedDraws, 1);
+            admittedTextures           = detail::OwnedAdd(admittedTextures, counts.textures);
+        }
     }
+    bytes             = detail::OwnedAdd(bytes, detail::OwnedMultiply(admittedOwners, ownerNodeBytes));
+    bytes             = detail::OwnedAdd(bytes, detail::OwnedMultiply(admittedCpuKeys, cpuKeyBytes));
+    bytes             = detail::OwnedAdd(bytes, detail::OwnedMultiply(admittedSubresources, subresourceBytes));
     forecast.metadata = detail::OwnedAdd(bytes, forecast.legacyKeyCapacity);
     if (!requestOnly && recordedRenderPrefix)
-        recordedRenderPrefix->validation.ForecastOwnedHeap(frame, forecast.prefixGrowth, forecast.prefixPeak);
+    {
+        if (fromAdmission)
+        {
+            std::uint64_t draws = admittedDraws, textures = admittedTextures;
+            for (const auto& pass : frame.passes)
+                for (const auto& draw : pass.draws)
+                {
+                    draws    = detail::OwnedAdd(draws, 1);
+                    textures = detail::OwnedAdd(textures, draw.textures.size());
+                }
+            recordedRenderPrefix->validation.ForecastOwnedHeap(frame, forecast.prefixGrowth, forecast.prefixPeak, draws, textures);
+        }
+        else
+            recordedRenderPrefix->validation.ForecastOwnedHeap(frame, forecast.prefixGrowth, forecast.prefixPeak);
+    }
     else
     {
         forecast.metadata   = detail::OwnedAdd(forecast.metadata, NativeRenderFramePrefixState::OwnedMetadataBytes());
         std::uint64_t draws = 0, textures = 0;
+        if (fromAdmission)
+        {
+            draws    = admittedDraws;
+            textures = admittedTextures;
+        }
         for (const auto& pass : frame.passes)
         {
             const auto addDraw = [&](const NativeDrawReplayRecipe& draw)
@@ -6869,9 +7105,10 @@ NativeRendererD3D12::Impl::FrameOwnerForecast NativeRendererD3D12::Impl::frameMe
             };
             for (const auto& draw : pass.draws)
                 addDraw(draw);
-            for (const auto& admission : pass.admittedDraws)
-                if (admission)
-                    addDraw(admission->Recipe());
+            if (!fromAdmission)
+                for (const auto& admission : pass.admittedDraws)
+                    if (admission)
+                        addDraw(admission->Recipe());
         }
         const auto fresh = [&](std::uint64_t additions, std::uint64_t node)
         {
@@ -6890,113 +7127,16 @@ NativeRendererD3D12::Impl::FrameOwnerForecast NativeRendererD3D12::Impl::frameMe
     return forecast;
 }
 
-bool NativeRendererD3D12::Impl::reserveStorage(StorageDomain domain, std::uint64_t bytes, std::string& error)
+void NativeRendererD3D12::Impl::noteAttachmentStorage()
 {
-    constexpr std::uint64_t bound = 512ULL * 1024 * 1024;
-    const auto              fits  = [&]()
+#if REREVVED_DEVELOPER
+    if (!replayPipelineTiming.load(std::memory_order_relaxed))
+        return;
+    const auto retained = retainedStorageBytes(StorageDomain::Attachment);
+    for (auto peak = attachmentRetainedPeak.load(std::memory_order_relaxed); retained > peak && !attachmentRetainedPeak.compare_exchange_weak(peak, retained, std::memory_order_relaxed);)
     {
-        std::uint64_t retained;
-        try
-        {
-            retained = retainedStorageBytes(domain);
-        }
-        catch (const std::bad_alloc&)
-        {
-            if (domain != StorageDomain::Owned)
-                throw;
-            retained = detail::OwnedAdd(censusOwnedBytes().first, ownedHeap.limit);
-        }
-        return retained <= bound && bytes <= bound - retained;
-    };
-    if (fits())
-        return true;
-    cancelRecordingCpuReservation();
-    const auto evictIdle = [&]()
-    {
-        for (std::size_t index = 0; index < frameContexts.size(); ++index)
-            if (index != activeFrameContext && std::none_of(submittedFrames.begin(), submittedFrames.end(), [&](const auto& submitted)
-                                                            {
-                                                                return submitted.context == index;
-                                                            }))
-            {
-                uncountCpuTextures(frameContexts[index], false);
-                frameContexts[index] = FrameContext{};
-            }
-        if (domain == StorageDomain::Upload)
-            uploadPool.ReleaseIdle();
-        // Under pressure every stored version no open batch uses leaves.
-        if (domain == StorageDomain::Texture)
-        {
-            trimVersionTextures(0);
-            releaseVersionTextures();
-        }
-        if (domain == StorageDomain::Texture || domain == StorageDomain::Attachment)
-        {
-            auto&      pool      = domain == StorageDomain::Texture ? texturePool : attachmentPool;
-            const auto completed = fence ? fence->GetCompletedValue() : 0;
-            if (completed != UINT64_MAX)
-                pool.Reclaim(completed);
-            pool.ReleaseIdle();
-        }
-        if (domain == StorageDomain::Texture)
-        {
-            // Under pressure a returned destination is released, as before pooling.
-            resolveReturns->Drain(resolvePool, 0, [](ComPtr<ID3D12Resource>&) noexcept
-                                  {
-                                      return false;
-                                  });
-            const auto completed = fence ? fence->GetCompletedValue() : 0;
-            if (completed != UINT64_MAX)
-                resolvePool.Reclaim(completed);
-            resolvePool.ReleaseIdle();
-        }
-    };
-    evictIdle();
-    const auto evictCompleted = [&]()
-    {
-        if (domain == StorageDomain::Owned)
-            for (auto* cache : { &replayGuestPipelineCache, &frameGuestPipelineCache })
-            {
-                std::erase_if(*cache, [&](const auto& entry)
-                              {
-                                  const auto pinned = [&](const auto& draw)
-                                  {
-                                      return draw.pipeline.Get() == entry.pipeline.Get();
-                                  };
-                                  const bool evict = !std::any_of(frameDrawSlots.begin(), frameDrawSlots.end(), pinned) &&
-                                                     !std::any_of(replayDrawSlots.begin(), replayDrawSlots.end(), pinned);
-                                  if (evict)
-                                      pipelineCacheBytes.fetch_sub(entry.OwnedBytes(), std::memory_order_relaxed);
-                                  return evict;
-                              });
-                if (cache->empty())
-                    std::vector<ReplayGuestPipelineCacheEntry>{}.swap(*cache);
-            }
-        if (domain == StorageDomain::Texture || domain == StorageDomain::Owned)
-            std::erase_if(retainedFrameTextures, [](const auto& entry)
-                          {
-                              return entry.second.owner && entry.second.owner.use_count() == 1;
-                          });
-        if (domain == StorageDomain::Texture)
-            resolveReturns->Drain(resolvePool, 0, [](ComPtr<ID3D12Resource>&) noexcept
-                                  {
-                                      return false;
-                                  });
-    };
-    if (!fits())
-        evictCompleted();
-    while (!fits() && !submittedFrames.empty())
-    {
-        if (!retireSubmittedFrames(true, error, true))
-            return false;
-        evictIdle();
-        if (!fits())
-            evictCompleted();
     }
-    if (fits())
-        return true;
-    error = "native renderer aggregate retained storage exceeds the byte bound";
-    return false;
+#endif
 }
 
 std::shared_ptr<NativeFrameResourceOwner> NativeRendererD3D12::Impl::resolveImportOwner(const NativeRenderFrameTexture& texture, std::string& error)
@@ -7111,6 +7251,7 @@ bool NativeRendererD3D12::Impl::pinFrameImports(const NativeRenderFrame& frame, 
 
 bool NativeRendererD3D12::Impl::importFrameTexture(const NativeRenderFrameTexture& texture, std::string& error)
 {
+    STREAM_STAGE(*this, StageExport);
     std::shared_ptr<NativeFrameResourceOwner> owner;
     if (const auto found = recordingImports.find(texture.id); found != recordingImports.end())
     {
@@ -7132,6 +7273,7 @@ bool NativeRendererD3D12::Impl::importFrameTexture(const NativeRenderFrameTextur
 
 void NativeRendererD3D12::Impl::exportFrameTextures(const NativeRenderFrame& frame, const std::shared_ptr<TerminalRequest>& request)
 {
+    STREAM_STAGE(*this, StageExport);
     if (!request)
         return;
     std::lock_guard lock(request->ticket->exportMutex);
@@ -7159,11 +7301,11 @@ void NativeRendererD3D12::Impl::exportFrameTextures(const NativeRenderFrame& fra
 
 void NativeRendererD3D12::Impl::storeFrameSurfaces(const NativeRenderFrame& frame)
 {
+    STREAM_STAGE(*this, StageExport);
     if (frame.surfaces.empty() && frame.releasedSurfaces.empty())
         return;
     std::lock_guard lock(surfaceMutex);
-    // Work recorded so far may still sample an owner leaving the store.
-    const auto retire = [&](std::shared_ptr<NativeFrameResourceOwner> owner)
+    const auto      retire = [&](std::shared_ptr<NativeFrameResourceOwner> owner)
     {
         if (owner)
         {
@@ -7178,7 +7320,6 @@ void NativeRendererD3D12::Impl::storeFrameSurfaces(const NativeRenderFrame& fram
                                           {
                                               return declared.id == surface.textureId;
                                           });
-        // An assembled surface was stored as its tiles were recorded.
         if (surface.width || owner == frameTextureOwners.end() || !owner->second || texture == frame.textures.end() || texture->imported)
             continue;
         auto& stored = surfaceStore[surface.key];
@@ -7194,9 +7335,6 @@ void NativeRendererD3D12::Impl::storeFrameSurfaces(const NativeRenderFrame& fram
         }
 }
 
-// The stored texture of each pending version is created at its first tile
-// and written only by its tiles' copies, in recording order; draws import it
-// once the registry published the version, after every tile recorded.
 bool NativeRendererD3D12::Impl::recordSurfaceAssembly(const NativeRenderFrameSurface& surface, const NativeRenderFrameTexture& tile, FrameCommandBatch& owner, std::string& error)
 {
     const auto source = frameTextures.find(tile.id);
@@ -7218,74 +7356,83 @@ bool NativeRendererD3D12::Impl::recordSurfaceAssembly(const NativeRenderFrameSur
                                                                found->second.descriptor.format == descriptor.format)
             stored = found->second.owner;
     }
-    auto&      commandList = owner.commandList;
-    const auto shaderState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    const auto transition  = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    auto& commandList = owner.commandList;
+    owner.listState.Reset();
+    NativeD3D12CopyRecorder copies(commandList.Get());
+    const auto              transition = [&](ID3D12Resource* resource, NativeTextureUse before, NativeTextureUse after)
     {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = { resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
-        commandList->ResourceBarrier(1, &barrier);
+        copies.TransitionTexture({ resource }, before, after);
     };
-    const bool fresh = !stored;
+    const bool fresh  = !stored;
+    bool       reused = false;
     if (fresh)
     {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width            = descriptor.width;
-        desc.Height           = descriptor.height;
-        desc.DepthOrArraySize = desc.MipLevels = 1;
-        desc.Format                            = mapTextureFormat(descriptor.format);
-        desc.SampleDesc.Count                  = 1;
+        NativeTextureDesc desc;
+        desc.width               = descriptor.width;
+        desc.height              = descriptor.height;
+        desc.format              = NativeTextureFormatOf(descriptor.format);
+        desc.usage               = kNativeTextureSampled | kNativeTextureCopyDest;
+        const bool castable      = descriptor.format == NativeDrawReplayTextureFormat::R32Uint && castingDevice;
+        desc.castable            = castable;
+        const bool coversSurface = surface.x == 0 && surface.y == 0 && tile.width == surface.width && tile.height == surface.height;
+        const bool poison        = surfacePoison.load(std::memory_order_relaxed);
+        // Before the take, so a failure leaves the pool unchanged.
+        if (surfacePooling && (poison || !coversSurface) && (!ensureSurfaceFill(false, owner, error) || (poison && !ensureSurfaceFill(true, owner, error))))
+            return false;
+        std::uint64_t          pooledBytes = 0;
+        ComPtr<ID3D12Resource> pooled;
+        if (surfacePooling)
+            pooled = takeSurfacePooled(desc, pooledBytes);
         // Outside surfaceMutex: making room may retire stored surfaces.
-        if (!reserveStorage(StorageDomain::Texture, device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes, error))
-            return false;
-        stored             = std::make_shared<NativeFrameResourceOwner>();
-        stored->serial     = ++textureResourceSerial;
-        stored->castable   = descriptor.format == NativeDrawReplayTextureFormat::R32Uint && castingDevice;
-        const auto created = [&]()
+        std::optional<D3D12TextureRequest> request;
+        if (!pooled)
         {
-            if (!stored->castable)
-                return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&stored->resource)));
-            D3D12_RESOURCE_DESC1 desc1{};
-            desc1.Dimension        = desc.Dimension;
-            desc1.Width            = desc.Width;
-            desc1.Height           = desc.Height;
-            desc1.DepthOrArraySize = desc.DepthOrArraySize;
-            desc1.MipLevels        = desc.MipLevels;
-            desc1.Format           = desc.Format;
-            desc1.SampleDesc       = desc.SampleDesc;
-            return SUCCEEDED(castingDevice->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc1, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, static_cast<UINT32>(kGuestWordCastFormats.size()), kGuestWordCastFormats.data(), IID_PPV_ARGS(&stored->resource)));
-        };
-        if (!created())
-        {
-            error = "could not create native surface assembly texture";
-            return false;
+            request.emplace(MakeD3D12TextureRequest(desc));
         }
-        stored->resourceStorageBytes = resourceStorageBytes(device.Get(), stored->resource.Get());
-        // COMMON is the one layout legacy barriers share with enhanced ones.
-        if (stored->castable)
-            transition(stored->resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        stored                = std::make_shared<NativeFrameResourceOwner>();
+        stored->serial        = ++textureResourceSerial;
+        stored->castable      = castable;
+        stored->surfaceCounts = surfaceCounts;
+        if (surfacePooling)
+            stored->returns = surfaceReturns;
+        if (pooled)
+        {
+            reused                       = true;
+            stored->resource             = std::move(pooled);
+            stored->resourceStorageBytes = pooledBytes;
+        }
+        else
+        {
+            if (FAILED(CreateD3D12Texture(device.Get(), castingDevice.Get(), *request, stored->resource, owner.tap)))
+            {
+                error = "could not create native surface assembly texture";
+                return false;
+            }
+            surfaceCreations.fetch_add(1, std::memory_order_relaxed);
+            stored->resourceStorageBytes = resourceStorageBytes(device.Get(), stored->resource.Get());
+            // COMMON is the one layout legacy barriers share with enhanced ones.
+            if (stored->castable)
+                transition(stored->resource.Get(), NativeTextureUse::Common, NativeTextureUse::CopyDestination);
+        }
+        if (reused)
+        {
+            transition(stored->resource.Get(), NativeTextureUse::ShaderRead, NativeTextureUse::CopyDestination);
+            if (poison)
+                recordSurfaceFill(commandList.Get(), stored->resource.Get(), NativeTextureFormatOf(descriptor.format), true);
+            if (!coversSurface)
+                recordSurfaceFill(commandList.Get(), stored->resource.Get(), NativeTextureFormatOf(descriptor.format), false);
+        }
     }
     else
-        transition(stored->resource.Get(), shaderState, D3D12_RESOURCE_STATE_COPY_DEST);
-    transition(source->second.Get(), shaderState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    D3D12_TEXTURE_COPY_LOCATION from{};
-    from.pResource = source->second.Get();
-    from.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION to{};
-    to.pResource = stored->resource.Get();
-    to.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    commandList->CopyTextureRegion(&to, surface.x, surface.y, 0, &from, nullptr);
-    transition(source->second.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, shaderState);
-    transition(stored->resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, shaderState);
+        transition(stored->resource.Get(), NativeTextureUse::ShaderRead, NativeTextureUse::CopyDestination);
+    transition(source->second.Get(), NativeTextureUse::ShaderRead, NativeTextureUse::CopySource);
+    copies.CopyTexture({ { stored->resource.Get() }, { source->second.Get() }, surface.x, surface.y });
+    transition(source->second.Get(), NativeTextureUse::CopySource, NativeTextureUse::ShaderRead);
+    transition(stored->resource.Get(), NativeTextureUse::CopyDestination, NativeTextureUse::ShaderRead);
     if (fresh)
     {
         std::lock_guard lock(surfaceMutex);
         auto&           entry = surfaceStore[surface.key];
-        // Work recorded so far may still sample an owner leaving the store.
         if (auto replaced = std::exchange(entry.owner, std::move(stored)))
         {
             surfaceRetires.emplace_back(nextFenceValue, std::move(replaced));
@@ -7295,6 +7442,43 @@ bool NativeRendererD3D12::Impl::recordSurfaceAssembly(const NativeRenderFrameSur
         surfacesUsed.store(true, std::memory_order_release);
     }
     return true;
+}
+
+bool NativeRendererD3D12::Impl::ensureSurfaceFill(bool poison, const FrameCommandBatch& owner, std::string& error)
+{
+    auto& buffer = surfaceFill[poison ? 1 : 0];
+    if (buffer)
+        return true;
+    const std::vector<std::uint8_t> bytes(kSurfaceFillBytes, poison ? 0xCD : 0);
+    if (!createReplayUploadBuffer(device.Get(), bytes.data(), bytes.size(), buffer, owner.tap))
+    {
+        error = "could not create native surface fill buffer";
+        return false;
+    }
+    return true;
+}
+
+void NativeRendererD3D12::Impl::recordSurfaceFill(ID3D12GraphicsCommandList* commandList, ID3D12Resource* texture, NativeTextureFormat format, bool poison)
+{
+    auto                               band = texture->GetDesc();
+    const auto                         full = band.Height;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT row{};
+    band.Height = 1;
+    device->GetCopyableFootprints(&band, 0, 1, 0, &row, nullptr, nullptr, nullptr);
+    const auto                         rows = static_cast<UINT>(std::max<UINT64>(1, std::min<UINT64>(full, kSurfaceFillBytes / row.Footprint.RowPitch)));
+    NativeD3D12CopyRecorder            copies(commandList);
+    NativeBufferTextureCopy            copy;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed{};
+    copy.texture = { texture };
+    copy.buffer  = { surfaceFill[poison ? 1 : 0].Get() };
+    for (UINT y = 0; y < full; y += rows)
+    {
+        band.Height = std::min<UINT>(rows, full - y);
+        device->GetCopyableFootprints(&band, 0, 1, 0, &placed, nullptr, nullptr, nullptr);
+        copy.layout = NativeCopyLayoutOf(placed, format);
+        copy.y      = y;
+        copies.CopyBufferToTexture(copy);
+    }
 }
 
 bool NativeRendererD3D12::Impl::recordSurfaceConversion(const NativeRenderFrameSurface& surface, const NativeRenderFrameTexture& tile, ReplayDrawResources& resources, FrameCommandBatch& owner, std::string& error)
@@ -7346,41 +7530,58 @@ bool NativeRendererD3D12::Impl::recordSurfaceConversion(const NativeRenderFrameS
         desc.SampleDesc                                       = { 1, 0 };
         if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&surfaceDepthPipeline))))
             return fail("could not create native surface depth conversion pipeline");
+        detail::ReportNativePipelineCreated(owner.tap, desc, detail::kNativeHelperPipeline);
         ++replayPipelineCreations;
     }
-    auto&      commandList = owner.commandList;
-    const auto shaderState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    const auto transition  = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    auto& commandList = owner.commandList;
+    owner.listState.Reset();
+    NativeD3D12CopyRecorder copies(commandList.Get());
+    const auto              transition = [&](ID3D12Resource* resource, NativeTextureUse before, NativeTextureUse after)
     {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = { resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
-        commandList->ResourceBarrier(1, &barrier);
+        copies.TransitionTexture({ resource }, before, after);
     };
-    const bool fresh = !stored;
+    const bool fresh         = !stored;
+    bool       reused        = false;
+    const bool coversSurface = x == 0 && y == 0 && tile.width == width && tile.height == height;
+    const bool poison        = surfacePoison.load(std::memory_order_relaxed);
     if (fresh)
     {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width            = width;
-        desc.Height           = height;
-        desc.DepthOrArraySize = desc.MipLevels = 1;
-        desc.Format                            = DXGI_FORMAT_R32_FLOAT;
-        desc.SampleDesc.Count                  = 1;
-        desc.Flags                             = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        // Outside surfaceMutex: making room may retire stored surfaces.
-        if (!reserveStorage(StorageDomain::Texture, device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes, error))
-            return false;
-        stored         = std::make_shared<NativeFrameResourceOwner>();
-        stored->serial = ++textureResourceSerial;
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&stored->resource))))
-            return fail("could not create native surface depth conversion texture");
-        stored->resourceStorageBytes = resourceStorageBytes(device.Get(), stored->resource.Get());
+        NativeTextureDesc desc;
+        desc.width                         = width;
+        desc.height                        = height;
+        desc.format                        = NativeTextureFormat::R32Float;
+        desc.usage                         = kNativeTextureColorTarget | kNativeTextureSampled;
+        desc.initialUse                    = NativeTextureInitialUse::ColorTarget;
+        std::uint64_t          pooledBytes = 0;
+        ComPtr<ID3D12Resource> pooled;
+        if (surfacePooling)
+            pooled = takeSurfacePooled(desc, pooledBytes);
+        std::optional<D3D12TextureRequest> request;
+        if (!pooled)
+        {
+            request.emplace(MakeD3D12TextureRequest(desc));
+        }
+        stored                = std::make_shared<NativeFrameResourceOwner>();
+        stored->serial        = ++textureResourceSerial;
+        stored->surfaceCounts = surfaceCounts;
+        if (surfacePooling)
+            stored->returns = surfaceReturns;
+        if (pooled)
+        {
+            reused                       = true;
+            stored->resource             = std::move(pooled);
+            stored->resourceStorageBytes = pooledBytes;
+        }
+        else
+        {
+            if (FAILED(CreateD3D12Texture(device.Get(), castingDevice.Get(), *request, stored->resource, owner.tap)))
+                return fail("could not create native surface depth conversion texture");
+            surfaceCreations.fetch_add(1, std::memory_order_relaxed);
+            stored->resourceStorageBytes = resourceStorageBytes(device.Get(), stored->resource.Get());
+        }
     }
-    else
-        transition(stored->resource.Get(), shaderState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!fresh || reused)
+        transition(stored->resource.Get(), NativeTextureUse::ShaderRead, NativeTextureUse::ColorTarget);
 
     struct Constants
     {
@@ -7408,13 +7609,25 @@ bool NativeRendererD3D12::Impl::recordSurfaceConversion(const NativeRenderFrameS
     srv.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels     = 1;
+    const auto descriptors      = bindings(atomicBindingCounters(), owner.tap);
+    descriptors.ObserveHelperView(resources, srvHandle, source->second.Get(), &srv);
     device->CreateShaderResourceView(source->second.Get(), &srv, srvHandle);
-    // The table's second slot stays a valid null view.
     auto unused = srvHandle;
     unused.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    descriptors.ObserveHelperView(resources, unused, nullptr, &srv);
     device->CreateShaderResourceView(nullptr, &srv, unused);
     const auto rtvHandle = replayRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    replayRtvCache.Invalidate(0);
     device->CreateRenderTargetView(stored->resource.Get(), nullptr, rtvHandle);
+    if (reused)
+    {
+        constexpr float garbage[4]{ 0.37F, 0.51F, 0.73F, 0.91F };
+        constexpr float zero[4]{};
+        if (poison)
+            commandList->ClearRenderTargetView(rtvHandle, garbage, 0, nullptr);
+        if (!coversSurface)
+            commandList->ClearRenderTargetView(rtvHandle, zero, 0, nullptr);
+    }
     bindDrawHeaps(commandList.Get(), resources);
     commandList->SetGraphicsRootSignature(frameGuestWordRootSignature.Get());
     commandList->SetGraphicsRootDescriptorTable(0, resources.viewGpu);
@@ -7426,12 +7639,11 @@ bool NativeRendererD3D12::Impl::recordSurfaceConversion(const NativeRenderFrameS
     commandList->RSSetScissorRects(1, &scissor);
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commandList->DrawInstanced(3, 1, 0, 0);
-    transition(stored->resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, shaderState);
+    transition(stored->resource.Get(), NativeTextureUse::ColorTarget, NativeTextureUse::ShaderRead);
     if (fresh)
     {
         std::lock_guard lock(surfaceMutex);
         auto&           entry = surfaceStore[surface.depthKey];
-        // Work recorded so far may still sample an owner leaving the store.
         if (auto replaced = std::exchange(entry.owner, std::move(stored)))
         {
             surfaceRetires.emplace_back(nextFenceValue, std::move(replaced));
@@ -7465,18 +7677,131 @@ void NativeRendererD3D12::Impl::retireSurfaces()
         }
         catch (const std::bad_alloc&)
         {
-            // Without room to carry them out, the rest wait for a later pass.
         }
         surfacesRetiring.store(!surfaceRetires.empty(), std::memory_order_relaxed);
     }
-    // Their releases, or posts back to the resolve pool, run outside the lock.
     retired.clear();
     drainResolveReturns();
+    drainSurfaceReturns();
+}
+
+void NativeRendererD3D12::Impl::startGpuWake()
+{
+    if (!gpuWakeEvent || gpuWakeThread.joinable())
+        return;
+    gpuWakeSignal = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!gpuWakeSignal)
+        return;
+    {
+        std::lock_guard lock(gpuWakeMutex);
+        gpuWakeStop = false;
+        gpuWakeValues.clear();
+    }
+    try
+    {
+        gpuWakeThread = std::thread(&Impl::gpuWakeMain, this);
+    }
+    catch (...)
+    {
+        CloseHandle(std::exchange(gpuWakeSignal, nullptr));
+    }
+}
+
+// The caller's thread owns the start, the queueing and the stop. A stop
+// precedes the drain that releases the fence, and leaves gpuWakeEvent open.
+void NativeRendererD3D12::Impl::stopGpuWake() noexcept
+{
+    if (!gpuWakeThread.joinable())
+        return;
+    {
+        std::lock_guard lock(gpuWakeMutex);
+        gpuWakeStop = true;
+    }
+    SetEvent(gpuWakeSignal);
+    gpuWakeThread.join();
+    CloseHandle(std::exchange(gpuWakeSignal, nullptr));
+    std::lock_guard lock(gpuWakeMutex);
+    gpuWakeValues.clear();
+}
+
+void NativeRendererD3D12::Impl::queueGpuWake(std::uint64_t value) noexcept
+{
+    try
+    {
+        if (!gpuWakeThread.joinable())
+            return;
+        {
+            std::lock_guard lock(gpuWakeMutex);
+            if (gpuWakeStop || gpuWakeValues.size() >= kGpuWakeCap)
+                return;
+            gpuWakeValues.push_back(value);
+        }
+        SetEvent(gpuWakeSignal);
+    }
+    catch (...)
+    {
+    }
+}
+
+void NativeRendererD3D12::Impl::gpuWakeMain()
+{
+#if REREVVED_DEVELOPER
+    SetThreadDescription(GetCurrentThread(), L"NativeGpuWake");
+#endif
+    std::uint64_t armed = 0;
+    for (;;)
+    {
+        std::uint64_t value = 0;
+        {
+            std::lock_guard lock(gpuWakeMutex);
+            if (gpuWakeStop)
+                return;
+            if (!gpuWakeValues.empty())
+                value = gpuWakeValues.front();
+        }
+        if (!value)
+        {
+            WaitForSingleObject(gpuWakeSignal, INFINITE);
+            continue;
+        }
+        if (value != armed)
+        {
+            if (FAILED(fence->SetEventOnCompletion(value, gpuWakeEvent)))
+            {
+                {
+                    std::lock_guard lock(gpuWakeMutex);
+                    if (!gpuWakeValues.empty() && gpuWakeValues.front() == value)
+                        gpuWakeValues.pop_front();
+                }
+                notifyCompletion(true);
+                continue;
+            }
+            armed = value;
+        }
+        if (fence->GetCompletedValue() < value)
+        {
+            HANDLE events[] = { gpuWakeEvent, gpuWakeSignal };
+            WaitForMultipleObjects(2, events, FALSE, INFINITE);
+            continue;
+        }
+        const auto completed = fence->GetCompletedValue();
+        {
+            std::lock_guard lock(gpuWakeMutex);
+            while (!gpuWakeValues.empty() && gpuWakeValues.front() <= completed)
+                gpuWakeValues.pop_front();
+        }
+        armed = 0;
+        notifyCompletion(true);
+    }
 }
 
 bool NativeRendererD3D12::Impl::retireSubmittedFrames(bool wait, std::string& error, bool cancelable)
 {
+    STREAM_STAGE(*this, StageRetire);
     retireSurfaces();
+#if REREVVED_DEVELOPER
+    harvestGpuTimes();
+#endif
     while (!submittedFrames.empty())
     {
         auto&      submitted = submittedFrames.front();
@@ -7501,11 +7826,14 @@ bool NativeRendererD3D12::Impl::retireSubmittedFrames(bool wait, std::string& er
         replaySubmissionInFlight = false;
         frameUploadPrepared      = false;
         auto result              = std::move(submitted.result);
+#if REREVVED_DEVELOPER
+        result.reachedNanoseconds = diagnostics::WaitWindows::Now();
+#endif
         try
         {
             if (submitted.output && streamTitlePublisher)
             {
-                auto lease = streamTitlePublisher(submitted.output->resource.Get(), fence.Get(), submitted.fenceValue);
+                auto lease = streamTitlePublisher(submitted.output->resource.Get(), NativeOutputCompletion{ publishTimeline.get(), submitted.fenceValue });
                 if (!lease || !lease->Token())
                 {
                     result.success = false;
@@ -7534,8 +7862,8 @@ bool NativeRendererD3D12::Impl::retireSubmittedFrames(bool wait, std::string& er
                     gpuOutputTicket.store(std::move(ticket), std::memory_order_release);
                 }
             }
-            if (result.success && submitted.rawReadback)
-                mapRawReadback(submitted.rawReadback.Get(), submitted.rawFootprint, submitted.rawBytes, result);
+            if (result.success && submitted.rawReadback && mapRawReadback(submitted.rawReadback.Get(), submitted.rawFootprint, submitted.rawBytes, result))
+                returnReadbackBuffer(submitted.rawReadback, submitted.rawBytes);
             if (result.success)
             {
                 std::map<std::uint64_t, RetainedFrameTexture> retained;
@@ -7563,17 +7891,22 @@ bool NativeRendererD3D12::Impl::retireSubmittedFrames(bool wait, std::string& er
         frameTextureOwners.clear();
         frameColorSnapshots.clear();
         frameRetiredUploads.clear();
+        frameRetiredReadbacks.clear();
         frameRetiredUploadLeases.clear();
         uncountCpuTextures(*this, true);
         frameRetiredCpuTextures.clear();
         drainResolveReturns();
+        drainSurfaceReturns();
         result.completionFenceValue = submitted.fenceValue;
+#if REREVVED_DEVELOPER
+        result.retiredNanoseconds = diagnostics::WaitWindows::Now();
+#endif
         submitted.request->SetCompletion(std::move(result));
         submittedFrames.pop_front();
-        // Deferred frames do not pass retainCompleted; age pipelines here too.
         pruneFramePipelines();
         switchFrameContext(previous);
         stateCv.notify_all();
+        notifyCompletion();
         if (failed)
             return false;
         wait = false;
@@ -7583,28 +7916,26 @@ bool NativeRendererD3D12::Impl::retireSubmittedFrames(bool wait, std::string& er
 
 bool NativeRendererD3D12::Impl::mapRawReadback(ID3D12Resource* readback, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, UINT64 bytes, NativeDrawReplayResult& result)
 {
-    void*             mapped = nullptr;
-    const D3D12_RANGE range{ 0, static_cast<SIZE_T>(bytes) };
-    if (FAILED(readback->Map(0, &range, &mapped)))
+    const D3D12ReadbackMap mapped(readback, { 0, bytes });
+    if (!mapped)
     {
         result.success = false;
         result.error   = "raw_readback_map_failed";
         return false;
     }
     result.rawRowPitch = footprint.Footprint.Width * 4;
-    result.rawOutput.resize(std::size_t(result.rawRowPitch) * footprint.Footprint.Height);
+    result.rawOutput.clear();
+    result.rawOutput.reserve(std::size_t(result.rawRowPitch) * footprint.Footprint.Height);
     for (UINT y = 0; y < footprint.Footprint.Height; ++y)
-        std::memcpy(result.rawOutput.data() + std::size_t(y) * result.rawRowPitch,
-                    static_cast<const std::uint8_t*>(mapped) + footprint.Offset + std::size_t(y) * footprint.Footprint.RowPitch,
-                    result.rawRowPitch);
-    const D3D12_RANGE written{ 0, 0 };
-    readback->Unmap(0, &written);
+    {
+        const auto* row = mapped.data() + footprint.Offset + std::size_t(y) * footprint.Footprint.RowPitch;
+        result.rawOutput.insert(result.rawOutput.end(), row, row + result.rawRowPitch);
+    }
     return true;
 }
 
 void NativeRendererD3D12::Impl::pruneFramePipelines()
 {
-    // Long unused and no longer referenced by any submitted command list.
     const auto completed = fence->GetCompletedValue();
     if (completed == UINT64_MAX)
         return;
@@ -7639,6 +7970,7 @@ bool NativeRendererD3D12::Impl::acquireFrameContext(std::string& error)
 
 bool NativeRendererD3D12::Impl::prepareFrameCommandBatch(FrameCommandBatch& batch, std::string& error)
 {
+    batch.textureTable = {};
     if (batch.fenceValue)
     {
 #if REREVVED_DEVELOPER
@@ -7668,6 +8000,7 @@ bool NativeRendererD3D12::Impl::prepareFrameCommandBatch(FrameCommandBatch& batc
             error = "could not create native draw owner command list";
             return false;
         }
+        tapCommandList(batch.commandList, batch.tap);
     }
     const auto createHeap = [&](D3D12_DESCRIPTOR_HEAP_TYPE type, std::size_t descriptors, ComPtr<ID3D12DescriptorHeap>& heap)
     {
@@ -7685,19 +8018,18 @@ bool NativeRendererD3D12::Impl::prepareFrameCommandBatch(FrameCommandBatch& batc
     if (!batch.samplerHeap)
     {
         batch.samplers.clear();
-        batch.samplers.entries.reserve(kFrameSamplerEntries);
+        batch.samplers.entries.reserve(frameSamplerEntries);
     }
     if (!createHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kFrameCommandDraws * kDrawViewRegion, batch.viewHeap) ||
-        !createHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kFrameSamplerEntries, batch.samplerHeap))
+        !createHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, frameSamplerEntries, batch.samplerHeap))
     {
         error = "could not create native frame owner descriptor heaps";
         return false;
     }
-    // The owner's previous list completed, so tables without room for one
-    // more draw's table start over.
-    if (batch.samplers.entries.size() + kNativeDrawReplayTextureSlots > kFrameSamplerEntries)
+    if (batch.samplers.entries.size() + kNativeDrawReplayTextureSlots > frameSamplerEntries)
         batch.samplers.clear();
     batch.helpers.clear();
+    batch.listState.Reset();
     if (FAILED(batch.allocator->Reset()) || FAILED(batch.commandList->Reset(batch.allocator.Get(), nullptr)))
     {
         error = "could not reset native frame command owner";
@@ -7705,16 +8037,91 @@ bool NativeRendererD3D12::Impl::prepareFrameCommandBatch(FrameCommandBatch& batc
     }
     if (vertexResidency)
         vertexResidency->BeginBatch(static_cast<std::uint32_t>(&batch - frameCommandBatches.data()));
+    if (indexResidency)
+        indexResidency->BeginBatch(static_cast<std::uint32_t>(&batch - frameCommandBatches.data()));
     ID3D12DescriptorHeap* heaps[] = { batch.viewHeap.Get(), batch.samplerHeap.Get() };
     batch.commandList->SetDescriptorHeaps(2, heaps);
     resetChunkConstants();
+#if REREVVED_DEVELOPER
+    beginGpuTime(batch);
+#endif
     return true;
 }
 
+#if REREVVED_DEVELOPER
+void NativeRendererD3D12::Impl::beginGpuTime(FrameCommandBatch& batch)
+{
+    batch.gpuTimeSlot = -1;
+    if (!replayPipelineTiming.load(std::memory_order_relaxed) || gpuTimePending.size() + frameCommandOwners > kGpuTimeSlots)
+        return;
+    if (!gpuTimeHeap)
+    {
+        D3D12_QUERY_HEAP_DESC heapDesc{};
+        heapDesc.Type  = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        heapDesc.Count = kGpuTimeSlots * 2;
+        ComPtr<ID3D12QueryHeap> queries;
+        ComPtr<ID3D12Resource>  readback;
+        if (FAILED(queue->GetTimestampFrequency(&gpuTimeFrequency)) || !gpuTimeFrequency ||
+            FAILED(device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&queries))) ||
+            FAILED(CreateD3D12Buffer(device.Get(), { UINT64(heapDesc.Count) * sizeof(UINT64), kNativeBufferCopyDest, NativeBufferMemory::Readback }, readback, batch.tap)))
+            return;
+        gpuTimeHeap     = std::move(queries);
+        gpuTimeReadback = std::move(readback);
+    }
+    batch.gpuTimeSlot = static_cast<int>(gpuTimeNext);
+    gpuTimeNext       = (gpuTimeNext + 1) % kGpuTimeSlots;
+    batch.commandList->EndQuery(gpuTimeHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(batch.gpuTimeSlot) * 2);
+}
+
+void NativeRendererD3D12::Impl::endGpuTime(FrameCommandBatch& batch)
+{
+    if (batch.gpuTimeSlot < 0)
+        return;
+    const UINT first = UINT(batch.gpuTimeSlot) * 2;
+    batch.commandList->EndQuery(gpuTimeHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
+    batch.commandList->ResolveQueryData(gpuTimeHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, 2, gpuTimeReadback.Get(), UINT64(first) * sizeof(UINT64));
+}
+
+void NativeRendererD3D12::Impl::markGpuTimeFrame()
+{
+    if (gpuTimeLastFence && gpuTimeLastFence == replayFenceValue)
+        gpuTimeFrameEnds.push_back(gpuTimeLastFence);
+}
+
+void NativeRendererD3D12::Impl::harvestGpuTimes()
+{
+    if (gpuTimePending.empty() && gpuTimeFrameEnds.empty())
+        return;
+    const auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX)
+        return;
+    while (!gpuTimePending.empty() && gpuTimePending.front().fenceValue <= completed)
+    {
+        const auto             slot = gpuTimePending.front().slot;
+        const D3D12ReadbackMap mapped(gpuTimeReadback.Get(), { SIZE_T(slot) * 2 * sizeof(UINT64), (SIZE_T(slot) * 2 + 2) * sizeof(UINT64) });
+        if (mapped)
+        {
+            const auto* ticks = reinterpret_cast<const UINT64*>(mapped.data()) + slot * 2;
+            if (ticks[1] >= ticks[0])
+            {
+                const auto delta = ticks[1] - ticks[0];
+                replayGpuNanoseconds.fetch_add(delta / gpuTimeFrequency * 1'000'000'000ull + delta % gpuTimeFrequency * 1'000'000'000ull / gpuTimeFrequency, std::memory_order_relaxed);
+                replayGpuSubmissions.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        gpuTimePending.pop_front();
+    }
+    while (!gpuTimeFrameEnds.empty() && gpuTimeFrameEnds.front() <= completed)
+    {
+        replayGpuFrames.fetch_add(1, std::memory_order_relaxed);
+        gpuTimeFrameEnds.pop_front();
+    }
+}
+#endif
+
 bool NativeRendererD3D12::Impl::frameBatchFull(const FrameCommandBatch& owner, std::size_t ownerSlots, std::size_t ownerCommands, std::size_t commands, bool descriptors)
 {
-    // A draw slot also needs room for a whole sampler table it may not share.
-    const bool samplers = descriptors && owner.samplers.entries.size() + kNativeDrawReplayTextureSlots > kFrameSamplerEntries;
+    const bool samplers = descriptors && owner.samplers.entries.size() + kNativeDrawReplayTextureSlots > frameSamplerEntries;
     if (!(descriptors && ownerSlots == kFrameCommandDraws) && !samplers && commands <= NativeRenderBatchCommands - ownerCommands)
         return false;
     replayChunkSubmissions.fetch_add(1, std::memory_order_relaxed);
@@ -7727,100 +8134,60 @@ ReplayDrawResources& NativeRendererD3D12::Impl::frameDrawSlot(FrameCommandBatch&
 {
     // Owners interleave, so the slots in use stay a dense prefix, and growth
     // within the reserved capacity keeps earlier slots in place.
-    const auto index = slot * kFrameCommandBatches + ownerIndex;
+    const auto index = slot * frameCommandOwners + ownerIndex;
     if (frameDrawSlots.size() <= index)
         frameDrawSlots.resize(index + 1);
-    auto&      draw   = frameDrawSlots[index];
-    const auto offset = slot * kDrawViewRegion * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    auto       cpu    = owner.viewHeap->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += offset;
-    if (draw.viewCpu.ptr != cpu.ptr)
-    {
-        draw.forgetDescriptors();
-        draw.viewCpu = cpu;
-        draw.viewGpu = owner.viewHeap->GetGPUDescriptorHandleForHeapStart();
-        draw.viewGpu.ptr += offset;
-    }
+    auto& draw = frameDrawSlots[index];
+    bindings().BindFrameRegion(draw, owner.viewHeap.Get(), slot);
     return draw;
-}
-
-bool NativeRendererD3D12::Impl::frameSamplerTable(FrameCommandBatch& owner, const D3D12_SAMPLER_DESC* table, std::uint32_t count, D3D12_GPU_DESCRIPTOR_HANDLE& handle)
-{
-    auto&      tables = owner.samplers;
-    const auto bytes  = count * sizeof(D3D12_SAMPLER_DESC);
-    const auto equal  = [&](std::uint32_t offset)
-    {
-        return offset + count <= tables.entries.size() && std::memcmp(tables.entries.data() + offset, table, bytes) == 0;
-    };
-    std::optional<std::uint32_t> found;
-    // Consecutive draws usually repeat the previous table.
-    if (tables.lastCount == count && equal(tables.lastOffset))
-        found = tables.lastOffset;
-    const auto hash = found ? 0 : std::hash<std::string_view>{}({ reinterpret_cast<const char*>(table), bytes });
-    if (!found)
-    {
-        const auto [first, last] = tables.tables.equal_range(hash);
-        for (auto entry = first; entry != last && !found; ++entry)
-            if (equal(entry->second))
-                found = entry->second;
-    }
-    if (found)
-    {
-        replaySamplerTableHits.fetch_add(1, std::memory_order_relaxed);
-        replayDescriptorReuses.fetch_add(count, std::memory_order_relaxed);
-    }
-    else
-    {
-        if (tables.entries.size() + count > kFrameSamplerEntries)
-            return false;
-        found              = static_cast<std::uint32_t>(tables.entries.size());
-        const auto stride  = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-        auto       written = owner.samplerHeap->GetCPUDescriptorHandleForHeapStart();
-        written.ptr += static_cast<SIZE_T>(*found) * stride;
-        for (std::uint32_t slot = 0; slot < count; ++slot, written.ptr += stride)
-            device->CreateSampler(table + slot, written);
-        tables.entries.insert(tables.entries.end(), table, table + count);
-        tables.tables.emplace(hash, *found);
-        replaySamplerTables.fetch_add(1, std::memory_order_relaxed);
-    }
-    tables.lastOffset = *found;
-    tables.lastCount  = count;
-    handle            = owner.samplerHeap->GetGPUDescriptorHandleForHeapStart();
-    handle.ptr += static_cast<UINT64>(*found) * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    return true;
 }
 
 bool NativeRendererD3D12::Impl::submitFrameCommandBatch(FrameCommandBatch& batch, std::string& error)
 {
+    STREAM_STAGE(*this, StageSubmit);
+#if REREVVED_DEVELOPER
+    endGpuTime(batch);
+#endif
     if (residencyCloseFault.exchange(0, std::memory_order_relaxed) || FAILED(batch.commandList->Close()))
     {
         error = "could not close native frame command owner";
         return false;
     }
-    ID3D12CommandList* lists[] = { batch.commandList.Get() };
-    queue->ExecuteCommandLists(1, lists);
+    executeTappedList(queue.Get(), batch.commandList.Get(), batch.tap);
     replaySubmissionInFlight = true;
     replayFenceValue         = nextFenceValue++;
     ++replayQueueSubmissions;
     publishVersionTextures(replayFenceValue);
     const auto batchIndex = static_cast<std::uint32_t>(&batch - frameCommandBatches.data());
-    const auto hr         = residencySignalFault.exchange(0, std::memory_order_relaxed) ? E_FAIL : queue->Signal(fence.Get(), replayFenceValue);
+    const auto hr         = residencySignalFault.exchange(0, std::memory_order_relaxed) ? E_FAIL : signalTapped(queue.Get(), fence.Get(), replayFenceValue, batch.tap);
     if (FAILED(hr))
     {
-        // The list executed, so its completion is unknown.
-        if (vertexResidency)
+        if (vertexResidency || indexResidency)
         {
-            vertexResidency->QuarantineBatch(batchIndex);
+            if (vertexResidency)
+                vertexResidency->QuarantineBatch(batchIndex);
+            if (indexResidency)
+                indexResidency->QuarantineBatch(batchIndex);
             publishVertexResidency();
         }
         logDeviceRemoval("native frame signal", hr);
         error = "native frame queue signal failed";
         return false;
     }
+#if REREVVED_DEVELOPER
+    if (batch.gpuTimeSlot >= 0)
+    {
+        gpuTimePending.push_back({ UINT(batch.gpuTimeSlot), replayFenceValue });
+        gpuTimeLastFence  = replayFenceValue;
+        batch.gpuTimeSlot = -1;
+    }
+#endif
     if (vertexResidency)
         vertexResidency->SubmitBatch(batchIndex, replayFenceValue);
+    if (indexResidency)
+        indexResidency->SubmitBatch(batchIndex, replayFenceValue);
     batch.fenceValue = replayFenceValue;
-    nextCommandOwner = (static_cast<std::size_t>(&batch - frameCommandBatches.data()) + 1) % kFrameCommandBatches;
+    nextCommandOwner = (static_cast<std::size_t>(&batch - frameCommandBatches.data()) + 1) % frameCommandOwners;
     if (recordingGpuOutput)
         recordingGpuOutput->fenceValue = replayFenceValue;
     return true;
@@ -7830,7 +8197,6 @@ bool NativeRendererD3D12::Impl::completeFrameCommands(std::string& error)
 {
     if (!replaySubmissionInFlight)
         return true;
-    // The last signal on this queue covers both owners, in submission order.
 #if REREVVED_DEVELOPER
     const auto waitStart = std::chrono::steady_clock::now();
 #endif
@@ -7843,7 +8209,10 @@ bool NativeRendererD3D12::Impl::completeFrameCommands(std::string& error)
         error = "native frame command fences did not complete";
         return false;
     }
-    replaySubmissionInFlight  = false;
+    replaySubmissionInFlight = false;
+#if REREVVED_DEVELOPER
+    harvestGpuTimes();
+#endif
     const auto completedValue = fence->GetCompletedValue();
     for (auto& batch : frameCommandBatches)
     {
@@ -7888,7 +8257,7 @@ bool NativeRendererD3D12::Impl::ensureFrameGuestWordRootSignature(std::string& e
     return true;
 }
 
-bool NativeRendererD3D12::Impl::ensureFrameGuestWordPipeline(std::uint32_t sampleCount, bool depth, std::string& error)
+bool NativeRendererD3D12::Impl::ensureFrameGuestWordPipeline(std::uint32_t sampleCount, bool depth, const detail::NativeCommandListHook* listTap, std::string& error)
 {
     const auto fail = [&](const char* message)
     {
@@ -7920,6 +8289,7 @@ bool NativeRendererD3D12::Impl::ensureFrameGuestWordPipeline(std::uint32_t sampl
     desc.SampleDesc                                       = { 1, 0 };
     if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline))))
         return fail("could not create native guest-word resolve pipeline");
+    detail::ReportNativePipelineCreated(listTap, desc, detail::kNativeHelperPipeline);
     ++replayPipelineCreations;
     return true;
 }
@@ -7930,6 +8300,10 @@ bool NativeRendererD3D12::Impl::resolveFrameTexture(const NativeRenderFrameResol
                                                     FrameCommandBatch&              owner,
                                                     std::string&                    error)
 {
+    STREAM_STAGE(*this, StageResolves);
+#if REREVVED_DEVELOPER
+    bindTrack.valid = false;
+#endif
     const auto fail = [&](const char* message)
     {
         error = message;
@@ -7938,14 +8312,15 @@ bool NativeRendererD3D12::Impl::resolveFrameTexture(const NativeRenderFrameResol
     auto* source = resolve.depth ? replayDepthTarget.Get() : replayColorTargets[resolve.colorTarget].Get();
     if (!source)
         return fail("native resolve requires an ordered source attachment");
-    auto&      commandList       = owner.commandList;
+    auto& commandList = owner.commandList;
+    owner.listState.Reset();
     const auto sourceDescription = source->GetDesc();
     const auto sampleCount       = sourceDescription.SampleDesc.Count;
-    const auto format            = mapTextureFormat(destination.format);
+    const auto format            = NativeTextureFormatD3D12(destination.format);
     const bool guestWords        = resolve.guestWords != NativeGuestWordPacking::None;
-    if (guestWords && !ensureFrameGuestWordPipeline(sampleCount, resolve.depth, error))
+    if (guestWords && !ensureFrameGuestWordPipeline(sampleCount, resolve.depth, owner.tap, error))
         return false;
-    if (!guestWords && !getReplayHelperPipelines(sampleCount, format, error))
+    if (!guestWords && !getReplayHelperPipelines(sampleCount, format, owner.tap, error))
         return false;
     auto&      shader     = sampleCount == 1 ? frameResolveSingleShader : frameResolveShader;
     const auto sourceText = (sampleCount == 1 ? std::string("#define SINGLE_SAMPLE\n") : std::string{}) + kFrameResolveShaderSource;
@@ -7970,54 +8345,35 @@ bool NativeRendererD3D12::Impl::resolveFrameTexture(const NativeRenderFrameResol
         desc.SampleDesc                                       = { 1, 0 };
         if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline))))
             return fail("could not create native frame resolve pipeline");
+        detail::ReportNativePipelineCreated(owner.tap, desc, detail::kNativeHelperPipeline);
         ++replayPipelineCreations;
     }
     auto&      target    = frameTextures[destination.id];
     const bool newTarget = !target;
-    // A pooled destination rests in shader-read state with an earlier
-    // frame's texels.
-    bool reused = false;
+    bool       reused    = false;
     if (newTarget)
     {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width            = destination.width;
-        desc.Height           = destination.height;
-        desc.DepthOrArraySize = desc.MipLevels = 1;
-        desc.Format                            = format;
-        desc.SampleDesc.Count                  = 1;
-        desc.Flags                             = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        // Packed guest words are written as R32_UINT; castable storage lets a
-        // draw sample them through an RGBA8, R10G10B10A2 or R16G16_FLOAT view.
-        const bool    castable    = guestWords && castingDevice;
+        NativeTextureDesc desc;
+        desc.width                = destination.width;
+        desc.height               = destination.height;
+        desc.format               = NativeTextureFormatOf(destination.format);
+        desc.usage                = kNativeTextureColorTarget;
+        desc.initialUse           = NativeTextureInitialUse::ColorTarget;
+        const bool castable       = guestWords && castingDevice;
+        desc.castable             = castable;
         std::uint64_t pooledBytes = 0;
-        if ((target = takeResolvePooled(desc, castable, pooledBytes)))
+        if ((target = takeResolvePooled(desc, pooledBytes)))
             reused = true;
-        else if (!reserveStorage(StorageDomain::Texture, device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes, error))
-            return false;
-        else if (castable)
+        else
         {
-            D3D12_RESOURCE_DESC1 desc1{};
-            desc1.Dimension        = desc.Dimension;
-            desc1.Width            = desc.Width;
-            desc1.Height           = desc.Height;
-            desc1.DepthOrArraySize = desc.DepthOrArraySize;
-            desc1.MipLevels        = desc.MipLevels;
-            desc1.Format           = desc.Format;
-            desc1.SampleDesc       = desc.SampleDesc;
-            desc1.Flags            = desc.Flags;
-            if (FAILED(castingDevice->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc1, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, static_cast<UINT32>(kGuestWordCastFormats.size()), kGuestWordCastFormats.data(), IID_PPV_ARGS(&target))))
+            const auto request = MakeD3D12TextureRequest(desc);
+            if (FAILED(CreateD3D12Texture(device.Get(), castingDevice.Get(), request, target, owner.tap)))
                 return fail("could not create native frame resolve texture");
-            // COMMON is the one layout legacy barriers share with enhanced ones.
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition = { target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET };
-            commandList->ResourceBarrier(1, &barrier);
+            if (castable)
+            {
+                NativeD3D12CopyRecorder(commandList.Get()).TransitionTexture({ target.Get() }, NativeTextureUse::Common, NativeTextureUse::ColorTarget);
+            }
         }
-        else if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target))))
-            return fail("could not create native frame resolve texture");
         auto retained                      = std::make_shared<NativeFrameResourceOwner>();
         retained->resource                 = target;
         retained->resourceStorageBytes     = reused ? pooledBytes : resourceStorageBytes(device.Get(), target.Get());
@@ -8063,18 +8419,15 @@ bool NativeRendererD3D12::Impl::resolveFrameTexture(const NativeRenderFrameResol
     frameUploadCursor += constantBytes;
     resources.pipeline = pipeline;
     commandList->SetPipelineState(resources.pipeline.Get());
-    const auto shaderState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    const auto sourceState = resolve.depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-    const auto transition  = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    const auto              sourceUse = resolve.depth ? NativeTextureUse::DepthWrite : NativeTextureUse::ColorTarget;
+    NativeD3D12CopyRecorder copies(commandList.Get());
+    const auto              transition = [&](ID3D12Resource* resource, NativeTextureUse before, NativeTextureUse after)
     {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = { resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
-        commandList->ResourceBarrier(1, &barrier);
+        copies.TransitionTexture({ resource }, before, after);
     };
-    transition(source, sourceState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    transition(source, sourceUse, NativeTextureUse::PixelShaderRead);
     if (!newTarget || reused)
-        transition(target.Get(), shaderState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition(target.Get(), NativeTextureUse::ShaderRead, NativeTextureUse::ColorTarget);
     if (!ensureReplayDescriptorHeaps(resources))
         return fail("could not create native resolve descriptors");
     const auto                      srvHandle = resources.viewCpu;
@@ -8084,22 +8437,23 @@ bool NativeRendererD3D12::Impl::resolveFrameTexture(const NativeRenderFrameResol
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     if (sampleCount == 1)
         srv.Texture2D.MipLevels = 1;
+    const auto descriptors = bindings(atomicBindingCounters(), owner.tap);
+    descriptors.ObserveHelperView(resources, srvHandle, source, &srv);
     device->CreateShaderResourceView(source, &srv, srvHandle);
     if (guestWords)
     {
-        // The stencil plane for depth words; a null view keeps the color table valid.
         auto stencilHandle = srvHandle;
         stencilHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         auto stencil   = srv;
         stencil.Format = resolve.depth ? DXGI_FORMAT_X24_TYPELESS_G8_UINT : DXGI_FORMAT_R32_UINT;
         if (resolve.depth && sampleCount == 1)
             stencil.Texture2D.PlaneSlice = 1;
+        descriptors.ObserveHelperView(resources, stencilHandle, resolve.depth ? source : nullptr, &stencil);
         device->CreateShaderResourceView(resolve.depth ? source : nullptr, &stencil, stencilHandle);
     }
     const auto rtvHandle = replayRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    replayRtvCache.Invalidate(0);
     device->CreateRenderTargetView(target.Get(), nullptr, rtvHandle);
-    // A created destination starts zeroed; a reused one is cleared where this
-    // first resolve does not write it.
     if (reused && (resolve.destinationX != 0 || resolve.width < destination.width || resolve.height < destination.height))
     {
         constexpr float zero[4]{};
@@ -8116,8 +8470,8 @@ bool NativeRendererD3D12::Impl::resolveFrameTexture(const NativeRenderFrameResol
     commandList->RSSetScissorRects(1, &scissor);
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commandList->DrawInstanced(3, 1, 0, 0);
-    transition(target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, shaderState);
-    transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, sourceState);
+    transition(target.Get(), NativeTextureUse::ColorTarget, NativeTextureUse::ShaderRead);
+    transition(source, NativeTextureUse::PixelShaderRead, sourceUse);
 
     return true;
 }
@@ -8132,8 +8486,9 @@ bool NativeRendererD3D12::Impl::copyFrameColorBits(std::uint32_t sourcePass, boo
     auto* color = replayColorTargets[0].Get();
     if (!color)
         return fail("native color alias requires an ordered attachment");
-    auto&      commandList = owner.commandList;
-    const auto desc        = color->GetDesc();
+    auto& commandList = owner.commandList;
+    owner.listState.Reset();
+    const auto desc = color->GetDesc();
     if (desc.SampleDesc.Count != 1 ||
         (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_R16G16_SNORM))
         return fail("native color alias requires a single-sample 32-bit color format");
@@ -8148,44 +8503,23 @@ bool NativeRendererD3D12::Impl::copyFrameColorBits(std::uint32_t sourcePass, boo
     }
     else
     {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC bufferDesc{};
-        bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bufferDesc.Width     = bytes;
-        bufferDesc.Height = bufferDesc.DepthOrArraySize = bufferDesc.MipLevels = bufferDesc.SampleDesc.Count = 1;
-        bufferDesc.Layout                                                                                    = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (!reserveStorage(StorageDomain::Texture, bytes, error))
-            return false;
-        // Default-heap buffers promote from COMMON at their first copy.
-        if (buffer || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer))))
+        if (buffer || FAILED(CreateD3D12Buffer(device.Get(), { bytes, kNativeBufferCopySource | kNativeBufferCopyDest, NativeBufferMemory::DeviceLocal }, buffer, owner.tap)))
             return fail("could not allocate native color alias bytes");
     }
-    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
-    {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = { resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
-        commandList->ResourceBarrier(1, &barrier);
-    };
-    const auto copyState = restore ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE;
-    transition(color, D3D12_RESOURCE_STATE_RENDER_TARGET, copyState);
-    D3D12_TEXTURE_COPY_LOCATION textureLocation{};
-    textureLocation.pResource = color;
-    textureLocation.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION bufferLocation{};
-    bufferLocation.pResource       = buffer.Get();
-    bufferLocation.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    bufferLocation.PlacedFootprint = footprint;
-    // The buffer retains raw words. Its footprint adopts the destination view
-    // only when restoring, without a shader conversion or CPU readback.
+    NativeD3D12CopyRecorder copies(commandList.Get());
+    const auto              copyUse = restore ? NativeTextureUse::CopyDestination : NativeTextureUse::CopySource;
+    copies.TransitionTexture({ color }, NativeTextureUse::ColorTarget, copyUse);
+    NativeBufferTextureCopy copy;
+    copy.texture = { color };
+    copy.buffer  = { buffer.Get() };
+    copy.layout  = NativeCopyLayoutOf(footprint, NativeResourceFormatFromD3D12(desc.Format));
     if (restore)
-        commandList->CopyTextureRegion(&textureLocation, 0, 0, 0, &bufferLocation, nullptr);
+        copies.CopyBufferToTexture(copy);
     else
-        commandList->CopyTextureRegion(&bufferLocation, 0, 0, 0, &textureLocation, nullptr);
-    transition(color, copyState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        copies.CopyTextureToBuffer(copy);
+    copies.TransitionTexture({ color }, copyUse, NativeTextureUse::ColorTarget);
     if (!restore)
-        transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copies.TransitionBuffer({ buffer.Get() }, NativeBufferUse::CopyDestination, NativeBufferUse::CopySource);
 
     return true;
 }
@@ -8194,58 +8528,61 @@ bool NativeRendererD3D12::Impl::clearRenderFramePass(const NativeRenderFramePass
                                                      FrameCommandBatch&           owner,
                                                      std::string&                 error)
 {
+    STREAM_STAGE(*this, StageClears);
+#if REREVVED_DEVELOPER
+    bindTrack.valid = false;
+#endif
     const auto fail = [&](const char* message)
     {
         error = message;
         return false;
     };
     auto& commandList = owner.commandList;
+    owner.listState.Reset();
     if (!ensureReplayDescriptorHeaps(replayDrawSlots[0]))
         return fail("could not prepare native clear descriptor heaps");
-    const auto          target = GetNativeRenderFrameTarget(pass);
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width            = target.width;
-    desc.Height           = target.height;
-    desc.DepthOrArraySize = desc.MipLevels = 1;
-    desc.SampleDesc                        = { target.sampleCount, 0 };
-    desc.Flags                             = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type               = D3D12_HEAP_TYPE_DEFAULT;
-    const auto ensureTarget = [&](ComPtr<ID3D12Resource>& resource, D3D12_RESOURCE_STATES state, bool preserve)
+    const auto        target = GetNativeRenderFrameTarget(pass);
+    NativeTextureDesc desc;
+    desc.width              = target.width;
+    desc.height             = target.height;
+    desc.sampleCount        = target.sampleCount;
+    desc.usage              = kNativeTextureColorTarget;
+    desc.initialUse         = NativeTextureInitialUse::ColorTarget;
+    const auto ensureTarget = [&](ComPtr<ID3D12Resource>& resource, bool preserve)
     {
         if (resource)
         {
             const auto previous = resource->GetDesc();
-            if (previous.Width == desc.Width && previous.Height == desc.Height &&
-                previous.Format == desc.Format && previous.SampleDesc.Count == desc.SampleDesc.Count)
+            if (previous.Width == desc.width && previous.Height == desc.height &&
+                previous.Format == NativeResourceFormatD3D12(desc.format) && previous.SampleDesc.Count == desc.sampleCount)
                 return true;
             if (preserve)
                 return false;
+            replayRtvCache.Reset();
             returnPooled(attachmentPool, resource);
         }
         if ((resource = takePooled(attachmentPool, desc, nullptr, true)))
             return true;
-        if (!reserveStorage(StorageDomain::Attachment, device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes, error))
-            return false;
+        const auto request = MakeD3D12TextureRequest(desc);
+        noteAttachmentStorage();
         const auto started = DevNow();
-        const bool created = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&resource)));
+        const bool created = SUCCEEDED(CreateD3D12Texture(device.Get(), castingDevice.Get(), request, resource, nullptr));
         countAttachmentCreate(started);
+        if (created)
+            ReportD3D12TextureCreated(owner.tap, request);
         return created;
     };
-    // A resume pass already activated its attachments and keeps them.
     const bool preserve = pass.preservePreviousAttachments || pass.resumeAttachments;
     if (frameAttachmentCaching && !preserve)
         activateFrameColorAttachments(frameKey(replayColorKey(target)));
     for (std::uint32_t slot = 0; slot < replayColorTargets.size(); ++slot)
     {
-        desc.Format = mapTargetFormat(NativeRenderFrameSlotFormat(target, slot));
-        if (!ensureTarget(replayColorTargets[slot], D3D12_RESOURCE_STATE_RENDER_TARGET, preserve))
+        desc.format = NativeTextureFormatOf(NativeRenderFrameSlotFormat(target, slot));
+        if (!ensureTarget(replayColorTargets[slot], preserve))
             return fail("could not prepare native clear color target");
     }
     if (!preserve)
     {
-        // As for a fresh draw: park another key's attachment with its state.
         if (frameAttachmentCaching)
             activateFrameDepthAttachment(frameKey({ target.width, target.height, target.sampleCount, DXGI_FORMAT_R24G8_TYPELESS }));
         replayDepthInitialized = false;
@@ -8258,11 +8595,12 @@ bool NativeRendererD3D12::Impl::clearRenderFramePass(const NativeRenderFramePass
     D3D12_CPU_DESCRIPTOR_HANDLE depthDsv{};
     if (needsDepth)
     {
-        desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
-        desc.Flags  = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        desc.format     = NativeTextureFormat::Depth24Stencil8;
+        desc.usage      = kNativeTextureDepthTarget;
+        desc.initialUse = NativeTextureInitialUse::DepthTarget;
         if (frameAttachmentCaching && !replayDepthInitialized)
-            activateFrameDepthAttachment(frameKey({ target.width, target.height, target.sampleCount, desc.Format }));
-        if (!ensureTarget(replayDepthTarget, D3D12_RESOURCE_STATE_DEPTH_WRITE, replayDepthInitialized))
+            activateFrameDepthAttachment(frameKey({ target.width, target.height, target.sampleCount, NativeResourceFormatD3D12(desc.format) }));
+        if (!ensureTarget(replayDepthTarget, replayDepthInitialized))
             return fail("could not prepare native clear depth target");
         if (!replayDsvHeap)
         {
@@ -8285,7 +8623,7 @@ bool NativeRendererD3D12::Impl::clearRenderFramePass(const NativeRenderFramePass
     {
         rtvs[index] = replayRtvHeap->GetCPUDescriptorHandleForHeapStart();
         rtvs[index].ptr += index * stride;
-        device->CreateRenderTargetView(replayColorTargets[index].Get(), nullptr, rtvs[index]);
+        writeColorRtv(static_cast<std::uint32_t>(index), replayColorTargets[index].Get(), rtvs[index]);
         if (!preserve)
         {
             constexpr float zero[4]{};
@@ -8315,19 +8653,16 @@ bool NativeRendererD3D12::Impl::clearRenderFramePass(const NativeRenderFramePass
 
 void NativeRendererD3D12::Impl::cancelRecordingCpuReservation()
 {
-    recordingCpuReservationLease = nullptr;
-    const auto clear             = [&](auto& context)
+    const auto clear = [&](auto& context)
     {
         for (auto& [key, texture] : context.frameCpuTextures)
         {
             texture.reservedRecordingVersion.reset();
-            texture.reservationToken    = 0;
             texture.reservationConflict = false;
         }
         for (auto& texture : context.frameRetiredCpuTextures)
         {
             texture.reservedRecordingVersion.reset();
-            texture.reservationToken    = 0;
             texture.reservationConflict = false;
         }
     };
@@ -8336,54 +8671,22 @@ void NativeRendererD3D12::Impl::cancelRecordingCpuReservation()
         clear(context);
 }
 
-bool NativeRendererD3D12::Impl::recordingCpuVersionReserved(const FrameCpuTexture& texture, const std::shared_ptr<const NativeDrawReplayTextureVersion>& version) const
-{
-    const auto& reserved = texture.reservedRecordingVersion;
-    return version && reserved && recordingCpuReservationLease && recordingCpuReservationLease == recordingFrameLease &&
-           recordingCpuReservationContext == activeFrameContext && texture.reservationToken == recordingCpuReservationToken &&
-           reserved.get() == version.get() && !reserved.owner_before(version) && !version.owner_before(reserved) && version->MatchesOwner(version);
-}
-
 void NativeRendererD3D12::Impl::reserveRecordingCpuTextures(const NativeRenderFrame& frame)
 {
     if (recordingFrameLease != &frame)
-    {
         cancelRecordingCpuReservation();
-        return;
-    }
-    try
-    {
-        // Preparation's maps and retired/pool temporaries have already died.
-        if (retainedStorageBytes(StorageDomain::CpuTexture, nullptr, false, true) > kMaxReplayTextureFootprintBytes)
-        {
-            cancelRecordingCpuReservation();
-            return;
-        }
-        recordingCpuReservationToken   = recordingCpuReservationToken == std::numeric_limits<std::uint64_t>::max() ? 1 : recordingCpuReservationToken + 1;
-        recordingCpuReservationLease   = &frame;
-        recordingCpuReservationContext = activeFrameContext;
-        for (auto& [key, texture] : frameCpuTextures)
-            if (texture.reservedRecordingVersion)
-                texture.reservationToken = recordingCpuReservationToken;
-    }
-    catch (const std::bad_alloc&)
-    {
-        // The union shortcut is optional; original per-entry gates remain safe.
-        cancelRecordingCpuReservation();
-    }
 }
 
 bool NativeRendererD3D12::Impl::prepareFrameCpuTextures(const NativeRenderFrame& frame, std::string& error, bool keepUnused, bool preserveRecorded)
 {
+    STREAM_STAGE(*this, StageCpuTextures);
     cancelRecordingCpuReservation();
-    // Every earlier recording submitted its batches or failed.
     discardVersionTextures();
     sweepVersionTextures();
     std::map<FrameCpuTextureKey, FrameCpuTexture> current;
     if (keepUnused)
         for (const auto& [key, texture] : frameCpuTextures)
             current.try_emplace(key);
-    // The payload of each key this frame samples, alive through this call.
     std::map<FrameCpuTextureKey, std::pair<std::span<const std::uint8_t>, bool>> sampled;
     for (const auto& pass : frame.passes)
     {
@@ -8416,6 +8719,7 @@ bool NativeRendererD3D12::Impl::prepareFrameCpuTextures(const NativeRenderFrame&
         }
     }
     std::map<FrameCpuTextureLayout, std::shared_ptr<const ReplayTexturePreparation>> preparations;
+    std::set<FrameCpuTextureLayout>                                                  counted;
     std::uint64_t                                                                    footprintBytes = 0, preparationBytes = 0;
     for (auto& [key, texture] : current)
     {
@@ -8432,31 +8736,34 @@ bool NativeRendererD3D12::Impl::prepareFrameCpuTextures(const NativeRenderFrame&
                 entry->second                                                                                                     = prepareReplayTexture(device.Get(), description);
                 replayTexturePreparationCreations.fetch_add(1, std::memory_order_relaxed);
             }
-            preparationBytes += entry->second->StorageBytes();
         }
         texture.preparation = entry->second;
         const auto bytes    = texture.preparation->totalBytes;
-        if (bytes > 128ULL * 1024ULL * 1024ULL || preparationBytes > kMaxReplayTextureFootprintBytes - footprintBytes ||
-            bytes > kMaxReplayTextureFootprintBytes - footprintBytes - preparationBytes)
+        if (bytes > 128ULL * 1024ULL * 1024ULL)
         {
             if (keepUnused)
                 return prepareFrameCpuTextures(frame, error, false, preserveRecorded);
+            error = "frame CPU texture exceeds the 128 MiB limit";
+            return false;
+        }
+        if (!sampled.contains(key))
+            continue;
+        if (counted.insert(key.first).second)
+            preparationBytes += texture.preparation->StorageBytes();
+        if (preparationBytes > kMaxReplayTextureFootprintBytes - footprintBytes ||
+            bytes > kMaxReplayTextureFootprintBytes - footprintBytes - preparationBytes)
+        {
             error = "frame CPU texture uploads exceed the footprint bound";
             return false;
         }
         footprintBytes += bytes;
     }
 
-    // Reuse checks completed fences, prior owners, layout, and complete private
-    // payload bytes before uploading.
     const auto holds = [&](const FrameCpuTexture& texture, const FrameCpuTextureKey& key)
     {
         const auto found = sampled.find(key);
         return texture.resource && found != sampled.end() && retainsPayload(texture, found->second.first);
     };
-    // A texture recorded by pending work keeps its other state until the frame
-    // retires; its storage waits in the pool for the next signal, or stays
-    // with the entry, as before pooling, when the pool refuses it.
     const auto retireCpuTexture = [&](FrameCpuTexture&& texture)
     {
         if (holdPooled(texturePool, texture.resource, texture.resourceStorageBytes))
@@ -8482,16 +8789,11 @@ bool NativeRendererD3D12::Impl::prepareFrameCpuTextures(const NativeRenderFrame&
             else if (replaySubmissionInFlight && found->second.recorded && !(preserveRecorded && found->second.recordedShared))
                 retireCpuTexture(std::move(found->second));
             else if (!(replaySubmissionInFlight && found->second.recorded) && sampled.contains(key))
-                // Other bytes under a reused payload address: equal bytes held
-                // elsewhere, or then any storage of the layout, serve the key.
                 continue;
             else
                 adopt(texture, std::move(found->second));
             frameCpuTextures.erase(found);
         }
-    // A sampled key without storage takes an entry of its layout holding the
-    // same bytes under another payload owner: one this frame no longer
-    // samples, or one a preceding graph segment kept but this one does not.
     std::vector<FrameCpuTextureKey> adopted;
     for (auto& [key, texture] : current)
     {
@@ -8541,12 +8843,8 @@ bool NativeRendererD3D12::Impl::prepareFrameCpuTextures(const NativeRenderFrame&
             reusable.erase(found);
             texture.recorded = false;
         }
-        // Prefix validation pins shared owners; terminal identity rechecks bytes.
-        // Borrowed recipe identities and pooled layouts cannot keep this flag.
         texture.recorded &= preserveRecorded && texture.recordedShared;
     }
-    // A graph segment keeps unclaimed storage for later segments' payloads,
-    // under an odd identity that never names a payload buffer.
     for (auto& [layout, texture] : reusable)
         if (keepUnused && texture.resource && texture.resourceSerial)
             current.try_emplace({ layout, static_cast<std::uintptr_t>(texture.resourceSerial << 1 | 1) }, std::move(texture));
@@ -8554,23 +8852,8 @@ bool NativeRendererD3D12::Impl::prepareFrameCpuTextures(const NativeRenderFrame&
             retireCpuTexture(std::move(texture));
         else
             returnPooled(texturePool, texture.resource, texture.resourceStorageBytes);
-    // Immutable source owners and fallback snapshots share unused footprint
-    // allowance after charging retained device preparation.
-    // If that space is unavailable, keep the original complete-upload path.
-    frameCpuTexturePayloadBudget = kMaxReplayTextureFootprintBytes - footprintBytes - preparationBytes;
-    std::uint64_t payloadBytes   = 0;
-    for (auto& [key, texture] : current)
-    {
-        if (texture.RetainedPayloadBytes() > frameCpuTexturePayloadBudget - payloadBytes)
-        {
-            texture.uploadedBytes.reset();
-            texture.uploadedSize = 0;
-            texture.uploadedVersion.reset();
-        }
-        payloadBytes += texture.RetainedPayloadBytes();
-    }
     frameCpuTextures            = std::move(current);
-    payloadBytes                = 0;
+    std::uint64_t payloadBytes  = 0;
     std::uint64_t ownedBytes    = 0;
     const auto    countPayloads = [&](const auto& context)
     {
@@ -8590,14 +8873,12 @@ bool NativeRendererD3D12::Impl::prepareFrameCpuTextures(const NativeRenderFrame&
         countPayloads(context);
     frameCpuTexturePayloadBytes.store(payloadBytes, std::memory_order_relaxed);
     frameCpuTextureOwnedBytes.store(ownedBytes, std::memory_order_relaxed);
-    if (!reserveStorage(StorageDomain::CpuTexture, 0, error))
-        return false;
-    // Unused preceding allocations retire here, before new GPU allocations.
     return true;
 }
 
 bool NativeRendererD3D12::Impl::prepareFrameAttachmentCache(const NativeRenderFrame& frame, std::string& error, bool keepUnused)
 {
+    STREAM_STAGE(*this, StageAttachments);
     frameAttachmentCaching = false;
     const auto completed   = fence->GetCompletedValue();
     if (completed == UINT64_MAX)
@@ -8626,50 +8907,45 @@ bool NativeRendererD3D12::Impl::prepareFrameAttachmentCache(const NativeRenderFr
         add(colors, key);
     }
     if (!frame.retainOnly)
-        add(colors, { 1280, 720, 1, mapTargetFormat(NativeDrawReplayTargetFormat::Rgba8) });
+        add(colors, { 1280, 720, 1, NativeTargetFormatD3D12(NativeDrawReplayTargetFormat::Rgba8) });
     for (auto key : colors)
     {
         key.format       = DXGI_FORMAT_R24G8_TYPELESS;
         key.extraFormats = {};
         add(depths, key);
     }
-    constexpr std::uint64_t maxBytes    = 512ULL * 1024 * 1024;
-    std::uint64_t           bytes       = 0;
-    const bool              outputSlots = frame.returnGpuOutput || std::any_of(frameGpuOutputs.begin(), frameGpuOutputs.end(), [](const auto& slot)
-                                                                               {
+    std::uint64_t bytes       = attachmentSeamBytes.load(std::memory_order_relaxed);
+    const bool    outputSlots = frame.returnGpuOutput || std::any_of(frameGpuOutputs.begin(), frameGpuOutputs.end(), [](const auto& slot)
+                                                                     {
                                                                       return bool(slot.resource);
-                                                                               });
+                                                                     });
     if (outputSlots)
     {
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width            = 1280;
-        desc.Height           = 720;
-        desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
-        desc.Format                                                    = DXGI_FORMAT_R10G10B10A2_UNORM;
-        desc.Flags                                                     = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        const auto allocation                                          = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-        if (!allocation || allocation > maxBytes / frameGpuOutputs.size())
+        NativeTextureDesc desc;
+        desc.width            = 1280;
+        desc.height           = 720;
+        desc.format           = NativeTextureFormat::Rgb10a2;
+        desc.usage            = kNativeTextureColorTarget;
+        const auto allocation = D3D12TextureAllocationBytes(device.Get(), MakeD3D12TextureRequest(desc));
+        if (!allocation)
         {
-            error = "native output slots exceed the attachment byte bound";
+            error = "native output slot allocation size is unavailable";
             return false;
         }
-        bytes = allocation * frameGpuOutputs.size();
+        bytes += allocation * frameGpuOutputs.size();
     }
     const auto account = [&](const ReplayAttachmentKey& key, bool depth)
     {
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width            = key.width;
-        desc.Height           = key.height;
-        desc.DepthOrArraySize = desc.MipLevels = 1;
-        desc.SampleDesc                        = { key.samples, 0 };
-        desc.Flags                             = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        NativeTextureDesc desc;
+        desc.width       = key.width;
+        desc.height      = key.height;
+        desc.sampleCount = key.samples;
+        desc.usage       = depth ? kNativeTextureDepthTarget : kNativeTextureColorTarget;
         for (std::size_t slot = 0; slot < (depth ? 1U : 4U); ++slot)
         {
-            desc.Format           = slot && key.extraFormats[slot - 1] != DXGI_FORMAT_UNKNOWN ? key.extraFormats[slot - 1] : key.format;
-            const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-            if (!allocation || allocation > maxBytes - bytes)
+            desc.format           = NativeResourceFormatFromD3D12(slot && key.extraFormats[slot - 1] != DXGI_FORMAT_UNKNOWN ? key.extraFormats[slot - 1] : key.format);
+            const auto allocation = D3D12TextureAllocationBytes(device.Get(), MakeD3D12TextureRequest(desc));
+            if (!allocation)
                 return false;
             bytes += allocation;
         }
@@ -8694,8 +8970,6 @@ bool NativeRendererD3D12::Impl::prepareFrameAttachmentCache(const NativeRenderFr
         frameDepthAttachmentCache.clear();
         return true;
     }
-    // Keep only layouts required by this frame, after the previous frame fenced.
-    // Cached contents never imply initialization; normal clears still run.
     std::vector<ReplayColorAttachments> nextColors;
     for (const auto& key : colors)
     {
@@ -8722,8 +8996,11 @@ bool NativeRendererD3D12::Impl::prepareFrameAttachmentCache(const NativeRenderFr
         returnPooled(attachmentPool, entry.resource);
     frameDepthAttachmentCache = std::move(nextDepths);
     if (replayColorTargets[0] && std::find(colors.begin(), colors.end(), currentColorKey()) == colors.end())
+    {
+        replayRtvCache.Reset();
         for (auto& resource : replayColorTargets)
             returnPooled(attachmentPool, resource);
+    }
     if (replayDepthTarget && std::find(depths.begin(), depths.end(), currentDepthKey()) == depths.end())
     {
         returnPooled(attachmentPool, replayDepthTarget);
@@ -8738,6 +9015,7 @@ void NativeRendererD3D12::Impl::activateFrameColorAttachments(const ReplayAttach
 {
     if (replayColorTargets[0] && currentColorKey() == key)
         return;
+    replayRtvCache.Reset();
     if (replayColorTargets[0])
     {
         const auto current = currentColorKey();
@@ -8748,7 +9026,6 @@ void NativeRendererD3D12::Impl::activateFrameColorAttachments(const ReplayAttach
         if (found != frameColorAttachmentCache.end())
             found->resources = std::move(replayColorTargets);
     }
-    // Targets of a key outside the cache were not parked.
     for (auto& resource : replayColorTargets)
         returnPooled(attachmentPool, resource);
     const auto found = std::find_if(frameColorAttachmentCache.begin(), frameColorAttachmentCache.end(), [&](const auto& entry)
@@ -8782,7 +9059,6 @@ void NativeRendererD3D12::Impl::activateFrameDepthAttachment(const ReplayAttachm
             found->initialized = replayDepthInitialized;
         }
     }
-    // A depth target of a key outside the cache was not parked.
     returnPooled(attachmentPool, replayDepthTarget);
     const auto found = std::find_if(frameDepthAttachmentCache.begin(), frameDepthAttachmentCache.end(), [&](const auto& entry)
                                     {
@@ -8803,6 +9079,7 @@ void NativeRendererD3D12::Impl::activateFrameDepthAttachment(const ReplayAttachm
 
 bool NativeRendererD3D12::Impl::recordRawReadback(std::uint64_t textureId, FrameCommandBatch& owner, std::string& error)
 {
+    STREAM_STAGE(*this, StageReadbacks);
     const auto texture = frameTextures.find(textureId);
     if (texture == frameTextures.end())
     {
@@ -8812,38 +9089,27 @@ bool NativeRendererD3D12::Impl::recordRawReadback(std::uint64_t textureId, Frame
     auto       readback = std::make_shared<D3D12RawReadback>();
     const auto desc     = texture->second->GetDesc();
     device->GetCopyableFootprints(&desc, 0, 1, 0, &readback->footprint, nullptr, nullptr, &readback->bytes);
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_READBACK;
-    D3D12_RESOURCE_DESC buffer{};
-    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer.Width     = readback->bytes;
-    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
-    buffer.Layout                                                                        = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (!reserveStorage(StorageDomain::Attachment, readback->bytes, error) ||
-        FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback->buffer))))
+    readback->buffer = takePooledReadback(readback->bytes);
+    if (!readback->buffer)
+        noteAttachmentStorage();
+    if (!readback->buffer && !createReadbackBuffer(readback->bytes, readback->buffer, owner.tap))
     {
         error = "raw_readback_allocation_failed";
         return false;
     }
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource   = texture->second.Get();
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    owner.commandList->ResourceBarrier(1, &barrier);
-    D3D12_TEXTURE_COPY_LOCATION source{};
-    source.pResource = texture->second.Get();
-    source.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION destination{};
-    destination.pResource       = readback->buffer.Get();
-    destination.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    destination.PlacedFootprint = readback->footprint;
-    owner.commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    owner.commandList->ResourceBarrier(1, &barrier);
-    // The GPU writes the buffer until the frame retires, whoever holds the handle.
-    frameRetiredUploads.push_back(readback->buffer);
+    if (readbackPooling)
+        readback->returns = readbackReturns;
+    owner.listState.Reset();
+    NativeD3D12CopyRecorder copies(owner.commandList.Get());
+    const NativeTextureRef  resolved{ texture->second.Get() };
+    copies.TransitionTexture(resolved, NativeTextureUse::ShaderRead, NativeTextureUse::CopySource);
+    copies.CopyTextureToBuffer({ resolved, { readback->buffer.Get() }, NativeCopyLayoutOf(readback->footprint, NativeResourceFormatFromD3D12(desc.Format)) });
+    copies.TransitionTexture(resolved, NativeTextureUse::CopySource, NativeTextureUse::ShaderRead);
+    // A pooled readback is kept as the handle itself, so whichever of the frame and the holders lets go last returns it.
+    if (readbackPooling)
+        frameRetiredReadbacks.push_back(readback);
+    else
+        frameRetiredUploads.push_back(readback->buffer);
     recordingRawReadbacks.emplace_back(textureId, readback);
     std::lock_guard lock(rawReadbackMutex);
     std::erase_if(liveRawReadbacks, [](const auto& entry)
@@ -8856,7 +9122,7 @@ bool NativeRendererD3D12::Impl::recordRawReadback(std::uint64_t textureId, Frame
 
 bool NativeRendererD3D12::Impl::prepareFrameUploads(const NativeRenderFrame& frame, std::string& error, bool terminal, std::size_t firstPass)
 {
-    // Whatever follows, earlier constant uploads are no longer bound again.
+    STREAM_STAGE(*this, StageUploads);
     ++frameUploadEpoch;
     constexpr std::size_t maxBytes = 512U * 1024U * 1024U;
     std::size_t           bytes    = 0;
@@ -8881,7 +9147,6 @@ bool NativeRendererD3D12::Impl::prepareFrameUploads(const NativeRenderFrame& fra
                 return false;
             }
         }
-        // Each resolve and each depth conversion it feeds takes 256 constant bytes.
         std::size_t conversions = 0;
         for (const auto& resolve : pass.resolves)
             for (const auto& surface : frame.surfaces)
@@ -8910,14 +9175,11 @@ bool NativeRendererD3D12::Impl::prepareFrameUploads(const NativeRenderFrame& fra
         frameUploadMapped = nullptr;
         frameUploadArena.reset();
         frameUploadPrepared = false;
-        std::string admitError;
-        frameUploadArena = uploadPool.Acquire(bytes, 0, [&](std::uint64_t classBytes)
-                                              {
-                                                  return reserveStorage(StorageDomain::Upload, classBytes, admitError);
-                                              });
+        frameUploadArena    = uploadPool.Acquire(bytes, 0);
+        reportPooledUploads();
         if (!frameUploadArena)
         {
-            error = admitError.empty() ? "could not allocate native frame upload storage" : std::move(admitError);
+            error = "could not allocate native frame upload storage";
             return false;
         }
         frameUploadMapped = frameUploadArena.buffer().mapped;
@@ -8933,6 +9195,7 @@ bool NativeRendererD3D12::Impl::prepareFrameUploads(const NativeRenderFrame& fra
 
 bool NativeRendererD3D12::Impl::recordRenderFramePasses(const NativeRenderFrame& frame, std::size_t firstPass, FrameCommandBatch*& owner, std::size_t& ownerIndex, std::size_t& ownerSlots, std::size_t& ownerCommands, std::string& error)
 {
+    STREAM_STAGE(*this, StagePassLoop);
     const auto flush = [&]()
     {
         if (!owner)
@@ -8940,11 +9203,12 @@ bool NativeRendererD3D12::Impl::recordRenderFramePasses(const NativeRenderFrame&
         if (!submitFrameCommandBatch(*owner, error))
             return false;
         owner      = nullptr;
-        ownerIndex = (ownerIndex + 1) % kFrameCommandBatches;
+        ownerIndex = (ownerIndex + 1) % frameCommandOwners;
         return true;
     };
     const auto acquire = [&](std::size_t commands, bool descriptors, ReplayDrawResources*& resources)
     {
+        STREAM_STAGE(*this, StageAcquire);
         {
             std::lock_guard lock(stateMutex);
             if (stopRequested)
@@ -9032,7 +9296,6 @@ bool NativeRendererD3D12::Impl::recordRenderFramePasses(const NativeRenderFrame&
         }
         else if (explicitClears || (!pass.DrawCount() && !preserve))
         {
-            // Fresh resolve-only passes need initialized targets before copying.
             const auto commands = explicitClears ? pass.clears.size() : 1;
             if (!acquire(commands, false, resources) || !clearRenderFramePass(pass, *owner, error))
                 return false;
@@ -9041,6 +9304,7 @@ bool NativeRendererD3D12::Impl::recordRenderFramePasses(const NativeRenderFrame&
         {
             if (!acquire(1, true, resources))
                 return false;
+            STREAM_STAGE(*this, StageDraw);
             const auto drawResult = executeOffscreenReplayOnRendererThread(
                 pass.Draw(index), explicitClears || pass.colorSourcePass || preserve || index != 0, false, nullptr, nullptr, 0, false, resources, owner, pass.admittedDraws.empty() ? nullptr : pass.admittedDraws[index].get(), recordingFrameLease == &frame);
             if (!drawResult.success)
@@ -9090,8 +9354,8 @@ bool NativeRendererD3D12::Impl::recordRenderFramePasses(const NativeRenderFrame&
 
 bool NativeRendererD3D12::Impl::matchesRenderFramePrefix(const NativeRenderFrame& frame, std::string& error)
 {
+    STREAM_STAGE(*this, StagePrefix);
     const auto& prefix = *recordedRenderPrefix;
-    // Only a tail terminal ends a chain: its join put the held passes in front.
     if (!prefix.joined || frame.passes.size() < prefix.passCount)
     {
         error = "terminal native graph must continue the recorded prefix as a tail";
@@ -9113,6 +9377,7 @@ bool NativeRendererD3D12::Impl::matchesRenderFramePrefix(const NativeRenderFrame
 
 NativeDrawReplayResult NativeRendererD3D12::Impl::recordRenderFramePrefix(const NativeRenderFrame& prefix)
 {
+    STREAM_STAGE(*this, StagePrefix);
     NativeDrawReplayResult result;
     const bool             extending = recordedRenderPrefix.has_value();
     if (!recordedRenderPrefix)
@@ -9129,8 +9394,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::recordRenderFramePrefix(const 
     }
     frameIdentityAttachments = prefix.identityAttachments;
     recordingRawReadbacks.clear();
-    // Packet storage may recycle only after its preceding native use completed.
-    // Logical frame resources and attachments survive the remaining graph.
     if (!prepareFrameAttachmentCache(prefix, result.error, true) || !prepareFrameCpuTexturesTimed(prefix, result.error, true, extending) ||
         !prepareFrameUploads(prefix, result.error, false))
         return result;
@@ -9162,7 +9425,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::recordRenderFramePrefix(const 
             recorded.textures.push_back(texture);
     }
     recorded.passCount += prefix.passes.size();
-    frameDrawSlots.reserve(kFrameBatchDraws);
+    frameDrawSlots.reserve(frameBatchDraws);
     FrameCommandBatch* owner      = nullptr;
     std::size_t        ownerIndex = nextCommandOwner, ownerSlots = 0, ownerCommands = 0;
     if (!recordRenderFramePasses(prefix, 0, owner, ownerIndex, ownerSlots, ownerCommands, result.error) ||
@@ -9179,10 +9442,9 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::recordRenderFramePrefix(const 
     return result;
 }
 
-// A recorded packet's passes stay with the renderer until the chain's tail
-// terminal joins them, so the guest need not keep or resend them.
 void NativeRendererD3D12::Impl::holdRecordedPrefixPasses(NativeRenderFrame& packet, NativeDrawReplayResult& result)
 {
+    STREAM_STAGE(*this, StagePrefix);
     auto& held = recordedRenderPrefix->passes;
     try
     {
@@ -9200,9 +9462,6 @@ void NativeRendererD3D12::Impl::holdRecordedPrefixPasses(NativeRenderFrame& pack
     recordedRenderPrefix->typedGuestWords |= packet.typedGuestWords;
 }
 
-// A tail terminal continues the chain the renderer holds: its prefix state
-// validates it in place, then the held passes join in front of its own,
-// before admission charges them. Every failure here breaks the chain.
 bool NativeRendererD3D12::Impl::joinRecordedPrefix(NativeRenderFrame& tail, std::unique_lock<std::mutex>& lock, std::string& error)
 try
 {
@@ -9223,27 +9482,17 @@ try
         }
     } countWalks{ *this, ownedStateWalks.load(std::memory_order_relaxed) };
 
-    // FinishTerminal reuses its admission snapshot; scalar bytes may double
-    // count until refresh, but owners stay unique.
     auto& prefix = *recordedRenderPrefix;
-    // A direct stream's worker moves the chain's charge to the joined frame.
     if (!directStream)
     {
         if (!awaitOwnedSnapshot(lock, error, true))
             return false;
-        const auto              forecast = frameMetadataReservation(tail);
-        constexpr std::uint64_t bound    = 512ULL * 1024 * 1024;
-        const auto              live     = ownedHeap.live.load(std::memory_order_relaxed);
-        const auto              limit    = std::max(ownedHeap.limit, detail::OwnedAdd(live, detail::OwnedAdd(forecast.prefixGrowth, forecast.prefixPeak)));
-        const auto              baseline = ownedAdmissionBytes - ownedHeap.limit;
-        if (baseline > bound || limit > bound - baseline)
-        {
-            error = "native tail terminal metadata exceeds the byte bound";
-            return false;
-        }
+        const auto forecast = frameMetadataReservation(tail);
+        const auto live     = ownedHeap.live.load(std::memory_order_relaxed);
+        const auto limit    = std::max(ownedHeap.limit, detail::OwnedAdd(live, detail::OwnedAdd(forecast.prefixGrowth, forecast.prefixPeak)));
+        const auto baseline = ownedAdmissionBytes - ownedHeap.limit;
         ownedAdmissionBytes = detail::OwnedAdd(baseline, limit);
         ownedHeap.limit     = limit;
-        // A later census also walks the tail's owners inside the prefix state.
         if (ownedScanCeiling)
             ownedScanCeiling = detail::OwnedAdd(ownedScanCeiling, forecast.occurrences);
         publishOwnedCharge();
@@ -9260,26 +9509,34 @@ catch (const std::bad_alloc&)
     return false;
 }
 
-NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const NativeRenderFrame& frame)
+bool NativeRendererD3D12::Impl::refusesRenderFrame(const NativeRenderFrame& frame, std::string& error)
 {
-    NativeDrawReplayResult result;
-    result.outputPath       = frame.outputPath;
-    recordingGpuOutput      = nullptr;
+    if (recordedRenderPrefix && !matchesRenderFramePrefix(frame, error))
+        return true;
     const auto prefixPasses = recordedRenderPrefix ? recordedRenderPrefix->passCount : 0;
-    submittedGpuOutput      = nullptr;
-    submittedRawReadback.Reset();
-    if (recordedRenderPrefix && !matchesRenderFramePrefix(frame, result.error))
-        return result;
-    // Only a recorded prefix returns resolve readbacks.
     for (std::size_t index = prefixPasses; index < frame.passes.size(); ++index)
         if (std::any_of(frame.passes[index].resolves.begin(), frame.passes[index].resolves.end(), [](const auto& resolve)
                         {
                             return resolve.readback;
                         }))
         {
-            result.error = "terminal native frame cannot return resolve readbacks";
-            return result;
+            error = "terminal native frame cannot return resolve readbacks";
+            return true;
         }
+    return false;
+}
+
+NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const NativeRenderFrame& frame)
+{
+    STREAM_STAGE(*this, StageFrameSetup);
+    NativeDrawReplayResult result;
+    result.outputPath  = frame.outputPath;
+    recordingGpuOutput = nullptr;
+    submittedGpuOutput = nullptr;
+    submittedRawReadback.Reset();
+    if (refusesRenderFrame(frame, result.error))
+        return result;
+    const auto prefixPasses  = recordedRenderPrefix ? recordedRenderPrefix->passCount : 0;
     frameIdentityAttachments = frame.identityAttachments;
 
     struct ResetOutput
@@ -9364,8 +9621,6 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
         }
     } resetCaching{ frameAttachmentCaching };
 
-    // Full-frame admission bounds the working set; pipelines age by frame
-    // recordings and leave the cache only once retired and long unused.
     if (!recordedRenderPrefix)
     {
         ++frameRecordings;
@@ -9389,9 +9644,8 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
         }
     const auto retainCompleted = [&]()
     {
+        STREAM_STAGE(*this, StageExport);
         exportFrameTextures(frame, recordingTerminalRequest);
-        // The terminal native fence completed. Keep only versions
-        // explicitly carried by this submission, retiring unused old versions.
         std::map<std::uint64_t, RetainedFrameTexture> retained;
         for (const auto& texture : frame.textures)
             if (texture.persistentKey && frameTextureOwners.contains(texture.id))
@@ -9403,6 +9657,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
         frameTextureOwners.clear();
         frameColorSnapshots.clear();
         frameRetiredUploads.clear();
+        frameRetiredReadbacks.clear();
         frameRetiredUploadLeases.clear();
         uncountCpuTextures(*this, true);
         frameRetiredCpuTextures.clear();
@@ -9413,7 +9668,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
             frameColorSnapshots.try_emplace(pass.colorSourcePass);
     if (!prepareFrameUploads(frame, result.error, true, prefixPasses))
         return result;
-    frameDrawSlots.reserve(kFrameBatchDraws);
+    frameDrawSlots.reserve(frameBatchDraws);
 
     FrameCommandBatch* owner      = nullptr;
     std::size_t        ownerIndex = nextCommandOwner, ownerSlots = 0, ownerCommands = 0;
@@ -9424,12 +9679,12 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
         if (!submitFrameCommandBatch(*owner, result.error))
             return false;
         owner      = nullptr;
-        ownerIndex = (ownerIndex + 1) % kFrameCommandBatches;
+        ownerIndex = (ownerIndex + 1) % frameCommandOwners;
         return true;
     };
-    // Terminal gamma shares the final remaining-pass owner and descriptor range.
     const auto acquire = [&](std::size_t commands, bool descriptors, ReplayDrawResources*& resources)
     {
+        STREAM_STAGE(*this, StageAcquire);
         {
             std::lock_guard lock(stateMutex);
             if (stopRequested)
@@ -9475,39 +9730,23 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
             auto*      texture = frameTextures.at(frame.outputTextureId).Get();
             const auto desc    = texture->GetDesc();
             device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &rawBytes);
-            D3D12_HEAP_PROPERTIES heap{};
-            heap.Type = D3D12_HEAP_TYPE_READBACK;
-            D3D12_RESOURCE_DESC buffer{};
-            buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            buffer.Width     = rawBytes;
-            buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
-            buffer.Layout                                                                        = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            if (!reserveStorage(StorageDomain::Attachment, rawBytes, result.error) || !acquire(1, false, resources) || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rawReadback))))
+            rawReadback = takePooledReadback(rawBytes);
+            if (!rawReadback)
+                noteAttachmentStorage();
+            if (!acquire(1, false, resources) || (!rawReadback && !createReadbackBuffer(rawBytes, rawReadback, owner->tap)))
             {
                 result.error = "raw_readback_allocation_failed";
                 return result;
             }
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition.pResource   = texture;
-            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            owner->commandList->ResourceBarrier(1, &barrier);
-            D3D12_TEXTURE_COPY_LOCATION source{};
-            source.pResource = texture;
-            source.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            D3D12_TEXTURE_COPY_LOCATION destination{};
-            destination.pResource       = rawReadback.Get();
-            destination.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            destination.PlacedFootprint = footprint;
-            owner->commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-            owner->commandList->ResourceBarrier(1, &barrier);
+            owner->listState.Reset();
+            NativeD3D12CopyRecorder copies(owner->commandList.Get());
+            const NativeTextureRef  resolved{ texture };
+            copies.TransitionTexture(resolved, NativeTextureUse::ShaderRead, NativeTextureUse::CopySource);
+            copies.CopyTextureToBuffer({ resolved, { rawReadback.Get() }, NativeCopyLayoutOf(footprint, NativeResourceFormatFromD3D12(desc.Format)) });
+            copies.TransitionTexture(resolved, NativeTextureUse::CopySource, NativeTextureUse::ShaderRead);
         }
         if (!flush() || (!deferFrameCompletion && !completeFrameCommands(result.error)))
             return result;
-        // A deferred frame maps its readback when it retires at its fence.
         if (rawReadback && deferFrameCompletion)
         {
             submittedRawReadback  = std::move(rawReadback);
@@ -9516,6 +9755,8 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
         }
         else if (rawReadback && !mapRawReadback(rawReadback.Get(), footprint, rawBytes, result))
             return result;
+        else
+            returnReadbackBuffer(rawReadback, rawBytes);
         if (!deferFrameCompletion)
             retainCompleted();
         else
@@ -9525,8 +9766,8 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
         return result;
     }
 
-    // Present the native resolved texture through the existing fenced gamma
-    // path. These are internal blit shaders, not guest shader identities.
+    // These are internal blit shaders, not guest shader identities.
+    STREAM_STAGE(*this, StagePresent);
     NativeDrawReplayRecipe present;
     present.schemaVersion = 2;
     present.width         = 1280;
@@ -9564,6 +9805,8 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
     ++frameUploadEpoch;
     if (vertexResidency)
         vertexResidency->AdvanceSwap();
+    if (indexResidency)
+        indexResidency->AdvanceSwap();
     if (!presented.success)
     {
         result.error = presented.error;
@@ -9603,7 +9846,7 @@ NativeDrawReplayResult NativeRendererD3D12::Impl::executeRenderFrame(const Nativ
     }
     if (frame.returnGpuOutput && !deferFrameCompletion && streamTitlePublisher)
     {
-        auto lease = streamTitlePublisher(replayGammaTarget.Get(), fence.Get(), replayFenceValue);
+        auto lease = streamTitlePublisher(replayGammaTarget.Get(), NativeOutputCompletion{ publishTimeline.get(), replayFenceValue });
         if (!lease || !lease->Token())
         {
             result.error = "title presentation rejected the completed native GPU output";
@@ -9670,16 +9913,21 @@ void NativeRendererD3D12::Impl::detachReplayGpuObjects()
     }
     for (auto& slot : frameGpuOutputs)
         (void)slot.resource.Detach();
-    // Deferred raw readbacks the abandoned queue may still write.
     for (auto& submitted : submittedFrames)
         (void)submitted.rawReadback.Detach();
     (void)submittedRawReadback.Detach();
+#if REREVVED_DEVELOPER
+    (void)gpuTimeHeap.Detach();
+    (void)gpuTimeReadback.Detach();
+#endif
     for (auto& batch : frameCommandBatches)
     {
         (void)batch.commandList.Detach();
+        batch.tap = nullptr;
         (void)batch.allocator.Detach();
         (void)batch.viewHeap.Detach();
         (void)batch.samplerHeap.Detach();
+        batch.textureTable = {};
         for (auto& helper : batch.helpers)
             helper.detach();
     }
@@ -9763,9 +10011,17 @@ void NativeRendererD3D12::Impl::detachReplayGpuObjects()
     {
         (void)object.Detach();
     }
-    if (!detachingFrameContexts && vertexResidency)
+    if (!detachingFrameContexts && indexResidency)
     {
         // Resident chunks may still be read by in-flight lists: leak them.
+        indexResidency->ClearLive();
+        indexResidency->DetachAll();
+        for (auto& chunk : indexChunks)
+            (void)chunk.Detach();
+        publishVertexResidency();
+    }
+    if (!detachingFrameContexts && vertexResidency)
+    {
         clearVertexResidency(SeamDetach);
         vertexResidency->DetachAll();
         for (auto& chunk : residencyChunks)
@@ -9780,14 +10036,29 @@ void NativeRendererD3D12::Impl::detachReplayGpuObjects()
                              });
         detachPooled(texturePool);
         detachPooled(attachmentPool);
-        // Owners still holding a lost destination post to the closed queue
-        // and release it themselves.
         resolveReturns->DetachAll([](ComPtr<ID3D12Resource>& resource) noexcept
                                   {
                                       (void)resource.Detach();
                                   });
         detachPooled(resolvePool);
         resolveReturns = std::make_shared<TextureReturns>();
+        surfaceReturns->DetachAll([](ComPtr<ID3D12Resource>& resource) noexcept
+                                  {
+                                      (void)resource.Detach();
+                                  });
+        detachPooled(surfacePool);
+        surfaceReturns = std::make_shared<TextureReturns>();
+        for (auto& fill : surfaceFill)
+            (void)fill.Detach();
+        readbackReturns->DetachAll([](ComPtr<ID3D12Resource>& resource) noexcept
+                                   {
+                                       (void)resource.Detach();
+                                   });
+        readbackPool.DetachAll([](ComPtr<ID3D12Resource>& resource) noexcept
+                               {
+                                   (void)resource.Detach();
+                               });
+        readbackReturns = std::make_shared<ReadbackReturns>();
         for (auto& [key, entry] : versionTextures)
             (void)entry.resource.Detach();
         for (auto& release : versionTextureReleases)
@@ -9887,9 +10158,11 @@ void NativeRendererD3D12::Impl::shutdownOnRendererThread()
         (void)fence.Detach();
         (void)replayInfoQueue.Detach();
         (void)device.Detach();
+        clearDescriptorIncrements();
         (void)adapter.Detach();
         (void)factory.Detach();
-        fenceEvent = nullptr;
+        fenceEvent   = nullptr;
+        gpuWakeEvent = nullptr;
         gpuObjectsAbandoned.store(true, std::memory_order_release);
         return;
     }
@@ -9901,6 +10174,7 @@ void NativeRendererD3D12::Impl::shutdownOnRendererThread()
     frameTextures.clear();
     frameTextureOwners.clear();
     frameRetiredUploads.clear();
+    frameRetiredReadbacks.clear();
     frameRetiredUploadLeases.clear();
     frameRetiredCpuTextures.clear();
     submittedFrames.clear();
@@ -9922,17 +10196,18 @@ void NativeRendererD3D12::Impl::shutdownOnRendererThread()
     frameCpuTextures.clear();
     frameCpuTexturePayloadBytes.store(0, std::memory_order_relaxed);
     frameCpuTextureOwnedBytes.store(0, std::memory_order_relaxed);
-    frameCpuTexturePayloadBudget = 0;
     frameColorAttachmentCache.clear();
     frameDepthAttachmentCache.clear();
     frameAttachmentCaching = false;
     releaseVertexResidency();
+    releaseIndexResidency();
     frameUploadMapped = nullptr;
     frameUploadArena.reset();
     frameUploadPrepared = false;
     frameResolveShader.Reset();
     frameResolveSingleShader.Reset();
     commandList.Reset();
+    tap = nullptr;
     for (auto& allocator : allocators)
     {
         allocator.Reset();
@@ -9946,6 +10221,7 @@ void NativeRendererD3D12::Impl::shutdownOnRendererThread()
     replayInitialSample1.Reset();
     replayInitialSample0Upload.Reset();
     replayInitialSample1Upload.Reset();
+    replayRtvCache.Reset();
     for (auto& target : replayColorTargets)
     {
         target.Reset();
@@ -9962,7 +10238,6 @@ void NativeRendererD3D12::Impl::shutdownOnRendererThread()
         object.Reset();
     }
     clearReplayCache();
-    // Every lease holder is released; a restart may bring another device.
     uploadPool.ReleaseIdle();
     versionTextures.clear();
     versionTexturesOpen.clear();
@@ -9973,17 +10248,27 @@ void NativeRendererD3D12::Impl::shutdownOnRendererThread()
     attachmentPool.ReleaseAll();
     resolveReturns->Close();
     resolvePool.ReleaseAll();
-    resolveReturns           = std::make_shared<TextureReturns>();
+    resolveReturns = std::make_shared<TextureReturns>();
+    surfaceReturns->Close();
+    surfacePool.ReleaseAll();
+    surfaceReturns = std::make_shared<TextureReturns>();
+    for (auto& fill : surfaceFill)
+        fill.Reset();
+    readbackReturns->Close();
+    readbackPool.ReleaseAll();
+    readbackReturns          = std::make_shared<ReadbackReturns>();
     replayFenceValue         = 0;
     replaySubmissionInFlight = false;
     rtvHeap.Reset();
     swapChain.Reset();
     queue.Reset();
+    publishTimeline.reset();
     fence.Reset();
     replayInfoQueue.Reset();
     castingDevice.Reset();
     castableGuestWords.store(false, std::memory_order_relaxed);
     device.Reset();
+    clearDescriptorIncrements();
     sharedStreamDevice.Reset();
     streamOutputPublisher = {};
     streamTitlePublisher  = {};
@@ -9996,6 +10281,8 @@ void NativeRendererD3D12::Impl::shutdownOnRendererThread()
     }
     if (terminalEvent)
         CloseHandle(std::exchange(terminalEvent, nullptr));
+    if (gpuWakeEvent)
+        CloseHandle(std::exchange(gpuWakeEvent, nullptr));
     {
         std::lock_guard eventLock(requestEventMutex);
         if (requestEvent)
@@ -10177,10 +10464,10 @@ void NativeRendererD3D12::drawStreamThreadMain()
     if (!initializationSucceeded)
         return;
 
-    // The worker is busy except in its idle wait for a request or terminal.
-    // Each pass and the loop's exit publish the span so far, so a worker that
-    // never idles still reports it.
+    impl->startGpuWake();
 #if REREVVED_DEVELOPER
+    impl->streamThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    SetThreadDescription(GetCurrentThread(), L"NativeRecorder");
     auto       busySince   = std::chrono::steady_clock::now();
     const auto publishBusy = [&]
     {
@@ -10211,12 +10498,11 @@ void NativeRendererD3D12::drawStreamThreadMain()
         std::shared_ptr<Impl::TerminalRequest>              terminal;
         bool                                                deferred = false;
         bool                                                cancel = false, prefixRequest = false;
-        // A queued request the worker admits at intake, and its refusal.
-        bool          queuedIntake = false, allowAppend = false, refused = false, refusalBreaksChain = false;
-        std::string   refusalError;
-        std::string   retirementError;
-        std::uint64_t requestBytes              = 0; // native_direct_stream charge
-        const auto    submittedBeforeRetirement = impl->submittedFrames.size();
+        bool                                                queuedIntake = false, allowAppend = false, refused = false, refusalBreaksChain = false;
+        std::string                                         refusalError;
+        std::string                                         retirementError;
+        std::uint64_t                                       requestBytes              = 0;
+        const auto                                          submittedBeforeRetirement = impl->submittedFrames.size();
         if (submittedBeforeRetirement)
         {
             std::lock_guard lock(impl->stateMutex);
@@ -10247,12 +10533,11 @@ void NativeRendererD3D12::drawStreamThreadMain()
         }
         {
             std::unique_lock lock(impl->stateMutex);
-            if (!impl->stopRequested && !impl->drawStreamPending && (impl->ownedCapacityRequest || impl->ownedRefreshRequested))
+            if (!impl->stopRequested && !impl->drawStreamPending && impl->ownedRefreshRequested)
             {
-                const auto requested     = std::exchange(impl->ownedCapacityRequest, 0);
                 impl->ownedAdmissionBusy = true;
                 lock.unlock();
-                impl->serviceOwnedCapacity(requested);
+                impl->serviceOwnedRefresh();
                 {
                     std::lock_guard capacityLock(impl->stateMutex);
                     impl->ownedAdmissionBusy = false;
@@ -10263,7 +10548,8 @@ void NativeRendererD3D12::drawStreamThreadMain()
             if (!impl->stopRequested && !impl->drawStreamPending)
             {
                 lock.unlock();
-                if (!impl->submittedFrames.empty())
+                const bool gpuPending = !impl->submittedFrames.empty();
+                if (gpuPending)
                 {
                     const auto value = impl->submittedFrames.front().fenceValue;
                     if (FAILED(impl->fence->SetEventOnCompletion(value, impl->terminalEvent)))
@@ -10278,7 +10564,18 @@ void NativeRendererD3D12::drawStreamThreadMain()
                 }
                 HANDLE events[] = { impl->requestEvent, impl->terminalEvent };
                 publishBusy();
-                WaitForMultipleObjects(2, events, FALSE, INFINITE);
+                if (gpuPending)
+                {
+                    STREAM_STAGE(*impl, StageIdleGpu);
+                    WaitForMultipleObjects(2, events, FALSE, INFINITE);
+                    if (impl->fence->GetCompletedValue() >= impl->submittedFrames.front().fenceValue)
+                        impl->notifyCompletion();
+                }
+                else
+                {
+                    STREAM_STAGE(*impl, StageIdle);
+                    WaitForMultipleObjects(2, events, FALSE, INFINITE);
+                }
 #if REREVVED_DEVELOPER
                 busySince = std::chrono::steady_clock::now();
 #endif
@@ -10286,7 +10583,6 @@ void NativeRendererD3D12::drawStreamThreadMain()
             }
             if (impl->stopRequested && !impl->drawStreamPending)
                 break;
-            // The slot, filled only while the queue is empty, is the oldest.
             if (impl->drawStreamSlotFilled())
             {
                 draws                  = std::move(impl->drawStreamDraws);
@@ -10320,9 +10616,7 @@ void NativeRendererD3D12::drawStreamThreadMain()
                 impl->frameRecordingCancelled = false;
                 if (queuedIntake)
                 {
-                    // Every earlier request has recorded and refreshed the owner
-                    // snapshot, so this admission sees the state a caller saw
-                    // once the slot drained. A refusal fails only this request.
+                    STREAM_STAGE(*impl, StageAdmission);
                     Impl::FrameImports imports;
                     bool               admitted = false;
                     if (prefixRequest && !allowAppend && impl->drawStreamHasPrefix)
@@ -10331,14 +10625,14 @@ void NativeRendererD3D12::drawStreamThreadMain()
                         refusalBreaksChain = true;
                     else
                     {
-                        // The joined frame holds its chain's passes and charge.
                         if (!prefixRequest && renderFrame->continuedPrefixPasses)
                             requestBytes += std::exchange(impl->directChainBytes, 0);
-                        admitted = (!terminal || impl->admitTerminalInputs(*renderFrame, lock, refusalError, true)) &&
-                                   impl->awaitOwnedAdmission(*renderFrame, imports, lock, refusalError, terminal != nullptr, true);
-                        // The caller's chain already moved past a refused packet
-                        // or a terminal that would close an open prefix, and an
-                        // open prefix cannot end without its terminal.
+                        const auto chainBytes = prefixRequest ? detail::OwnedAdd(impl->directChainBytes, requestBytes) : requestBytes;
+                        if (impl->directStream && chainBytes > Impl::kOwnedByteBound)
+                            refusalError = "native render frame retained input capacities exceed the owned byte bound";
+                        else
+                            admitted = (!terminal || impl->admitTerminalInputs(*renderFrame, lock, refusalError, true)) &&
+                                       impl->awaitOwnedAdmission(*renderFrame, imports, lock, refusalError, terminal != nullptr, true);
                         refusalBreaksChain = !admitted && (prefixRequest || impl->drawStreamHasPrefix);
                     }
                     if (impl->stopRequested)
@@ -10353,6 +10647,17 @@ void NativeRendererD3D12::drawStreamThreadMain()
                         impl->recordingImports = std::move(imports);
                         if (prefixRequest)
                             impl->drawStreamHasPrefix = true;
+                    }
+                }
+                else if (impl->directStream && renderFrame)
+                {
+                    const auto chainBytes = prefixRequest ? detail::OwnedAdd(impl->directChainBytes, requestBytes)
+                                                          : detail::OwnedAdd(requestBytes, renderFrame->continuedPrefixPasses ? impl->directChainBytes : 0);
+                    if (chainBytes > Impl::kOwnedByteBound)
+                    {
+                        refused            = true;
+                        refusalError       = "native render frame retained input capacities exceed the owned byte bound";
+                        refusalBreaksChain = true;
                     }
                 }
                 if (!cancel && !refused)
@@ -10381,18 +10686,18 @@ void NativeRendererD3D12::drawStreamThreadMain()
                 impl->recordingFrameLease = renderFrame ? &*renderFrame : nullptr;
                 if (renderFrame)
                 {
-                    const auto forecast = impl->frameMetadataReservation(*renderFrame);
-                    // A direct stream charged the metadata at admission.
-                    bool available = impl->directStream || impl->reserveStorage(Impl::StorageDomain::Owned, forecast.metadata, result.error);
-                    if (available)
+                    STREAM_STAGE(*impl, StageFrameSetup);
+                    const bool tickPools = !prefixRequest && !renderFrame->retainOnly;
+                    if (tickPools)
+                        impl->settlePoolReturns();
+                    const auto forecast = [&]
                     {
-                        impl->ownedRecordingReservation       = forecast.metadata;
-                        impl->ownedRecordingLegacyKeyCapacity = forecast.legacyKeyCapacity;
-                    }
-                    // A frame that completes synchronously retires every earlier
-                    // deferred frame first, so completions and retained
-                    // textures only move forward.
-                    const bool deferrable = terminal && !renderFrame->returnResolvedOutput && renderFrame->outputPath.empty();
+                        STREAM_STAGE(*impl, StageForecast);
+                        return impl->frameMetadataReservation(*renderFrame);
+                    }();
+                    bool available                  = true;
+                    impl->ownedRecordingReservation = forecast.metadata;
+                    const bool deferrable           = terminal && !renderFrame->returnResolvedOutput && renderFrame->outputPath.empty();
                     if (!deferrable && !prefixRequest)
                         while (available && !impl->submittedFrames.empty())
                             available = impl->retireSubmittedFrames(true, result.error);
@@ -10407,7 +10712,6 @@ void NativeRendererD3D12::drawStreamThreadMain()
                         impl->recordingTerminalRequest = terminal;
                         impl->deferFrameCompletion     = deferrable;
 
-                        // An exception while recording still ends the packet as failed.
                         struct PacketScope
                         {
                             Impl* renderer;
@@ -10431,6 +10735,13 @@ void NativeRendererD3D12::drawStreamThreadMain()
                         impl->beginResidencyPacket();
                         result = prefixRequest ? impl->recordRenderFramePrefix(*renderFrame) : impl->executeRenderFrame(*renderFrame);
                         packetScope.end(result.success);
+                        if (tickPools && result.success)
+                            impl->endPoolFrame();
+#if REREVVED_DEVELOPER
+                        result.recordedNanoseconds = diagnostics::WaitWindows::Now();
+                        if (!prefixRequest && result.success)
+                            impl->markGpuTimeFrame();
+#endif
                         if (terminal && result.success && impl->deferFrameCompletion)
                         {
                             terminal->submitted.store(true);
@@ -10542,20 +10853,18 @@ void NativeRendererD3D12::drawStreamThreadMain()
         }
         // An observed owner stop cancels recording without poisoning restart.
         // Other failures remain terminal even when Shutdown races with them.
+        STREAM_STAGE(*impl, StagePost);
         impl->cancelRecordingCpuReservation();
         draws.clear();
         impl->recordingFrameLease = nullptr;
         if (renderFrame && prefixRequest && result.success)
             impl->holdRecordedPrefixPasses(*renderFrame, result);
+        if (prefixRequest && result.success && result.completionFenceValue)
+            impl->queueGpuWake(result.completionFenceValue);
         const bool failed            = !cancel && (!refused || refusalBreaksChain) && !impl->frameRecordingCancelled && !result.success;
         const bool terminalCompleted = renderFrame && !prefixRequest && result.success;
-        // Terminal matching and recording consumed the prefix inventories.
-        // Submitted contexts and descriptors retain every remaining GPU owner.
         if (impl->directStream)
         {
-            // A recorded packet's passes stay held, and charged, until its
-            // chain's tail. Every other charge leaves with its frame, and the
-            // deleter releases it once the frame is destroyed.
             Impl::RetiredDeleter::Retired retired;
             {
                 std::lock_guard lock(impl->stateMutex);
@@ -10567,10 +10876,10 @@ void NativeRendererD3D12::drawStreamThreadMain()
                     retired.charge += std::exchange(impl->directChainBytes, 0);
                 impl->directDeleterBytes.fetch_add(retired.charge, std::memory_order_relaxed);
             }
-            // Bound what the renderer keeps before the deleter releases a charge.
             impl->refreshDirectStructure();
             const auto charge = retired.charge;
             retired.frame     = std::move(renderFrame);
+            retired.terminal  = !prefixRequest;
             if (terminalCompleted)
                 retired.prefix = std::move(impl->recordedRenderPrefix);
             try
@@ -10579,7 +10888,6 @@ void NativeRendererD3D12::drawStreamThreadMain()
             }
             catch (...)
             {
-                // Push destroyed the frame with its argument.
                 impl->releaseDirect(charge);
             }
         }
@@ -10592,9 +10900,8 @@ void NativeRendererD3D12::drawStreamThreadMain()
 #endif
         }
         impl->recordingImports.clear();
-        impl->ownedRecordingReservation       = 0;
-        impl->ownedRawOwnerOccurrences        = 0;
-        impl->ownedRecordingLegacyKeyCapacity = 0;
+        impl->ownedRecordingReservation = 0;
+        impl->ownedRawOwnerOccurrences  = 0;
         impl->refreshOwnedAdmission();
         {
             std::lock_guard lock(impl->stateMutex);
@@ -10610,9 +10917,6 @@ void NativeRendererD3D12::drawStreamThreadMain()
                 impl->directInFlightTerminal = false;
                 impl->publishDirectCharge();
             }
-            // Recipes retired before readiness; publish failure and settlement
-            // before another caller can claim the single request slot. A
-            // refused admission submitted nothing, so it names no fence.
             if (!result.success)
                 result.submittedFenceValue = refused ? 0 : impl->replayFenceValue;
             if (promise)
@@ -10631,7 +10935,7 @@ void NativeRendererD3D12::drawStreamThreadMain()
             impl->activeTerminalRequest.reset();
             if (failed)
                 impl->cancelQueuedRequests();
-            if (!impl->directStream && impl->submittedFrames.empty() && !impl->drawStreamHasPrefix && !impl->drawStreamPending && !impl->admissionImports && !impl->ownedRefreshRequested && !impl->ownedCapacityRequest && impl->ownedAdmissionSnapshotValid)
+            if (!impl->directStream && impl->submittedFrames.empty() && !impl->drawStreamHasPrefix && !impl->drawStreamPending && !impl->admissionImports && !impl->ownedRefreshRequested && impl->ownedAdmissionSnapshotValid)
             {
                 const auto live = impl->ownedHeap.live.load(std::memory_order_relaxed);
                 impl->ownedAdmissionBytes -= impl->ownedHeap.limit - live;
@@ -10642,10 +10946,12 @@ void NativeRendererD3D12::drawStreamThreadMain()
             impl->drawStreamInFlight = false;
         }
         impl->notifyStream();
+        impl->notifyCompletion();
         if (failed)
             break;
     }
     publishBusy();
+    impl->stopGpuWake();
     impl->retiredDeleter.Drain();
     std::string terminalError;
     while (!impl->submittedFrames.empty())
@@ -10885,63 +11191,83 @@ NativeDrawReplayCacheStats NativeRendererD3D12::ReplayCacheStats() const noexcep
     return {};
 #else
     NativeDrawReplayCacheStats stats;
-    stats.helperShaderCompilations    = impl->replayHelperShaderCompilations.load(std::memory_order_relaxed);
-    stats.rootSignatureCreations      = impl->replayRootSignatureCreations.load(std::memory_order_relaxed);
-    stats.pipelineCreations           = impl->replayPipelineCreations.load(std::memory_order_relaxed);
-    stats.descriptorHeapCreations     = impl->replayDescriptorHeapCreations.load(std::memory_order_relaxed);
-    stats.immutableConstantCreations  = impl->replayImmutableConstantCreations.load(std::memory_order_relaxed);
-    stats.outputBundleCreations       = impl->replayOutputBundleCreations.load(std::memory_order_relaxed);
-    stats.outputBundleReuses          = impl->replayOutputBundleReuses.load(std::memory_order_relaxed);
-    stats.drawUploadCreations         = impl->replayDrawUploadCreations.load(std::memory_order_relaxed);
-    stats.drawUploadReuses            = impl->replayDrawUploadReuses.load(std::memory_order_relaxed);
-    stats.textureCreations            = impl->replayTextureCreations.load(std::memory_order_relaxed);
-    stats.textureReuses               = impl->replayTextureReuses.load(std::memory_order_relaxed);
-    stats.textureUploadCreations      = impl->replayTextureUploadCreations.load(std::memory_order_relaxed);
-    stats.textureUploadReuses         = impl->replayTextureUploadReuses.load(std::memory_order_relaxed);
-    stats.colorTargetCreations        = impl->replayColorTargetCreations.load(std::memory_order_relaxed);
-    stats.colorTargetReuses           = impl->replayColorTargetReuses.load(std::memory_order_relaxed);
-    stats.depthTargetCreations        = impl->replayDepthTargetCreations.load(std::memory_order_relaxed);
-    stats.depthTargetReuses           = impl->replayDepthTargetReuses.load(std::memory_order_relaxed);
-    stats.frameAttachmentReuses       = impl->frameAttachmentReuses.load(std::memory_order_relaxed);
-    stats.frameAttachmentByteBound    = impl->frameAttachmentByteBound.load(std::memory_order_relaxed);
-    stats.texturePayloadReuses        = impl->replayTexturePayloadReuses.load(std::memory_order_relaxed);
-    stats.texturePayloadBytes         = impl->frameCpuTexturePayloadBytes.load(std::memory_order_relaxed);
-    stats.texturePreparationCreations = impl->replayTexturePreparationCreations.load(std::memory_order_relaxed);
-    stats.textureVersionReuses        = impl->replayTextureVersionReuses.load(std::memory_order_relaxed);
-    stats.descriptorReuses            = impl->replayDescriptorReuses.load(std::memory_order_relaxed);
-    stats.textureContentReuses        = impl->replayTextureContentReuses.load(std::memory_order_relaxed);
-    stats.samplerTables               = impl->replaySamplerTables.load(std::memory_order_relaxed);
-    stats.samplerTableHits            = impl->replaySamplerTableHits.load(std::memory_order_relaxed);
-    stats.samplerTableFlushes         = impl->replaySamplerTableFlushes.load(std::memory_order_relaxed);
-    stats.ownedChargeBytes            = impl->ownedChargePublished.load(std::memory_order_relaxed);
-    stats.ownedChargePeakBytes        = impl->ownedChargePeak.load(std::memory_order_relaxed);
-    const auto attachmentTakes        = impl->attachmentPool.Stats();
-    stats.attachmentPoolMisses        = attachmentTakes.misses;
-    stats.attachmentPoolEvictedBytes  = attachmentTakes.evictedBytes;
-    const auto pool                   = impl->uploadPool.Stats();
-    stats.uploadPoolHits              = pool.hits;
-    stats.uploadPoolCreations         = pool.creations;
-    stats.uploadPoolEvictions         = pool.evictions;
-    stats.uploadPoolIdleBytes         = pool.idleBytes;
-    stats.uploadPoolLiveBytes         = pool.liveBytes;
-    const auto textures               = impl->texturePool.Stats();
-    stats.texturePoolHits             = textures.hits;
-    stats.texturePoolEvictions        = textures.evictions;
-    stats.texturePoolIdleBytes        = textures.idleBytes;
-    stats.texturePoolPendingBytes     = textures.pendingBytes;
-    const auto attachments            = impl->attachmentPool.Stats();
-    stats.attachmentPoolHits          = attachments.hits;
-    stats.attachmentPoolEvictions     = attachments.evictions;
-    stats.attachmentPoolIdleBytes     = attachments.idleBytes;
-    const auto resolves               = impl->resolvePool.Stats();
-    stats.resolvePoolHits             = resolves.hits;
-    stats.resolvePoolEvictions        = resolves.evictions;
-    stats.resolvePoolIdleBytes        = resolves.idleBytes;
-    stats.resolvePoolPendingBytes     = resolves.pendingBytes;
-    stats.versionTextureHits          = impl->versionTextureHits.load(std::memory_order_relaxed);
-    stats.versionTextureUploads       = impl->versionTextureUploads.load(std::memory_order_relaxed);
-    stats.versionTextureEvictions     = impl->versionTextureEvictions.load(std::memory_order_relaxed);
-    stats.versionTextureBytes         = impl->versionTextureHeldBytes.load(std::memory_order_relaxed);
+    stats.helperShaderCompilations       = impl->replayHelperShaderCompilations.load(std::memory_order_relaxed);
+    stats.rootSignatureCreations         = impl->replayRootSignatureCreations.load(std::memory_order_relaxed);
+    stats.pipelineCreations              = impl->replayPipelineCreations.load(std::memory_order_relaxed);
+    stats.descriptorHeapCreations        = impl->replayDescriptorHeapCreations.load(std::memory_order_relaxed);
+    stats.immutableConstantCreations     = impl->replayImmutableConstantCreations.load(std::memory_order_relaxed);
+    stats.outputBundleCreations          = impl->replayOutputBundleCreations.load(std::memory_order_relaxed);
+    stats.outputBundleReuses             = impl->replayOutputBundleReuses.load(std::memory_order_relaxed);
+    stats.drawUploadCreations            = impl->replayDrawUploadCreations.load(std::memory_order_relaxed);
+    stats.drawUploadReuses               = impl->replayDrawUploadReuses.load(std::memory_order_relaxed);
+    stats.textureCreations               = impl->replayTextureCreations.load(std::memory_order_relaxed);
+    stats.textureReuses                  = impl->replayTextureReuses.load(std::memory_order_relaxed);
+    stats.textureUploadCreations         = impl->replayTextureUploadCreations.load(std::memory_order_relaxed);
+    stats.textureUploadReuses            = impl->replayTextureUploadReuses.load(std::memory_order_relaxed);
+    stats.colorTargetCreations           = impl->replayColorTargetCreations.load(std::memory_order_relaxed);
+    stats.colorTargetReuses              = impl->replayColorTargetReuses.load(std::memory_order_relaxed);
+    stats.depthTargetCreations           = impl->replayDepthTargetCreations.load(std::memory_order_relaxed);
+    stats.depthTargetReuses              = impl->replayDepthTargetReuses.load(std::memory_order_relaxed);
+    stats.frameAttachmentReuses          = impl->frameAttachmentReuses.load(std::memory_order_relaxed);
+    stats.frameAttachmentByteBound       = impl->frameAttachmentByteBound.load(std::memory_order_relaxed);
+    stats.texturePayloadReuses           = impl->replayTexturePayloadReuses.load(std::memory_order_relaxed);
+    stats.texturePayloadBytes            = impl->frameCpuTexturePayloadBytes.load(std::memory_order_relaxed);
+    stats.texturePreparationCreations    = impl->replayTexturePreparationCreations.load(std::memory_order_relaxed);
+    stats.textureVersionReuses           = impl->replayTextureVersionReuses.load(std::memory_order_relaxed);
+    stats.descriptorReuses               = impl->replayDescriptorReuses.load(std::memory_order_relaxed);
+    stats.textureContentReuses           = impl->replayTextureContentReuses.load(std::memory_order_relaxed);
+    stats.samplerTables                  = impl->replaySamplerTables.load(std::memory_order_relaxed);
+    stats.samplerTableHits               = impl->replaySamplerTableHits.load(std::memory_order_relaxed);
+    stats.samplerTableFlushes            = impl->replaySamplerTableFlushes.load(std::memory_order_relaxed);
+    stats.ownedChargeBytes               = impl->ownedChargePublished.load(std::memory_order_relaxed);
+    stats.ownedChargePeakBytes           = impl->ownedChargePeak.load(std::memory_order_relaxed);
+    const auto attachmentTakes           = impl->attachmentPool.Stats();
+    stats.attachmentPoolMisses           = attachmentTakes.misses;
+    stats.attachmentPoolEvictedBytes     = attachmentTakes.evictedBytes;
+    stats.attachmentPoolAgeEvictions     = attachmentTakes.ageEvictions;
+    stats.attachmentPoolReleaseEvictions = attachmentTakes.releaseEvictions;
+    stats.frameCommandOwners             = impl->frameCommandOwners;
+    stats.attachmentPoolIdlePeakBytes    = impl->attachmentPool.TakeIdlePeakBytes();
+    stats.attachmentRetainedPeakBytes    = impl->attachmentRetainedPeak.exchange(0, std::memory_order_relaxed);
+    const auto pool                      = impl->uploadPool.Stats();
+    stats.uploadPoolHits                 = pool.hits;
+    stats.uploadPoolCreations            = pool.creations;
+    stats.uploadPoolEvictions            = pool.evictions;
+    stats.uploadPoolIdleBytes            = pool.idleBytes;
+    stats.uploadPoolLiveBytes            = pool.liveBytes;
+    const auto textures                  = impl->texturePool.Stats();
+    stats.texturePoolHits                = textures.hits;
+    stats.texturePoolEvictions           = textures.evictions;
+    stats.texturePoolIdleBytes           = textures.idleBytes;
+    stats.texturePoolPendingBytes        = textures.pendingBytes;
+    const auto attachments               = impl->attachmentPool.Stats();
+    stats.attachmentPoolHits             = attachments.hits;
+    stats.attachmentPoolEvictions        = attachments.evictions;
+    stats.attachmentPoolIdleBytes        = attachments.idleBytes;
+    const auto resolves                  = impl->resolvePool.Stats();
+    stats.resolvePoolHits                = resolves.hits;
+    stats.resolvePoolEvictions           = resolves.evictions;
+    stats.resolvePoolIdleBytes           = resolves.idleBytes;
+    stats.resolvePoolPendingBytes        = resolves.pendingBytes;
+    const auto readbacks                 = impl->readbackPool.Stats();
+    stats.readbackCreations              = impl->readbackCreations.load(std::memory_order_relaxed);
+    stats.readbackPoolHits               = readbacks.hits;
+    stats.readbackPoolEvictions          = readbacks.evictions;
+    stats.readbackPoolIdleBytes          = readbacks.idleBytes;
+    stats.readbackPoolPendingBytes       = readbacks.pendingBytes;
+    const auto surfaces                  = impl->surfacePool.Stats();
+    stats.surfaceTextureCreations        = impl->surfaceCreations.load(std::memory_order_relaxed);
+    stats.surfaceTextureDestroys         = impl->surfaceCounts->destroyed.load(std::memory_order_relaxed);
+    stats.surfacePoolHits                = surfaces.hits;
+    stats.surfacePoolReturns             = surfaces.returns;
+    stats.surfacePoolEvictions           = surfaces.evictions;
+    stats.surfacePoolIdleBytes           = surfaces.idleBytes;
+    stats.surfacePoolPendingBytes        = surfaces.pendingBytes;
+    stats.versionTextureHits             = impl->versionTextureHits.load(std::memory_order_relaxed);
+    stats.versionTextureUploads          = impl->versionTextureUploads.load(std::memory_order_relaxed);
+    stats.versionTextureEvictions        = impl->versionTextureEvictions.load(std::memory_order_relaxed);
+    stats.versionTextureBytes            = impl->versionTextureHeldBytes.load(std::memory_order_relaxed);
+    stats.poolFrameTicks                 = impl->poolFrameTicks.load(std::memory_order_relaxed);
 #if REREVVED_DEVELOPER
     for (std::size_t site = 0; site < stats.attachmentSiteMisses.size(); ++site)
         stats.attachmentSiteMisses[site] = impl->attachmentSiteMisses[site].load(std::memory_order_relaxed);
@@ -10964,6 +11290,16 @@ namespace
 
 std::atomic<std::size_t> defaultDrawStreamQueueDepth{ 1 };
 std::atomic<bool>        defaultDirectStream{ false };
+// 0 keeps the stream's own default.
+std::atomic<std::size_t> defaultDirectHeldTerminals{ 0 };
+// 0 keeps kDefaultFrameCommandBatches.
+std::atomic<std::uint32_t> defaultFrameCommandOwners{ 0 };
+
+std::size_t frameCommandOwnersDefault() noexcept
+{
+    const auto count = defaultFrameCommandOwners.load(std::memory_order_relaxed);
+    return count ? count : kDefaultFrameCommandBatches;
+}
 
 } // namespace
 
@@ -10977,6 +11313,21 @@ void NativeRendererD3D12::SetDefaultDirectStream(bool enabled) noexcept
     defaultDirectStream.store(enabled, std::memory_order_relaxed);
 }
 
+void NativeRendererD3D12::SetCompletionNotify(std::function<void()> notify)
+{
+    impl->completionNotify.store(notify ? std::make_shared<const std::function<void()>>(std::move(notify)) : nullptr, std::memory_order_release);
+}
+
+void NativeRendererD3D12::SetDefaultDirectHeldTerminals(std::size_t count) noexcept
+{
+    defaultDirectHeldTerminals.store(std::clamp<std::size_t>(count, 1, 4), std::memory_order_relaxed);
+}
+
+void NativeRendererD3D12::SetDefaultFrameCommandOwners(std::uint32_t count) noexcept
+{
+    defaultFrameCommandOwners.store(count ? std::clamp<std::uint32_t>(count, kDefaultFrameCommandBatches, kMaxFrameCommandBatches) : 0, std::memory_order_relaxed);
+}
+
 NativeDrawReplayCounts NativeRendererD3D12::ReplayCounts() const noexcept
 {
     NativeDrawReplayCounts counts;
@@ -10987,9 +11338,15 @@ NativeDrawReplayCounts NativeRendererD3D12::ReplayCounts() const noexcept
 }
 
 #if REREVVED_DEVELOPER
+bool NativeRendererD3D12::gpuTimeQueriesCreatedForTesting() const noexcept
+{
+    return impl->gpuTimeHeap != nullptr;
+}
+
 void NativeRendererD3D12::SetPipelineTiming(bool enabled) noexcept
 {
     impl->replayPipelineTiming.store(enabled, std::memory_order_relaxed);
+    impl->stageEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 NativeDrawReplayTimingStats NativeRendererD3D12::ReplayTimingStats() const noexcept
@@ -10999,10 +11356,13 @@ NativeDrawReplayTimingStats NativeRendererD3D12::ReplayTimingStats() const noexc
 #else
     NativeDrawReplayTimingStats stats;
     std::lock_guard             timingLock(impl->replayTimingMutex);
-    stats.recordedDraws         = impl->replayRecordedDraws.load(std::memory_order_relaxed);
-    stats.queueSubmissions      = impl->replayQueueSubmissions.load(std::memory_order_relaxed);
-    stats.chunkSubmissions      = impl->replayChunkSubmissions.load(std::memory_order_relaxed);
-    stats.streamBusyNanoseconds = impl->streamBusyNanoseconds.load(std::memory_order_relaxed);
+    stats.recordedDraws           = impl->replayRecordedDraws.load(std::memory_order_relaxed);
+    stats.queueSubmissions        = impl->replayQueueSubmissions.load(std::memory_order_relaxed);
+    stats.chunkSubmissions        = impl->replayChunkSubmissions.load(std::memory_order_relaxed);
+    stats.streamBusyNanoseconds   = impl->streamBusyNanoseconds.load(std::memory_order_relaxed);
+    stats.completionGpuWakes      = impl->completionGpuWakes.load(std::memory_order_relaxed);
+    stats.completionOtherNotifies = impl->completionOtherNotifies.load(std::memory_order_relaxed);
+    stats.streamThreadId          = impl->streamThreadId.load(std::memory_order_relaxed);
     for (std::size_t stage = 0; stage < stats.constantRepeatPreviousBytes.size(); ++stage)
     {
         stats.constantRepeatPreviousBytes[stage] = impl->replayConstantRepeatPreviousBytes[stage].load(std::memory_order_relaxed);
@@ -11011,6 +11371,10 @@ NativeDrawReplayTimingStats NativeRendererD3D12::ReplayTimingStats() const noexc
     stats.textureDescriptorReuses = impl->replayTextureDescriptorReuses.load(std::memory_order_relaxed);
     stats.textureSrvWrites        = impl->replayTextureSrvWrites.load(std::memory_order_relaxed);
     stats.rtvWrites               = impl->replayRtvWrites.load(std::memory_order_relaxed);
+    stats.srvTableReuses          = impl->replaySrvTableReuses.load(std::memory_order_relaxed);
+    stats.textureSetMemoHits      = impl->replayTextureSetMemoHits.load(std::memory_order_relaxed);
+    stats.forecastVerified        = impl->replayForecastVerified.load(std::memory_order_relaxed);
+    stats.forecastMismatches      = impl->replayForecastMismatches.load(std::memory_order_relaxed);
     for (std::size_t kind = 0; kind < stats.residentGeometryBytes.size(); ++kind)
         stats.residentGeometryBytes[kind] = impl->replayResidentGeometryBytes[kind].load(std::memory_order_relaxed);
     stats.recordingNanoseconds = impl->replayRecordingNanoseconds.load(std::memory_order_relaxed);
@@ -11019,6 +11383,25 @@ NativeDrawReplayTimingStats NativeRendererD3D12::ReplayTimingStats() const noexc
     for (std::size_t kind = 0; kind < stats.drawUploadBytes.size(); ++kind)
         stats.drawUploadBytes[kind] = impl->replayDrawUploadBytes[kind].load(std::memory_order_relaxed);
     stats.texturePrepareNanoseconds = impl->replayTexturePrepareNanoseconds.load(std::memory_order_relaxed);
+    for (std::size_t stage = 0; stage < stats.streamStageNanoseconds.size(); ++stage)
+    {
+        stats.streamStageNanoseconds[stage]          = impl->replayStageNanoseconds[stage].load(std::memory_order_relaxed);
+        stats.streamStageSlotWaitNanoseconds[stage]  = impl->replayStageSlotWaitNanoseconds[stage].load(std::memory_order_relaxed);
+        stats.streamStageFenceWaitNanoseconds[stage] = impl->replayStageFenceWaitNanoseconds[stage].load(std::memory_order_relaxed);
+    }
+    for (std::size_t kind = 0; kind < stats.uploadSplitNanoseconds.size(); ++kind)
+        stats.uploadSplitNanoseconds[kind] = impl->replayUploadSplitNanoseconds[kind].load(std::memory_order_relaxed);
+    for (std::size_t kind = 0; kind < stats.bindCounts.size(); ++kind)
+    {
+        stats.bindCounts[kind]  = impl->replayBindCounts[kind].load(std::memory_order_relaxed);
+        stats.bindRepeats[kind] = impl->replayBindRepeats[kind].load(std::memory_order_relaxed);
+        stats.bindSkips[kind]   = impl->replayBindSkips[kind].load(std::memory_order_relaxed);
+    }
+    stats.gpuNanoseconds      = impl->replayGpuNanoseconds.load(std::memory_order_relaxed);
+    stats.gpuSubmissions      = impl->replayGpuSubmissions.load(std::memory_order_relaxed);
+    stats.gpuFrames           = impl->replayGpuFrames.load(std::memory_order_relaxed);
+    stats.pipelineLookups     = impl->replayPipelineLookups.load(std::memory_order_relaxed);
+    stats.pipelineLookupSteps = impl->replayPipelineLookupSteps.load(std::memory_order_relaxed);
     for (std::size_t outcome = 0; outcome < stats.textureOutcomes.size(); ++outcome)
     {
         stats.textureOutcomes[outcome]     = impl->replayTextureOutcomes[outcome].load(std::memory_order_relaxed);
@@ -11032,26 +11415,49 @@ NativeDrawReplayTimingStats NativeRendererD3D12::ReplayTimingStats() const noexc
     stats.surfaceConversionNanoseconds = impl->surfaceConversionNanoseconds.load(std::memory_order_relaxed);
     stats.streamQueueWaits             = impl->streamQueueWaits.load(std::memory_order_relaxed);
     stats.streamQueueWaitNanoseconds   = impl->streamQueueWaitNanoseconds.load(std::memory_order_relaxed);
-    stats.streamFutureWaits            = impl->streamFutureWaits.load(std::memory_order_relaxed);
-    stats.streamFutureWaitNanoseconds  = impl->streamFutureWaitNanoseconds.load(std::memory_order_relaxed);
-    stats.attachmentCreations          = impl->attachmentCreations.load(std::memory_order_relaxed);
-    stats.attachmentCreateNanoseconds  = impl->attachmentCreateNanoseconds.load(std::memory_order_relaxed);
-    stats.residentHits                 = impl->residentHits.load(std::memory_order_relaxed);
-    stats.residentBytesAvoided         = impl->residentBytesAvoided.load(std::memory_order_relaxed);
-    stats.residentMisses               = impl->residentMisses.load(std::memory_order_relaxed);
-    stats.residentCopyBytes            = impl->residentCopyBytes.load(std::memory_order_relaxed);
-    stats.residentFallbacks            = impl->residentFallbacks.load(std::memory_order_relaxed);
+    for (std::size_t cause = 0; cause < stats.streamQueueCauseWaits.size(); ++cause)
+    {
+        stats.streamQueueCauseWaits[cause]       = impl->streamQueueCauseWaits[cause].load(std::memory_order_relaxed);
+        stats.streamQueueCauseNanoseconds[cause] = impl->streamQueueCauseNanoseconds[cause].load(std::memory_order_relaxed);
+    }
+    for (std::size_t kind = 0; kind < stats.streamSlotHolds.size(); ++kind)
+        stats.streamSlotHolds[kind] = impl->streamSlotHolds[kind].load(std::memory_order_relaxed);
+    stats.streamFutureWaits           = impl->streamFutureWaits.load(std::memory_order_relaxed);
+    stats.streamFutureWaitNanoseconds = impl->streamFutureWaitNanoseconds.load(std::memory_order_relaxed);
+    stats.attachmentCreations         = impl->attachmentCreations.load(std::memory_order_relaxed);
+    stats.attachmentCreateNanoseconds = impl->attachmentCreateNanoseconds.load(std::memory_order_relaxed);
+    stats.residentHits                = impl->residentHits.load(std::memory_order_relaxed);
+    stats.residentBytesAvoided        = impl->residentBytesAvoided.load(std::memory_order_relaxed);
+    stats.residentMisses              = impl->residentMisses.load(std::memory_order_relaxed);
+    stats.residentCopyBytes           = impl->residentCopyBytes.load(std::memory_order_relaxed);
+    stats.residentFallbacks           = impl->residentFallbacks.load(std::memory_order_relaxed);
     for (std::size_t reason = 0; reason < stats.residentFallbackReasons.size(); ++reason)
         stats.residentFallbackReasons[reason] = impl->residentFallbackReasons[reason].load(std::memory_order_relaxed);
-    stats.residentEvictions      = impl->residentEvictions.load(std::memory_order_relaxed);
-    stats.residentExpiries       = impl->residentExpiries.load(std::memory_order_relaxed);
-    stats.residentClears         = impl->residentClears.load(std::memory_order_relaxed);
-    stats.residentUploadFailures = impl->residentUploadFailures.load(std::memory_order_relaxed);
-    stats.residentInitFailures   = impl->residentInitFailures.load(std::memory_order_relaxed);
-    stats.residentBytes          = impl->residentFootprint.load(std::memory_order_relaxed);
-    stats.residentEntries        = impl->residentEntries.load(std::memory_order_relaxed);
-    stats.residentPayloadBytes   = impl->residentPayloadBytes.load(std::memory_order_relaxed);
-    stats.residentRetiredBytes   = impl->residentRetiredBytes.load(std::memory_order_relaxed);
+    stats.residentEvictions         = impl->residentEvictions.load(std::memory_order_relaxed);
+    stats.residentExpiries          = impl->residentExpiries.load(std::memory_order_relaxed);
+    stats.residentClears            = impl->residentClears.load(std::memory_order_relaxed);
+    stats.residentUploadFailures    = impl->residentUploadFailures.load(std::memory_order_relaxed);
+    stats.residentInitFailures      = impl->residentInitFailures.load(std::memory_order_relaxed);
+    stats.residentBytes             = impl->residentFootprint.load(std::memory_order_relaxed);
+    stats.residentEntries           = impl->residentEntries.load(std::memory_order_relaxed);
+    stats.residentPayloadBytes      = impl->residentPayloadBytes.load(std::memory_order_relaxed);
+    stats.residentRetiredBytes      = impl->residentRetiredBytes.load(std::memory_order_relaxed);
+    stats.residentIndexHits         = impl->residentIndexHits.load(std::memory_order_relaxed);
+    stats.residentIndexBytesAvoided = impl->residentIndexBytesAvoided.load(std::memory_order_relaxed);
+    stats.residentIndexMisses       = impl->residentIndexMisses.load(std::memory_order_relaxed);
+    stats.residentIndexCopyBytes    = impl->residentIndexCopyBytes.load(std::memory_order_relaxed);
+    stats.residentIndexFallbacks    = impl->residentIndexFallbacks.load(std::memory_order_relaxed);
+    for (std::size_t reason = 0; reason < stats.residentIndexFallbackReasons.size(); ++reason)
+        stats.residentIndexFallbackReasons[reason] = impl->residentIndexFallbackReasons[reason].load(std::memory_order_relaxed);
+    stats.residentIndexEvictions      = impl->residentIndexEvictions.load(std::memory_order_relaxed);
+    stats.residentIndexExpiries       = impl->residentIndexExpiries.load(std::memory_order_relaxed);
+    stats.residentIndexClears         = impl->residentIndexClears.load(std::memory_order_relaxed);
+    stats.residentIndexUploadFailures = impl->residentIndexUploadFailures.load(std::memory_order_relaxed);
+    stats.residentIndexInitFailures   = impl->residentIndexInitFailures.load(std::memory_order_relaxed);
+    stats.residentIndexBytes          = impl->residentIndexFootprint.load(std::memory_order_relaxed);
+    stats.residentIndexEntries        = impl->residentIndexEntries.load(std::memory_order_relaxed);
+    stats.residentIndexPayloadBytes   = impl->residentIndexPayloadBytes.load(std::memory_order_relaxed);
+    stats.residentIndexRetiredBytes   = impl->residentIndexRetiredBytes.load(std::memory_order_relaxed);
     return stats;
 #endif
 }
@@ -11173,8 +11579,6 @@ NativeDrawReplayResult NativeRendererD3D12::ReplayFrame(NativeFrameReplayRecipe 
 
 bool NativeRendererD3D12::Resize(std::uint32_t width, std::uint32_t height)
 {
-    // A minimized window has no drawable extent. Keep the last valid request
-    // and let the next non-zero callback wake the renderer.
     if (width == 0 || height == 0)
     {
         return true;
@@ -11197,10 +11601,10 @@ bool NativeRendererD3D12::Resize(std::uint32_t width, std::uint32_t height)
 
 bool NativeRendererD3D12::StartDrawStream(std::string& error, ID3D12Device* sharedDevice, NativeGpuOutputPublisher publisher)
 {
-    return startDrawStream(error, sharedDevice, std::move(publisher), {});
+    return startDrawStream(error, D3D12GraphicsDevice(sharedDevice), std::move(publisher), {});
 }
 
-bool NativeRendererD3D12::StartTitleDrawStream(std::string& error, ID3D12Device* sharedDevice, NativeTitleOutputPublisher publisher)
+bool NativeRendererD3D12::StartTitleDrawStream(std::string& error, const NativeGraphicsDevice& sharedDevice, NativeTitleOutputPublisher publisher)
 {
     if (!publisher)
     {
@@ -11210,7 +11614,7 @@ bool NativeRendererD3D12::StartTitleDrawStream(std::string& error, ID3D12Device*
     return startDrawStream(error, sharedDevice, {}, std::move(publisher));
 }
 
-bool NativeRendererD3D12::startDrawStream(std::string& error, ID3D12Device* sharedDevice, NativeGpuOutputPublisher publisher, NativeTitleOutputPublisher titlePublisher)
+bool NativeRendererD3D12::startDrawStream(std::string& error, const NativeGraphicsDevice& sharedDevice, NativeGpuOutputPublisher publisher, NativeTitleOutputPublisher titlePublisher)
 {
     error.clear();
 #if !defined(_WIN32)
@@ -11236,12 +11640,12 @@ bool NativeRendererD3D12::startDrawStream(std::string& error, ID3D12Device* shar
         error = "native D3D12 renderer has an incompatible active mode";
         return false;
     }
-    if ((publisher || titlePublisher) && !sharedDevice)
+    if ((publisher || titlePublisher) && !sharedDevice.device)
     {
         error = "native GPU output requires an explicit host device";
         return false;
     }
-    impl->sharedStreamDevice    = sharedDevice;
+    impl->sharedStreamDevice    = static_cast<ID3D12Device*>(sharedDevice.device);
     impl->streamOutputPublisher = std::move(publisher);
     impl->streamTitlePublisher  = std::move(titlePublisher);
 
@@ -11257,7 +11661,6 @@ bool NativeRendererD3D12::startDrawStream(std::string& error, ID3D12Device* shar
     impl->ownedScanCeiling            = 0;
     impl->ownedAdmissionFullCount     = 0;
     impl->ownedRefreshRequested       = false;
-    impl->ownedCapacityRequest        = 0;
     impl->ownedCapacityError.clear();
     impl->drawStreamDraws.clear();
     impl->drawStreamSampleOutputPath.clear();
@@ -11268,14 +11671,16 @@ bool NativeRendererD3D12::startDrawStream(std::string& error, ID3D12Device* shar
     impl->drawStreamPromise.reset();
     impl->drawStreamQueue.clear();
     impl->drawStreamQueueDepth.store(std::max<std::size_t>(1, defaultDrawStreamQueueDepth.load(std::memory_order_relaxed)), std::memory_order_relaxed);
-    // A direct stream funds the owner heap to the bound once; a census stream
-    // after one starts from what is live.
     const bool direct = defaultDirectStream.load(std::memory_order_relaxed);
     if (direct)
-        impl->ownedHeap.limit = std::max(impl->ownedHeap.limit, Impl::kOwnedByteBound);
+        impl->ownedHeap.limit = std::numeric_limits<std::uint64_t>::max();
     else if (impl->directStream)
         impl->ownedHeap.limit = impl->ownedHeap.live.load(std::memory_order_relaxed);
-    impl->directStream           = direct;
+    impl->directStream = direct;
+    if (const auto held = defaultDirectHeldTerminals.load(std::memory_order_relaxed))
+        impl->directHeldLimit.store(held, std::memory_order_relaxed);
+    else
+        impl->directHeldLimit.store(Impl::kDirectHeldTerminals, std::memory_order_relaxed);
     impl->directInFlightTerminal = false;
     impl->directAdmittedBytes    = 0;
     impl->directChainBytes       = 0;
@@ -11483,7 +11888,6 @@ NativeDrawReplayResult NativeRendererD3D12::SubmitDrawFrame(
             directBytes = impl->directDrawBytes(draws);
             if (!impl->awaitDirectFit(directBytes, lock, result.error))
                 return result;
-            // A prefix may have recorded while the frame waited.
             if (impl->drawStreamHasPrefix)
             {
                 result.error = "native draw stream owns an unfinished render-frame prefix";
@@ -11512,8 +11916,6 @@ NativeDrawReplayResult NativeRendererD3D12::SubmitRenderFrame(NativeRenderFrame 
     result.error = "native D3D12 render frames require Windows";
     return result;
 #else
-    // A tail terminal is validated against the prefix it continues and joined
-    // to it by the worker at intake, at every queue depth.
     const bool tail = frame.continuedPrefixPasses != 0;
     if (!tail && !ValidateNativeRenderFrame(frame, result.error))
         return result;
@@ -11538,7 +11940,6 @@ NativeDrawReplayResult NativeRendererD3D12::SubmitRenderFrame(NativeRenderFrame 
             bool             tooLarge    = false;
             if (!impl->awaitQueueRoom(lock, false, directBytes, &tooLarge))
             {
-                // A tail that cannot queue leaves its prefix without an end.
                 impl->refuseDirect(tooLarge);
                 lock.unlock();
                 impl->notifyStream();
@@ -11600,14 +12001,12 @@ bool NativeRendererD3D12::QueueRenderFrame(NativeRenderFrame frame, std::shared_
     error = "native D3D12 render frames require Windows";
     return false;
 #else
-    // As in SubmitRenderFrame, a tail terminal always takes the worker's intake.
     const bool tail = frame.continuedPrefixPasses != 0;
     if (!tail && !ValidateNativeRenderFrame(frame, error))
         return false;
     const bool queued = tail || impl->drawStreamQueueDepth.load(std::memory_order_relaxed) > 1;
     if (queued)
     {
-        // The worker charges the frame at intake; the cheap refusals stay here.
         if (frame.typedGuestWords && !impl->castableGuestWords.load(std::memory_order_relaxed))
         {
             error = "render frame typed guest-word views need castable storage the device lacks";
@@ -11757,7 +12156,6 @@ bool NativeRendererD3D12::queueRenderFramePasses(NativeRenderFrame prefix, bool 
     auto                                 future = promise.get_future().share();
     if (impl->drawStreamQueueDepth.load(std::memory_order_relaxed) > 1)
     {
-        // The worker charges the passes at intake; the cheap refusals stay here.
         if (prefix.typedGuestWords && !impl->castableGuestWords.load(std::memory_order_relaxed))
         {
             error = "render frame typed guest-word views need castable storage the device lacks";
@@ -11769,8 +12167,6 @@ bool NativeRendererD3D12::queueRenderFramePasses(NativeRenderFrame prefix, bool 
             bool             tooLarge    = false;
             if (!impl->awaitQueueRoom(lock, true, directBytes, &tooLarge) || (!allowAppend && impl->queuedPrefixOpen))
             {
-                // A packet that cannot fit before its own tail retires breaks
-                // the chain it would continue.
                 impl->refuseDirect(tooLarge && impl->queuedPrefixOpen);
                 lock.unlock();
                 impl->notifyStream();
@@ -11901,6 +12297,50 @@ std::uint64_t WaitStreamFence(ID3D12Fence* fence, std::uint64_t value, std::chro
 #endif
 }
 
+D3D12GpuTimeline::D3D12GpuTimeline(ID3D12Fence* fence) noexcept
+: fence_(fence)
+{
+}
+
+D3D12GpuTimeline::~D3D12GpuTimeline()
+{
+#if defined(_WIN32)
+    if (fence_)
+        fence_->Release();
+#endif
+}
+
+std::uint64_t D3D12GpuTimeline::Completed() const
+{
+#if defined(_WIN32)
+    return fence_->GetCompletedValue();
+#else
+    return kNativeGpuTimelineLost;
+#endif
+}
+
+std::uint64_t D3D12GpuTimeline::Wait(std::uint64_t value, std::chrono::steady_clock::time_point deadline) const
+{
+    return WaitStreamFence(fence_, value, deadline);
+}
+
+std::shared_ptr<NativeGpuTimeline> NativeRendererD3D12::AcquireStreamTimeline() const
+{
+#if defined(_WIN32)
+    // Own the reference until the timeline adopts it, so a throwing allocation
+    // does not leak it.
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    fence.Attach(AcquireStreamFence());
+    if (!fence)
+        return nullptr;
+    auto timeline = std::make_shared<D3D12GpuTimeline>(fence.Get());
+    fence.Detach();
+    return timeline;
+#else
+    return nullptr;
+#endif
+}
+
 ID3D12Fence* NativeRendererD3D12::AcquireStreamFence() const
 {
 #if defined(_WIN32)
@@ -11962,7 +12402,7 @@ std::uint64_t NativeRendererD3D12::checkedResourceStorageForTesting() const
     context(*impl);
     for (const auto& frame : impl->frameContexts)
         context(frame);
-    for (const auto* pool : { &impl->texturePool, &impl->attachmentPool, &impl->resolvePool })
+    for (const auto* pool : { &impl->texturePool, &impl->attachmentPool, &impl->resolvePool, &impl->surfacePool })
         pool->ForEachHeld([&](const ComPtr<ID3D12Resource>& resource, std::uint64_t bytes)
                           {
                               check(resource, bytes);
@@ -12031,7 +12471,6 @@ std::uint64_t NativeRendererD3D12::vertexResidencyAllocatedBytesForTesting() con
 std::uint64_t NativeRendererD3D12::vertexResidencySwapForTesting() const noexcept
 {
 #if defined(_WIN32)
-    // Called only by the worker before-request hook, between frame mutations.
     return impl->vertexResidency ? impl->vertexResidency->Swap() : 0;
 #else
     return 0;
@@ -12120,7 +12559,6 @@ void NativeRendererD3D12::setVertexResidencyFaultForTesting(int fault)
 std::uint64_t NativeRendererD3D12::retainedUploadStorageForTesting() const
 {
 #if defined(_WIN32)
-    // Called only by the worker before-request hook, between frame mutations.
     return impl->retainedStorageBytes(Impl::StorageDomain::Upload);
 #else
     return 0;
@@ -12130,7 +12568,6 @@ std::uint64_t NativeRendererD3D12::retainedUploadStorageForTesting() const
 std::uint64_t NativeRendererD3D12::retainedTextureStorageForTesting(bool attachments) const
 {
 #if defined(_WIN32)
-    // Called only by the worker before-request hook, between frame mutations.
     return impl->retainedStorageBytes(attachments ? Impl::StorageDomain::Attachment : Impl::StorageDomain::Texture);
 #else
     return 0;
@@ -12141,7 +12578,6 @@ std::vector<ID3D12Resource*> NativeRendererD3D12::versionTexturesForTesting() co
 {
     std::vector<ID3D12Resource*> resources;
 #if defined(_WIN32)
-    // Called only by the worker before-request hook, between frame mutations.
     for (const auto& [key, entry] : impl->versionTextures)
     {
         entry.resource->AddRef();
@@ -12163,10 +12599,65 @@ ID3D12Resource* NativeRendererD3D12::versionTextureForTesting(const NativeDrawRe
     return nullptr;
 }
 
-void NativeRendererD3D12::setVersionTextureCapForTesting(std::uint64_t bytes)
+void NativeRendererD3D12::setVersionTextureEntryLimitForTesting(std::size_t entries)
 {
 #if defined(_WIN32)
-    impl->versionTextureCap = bytes;
+    impl->versionTextureEntryLimit = entries;
+#endif
+}
+
+void NativeRendererD3D12::seamAttachmentBytesForTesting(std::uint64_t bytes)
+{
+#if defined(_WIN32)
+    impl->attachmentSeamBytes.store(bytes, std::memory_order_relaxed);
+#endif
+}
+
+void NativeRendererD3D12::seamRetiredDeleterForTesting(bool paused)
+{
+#if defined(_WIN32)
+    impl->retiredDeleter.Pause(paused);
+#endif
+}
+
+std::pair<std::size_t, std::uint64_t> NativeRendererD3D12::retiredBacklogForTesting() const
+{
+#if defined(_WIN32)
+    std::lock_guard lock(impl->retiredDeleter.mutex);
+    return { impl->retiredDeleter.peak, impl->retiredDeleter.overflowed };
+#else
+    return {};
+#endif
+}
+
+void NativeRendererD3D12::seamHeapBytesForTesting(std::uint64_t bytes)
+{
+#if defined(_WIN32)
+    const auto prior = impl->heapSeamBytes.exchange(bytes, std::memory_order_relaxed);
+    if (bytes >= prior)
+        impl->ownedHeap.live.fetch_add(bytes - prior, std::memory_order_relaxed);
+    else
+        impl->ownedHeap.live.fetch_sub(prior - bytes, std::memory_order_relaxed);
+#endif
+}
+
+void NativeRendererD3D12::seamOwnedBytesForTesting(std::uint64_t bytes)
+{
+#if defined(_WIN32)
+    impl->ownedSeamBytes.store(bytes, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(impl->stateMutex);
+        impl->ownedRefreshRequested = true;
+    }
+    impl->notifyStream();
+#endif
+}
+
+void NativeRendererD3D12::seamVersionTextureBytesForTesting(std::uint64_t bytes)
+{
+#if defined(_WIN32)
+    impl->versionTextureBytes += bytes;
+    impl->noteVersionTextureBytes();
 #endif
 }
 
@@ -12174,6 +12665,68 @@ void NativeRendererD3D12::setVersionTextureStoreForTesting(bool enabled)
 {
 #if defined(_WIN32)
     impl->versionTextureStore = enabled;
+#endif
+}
+
+void NativeRendererD3D12::setTextureTableTraceForTesting(bool enabled)
+{
+#if defined(_WIN32) && REREVVED_DEVELOPER
+    std::lock_guard lock(impl->textureTableTraceMutex);
+    impl->textureTableTraceOn.store(enabled, std::memory_order_relaxed);
+    impl->textureTableTrace.clear();
+    impl->textureUploadTrace.clear();
+#endif
+}
+
+std::vector<NativeTextureTableTraceEntry> NativeRendererD3D12::textureTableTraceForTesting() const
+{
+#if defined(_WIN32) && REREVVED_DEVELOPER
+    std::lock_guard lock(impl->textureTableTraceMutex);
+    return impl->textureTableTrace;
+#else
+    return {};
+#endif
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> NativeRendererD3D12::textureUploadTraceForTesting() const
+{
+#if defined(_WIN32) && REREVVED_DEVELOPER
+    std::lock_guard lock(impl->textureTableTraceMutex);
+    return impl->textureUploadTrace;
+#else
+    return {};
+#endif
+}
+
+std::vector<std::pair<const void*, std::uint64_t>> NativeRendererD3D12::versionTextureUseForTesting() const
+{
+    std::vector<std::pair<const void*, std::uint64_t>> use;
+#if defined(_WIN32)
+    for (const auto& [key, entry] : impl->versionTextures)
+        use.emplace_back(key, entry.lastUse);
+#endif
+    return use;
+}
+
+std::shared_ptr<const void> NativeRendererD3D12::storedSurfaceForTesting(std::uint64_t key, ID3D12Resource*& resource) const
+{
+    resource = nullptr;
+#if defined(_WIN32)
+    std::lock_guard lock(impl->surfaceMutex);
+    const auto      found = impl->surfaceStore.find(key);
+    if (found == impl->surfaceStore.end() || !found->second.owner)
+        return {};
+    resource = found->second.owner->resource.Get();
+    return found->second.owner;
+#else
+    return {};
+#endif
+}
+
+void NativeRendererD3D12::setSurfacePoisonForTesting(bool poison)
+{
+#if defined(_WIN32)
+    impl->surfacePoison.store(poison, std::memory_order_relaxed);
 #endif
 }
 
@@ -12188,8 +12741,7 @@ std::vector<ID3D12Resource*> NativeRendererD3D12::pooledTexturesForTesting() con
 {
     std::vector<ID3D12Resource*> resources;
 #if defined(_WIN32)
-    // Called only by the worker before-request hook, between frame mutations.
-    for (const auto* pool : { &impl->texturePool, &impl->attachmentPool, &impl->resolvePool })
+    for (const auto* pool : { &impl->texturePool, &impl->attachmentPool, &impl->resolvePool, &impl->surfacePool })
         pool->ForEachHeld([&](const ComPtr<ID3D12Resource>& resource, std::uint64_t)
                           {
                               resource->AddRef();
@@ -12203,7 +12755,6 @@ std::vector<ID3D12Resource*> NativeRendererD3D12::uploadPoolBuffersForTesting() 
 {
     std::vector<ID3D12Resource*> buffers;
 #if defined(_WIN32)
-    // Called only by the worker before-request hook, between frame mutations.
     const auto add = [&](ID3D12Resource* resource)
     {
         if (resource && std::find(buffers.begin(), buffers.end(), resource) == buffers.end())
@@ -12323,5 +12874,22 @@ std::size_t NativeRendererD3D12::stagedImportCountForTesting() const
     return 0;
 #endif
 }
+
+#if defined(_WIN32)
+namespace detail
+{
+
+void SetNativeCommandListHookForTesting(const NativeCommandListHook* hook)
+{
+    commandListHook.store(hook, std::memory_order_release);
+}
+
+const NativeCommandListHook* NativeCommandListHookForTesting()
+{
+    return commandListHook.load(std::memory_order_acquire);
+}
+
+} // namespace detail
+#endif
 
 } // namespace rerevved::gpu

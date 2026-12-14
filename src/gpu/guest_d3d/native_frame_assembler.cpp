@@ -2,6 +2,15 @@
 
 #include "gfx_draw_inputs.h"
 #include "label_draw_inputs.h"
+#include "leader_draw_adapter.h"
+#include "lean_hooks.h"
+#include "native_draw_hit.h"
+#include "native_draw_profile.h"
+#include "resource_mirror_registry.h"
+#include "scene_draw_adapter.h"
+#include "scene_input_epoch.h"
+#include "scene_lane_memo.h"
+#include "ui_draw_fast.h"
 
 #include <algorithm>
 #include <array>
@@ -9,18 +18,22 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <format>
 #include <initializer_list>
+#include <list>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -32,24 +45,19 @@ namespace
 using Target = NativeRenderFramePass::Target;
 
 constexpr std::uint32_t kOutputWidth = 1280, kOutputHeight = 720;
-// RB_COPY_CONTROL color_clear_enable (bit 8) and depth_clear_enable (bit 9),
-// rex/graphics/registers.h. The resolve clears its EDRAM source after the copy.
+// RB_COPY_CONTROL color_clear_enable (bit 8) and depth_clear_enable (bit 9), rex/graphics/registers.h.
 constexpr std::uint32_t kCopyClearBits = 0x300;
-// A scanout's copy control without its clear bits: color 0, sample select
-// k01 (0x40), which Resolve (0x8269E520) sets only for a 2X source. The host
-// presents samples 0 and 3, its form of k01.
+// A scanout's copy control without clear bits: color 0, sample select k01 (0x40), which Resolve
+// (0x8269E520) sets only for a 2X source. The host presents samples 0 and 3.
 constexpr std::uint32_t kScanoutControl = 0x00100040;
 constexpr std::uint64_t kOutputTexture  = 1;
-// RB_COPY_DEST_INFO copy_dest_swap (bit 24), rex/graphics/registers.h. A
-// scanout resolve's only admitted form adds it to k_8_8_8_8 (format 6 at bit
-// 7) with no endian swap, number format, exponent bias, array or slice.
+// RB_COPY_DEST_INFO copy_dest_swap (bit 24), rex/graphics/registers.h. A scanout resolve admits only
+// k_8_8_8_8 (format 6 at bit 7) plus it, with no endian swap, number format, exponent bias, array or slice.
 constexpr std::uint32_t kScanoutDestSwap = 0x01000000, kScanoutDestForm = 0x300;
-// RB_COPY_DEST_PITCH of the title's scanouts: pitch 1280 (bits 0..13) and
-// height 720 (bits 16..29), the frontbuffer view a swap scans out.
+// RB_COPY_DEST_PITCH of the title's scanouts: pitch 1280 (bits 0..13), height 720 (bits 16..29).
 constexpr std::uint32_t kScanoutDestPitch = 0x02D00500;
 
-// Loading-frame pairs draw color-only into the ended MRT set; VS digests use
-// post-fetch-patch words.
+// VS digests are of post-fetch-patch words.
 struct EndedSetForm
 {
     NativeDrawHook   hook;
@@ -63,9 +71,6 @@ constexpr std::array<EndedSetForm, 3> kEndedSetForms{ {
     { NativeDrawHook::NonindexedUp, kLabelDrawCaller, kLabelVertexWordDigest, kLabelPixelWordDigest },
 } };
 
-// What an untiled draw writes into a color surface: RT0's surface object and
-// EDRAM tiles, inside the window scissor's exclusive bottom-right corner, and
-// the depth surface when the draw writes depth or stencil.
 struct PresentedWrite
 {
     std::uint32_t                    surface = 0;
@@ -74,7 +79,6 @@ struct PresentedWrite
     std::optional<GuestDepthSurface> depth;
 };
 
-// Bounds an untiled draw's writes from guest state alone. Returns the refusal.
 std::string boundPresentedWrite(const GuestWordReader& read, std::uint32_t g, const GuestTarget& target, const GuestTiling& tiling, PresentedWrite& out)
 {
     // PA_SC_WINDOW_OFFSET (G+0x28C0), PA_SC_WINDOW_SCISSOR_BR (G+0x28C8: x
@@ -110,55 +114,212 @@ std::string boundPresentedWrite(const GuestWordReader& read, std::uint32_t g, co
     return {};
 }
 
-// Begin, a held root's commit, admission and recording of one root run in
-// order on its guest thread, so a per-thread draft carries the build to them.
-struct Draft
+struct DraftLight
 {
-    const void*                  owner  = nullptr;
-    NativeDrawHook               hook   = NativeDrawHook::IndexedBuffer;
-    std::uint32_t                caller = 0, stack = 0;
-    std::array<std::uint32_t, 8> arguments{};
-    bool                         admitted = false;
-    std::string                  detail;
-    NativeDrawReplayRecipe       draw;
-    std::optional<Target>        decoded;   // the guest's color target 0, when it decodes
-    std::optional<Target>        route;     // an admitted draw's decoded target; empty is the presented target
-    std::optional<std::uint32_t> depthBase; // the EDRAM base of the depth surface an admitted depth draw reads
-    // An untiled draw into the storage of an ended tiled MRT set: admitted
-    // without host work, since nothing resolves that set again.
-    bool endedSetWrite = false;
-    // The guest's tiling state at the draw, when it reads.
-    std::optional<GuestTiling> tiling;
-    // The bound set as decoded at entry, and whether it mapped a tiled extent.
-    GuestTarget target;
-    bool        mapped = false;
-    // A direct lowerer root whose build waits for its commit.
-    bool deferred = false;
-    // Inside config.build, whose resolved texture queries see `decoded`.
-    bool building = false;
-    // Whether this build bound a converted depth texture.
-    bool depthView = false;
-    // An untiled draw while a tiled scanout left the presented EDRAM
-    // undefined: its bounded writes, or why they are unbounded.
-    std::optional<PresentedWrite> presentedWrite;
-    std::string                   presentedWriteRefusal;
-    // An off-screen draw's opaque overwrite of this rectangle (overwrittenRect),
-    // and for a draw into a tiled single target, the tiling it maps.
+    const void*                            owner  = nullptr;
+    NativeDrawHook                         hook   = NativeDrawHook::IndexedBuffer;
+    std::uint32_t                          caller = 0, stack = 0;
+    std::array<std::uint32_t, 8>           arguments{};
+    bool                                   admitted = false;
+    std::optional<Target>                  decoded;
+    std::optional<Target>                  route;
+    std::optional<std::uint32_t>           depthBase;
+    bool                                   endedSetWrite = false;
+    std::optional<GuestTiling>             tiling;
+    GuestTarget                            target;
+    bool                                   mapped    = false;
+    bool                                   deferred  = false;
+    bool                                   building  = false;
+    bool                                   depthView = false;
+    std::uint64_t                          needs     = 0;
+    std::optional<PresentedWrite>          presentedWrite;
     std::optional<NativeDrawReplayScissor> overwrite;
     std::optional<GuestTiling>             overwriteTiling;
+};
+
+static_assert(std::is_trivially_destructible_v<DraftLight> && std::is_copy_assignable_v<DraftLight>, "a storage-owning member belongs in DraftHeavy");
+
+struct DraftHeavy
+{
+    std::string                                      detail;
+    NativeDrawReplayRecipe                           draw;
+    std::string                                      presentedWriteRefusal;
+    std::shared_ptr<const NativeDrawReplayAdmission> admitted;
+    std::shared_ptr<const NativeDrawReplayRecipe>    refused;
+
+    bool direct() const noexcept
+    {
+        return admitted || refused;
+    }
+
+    const NativeDrawReplayRecipe& recipe() const noexcept
+    {
+        return admitted ? admitted->Recipe() : refused ? *refused
+                                                       : draw;
+    }
+
+    void dropRecipe() noexcept
+    {
+        draw = {};
+        admitted.reset();
+        refused.reset();
+    }
+};
+
+struct Draft
+{
+    DraftLight light;
+    DraftHeavy heavy;
 
     bool Matches(const void* assembler, const NativeDrawSubmission& submission) const noexcept
     {
-        return owner == assembler && hook == submission.hook && caller == submission.caller &&
-               stack == submission.stack && arguments == submission.arguments;
+        return light.owner == assembler && light.hook == submission.hook && light.caller == submission.caller &&
+               light.stack == submission.stack && light.arguments == submission.arguments;
     }
 };
 
 thread_local Draft draft;
+thread_local bool  draftClean = true;
 
-// The previous Began's target and tiling decode at device `g`, with every
-// word it read (sorted and unique). The decode reads nothing else, so it
-// holds for a later draw while those words are unchanged.
+// A recipe byte-identical to this owns nothing; one differing only in padding reads as dirty and
+// takes the full reset.
+const NativeDrawReplayRecipe kDefaultRecipe{};
+
+// Keeping an untouched recipe avoids destroying and rebuilding its 32 texture slots per draw.
+std::atomic<bool>       keepUntouchedRecipe{ true };
+std::atomic<bool>       verifyPerturbForTest{ false };
+std::atomic<bool>       preparePerturbForTest{ false };
+std::atomic<int>        prepareFailForTest{ 0 };
+std::atomic<bool>       uiCheckPerturbForTest{ false };
+std::atomic<void (*)()> uiFallbackHookForTest{ nullptr };
+
+void resetDraft(Draft& value) noexcept
+{
+    std::destroy_at(&value);
+    std::construct_at(&value);
+}
+
+bool heavyIsDefault(const DraftHeavy& heavy) noexcept
+{
+    return heavy.detail.empty() && heavy.presentedWriteRefusal.empty() && !heavy.direct() && std::memcmp(&heavy.draw, &kDefaultRecipe, sizeof(NativeDrawReplayRecipe)) == 0;
+}
+
+#if REREVVED_DEVELOPER
+const GuestTarget             kDefaultTarget{};
+const NativeDrawReplaySampler kDefaultSampler{};
+const NativeDrawReplayTexture kDefaultTexture{};
+
+bool targetIsDefault(const GuestTarget& value) noexcept
+{
+    const GuestTarget& fresh = kDefaultTarget;
+    return value.native == fresh.native && value.surface == fresh.surface && value.colorInfo == fresh.colorInfo && value.surfaceInfo == fresh.surfaceInfo &&
+           value.surfaceWidth == fresh.surfaceWidth && value.surfaceHeight == fresh.surfaceHeight && value.surfacePitch == fresh.surfacePitch && !value.tiling &&
+           value.slot == fresh.slot && value.colorCount == fresh.colorCount && value.surfaces == fresh.surfaces && value.ranges == fresh.ranges;
+}
+
+bool lightIsDefault(const DraftLight& value) noexcept
+{
+    return !value.owner && value.hook == NativeDrawHook::IndexedBuffer && !value.caller && !value.stack && value.arguments == std::array<std::uint32_t, 8>{} && !value.admitted &&
+           !value.decoded && !value.route && !value.depthBase && !value.endedSetWrite && !value.tiling && targetIsDefault(value.target) && !value.mapped && !value.deferred &&
+           !value.building && !value.depthView && !value.needs && !value.presentedWrite && !value.overwrite &&
+           !value.overwriteTiling;
+}
+
+bool samplerIsDefault(const NativeDrawReplaySampler& value) noexcept
+{
+    const NativeDrawReplaySampler& fresh = kDefaultSampler;
+    return value.minLinear == fresh.minLinear && value.magLinear == fresh.magLinear && value.mipLinear == fresh.mipLinear && value.anisotropy == fresh.anisotropy &&
+           value.address == fresh.address && value.border == fresh.border && value.minLod == fresh.minLod && value.maxLod == fresh.maxLod && value.mipBias == fresh.mipBias;
+}
+
+bool textureIsDefault(const NativeDrawReplayTexture& value) noexcept
+{
+    const NativeDrawReplayTexture& fresh = kDefaultTexture;
+    return value.bytes.empty() && value.width == fresh.width && value.height == fresh.height && value.format == fresh.format && value.swizzle == fresh.swizzle &&
+           value.mipLevels == fresh.mipLevels && value.dimension == fresh.dimension && !value.sharedBytes && value.frameTextureId == fresh.frameTextureId && !value.textureVersion;
+}
+
+bool recipeIsDefault(const NativeDrawReplayRecipe& value) noexcept
+{
+    const auto& fresh = kDefaultRecipe;
+    const bool  owned = value.sourcePath.empty() && value.outputPath.empty() && value.vertexShaderDxil.empty() && value.pixelShaderDxil.empty() && value.vertexData.empty() &&
+                        !value.sharedVertexData && value.indices.empty() && !value.sharedIndices && value.vertexConstants.empty() && value.pixelConstants.empty() &&
+                        value.sharedConstants.empty() && value.initialSample0.empty() && value.initialSample1.empty() && value.samplers.empty() &&
+                        !value.sharedVertexShaderDxil && !value.sharedPixelShaderDxil && !value.shaderVersion;
+    const bool  state = value.schemaVersion == fresh.schemaVersion && value.clearColor == fresh.clearColor && value.blend == fresh.blend && value.extraTargets == fresh.extraTargets &&
+                        value.targetFormat == fresh.targetFormat && value.extraTargetCount == fresh.extraTargetCount && value.depthOnly == fresh.depthOnly &&
+                        value.maskUnboundTargets == fresh.maskUnboundTargets && value.userClipPlane == fresh.userClipPlane && samplerIsDefault(value.sampler);
+    const bool  shape = value.width == fresh.width && value.height == fresh.height && value.sampleCount == fresh.sampleCount && value.sampleMask == fresh.sampleMask &&
+                        value.vertexStrideBytes == fresh.vertexStrideBytes && value.vertexAttributeCount == fresh.vertexAttributeCount && value.indexCount == fresh.indexCount &&
+                        value.textureMask == fresh.textureMask && value.vertexShaderHash == fresh.vertexShaderHash && value.pixelShaderHash == fresh.pixelShaderHash;
+    const bool  fixed = value.viewport.x == fresh.viewport.x && value.viewport.y == fresh.viewport.y && value.viewport.width == fresh.viewport.width &&
+                        value.viewport.height == fresh.viewport.height && value.viewport.minDepth == fresh.viewport.minDepth && value.viewport.maxDepth == fresh.viewport.maxDepth &&
+                        value.scissor.left == fresh.scissor.left && value.scissor.top == fresh.scissor.top && value.scissor.right == fresh.scissor.right &&
+                        value.scissor.bottom == fresh.scissor.bottom && value.depth.enabled == fresh.depth.enabled && value.depth.writeEnabled == fresh.depth.writeEnabled &&
+                        value.depth.compare == fresh.depth.compare && value.depth.initialClear == fresh.depth.initialClear && value.depth.initialSamples.empty() &&
+                        value.rasterizer.cull == fresh.rasterizer.cull && value.rasterizer.frontCounterClockwise == fresh.rasterizer.frontCounterClockwise &&
+                        value.rasterizer.depthClip == fresh.rasterizer.depthClip && value.stencil.enabled == fresh.stencil.enabled &&
+                        value.stencil.reference == fresh.stencil.reference && value.stencil.readMask == fresh.stencil.readMask && value.stencil.writeMask == fresh.stencil.writeMask &&
+                        value.stencil.front.compare == fresh.stencil.front.compare && value.stencil.front.fail == fresh.stencil.front.fail &&
+                        value.stencil.front.depthFail == fresh.stencil.front.depthFail && value.stencil.front.pass == fresh.stencil.front.pass &&
+                        value.stencil.back.compare == fresh.stencil.back.compare && value.stencil.back.fail == fresh.stencil.back.fail &&
+                        value.stencil.back.depthFail == fresh.stencil.back.depthFail && value.stencil.back.pass == fresh.stencil.back.pass;
+    return owned && state && shape && fixed && std::ranges::all_of(value.textures, textureIsDefault);
+}
+
+void checkDraftDefault(const Draft& value) noexcept
+{
+    if (!lightIsDefault(value.light) || !value.heavy.detail.empty() || !value.heavy.presentedWriteRefusal.empty() || value.heavy.direct() || !recipeIsDefault(value.heavy.draw))
+        std::abort();
+}
+#endif
+
+void spendDraft(Draft& value) noexcept
+{
+    if (keepUntouchedRecipe.load(std::memory_order_relaxed) && heavyIsDefault(value.heavy))
+    {
+        value.light = DraftLight{};
+#if REREVVED_DEVELOPER
+        if (!LeanHooksEnabled())
+            checkDraftDefault(value);
+#endif
+    }
+    else
+        resetDraft(value);
+}
+
+// Valid only for a lane root: BeginLane requires a clean draft and writes only the light members, so
+// the heavy part is still the default one and is not compared.
+void spendLaneDraft(Draft& value) noexcept
+{
+    if (!keepUntouchedRecipe.load(std::memory_order_relaxed))
+    {
+        resetDraft(value);
+        return;
+    }
+    static const DraftLight fresh{};
+    auto&                   light = value.light;
+    light.owner                   = fresh.owner;
+    light.hook                    = fresh.hook;
+    light.caller                  = fresh.caller;
+    light.stack                   = fresh.stack;
+    light.arguments               = fresh.arguments;
+    light.decoded                 = fresh.decoded;
+    light.tiling                  = fresh.tiling;
+    light.target                  = fresh.target;
+    light.mapped                  = fresh.mapped;
+    light.building                = fresh.building;
+    light.depthView               = fresh.depthView;
+    light.needs                   = fresh.needs;
+    light.admitted                = fresh.admitted;
+#if REREVVED_DEVELOPER
+    if (!LeanHooksEnabled())
+        checkDraftDefault(value);
+#endif
+}
+
+// The previous Began's target and tiling decode at device `g`, with every word it read (sorted and
+// unique). The decode reads nothing else, so it holds while those words are unchanged.
 struct TargetDecode
 {
     std::uint32_t                                        g = 0;
@@ -170,13 +331,11 @@ struct TargetDecode
 
 thread_local std::optional<TargetDecode> targetDecode;
 
-// Whether each word still reads as recorded: through `view` a page at a
-// time, else through `read`. Any failure counts as a change.
 bool wordsUnchanged(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& words, const GuestWordReader& read, const NativeFrameAssemblerConfig::TargetView& view) noexcept
 {
     try
     {
-        std::uint32_t                 base = 1; // no page starts here
+        std::uint32_t                 base = 1;
         std::span<const std::uint8_t> page;
         for (const auto& [address, value] : words)
         {
@@ -211,13 +370,101 @@ bool wordsUnchanged(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& 
     }
 }
 
-// What tile `tile`'s EDRAM held for one attachment before the guest replayed
-// the pass for it: the clear an earlier tile's resolve left behind.
+bool wordsUnchangedByRange(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& words, const GuestWordReader& read, const NativeFrameAssemblerConfig::TargetView& view, std::span<const std::uint8_t> (*direct)(std::uint32_t, std::uint32_t)) noexcept
+{
+    if (!view)
+    {
+        NoteSceneLaneMemo(SceneLaneMemo::TargetRange, false);
+        return wordsUnchanged(words, read, view);
+    }
+    try
+    {
+        for (std::size_t first = 0; first < words.size();)
+        {
+            const auto base = words[first].first & ~0xFFFU;
+            auto       last = first;
+            while (last < words.size() && (words[last].first & ~0xFFFU) == base)
+            {
+                if ((words[last].first & 0xFFF) > 0xFFC)
+                {
+                    NoteSceneLaneMemo(SceneLaneMemo::TargetRange, false);
+                    return false;
+                }
+                // The memo keeps its words ascending; any other order is read as the chain reads it.
+                if (last > first && words[last].first <= words[last - 1].first)
+                {
+                    NoteSceneLaneMemo(SceneLaneMemo::TargetRange, false);
+                    return wordsUnchanged(words, read, view);
+                }
+                ++last;
+            }
+            // A pair that cannot be viewed whole is read a page at a time below, with the same answer.
+            if (last < words.size() && (words[last].first & ~0xFFFU) == base + 0x1000)
+            {
+                auto end = last;
+                while (end < words.size() && (words[end].first & ~0xFFFU) == base + 0x1000 && (words[end].first & 0xFFF) <= 0xFFC && (end == last || words[end].first > words[end - 1].first))
+                    ++end;
+                if (end == words.size() || (words[end].first & ~0xFFFU) != base + 0x1000)
+                {
+                    const auto                    begin = words[first].first, size = words[end - 1].first + 4 - begin;
+                    std::span<const std::uint8_t> pair;
+                    try
+                    {
+                        pair = direct ? direct(begin, size) : view(begin, size);
+                    }
+                    catch (...)
+                    {
+                        pair = {};
+                    }
+                    if (pair.size() == size)
+                    {
+                        for (auto i = first; i < end; ++i)
+                        {
+                            const auto* at = pair.data() + (words[i].first - begin);
+                            if (((std::uint32_t(at[0]) << 24) | (std::uint32_t(at[1]) << 16) | (std::uint32_t(at[2]) << 8) | at[3]) != words[i].second)
+                            {
+                                NoteSceneLaneMemo(SceneLaneMemo::TargetRange, true);
+                                return false;
+                            }
+                        }
+                        first = end;
+                        continue;
+                    }
+                }
+            }
+            const auto begin = words[first].first, size = words[last - 1].first + 4 - begin;
+            const auto bytes = direct ? direct(begin, size) : view(begin, size);
+            if (bytes.size() != size)
+            {
+                NoteSceneLaneMemo(SceneLaneMemo::TargetRange, false);
+                return false;
+            }
+            for (auto i = first; i < last; ++i)
+            {
+                const auto* at = bytes.data() + (words[i].first - begin);
+                if (((std::uint32_t(at[0]) << 24) | (std::uint32_t(at[1]) << 16) | (std::uint32_t(at[2]) << 8) | at[3]) != words[i].second)
+                {
+                    NoteSceneLaneMemo(SceneLaneMemo::TargetRange, true);
+                    return false;
+                }
+            }
+            first = last;
+        }
+        NoteSceneLaneMemo(SceneLaneMemo::TargetRange, true);
+        return true;
+    }
+    catch (...)
+    {
+        NoteSceneLaneMemo(SceneLaneMemo::TargetRange, false);
+        return false;
+    }
+}
+
 struct TileBackground
 {
     std::uint32_t                tile = 0;
-    std::uint32_t                slot = 0; // 0..3 color, kGuestDepthSlot depth
-    NativeRenderFramePass::Clear clear;    // rectangle = the tile's rectangle
+    std::uint32_t                slot = 0;
+    NativeRenderFramePass::Clear clear;
 };
 
 // Recorded recipes are immutable and shared; refused admission keeps raw
@@ -237,15 +484,13 @@ SharedDraw shareDraw(NativeDrawReplayRecipe&& recipe)
 {
     SharedDraw  draw;
     std::string error;
-    // A refused recipe stays with the caller.
     if (!TryAdmitNativeDrawReplayRecipe(recipe, draw.admitted, error))
         draw.raw = std::make_shared<const NativeDrawReplayRecipe>(std::move(recipe));
     return draw;
 }
 
-// Appends `draw` to `pass` in order. A pass holds admitted owners until a raw
-// draw joins it, which turns the whole pass to raw recipes: a pass never
-// mixes the two.
+// A pass holds admitted owners until a raw draw joins it, which turns the whole pass to raw
+// recipes: a pass never mixes the two.
 void addDraw(NativeRenderFramePass& pass, const SharedDraw& draw)
 {
     if (draw.admitted && pass.draws.empty())
@@ -259,70 +504,67 @@ void addDraw(NativeRenderFramePass& pass, const SharedDraw& draw)
     pass.draws.push_back(draw.recipe());
 }
 
-// What an off-screen target holds since its last full clear, in operation order.
 struct SourceContent
 {
-    std::vector<NativeRenderFramePass::Clear> clears; // a tiled MRT pass: one per slot, on the tile-0 rectangle
+    std::vector<NativeRenderFramePass::Clear> clears;
     std::vector<SharedDraw>                   draws;
-    std::uint32_t                             depthEdramBase = kNoDepthEdramBase; // the clear's depth surface
-    std::optional<GuestDepthSurface>          depthSurface;                       // a tiled pass's index-0 depth surface
-    // Set for a tiled off-screen MRT pass; the rest tracks its pairing and tiles.
-    std::optional<GuestTiling> tiling;
-    std::uint32_t              clearedSlots = 0; // color slots the paired clears covered
-    bool                       depthCleared = false;
+    std::uint32_t                             depthEdramBase = kNoDepthEdramBase;
+    std::optional<GuestDepthSurface>          depthSurface;
+    std::optional<GuestTiling>                tiling;
+    std::uint32_t                             clearedSlots = 0;
+    bool                                      depthCleared = false;
     // The clear defined these planes of its depth surface; host depth starts
     // at the far clear, so only then may a draw test them.
-    bool                        depthDefined = false, stencilDefined = false;
-    std::vector<TileBackground> backgrounds; // grows as tile i-1 resolves with clear bits
-    std::uint32_t               resolvedTile = 0, resolvedSlots = 0;
-    // Set when a draw's overwrite, or a clear short of the target, defined
-    // it: only this rectangle of color 0 holds modeled content.
+    bool                                   depthDefined = false, stencilDefined = false;
+    std::vector<TileBackground>            backgrounds;
+    std::uint32_t                          resolvedTile = 0, resolvedSlots = 0;
     std::optional<NativeDrawReplayScissor> defined;
     // resolveGraph appends draws only while a lineage's clears and backgrounds
     // stay unchanged; copies preserve lineage.
     std::uint64_t lineage         = 0;
     std::uint32_t backgroundEdits = 0;
+    std::uint64_t needs           = 0;
 };
 
 struct Work
 {
     std::uint64_t                               sequence = 0;
-    SharedDraw                                  draw; // empty for a clear or resolve
+    SharedDraw                                  draw;
     Target                                      target;
     std::optional<NativeRenderFramePass::Clear> clear;
     std::optional<GuestResolveCopy>             resolve;
-    std::shared_ptr<const SourceContent>        source;   // a resolve's replayed content
-    std::uint32_t                               slot = 0; // a tiled resolve's source attachment
+    std::shared_ptr<const SourceContent>        source;
+    std::uint32_t                               slot  = 0;
+    std::uint64_t                               needs = 0;
 };
 
-// The per-tile frontbuffer resolves of one tiled frame, which together scan
-// out the logical presented target once.
+std::uint64_t needsOf(const Work& item)
+{
+    return item.resolve ? (item.source ? item.source->needs : 0) : item.needs;
+}
+
 struct TiledScanout
 {
-    GuestTiling   tiling;
-    Target        target;
-    std::uint32_t destBase = 0, destInfo = 0; // tile 0's; every tile agrees
-    std::uint64_t end         = 0;            // destination range end, exclusive
-    std::uint64_t watchedFrom = 0;            // guest writes numbered above it reach it
-    std::uint32_t received    = 0;
-    std::string   overwriter; // another write into its range between its tiles
-    // Tile i+1's EDRAM as tile i's resolve cleared it, on tile i+1's rectangle.
+    GuestTiling                               tiling;
+    Target                                    target;
+    std::uint32_t                             destBase = 0, destInfo = 0;
+    std::uint64_t                             end         = 0;
+    std::uint64_t                             watchedFrom = 0;
+    std::uint32_t                             received    = 0;
+    std::string                               overwriter;
     std::vector<NativeRenderFramePass::Clear> backgrounds;
 };
 
-// What the epoch's last complete modeled scanout wrote, until another write
-// reaches its range. A swap presents only its own epoch's record.
+// A swap presents only its own epoch's record.
 struct ScanoutRecord
 {
     std::uint32_t                base        = 0;
-    std::uint64_t                end         = 0; // destination range end, exclusive
+    std::uint64_t                end         = 0;
     std::uint64_t                watchedFrom = 0;
-    std::optional<std::uint32_t> destInfo; // unset once overwritten
+    std::optional<std::uint32_t> destInfo;
     std::string                  overwriter;
 };
 
-// The image the last presenting swap showed: its scanout record, kept current
-// by later writes, and the swizzle and gamma table it was presented with.
 struct DisplayedImage
 {
     ScanoutRecord                              scanout;
@@ -330,7 +572,6 @@ struct DisplayedImage
     std::array<std::uint32_t, 256>             gamma{};
 };
 
-// A guest write reported through GuestWrote, numbered in report order.
 struct GuestWrite
 {
     std::uint64_t number = 0, begin = 0, end = 0;
@@ -340,20 +581,16 @@ struct Epoch
 {
     NativeFrameCoverage            coverage;
     std::vector<Work>              work;
-    std::uint64_t                  firstSequence = 0, lastSequence = 0; // every recorded sequence
-    std::optional<std::thread::id> thread;                              // the epoch's drawing thread
+    std::uint64_t                  firstSequence = 0, lastSequence = 0;
+    std::optional<std::thread::id> thread;
     std::string                    failure, firstRejection;
     bool                           frontbuffer = false;
     std::optional<TiledScanout>    tiled;
     std::optional<ScanoutRecord>   scanout;
-    // The presented tile-0 predicated clear, which only tile 0 runs, and
-    // the tiles it was issued under.
-    std::optional<std::uint64_t> tiledClear;
-    std::optional<GuestTiling>   tiledClearTiling;
-    // Skip mode dropped a clear of the presented target (no draw verdict carries it).
-    bool clearSkipped = false;
+    std::optional<std::uint64_t>   tiledClear;
+    std::optional<GuestTiling>     tiledClearTiling;
+    bool                           clearSkipped = false;
 
-    // Rejected clears of other decoded bases while the presented base was unset.
     struct RejectedClear
     {
         std::uint32_t base = 0;
@@ -362,9 +599,6 @@ struct Epoch
 
     std::vector<RejectedClear> rejectedClears;
 
-    // Untiled draws into the presented EDRAM a tiled scanout left undefined,
-    // held without host work until the frame's tiled clear covers them; the
-    // failure their first draw names if anything else comes first.
     struct HeldWrites
     {
         PresentedWrite write;
@@ -372,9 +606,7 @@ struct Epoch
     };
 
     std::optional<HeldWrites> presentedWrites;
-    // The first held draw's operation, until a clear proves the held draws
-    // dead; after a failed hold, flush fails every operation from it.
-    std::uint64_t heldFrom = 0;
+    std::uint64_t             heldFrom = 0;
 
     bool Skipped() const
     {
@@ -395,8 +627,6 @@ struct RenderSource
     std::shared_ptr<SourceContent> content;
 };
 
-// A tiled MRT set whose last tile was resolved, with the depth surface its
-// index-0 clear defined.
 struct EndedSet
 {
     GuestTarget                      target;
@@ -405,8 +635,8 @@ struct EndedSet
 
 struct Submitted
 {
-    std::uint64_t work  = 0;           // first operation with host work; zero for none
-    std::uint64_t first = 0, last = 0; // the span's operation range
+    std::uint64_t work  = 0;
+    std::uint64_t first = 0, last = 0;
     std::uint64_t fence = 0;
 };
 
@@ -436,9 +666,8 @@ std::string threadName(std::thread::id id)
     return text.str();
 }
 
-// RT0 is RGBA8, or a lone k_2_10_10_10 or k_16_16 target without a depth or
-// stencil attachment: the host replays those formats only depth-free, and a
-// family builds such a draw only from shaders specialized for that format.
+// The host replays k_2_10_10_10 and k_16_16 only depth-free, and a family builds such a draw only
+// from shaders specialized for that format.
 bool fitsTarget(const NativeDrawReplayRecipe& draw)
 {
     const auto extras = std::span(draw.extraTargets).first(std::min<std::size_t>(draw.extraTargetCount, draw.extraTargets.size()));
@@ -454,16 +683,12 @@ bool fitsTarget(const NativeDrawReplayRecipe& draw)
                        });
 }
 
-// The swap presents only this shape; every other target is off-screen. An
-// MRT set is never presented, even when its RT0 has the presented shape.
 bool presentable(const Target& target)
 {
     return target.width == kOutputWidth && target.height == kOutputHeight && target.sampleCount == 4 &&
            target.format == NativeDrawReplayTargetFormat::Rgba8 && target.extraColorTargets == 0;
 }
 
-// Color-0 coverage admits SRC_ALPHA/INV_SRC_ALPHA only when alpha is proven 1
-// and depth/stencil are disabled.
 std::optional<NativeDrawReplayScissor> overwrittenRect(const NativeDrawReplayRecipe& draw, const NativeFrameDrawCover& cover)
 {
     using Factor        = NativeDrawReplayBlendFactor;
@@ -488,7 +713,6 @@ std::optional<NativeDrawReplayScissor> overwrittenRect(const NativeDrawReplayRec
     return rect;
 }
 
-// The tile rectangles lie inside the screen, are disjoint, and cover it.
 bool tilesCoverScreen(const GuestTiling& tiling)
 {
     if (!tiling.Maps() || !tiling.screenWidth || !tiling.screenHeight)
@@ -510,8 +734,6 @@ bool tilesCoverScreen(const GuestTiling& tiling)
     return area == std::uint64_t(tiling.screenWidth) * tiling.screenHeight;
 }
 
-// Only the tile-0 predicated clear of the whole screen (0x8250F988) is
-// modeled; it stands once for the logical frame. Returns the refusal.
 std::string tiledClearForm(const GuestClear& clear)
 {
     const auto& tiling = clear.tiling;
@@ -530,7 +752,6 @@ std::string tiledClearForm(const GuestClear& clear)
     return {};
 }
 
-// Refusal details: one log line names the operation's form.
 std::string targetText(const Target& target)
 {
     return std::format("{}x{}x{} f{} base {:03X} depth {} mrt {}",
@@ -579,7 +800,6 @@ std::string copyText(const GuestTarget& target, const GuestResolveCopy& copy)
                        targetText(target.native));
 }
 
-// The names of the conditions that hold, joined by '+'.
 std::string failed(std::initializer_list<std::pair<bool, const char*>> conditions)
 {
     std::string names;
@@ -589,8 +809,6 @@ std::string failed(std::initializer_list<std::pair<bool, const char*>> condition
     return names;
 }
 
-// Predication selects tiles; a draw stands for the logical frame only when
-// it is unpredicated or its mask selects every tile.
 bool coversEveryTile(const GuestTiling& tiling)
 {
     if (!tiling.predicated)
@@ -609,7 +827,6 @@ bool sameShape(const Target& left, const Target& right)
            left.format == right.format && left.extraColorTargets == right.extraColorTargets && left.extraFormats == right.extraFormats;
 }
 
-// The same color EDRAM storage and formats, whatever the extent.
 bool sameStorage(const Target& left, const Target& right)
 {
     return left.edramBase == right.edramBase && left.format == right.format && left.extraColorTargets == right.extraColorTargets &&
@@ -621,7 +838,6 @@ NativeDrawReplayScissor scissorOf(const GuestRect& rect)
     return { static_cast<std::int32_t>(rect.x0), static_cast<std::int32_t>(rect.y0), static_cast<std::int32_t>(rect.x1), static_cast<std::int32_t>(rect.y1) };
 }
 
-// An EDRAM clear word in the slot's layout as the clear value it stands for.
 std::array<float, 4> clearWordColor(std::uint32_t word, NativeDrawReplayTargetFormat format)
 {
     if (format == NativeDrawReplayTargetFormat::Rgb10a2)
@@ -645,8 +861,7 @@ NativeRenderFramePass::Clear scanoutClear(const GuestResolveCopy& copy, const Gu
     return clear;
 }
 
-// A color slot's words: k_8_8_8_8 as RGBA8 bytes or words, k_2_10_10_10 and
-// k_16_16 as the words of their guest destination formats 7 and 31.
+// k_2_10_10_10 and k_16_16 take the words of their guest destination formats 7 and 31.
 GuestResolvePacking colorPacking(NativeDrawReplayTargetFormat format, bool words)
 {
     switch (format)
@@ -694,8 +909,6 @@ std::uint32_t word(std::span<const std::uint8_t> bytes)
     return (std::uint32_t(bytes[0]) << 24) | (std::uint32_t(bytes[1]) << 16) | (std::uint32_t(bytes[2]) << 8) | bytes[3];
 }
 
-// The same frontbuffer checks as the gameplay terminal swap: a 2D RGBA8
-// fetch naming the physical frontbuffer at the swap's own extent.
 bool selectOutput(const NativeFrameSwap& swap, std::array<std::uint8_t, 4>& swizzle, std::string& error)
 {
     const auto format = swap.fetch[1] & 0x3FU;
@@ -711,8 +924,6 @@ bool selectOutput(const NativeFrameSwap& swap, std::array<std::uint8_t, 4>& swiz
         error = std::format("swap_frontbuffer_extent_unsupported: {}x{}", swap.width, swap.height);
         return false;
     }
-    // The output never reads the frontbuffer's bytes, so only the byte order
-    // the scanout resolve writes (none) may be the order the fetch reads.
     if (const auto endian = (swap.fetch[1] >> 6) & 3U; endian != 0)
     {
         error = std::format("swap_frontbuffer_endian_unsupported: {}", endian);
@@ -797,22 +1008,16 @@ std::uint64_t resolveDestEnd(const GuestResolveCopy& copy)
     return copy.destBase + tiles(pitch) * tiles(rows) * bytes * ((copy.destInfo & 8) ? 8 : 1);
 }
 
-// An off-screen resolve's destination, and its encoded image once a read or
-// the ledger's take produced it. It is pending until the ledger reports the
-// image written; while `taking`, the source no longer holds it.
 struct PendingImage
 {
     std::uint64_t                            mark = 0, begin = 0, end = 0;
     std::shared_ptr<const GuestResolveImage> image;
     bool                                     taking = false;
-    // The ledger applied the record and left the image unencoded here.
-    std::shared_ptr<const IHeldGuestImage> held;
-    std::uint64_t                          heldBytes = 0;
-    // The registry dropped the image before the ledger took it: it never lands.
-    bool dropped = false;
+    std::shared_ptr<const IHeldGuestImage>   held;
+    std::uint64_t                            heldBytes = 0;
+    bool                                     dropped   = false;
 };
 
-// A held image taken out for its write, in op-mark order.
 struct ClaimedImage
 {
     std::uint64_t                          mark = 0;
@@ -821,23 +1026,23 @@ struct ClaimedImage
 
 // Mirror bytes are written only under the map lock and when no reader shares
 // the range.
+using MirrorKey = std::pair<std::uint32_t, std::uint32_t>;
+
 struct MirroredRead
 {
     std::shared_ptr<std::vector<std::uint8_t>> bytes;
-    std::uint64_t                              used = 0, id = 0, writes = 0;
+    std::list<MirrorKey>::iterator             order;
+    std::uint64_t                              id = 0, writes = 0, swap = 0;
     std::uint32_t                              equalRun = 0, armAfter = 1;
     bool                                       watched = false;
 };
 
 constexpr std::uint32_t kMirrorArmAfterLimit = 64;
+constexpr std::size_t   kMirrorSweepPops     = 16;
 
-// Off-screen resolves the ledger has not written yet. A resolve beyond this
-// fails as resolve_images_unwritten rather than forget one.
-constexpr std::size_t kPendingImages = 256;
-// How long a read waits for a resolve's submission and readback.
+constexpr std::size_t               kPendingImages = 256;
 constexpr std::chrono::milliseconds kResolvedWait{ 2000 };
 
-// Lays the image's written bytes over `bytes`, read from `begin`.
 void overlayImage(const GuestResolveImage& image, std::uint64_t begin, std::vector<std::uint8_t>& bytes)
 {
     const auto copy = [&](std::uint64_t offset, std::uint64_t length)
@@ -853,8 +1058,6 @@ void overlayImage(const GuestResolveImage& image, std::uint64_t begin, std::vect
         copy(run.offset, run.length);
 }
 
-// Appends one presented-target operation in order. A target change starts a
-// fresh pass; a clear after draws on the same target starts a preserving one.
 void appendWork(std::vector<NativeRenderFramePass>& passes, Work& item)
 {
     auto* back = passes.empty() ? nullptr : &passes.back();
@@ -873,14 +1076,9 @@ void appendWork(std::vector<NativeRenderFramePass>& passes, Work& item)
         addDraw(*back, item.draw);
 }
 
-// resolveGraph resolve destinations: op marks above every fixed texture id.
 constexpr std::uint64_t kGraphTextureBase = std::uint64_t(1) << 62;
-// The one-texel retained texture a chain of only off-screen passes ends with.
 constexpr std::uint64_t kChainEndTexture = kGraphTextureBase - 1, kChainEndKey = ~std::uint64_t(0);
 
-// The off-screen pass recording `item`'s resolve into `textureId`: the
-// source's clear and draws, or with `continueFrom` only the draws from there
-// on, over the attachments the source's previous pass in the chain left.
 NativeRenderFramePass sourcePass(const Work& item, std::optional<std::size_t> continueFrom, std::uint64_t textureId, NativeRenderFrameTexture& texture)
 {
     const auto&           copy   = *item.resolve;
@@ -897,8 +1095,6 @@ NativeRenderFramePass sourcePass(const Work& item, std::optional<std::size_t> co
     else
     {
         pass.clears = source.clears;
-        // A tiled pass: each later tile starts from what an earlier tile's
-        // resolve cleared; the rectangles are disjoint.
         for (const auto& background : source.backgrounds)
             pass.clears.push_back(background.clear);
         for (const auto& draw : source.draws)
@@ -921,7 +1117,6 @@ NativeRenderFramePass sourcePass(const Work& item, std::optional<std::size_t> co
         resolve.depth       = item.slot == kGuestDepthSlot;
         resolve.colorTarget = resolve.depth ? 0 : item.slot;
     }
-    // An untiled k_2_10_10_10 or k_16_16 source packs words as a tile does.
     resolve.guestWords = framePacking(copy.packing);
     if (resolve.guestWords != NativeGuestWordPacking::None)
         format = NativeDrawReplayTextureFormat::R32Uint;
@@ -930,8 +1125,6 @@ NativeRenderFramePass sourcePass(const Work& item, std::optional<std::size_t> co
     return pass;
 }
 
-// The import of resolve `item`'s host texture, as later frames bind it
-// through the surface registry.
 NativeRenderFrameTexture surfaceImport(const Work& item)
 {
     const auto&              copy    = *item.resolve;
@@ -941,9 +1134,6 @@ NativeRenderFrameTexture surfaceImport(const Work& item)
     return texture;
 }
 
-// Declares the import of each resolve surface a draw of `frame` binds, which
-// the renderer's surface store holds by then; a typed binding over guest
-// words needs typedGuestWords.
 void declareSurfaces(NativeRenderFrame& frame, const ResolveSurfaceRegistry* surfaces)
 {
     if (!surfaces)
@@ -962,9 +1152,6 @@ void declareSurfaces(NativeRenderFrame& frame, const ResolveSurfaceRegistry* sur
                     }
 }
 
-// A self-contained producer frame: the source's clear and draws, then the
-// resolve, so it never depends on attachments another span left behind.
-// With surfaces its texture enters the renderer's surface store.
 bool resolveFrame(const Work& item, NativeRenderFrame& frame, bool identity, std::string& error, const ResolveSurfaceRegistry* surfaces = nullptr)
 {
     NativeRenderFrameTexture texture;
@@ -983,6 +1170,36 @@ bool resolveFrame(const Work& item, NativeRenderFrame& frame, bool identity, std
 
 } // namespace
 
+void SetNativeDraftKeepUntouchedRecipeForTest(bool keep) noexcept
+{
+    keepUntouchedRecipe.store(keep, std::memory_order_relaxed);
+}
+
+void SetNativeHitDirectVerifyPerturbForTest(bool perturb) noexcept
+{
+    verifyPerturbForTest.store(perturb, std::memory_order_relaxed);
+}
+
+void SetNativePreparePerturbForTest(bool perturb) noexcept
+{
+    preparePerturbForTest.store(perturb, std::memory_order_relaxed);
+}
+
+void SetNativePrepareFailForTest(int count) noexcept
+{
+    prepareFailForTest.store(count, std::memory_order_relaxed);
+}
+
+void SetUiHitCheckBeginPerturbForTest(bool perturb) noexcept
+{
+    uiCheckPerturbForTest.store(perturb, std::memory_order_relaxed);
+}
+
+void SetUiCaptureFallbackHookForTest(void (*hook)()) noexcept
+{
+    uiFallbackHookForTest.store(hook, std::memory_order_relaxed);
+}
+
 struct NativeFrameAssembler::State
 {
     NativeFrameAssemblerConfig config;
@@ -990,14 +1207,15 @@ struct NativeFrameAssembler::State
     Epoch                      epoch;
     std::uint64_t              epochs = 0, lastSwap = 0, lastFence = 0;
     // Highest sequence closed by a swap; a later record at or below it crossed one.
-    std::uint64_t closedSequence  = 0;
-    std::uint64_t recorded        = 0; // all epochs
-    unsigned      diagnosticDraws = 0;
-    std::uint64_t opMark          = 0;
-    std::uint64_t recordedMark    = 0;
-    RenderSource  source;
-    // EDRAM base of the presented target, from the last operation that decoded
-    // it. Unset is distinct from base 0 until one does.
+    std::uint64_t                closedSequence  = 0;
+    std::uint64_t                recorded        = 0;
+    unsigned                     diagnosticDraws = 0;
+    std::uint64_t                opMark          = 0;
+    std::uint64_t                recordedMark    = 0;
+    std::atomic<std::uint64_t>   directHits{ 0 };
+    std::atomic<std::uint64_t>   offWorkerHits{ 0 };
+    bool                         splitPrepare = false;
+    RenderSource                 source;
     std::optional<std::uint32_t> mainBase;
     // Guest writes GuestWrote reported, not yet applied to the scanouts. The
     // memory access handler holds the global memory lock while reporting, and
@@ -1005,77 +1223,89 @@ struct NativeFrameAssembler::State
     std::mutex              writesMutex;
     std::vector<GuestWrite> writes;
     std::uint64_t           writeCount = 0;
-    bool                    writesLost = false; // a report failed to queue
-    // What the presenter shows until the next presenting swap. A swap without
-    // presented work leaves it on screen, so it must name the same unwritten
+    bool                    writesLost = false;
+    // A swap without presented work leaves it on screen, so it must name the same unwritten
     // frontbuffer with the same interpretation.
     std::optional<DisplayedImage> displayed;
-    // EDRAM base of the presented target's depth surface, adopted only from a
-    // full presented clear that names it, so a change never splits kept work.
-    std::optional<std::uint32_t> mainDepthBase;
-    // A tiled scanout left the presented target's EDRAM as a cleared tile 0
-    // beside tile-1 content, not one logical image, until a full clear. A
-    // tiled MRT pass sets it too: its storage may alias the presented EDRAM.
-    bool tilingUndefined = false;
-    // A tiled scanout, not an MRT pass, left it undefined.
-    bool undefinedByScanout = false;
-    // The same for the presented depth surface's depth and stencil planes:
-    // a full presented clear of a plane defines that plane again.
-    bool depthUndefined = false, stencilUndefined = false;
-    // An off-screen clear wrote EDRAM the presented color or depth occupies,
-    // named until a full presented clear defines that storage again.
-    std::string colorAliased, depthAliased;
-    // The presented storage's EDRAM tiles, from the full presented clear that
-    // named it; unset, only the bases are compared.
+    std::optional<std::uint32_t>  mainDepthBase;
+    // A tiled scanout leaves the presented EDRAM as a cleared tile 0 beside tile-1 content until a full
+    // clear; a tiled MRT pass sets it too, since its storage may alias the presented EDRAM.
+    bool                           tilingUndefined    = false;
+    bool                           undefinedByScanout = false;
+    bool                           depthUndefined = false, stencilUndefined = false;
+    std::string                    colorAliased, depthAliased;
     std::optional<GuestEdramRange> mainRange, mainDepthRange;
-    // A presented clear or draw since the last swap. Every tile replays it,
-    // but only tile 0 replays a tile-0 predicated clear after it; a tiled
-    // scanout freezes the presented target until the swap.
-    bool presentedWork = false;
-    // The tiled MRT set whose last tile was resolved, until the next clear or
-    // swap; color-only untiled draws into its storage and depth-only clears of
-    // its depth surface are dead writes.
-    std::optional<EndedSet>    endedSet;
-    std::optional<std::string> failure;
-    // The completion source refused work because it is closing.
-    std::atomic<bool> stopped{ false };
-    // Serializes whole swaps and segments so spans reach the completion source in order.
-    std::mutex swapMutex;
-    // Submitted spans with work, oldest first.
-    std::deque<Submitted> submitted;
-    // Off-screen resolves, in op-mark order, whose images guest memory may
-    // not hold yet: the ledger writes one only when it releases its span,
-    // and draws after the resolve may already sample the destination.
-    std::vector<PendingImage> pendingImages;
-    // What draw builds read, for deferred draws to capture; its own lock.
+    bool                           presentedWork = false;
+    std::optional<EndedSet>        endedSet;
+    std::optional<std::string>     failure;
+    std::atomic<bool>              stopped{ false };
+    std::mutex                     swapMutex;
+    // Eager flush helper: the highest posted mark, under flushMutex, which is
+    // never held across FlushThrough.
+    std::mutex              flushMutex;
+    std::condition_variable flushWake;
+    std::uint64_t           flushMark = 0, flushEpoch = 0;
+    std::uint64_t           postedMark = 0, postedEpoch = 0;
+    bool                    flushStop   = false;
+    bool                    flushExited = false;
+    std::condition_variable flushExit;
+    std::thread             flushThread;
+    // The helper runs and is not stopping; set under flushMutex, so `bury` never reads the thread object
+    // the destructor joins.
+    bool                                                flushRunning = false;
+    std::vector<std::shared_ptr<const IHeldGuestImage>> graveyard;
+    std::size_t                                         buryingCount = 0;
+    std::deque<Submitted>                               submitted;
+    // Off-screen resolves, in op-mark order, whose images guest memory may not hold yet: the ledger
+    // writes one only when it releases its span, and draws after the resolve may already sample the destination.
+    std::vector<PendingImage>           pendingImages;
     std::unique_ptr<GuestReadTemplates> readTemplates = std::make_unique<GuestReadTemplates>();
-    // Signals a finished take of a pending image.
-    std::condition_variable imageTaken;
-    // Under mutex: the pending images holding PendingImage::held, and their bytes.
-    std::size_t   heldImages = 0;
-    std::uint64_t heldBytes  = 0;
-    // The ledger's image-write gate, under imageWritesMutex alone.
+    std::condition_variable             imageTaken;
+    std::size_t                         heldImages = 0;
+    std::uint64_t                       heldBytes  = 0;
+    // Under imageDebtMutex: failures recorded without a bound ledger debt, added to the ledger's count.
+    std::uint64_t                unboundImageFailures = 0;
     std::mutex                   imageWritesMutex;
     completion::GuestImageWrites imageWrites;
-    // Mirrored reads by (address, size), under readMirrorMutex alone.
-    std::mutex                                                      readMirrorMutex;
-    std::map<std::pair<std::uint32_t, std::uint32_t>, MirroredRead> readMirror;
-    std::uint64_t                                                   readMirrorClock = 0, readMirrorIds = 0;
+    // Under imageDebtMutex, which only a debt leaf lock nests in.
+    std::mutex                                imageDebtMutex;
+    std::weak_ptr<completion::GuestImageDebt> imageDebt;
+    std::mutex                                readMirrorMutex;
+    std::map<MirrorKey, MirroredRead>         readMirror;
+    std::list<MirrorKey>                      readMirrorOrder;
+    std::uint64_t                             readMirrorIds         = 0;
+    bool                                      failMirrorOrderInsert = false;
+    std::uint64_t                             readMirrorSwaps       = 0;
     // The largest size ever mirrored; no entry reaches further past its start.
-    std::size_t readMirrorLongest = 0;
-    // Ledger host writes between HostWriting and HostWrote.
-    std::uint32_t hostWritesInFlight = 0;
-    // Bytes of every live mirror buffer, in the map or kept by a holder;
-    // each buffer's deleter subtracts its own.
-    std::shared_ptr<std::atomic<std::size_t>> readMirrorLive = std::make_shared<std::atomic<std::size_t>>(0);
-    // Counted only with config.timing.
-    NativeFrameAssembler::ReadMirrorStats readMirrorStats;
-    // Under mutex, counted only with config.timing: ReadMirrorStats smallReads
-    // and smallBytes.
-    std::array<std::uint64_t, 4> smallReads{}, smallBytes{};
+    std::size_t                               readMirrorLongest  = 0;
+    std::uint32_t                             hostWritesInFlight = 0;
+    std::shared_ptr<std::atomic<std::size_t>> readMirrorLive     = std::make_shared<std::atomic<std::size_t>>(0);
+    NativeFrameAssembler::ReadMirrorStats     readMirrorStats;
+    std::array<std::uint64_t, 4>              smallReads{}, smallBytes{};
 
-    // Under readMirrorMutex: a write to [begin, end) ends the watch of every
-    // mirrored read it overlaps.
+    // Caller holds readMirrorMutex.
+    void touchMirror(MirroredRead& entry) noexcept
+    {
+        entry.swap = readMirrorSwaps;
+        readMirrorOrder.splice(readMirrorOrder.end(), readMirrorOrder, entry.order);
+    }
+
+    void sweepReadMirror()
+    {
+        std::lock_guard lock(readMirrorMutex);
+        const auto      swaps = ++readMirrorSwaps;
+        for (std::size_t pops = 0; pops < kMirrorSweepPops && !readMirrorOrder.empty(); ++pops)
+        {
+            const auto found = readMirror.find(readMirrorOrder.front());
+            if (found != readMirror.end() && swaps - found->second.swap < config.mirroredReadIdleSwaps)
+                break;
+            readMirrorOrder.pop_front();
+            if (found != readMirror.end())
+                readMirror.erase(found);
+        }
+    }
+
+    // Caller holds readMirrorMutex.
     void mirrorWritten(std::uint64_t begin, std::uint64_t end) noexcept
     {
         // Small mirrored reads multiply the entries; only those starting within
@@ -1093,9 +1323,33 @@ struct NativeFrameAssembler::State
         }
     }
 
-    // Under mutex: the ledger wrote, or will never write, this pending image.
+    void retireImage(std::uint64_t mark) noexcept
+    {
+        std::lock_guard lock(imageDebtMutex);
+        if (const auto debt = imageDebt.lock())
+            debt->Retire(mark);
+    }
+
+    void failImage(std::uint64_t mark) noexcept
+    {
+        std::lock_guard lock(imageDebtMutex);
+        if (const auto debt = imageDebt.lock())
+            debt->Failed(mark);
+        else
+            ++unboundImageFailures;
+    }
+
+    std::uint64_t imageFailures() noexcept
+    {
+        std::lock_guard lock(imageDebtMutex);
+        const auto      debt = imageDebt.lock();
+        return unboundImageFailures + (debt ? debt->Failures() : 0);
+    }
+
+    // Caller holds mutex.
     void pendingImageEnded(const PendingImage& image)
     {
+        retireImage(image.mark);
         {
             std::lock_guard lock(readMirrorMutex);
             mirrorWritten(image.begin, image.end);
@@ -1116,11 +1370,21 @@ struct NativeFrameAssembler::State
         return imageWrites;
     }
 
-    // Under mutex: drops the host copy `image` held.
-    void releaseHeld(PendingImage& image)
+    struct Released
+    {
+        std::vector<std::shared_ptr<const IHeldGuestImage>> images;
+    };
+
+    // Caller holds mutex. With room reserved in `released` the last reference moves there, so a large
+    // free runs outside the lock; without room it dies here. Never throws.
+    void releaseHeld(PendingImage& image, Released* released = nullptr) noexcept
     {
         if (!image.held)
             return;
+        if (released && released->images.size() < released->images.capacity())
+        {
+            released->images.push_back(std::move(image.held));
+        }
         image.held.reset();
         --heldImages;
         heldBytes -= image.heldBytes;
@@ -1129,9 +1393,8 @@ struct NativeFrameAssembler::State
             config.surfaces->SetHeldBytes(heldBytes);
     }
 
-    // Under mutex, claim chosen/older overlaps in op order; later writes never
-    // land under older. taking lasts until claimed stores image. Never claim
-    // registry-queued drops: dropping store may already have landed.
+    // Caller holds mutex. Claims chosen and older overlaps in op order; later writes never land under
+    // older. Never claim registry-queued drops: a dropping store may already have landed.
     std::vector<ClaimedImage> claimHeld(const std::function<bool(const PendingImage&)>& chosen, const PendingImage& writing = {})
     {
         const auto                       dropping = config.surfaces ? config.surfaces->PendingDrops() : std::vector<std::uint64_t>{};
@@ -1169,8 +1432,6 @@ struct NativeFrameAssembler::State
         return claimed;
     }
 
-    // Encodes the claimed images and keeps each copy laid over guest memory
-    // until it is written; the take of a failed one names why.
     std::vector<completion::GuestImageTake> encodeClaimed(const std::vector<ClaimedImage>& claimed)
     {
         std::vector<completion::GuestImageTake> takes;
@@ -1203,8 +1464,6 @@ struct NativeFrameAssembler::State
         return takes;
     }
 
-    // Write chosen held images and older ones through ledger gate; each writes
-    // or skips, failing session outside census. Count lock readbacks/flushes.
     // Caller holds no assembler locks.
     void writeHeld(const std::function<bool(const PendingImage&)>& chosen, bool forLock)
     {
@@ -1224,10 +1483,20 @@ struct NativeFrameAssembler::State
                  std::size_t landed = 0;
                  for (std::size_t i = 0; i < claimed.size(); ++i)
                  {
-                     const bool written = takes[i].image && write(*takes[i].image);
+                     bool written = false;
+                     try
+                     {
+                         written = takes[i].image && write(*takes[i].image);
+                     }
+                     catch (...)
+                     {
+                         failImage(claimed[i].mark);
+                         throw;
+                     }
                      landed += written;
                      if (!written)
                      {
+                         failImage(claimed[i].mark);
                          std::lock_guard lock(mutex);
                          if (!failure && config.mode != NativeDrawMode::Census)
                              failure = std::format("held_image_unwritten: op mark {}{}", claimed[i].mark, takes[i].error.empty() ? "" : ": " + takes[i].error);
@@ -1239,9 +1508,45 @@ struct NativeFrameAssembler::State
              });
     }
 
-    // The registry's owner: drops the held images of entries ended without
-    // needing them, writes those ended owing them, then those a lock that
-    // just opened names. Call without the assembler's locks.
+    // Caller holds no assembler lock. The flush helper destroys `released` while its queue has room; with
+    // no helper, once it is stopping, beyond the bound or on any failure, the calling thread does. Never throws.
+    void bury(Released& released) noexcept
+    {
+        if (released.images.empty())
+            return;
+        bool queued = false;
+        try
+        {
+            std::lock_guard lock(flushMutex);
+            const auto      count = released.images.size();
+            if (flushRunning && !flushStop && graveyard.size() + buryingCount + count <= NativeFrameAssembler::kDroppedImages)
+            {
+                // Room first, so the moves below cannot fail halfway.
+                graveyard.reserve(graveyard.size() + count);
+                std::ranges::move(released.images, std::back_inserter(graveyard));
+                queued = true;
+            }
+        }
+        catch (...)
+        {
+        }
+        if (queued)
+            flushWake.notify_all();
+        released = {};
+    }
+
+    // Destroys its images after the scope's locks, declared before them.
+    struct Burier
+    {
+        State&   owner;
+        Released released;
+
+        ~Burier()
+        {
+            owner.bury(released);
+        }
+    };
+
     void settle(const ResolveSurfaceLockRanges* locked) noexcept
     {
         try
@@ -1258,25 +1563,36 @@ struct NativeFrameAssembler::State
             // Under mutex with the drops' removal, so a claim sees each
             // dropped image either queued or gone.
             ResolveSurfaceRegistry::Endings endings;
+            Released                        released;
             {
                 std::lock_guard lock(mutex);
+                try
+                {
+                    released.images.reserve(heldImages);
+                }
+                catch (...)
+                {
+                }
                 endings            = config.surfaces->TakeEndings();
                 const auto dropped = marked(endings.dropped);
                 std::erase_if(pendingImages, [&](PendingImage& image)
                               {
                                   if (!dropped(image))
                                       return false;
-                                  // Its take ends it unencoded.
+                                  // The drop settles the mark first, before any release a close could see, under this mutex; the
+                                  // debt's leaf lock nests inside it as in pendingImageEnded.
+                                  retireImage(image.mark);
                                   if (!image.held)
                                   {
                                       image.dropped = true;
                                       return false;
                                   }
-                                  releaseHeld(image);
+                                  releaseHeld(image, &released);
                                   pendingImageEnded(image);
                                   return true;
                               });
             }
+            bury(released);
             if (!endings.dropped.empty())
                 imageTaken.notify_all();
             if (!endings.owed.empty())
@@ -1296,7 +1612,6 @@ struct NativeFrameAssembler::State
         }
     }
 
-    // Writes the held images over [begin, end), which a read needs.
     void flushHeld(std::uint64_t begin, std::uint64_t end)
     {
         writeHeld(
@@ -1307,7 +1622,6 @@ struct NativeFrameAssembler::State
             false);
     }
 
-    // Whether the pending image at `mark` is held.
     bool heldAt(std::uint64_t mark)
     {
         std::lock_guard lock(mutex);
@@ -1315,8 +1629,6 @@ struct NativeFrameAssembler::State
         return found != pendingImages.end() && found->held;
     }
 
-    // Whether the pending image at `mark` was dropped or has its drop
-    // queued: it never lands, so guest memory holds the range's bytes.
     bool droppingAt(std::uint64_t mark)
     {
         if (!config.surfaces)
@@ -1333,8 +1645,6 @@ struct NativeFrameAssembler::State
         return std::ranges::find(dropping, mark) != dropping.end();
     }
 
-    // Under mutex: an off-screen resolve may not be recorded while this many
-    // images await the ledger.
     std::optional<std::string> pendingImagesFull() const
     {
         if (pendingImages.size() < kPendingImages)
@@ -1347,11 +1657,21 @@ struct NativeFrameAssembler::State
     // because guest memory kept older bytes.
     void imageEnded(std::uint64_t mark, bool written)
     {
+        retireImage(mark);
+        Burier          burier{ *this, {} };
         std::lock_guard lock(mutex);
-        std::erase_if(pendingImages, [&](const PendingImage& image)
+        try
+        {
+            burier.released.images.reserve(1);
+        }
+        catch (...)
+        {
+        }
+        std::erase_if(pendingImages, [&](PendingImage& image)
                       {
                           if (image.mark != mark)
                               return false;
+                          releaseHeld(image, &burier.released);
                           pendingImageEnded(image);
                           return true;
                       });
@@ -1361,8 +1681,7 @@ struct NativeFrameAssembler::State
             config.surfaces->Skipped(mark);
     }
 
-    // Under mutex: the off-screen resolve at `mark` writes `copy`'s
-    // destination; a tile of a predicated-tiling bracket is `staged`.
+    // Caller holds mutex.
     void notePendingImage(std::uint64_t mark, const GuestResolveCopy& copy, bool staged = false)
     {
         pendingImages.push_back({ mark, copy.destBase, resolveDestEnd(copy) });
@@ -1388,31 +1707,21 @@ struct NativeFrameAssembler::State
         }
     }
 
-    // Attachment chain of the open epoch's segments; set once one was submitted.
     std::optional<NativeRenderFramePrefixState> chain;
-    // Target of the last pass of the open epoch's last segment.
-    std::optional<Target> lastTarget;
-    // Presented-target work the open epoch's segments submitted, under
-    // swapMutex. A terminal frame runs and ends their chain, so the next
-    // segment or final span replays it; recipes are self-contained.
-    std::vector<Work> mainSubmitted;
+    std::optional<Target>                       lastTarget;
+    std::vector<Work>                           mainSubmitted;
 
-    // Off-screen passes retain their attachments; presented work resumes its
-    // latest pass, while each off-screen source resumes itself.
     struct GraphChain
     {
-        std::optional<Target> last; // the last pass's target
+        std::optional<Target> last;
         bool                  lastPresented = false;
-        std::optional<Target> presented; // the latest presented pass's target
-        // The content the last pass recorded when it was off-screen.
-        std::uint64_t lineage = 0, clears = 0, draws = 0;
-        std::uint32_t backgroundEdits = 0;
+        std::optional<Target> presented;
+        std::uint64_t         lineage = 0, clears = 0, draws = 0;
+        std::uint32_t         backgroundEdits = 0;
     };
 
     GraphChain graph;
 
-    // native_frame_timing counters, indexed by GraphCount; touched only when
-    // config.timing is set.
     enum GraphCount : std::size_t
     {
         Continuation,
@@ -1421,29 +1730,46 @@ struct NativeFrameAssembler::State
         Signed16,
         NoSource,
         SwapBatch,
+        EagerPosted,
+        EagerFlushes,
+        LookupFlushUnposted,
+        LookupFlushPosted,
+        LookupFlushNs,
+        EagerTerminalPosted,
+        LookupFlushPresentedSingle,
+        LookupFlushPresentedAssembled,
+        LookupFlushOtherSingle,
+        LookupFlushOtherAssembled,
+        Reserved,
+        ReservedPresented,
+        ReservedSource,
+        ReserveCut,
+        ReserveGuard,
+        ReserveSwapSplit,
+        ReserveRefusedCensus,
+        ReserveRefusedAssembled,
+        ReserveRefusedNotPosted,
+        ReserveRefusedTiledClear,
+        ReservedAssembled,
+        ReservedAssembledRefused,
         GraphCounts,
     };
 
     std::array<std::atomic<std::uint64_t>, GraphCounts> graphCounts{};
 
-    void count(GraphCount which)
+    void count(GraphCount which, std::uint64_t amount = 1)
     {
         if (config.timing)
-            graphCounts[which].fetch_add(1, std::memory_order_relaxed);
+            graphCounts[which].fetch_add(amount, std::memory_order_relaxed);
     }
 
-    // Counted only with config.timing, as NativeResolveGraphStats.
-    std::array<std::atomic<std::uint64_t>, kNativeAliasMissNames.size()> aliasMisses{};
-    std::array<std::atomic<std::uint64_t>, kNativeAliasFormNames.size()> aliasForms{};
-    // Under swapMutex: the open graph segment's resolves, admitted once it was
-    // submitted.
+    std::array<LeanCounter, kNativeAliasMissNames.size()> aliasMisses{};
+    std::array<LeanCounter, kNativeAliasFormNames.size()> aliasForms{};
+    // Under swapMutex.
     std::vector<Work> segmentResolves;
 
-    // Under mutex: the Resolve in progress recorded a surface entry.
     bool surfaceNoted = false;
 
-    // Under mutex: the frame texture ids the open source content's draws
-    // bind, which a later resolve frame may still replay.
     bool sourceBinds(std::uint64_t id) const
     {
         if (!source.content)
@@ -1455,7 +1781,7 @@ struct NativeFrameAssembler::State
         return false;
     }
 
-    // Under swapMutex: the store keys of ended surfaces `frame` releases.
+    // Under swapMutex.
     void releaseSurfaces(NativeRenderFrame& frame)
     {
         if (!config.surfaces)
@@ -1468,7 +1794,7 @@ struct NativeFrameAssembler::State
         frame.releasedSurfaces.insert(frame.releasedSurfaces.end(), keys.begin(), keys.end());
     }
 
-    // Under swapMutex, once the segment recording segmentResolves was submitted.
+    // Under swapMutex.
     void admitResolves()
     {
         auto resolves = std::exchange(segmentResolves, {});
@@ -1477,9 +1803,8 @@ struct NativeFrameAssembler::State
                 config.surfaces->Admit(item.sequence, surfaceImport(item));
     }
 
-    // Return refusal or GraphCounts on success. Prefix packets refuse k_16_16;
-    // off-screen passes on presented EDRAM are allowed because attachment
-    // identity separates them and presented work later resumes.
+    // Prefix packets refuse k_16_16; off-screen passes on presented EDRAM are allowed because
+    // attachment identity separates them and presented work later resumes.
     GraphCount graphRefusal(const Work& item) const
     {
         const auto& target   = item.target;
@@ -1498,8 +1823,7 @@ struct NativeFrameAssembler::State
         return graphRefusal(item) == GraphCounts;
     }
 
-    // Under swapMutex: appends one operation to a graph frame. A resolve adds
-    // its source pass with a readback, and names it in `span` when given.
+    // Caller holds swapMutex.
     void appendGraph(NativeRenderFrame& frame, Work& item, NativeCompletionSpan* span)
     {
         auto& passes = frame.passes;
@@ -1530,8 +1854,6 @@ struct NativeFrameAssembler::State
             graph.draws           = content.draws.size();
             return;
         }
-        // As appendWork: a target change starts a fresh pass, a clear after
-        // draws on the same target a preserving one.
         if (passes.empty() || !graph.lastPresented || !graph.last || *graph.last != item.target || (item.clear && passes.back().DrawCount()))
         {
             NativeRenderFramePass pass;
@@ -1550,7 +1872,6 @@ struct NativeFrameAssembler::State
         graph.presented     = item.target;
     }
 
-    // Graph segments record work in op order under swapMutex and epoch.
     bool graphSegment(std::vector<Work> work, const std::vector<Work>& main, NativeCompletionSpan& span, std::vector<Work>& kept, std::string& error)
     {
         span.segment       = true;
@@ -1598,8 +1919,7 @@ struct NativeFrameAssembler::State
         return true;
     }
 
-    // Under swapMutex: a retained frame that ends a chain of only off-screen
-    // passes without presenting, through a one-texel raw resolve of the last.
+    // Caller holds swapMutex.
     bool chainEnd(NativeRenderFrame& frame, std::string& error) const
     {
         if (!graph.last || graph.lastPresented)
@@ -1621,52 +1941,40 @@ struct NativeFrameAssembler::State
         frame.retainOnly          = true;
         frame.returnRawOutput     = true;
         frame.identityAttachments = true;
-        // Validated as a fresh target; the source continues the chain's last pass.
         if (!ValidateNativeRenderFrame(frame, error))
             return false;
         frame.passes.front().preservePreviousAttachments = true;
         return true;
     }
 
-    // Census mode, under swapMutex: the last pass target of segments the
-    // source holds until a terminal frame, and the newest swap's gamma table.
     std::optional<Target> openSegments;
-    // Under mutex: the latest SourceContent lineage; zero without resolveGraph.
-    std::uint64_t lineages = 0;
+    std::uint64_t         lineages = 0;
 
     std::uint64_t newLineage()
     {
         return config.resolveGraph ? ++lineages : 0;
     }
 
-    // With resolveGraph, the graph chain as those segments left it; a failed
-    // swap may already have taken state->graph.
     GraphChain                     openGraph;
     std::array<std::uint32_t, 256> censusGamma{};
 
-    // Under mutex: a presented pass target, with the presented depth surface.
     Target presentedPass(Target target) const
     {
         target.depthEdramBase = mainDepthBase.value_or(kNoDepthEdramBase);
         return target;
     }
 
-    // Under mutex: the guest target is the presented one, by shape or by
-    // base. An MRT set never is, though its RT0 may alias the presented base.
+    // An MRT set is never the presented target, though its RT0 may alias the presented base.
     bool presented(const Target& target) const
     {
         return target.extraColorTargets == 0 && (presentable(target) || (mainBase && target.edramBase == *mainBase));
     }
 
-    // Under mutex: a tiled scanout of the open epoch freezes the presented
-    // EDRAM until the swap; once complete, only an MRT pass may follow it.
     bool scanoutFrozen(const Target& target) const
     {
         return epoch.tiled && (epoch.tiled->received < epoch.tiled->tiling.count || target.extraColorTargets == 0);
     }
 
-    // Under mutex: a depth-only clear of the ended set's own depth surface,
-    // untiled as the guest leaves the set bound after the pass.
     bool endedDepth(const GuestClear& clear) const
     {
         if (clear.index != kGuestDepthOnlyClearIndex || !endedSet || !endedSet->depth || !clear.depth)
@@ -1676,14 +1984,11 @@ struct NativeFrameAssembler::State
         return !hit.tiled && hit.surface == set.surface && hit.range == set.range;
     }
 
-    // Under mutex: the EDRAM base is the presented color or depth storage.
     bool scannedOut(std::uint32_t base) const
     {
         return mainBase == base || mainDepthBase == base;
     }
 
-    // Under mutex: a full presented clear defined these planes of the
-    // presented depth; the alias cause lasts while either stays undefined.
     void definePresentedDepth(bool depth, bool stencil)
     {
         depthUndefined   = depthUndefined && !depth;
@@ -1692,9 +1997,7 @@ struct NativeFrameAssembler::State
             depthAliased.clear();
     }
 
-    // Under mutex: an off-screen clear wrote `range` from `base`. Presented
-    // color or depth storage it overlaps holds neither the presented content
-    // nor a modeled image until a full presented clear.
+    // Caller holds mutex.
     void aliasPresented(std::uint32_t base, const GuestEdramRange& range, const std::string& cause)
     {
         const auto hits = [&](const std::optional<std::uint32_t>& presentedBase, const std::optional<GuestEdramRange>& presentedRange)
@@ -1717,8 +2020,6 @@ struct NativeFrameAssembler::State
         }
     }
 
-    // Under mutex: anything but the covering clear may read or keep the held
-    // writes, so they fail the epoch as the draw before the clear.
     void endPresentedWrites(std::string_view reason)
     {
         auto& held = epoch.presentedWrites;
@@ -1729,8 +2030,6 @@ struct NativeFrameAssembler::State
         held.reset();
     }
 
-    // Under mutex: holds an untiled draw's writes; false, ending the hold,
-    // when they reach another surface than those already held.
     bool holdPresentedWrite(const PresentedWrite& write, const std::string& failure, std::uint64_t mark)
     {
         auto& held = epoch.presentedWrites;
@@ -1755,8 +2054,6 @@ struct NativeFrameAssembler::State
         return true;
     }
 
-    // Only tile-0 predicated whole-screen clear is proven to cover every held
-    // write before tile reads.
     std::string presentedWritesUncovered(const GuestClear& clear) const
     {
         const auto& write = epoch.presentedWrites->write;
@@ -1783,7 +2080,6 @@ struct NativeFrameAssembler::State
         return {};
     }
 
-    // Under mutex: skip mode dropped a clear the frame may depend on.
     void markClearSkipped(const std::string& rejection)
     {
         epoch.clearSkipped = true;
@@ -1791,9 +2087,8 @@ struct NativeFrameAssembler::State
             epoch.firstRejection = rejection;
     }
 
-    // Under mutex: a rejected clear of the presented target leaves the frame
-    // partial in skip mode. While the base is unset, a clear of another decoded
-    // base is held until an operation names the presented base.
+    // While the base is unset, a clear of another decoded base is held until an operation names the
+    // presented base.
     void skipClear(const Target& target, const std::string& detail)
     {
         if (config.mode == NativeDrawMode::Strict)
@@ -1807,16 +2102,12 @@ struct NativeFrameAssembler::State
             epoch.rejectedClears.push_back({ target.edramBase, "clear: " + detail });
     }
 
-    // Under mutex: an undecoded clear could have hit the presented target,
-    // whether or not its base is known, so skip mode marks the frame partial.
     void skipUndecodedClear(const std::string& detail)
     {
         if (config.mode != NativeDrawMode::Strict)
             markClearSkipped("clear: " + detail);
     }
 
-    // Under mutex: the operation that names the presented base also settles
-    // the clears rejected before it.
     void adoptBase(std::uint32_t base)
     {
         const bool unset = !mainBase;
@@ -1834,8 +2125,6 @@ struct NativeFrameAssembler::State
         epoch.rejectedClears.clear();
     }
 
-    // Under mutex: a resolve cleared its source after the copy, to values the
-    // model does not know, so only a later modeled full clear defines it again.
     void clearedByResolve(const Target& target)
     {
         touch(target);
@@ -1878,7 +2167,6 @@ struct NativeFrameAssembler::State
             dropScanouts(std::nullopt, "an unread resolve", tiles);
     }
 
-    // Under mutex: applies the guest writes reported since the last call.
     void applyWrites()
     {
         std::vector<GuestWrite> reported;
@@ -1894,8 +2182,6 @@ struct NativeFrameAssembler::State
             dropScanouts(std::pair{ write.begin, write.end }, std::format("a guest write at {:#010x}", write.begin), true, write.number);
     }
 
-    // Under mutex: arms the guest write notice for a scanout destination and
-    // returns the number guest writes after it exceed.
     std::uint64_t watch(std::uint32_t base, std::uint64_t end)
     {
         std::uint64_t from = 0;
@@ -1908,7 +2194,6 @@ struct NativeFrameAssembler::State
         return from;
     }
 
-    // Under mutex: an operation on `target` ends any other target's content.
     void touch(const Target& target)
     {
         if (!source.target || *source.target != target)
@@ -1954,8 +2239,6 @@ struct NativeFrameAssembler::State
         }
         else
         {
-            // The pair continues index 0's clear of the same set: same tiles,
-            // same color, nothing drawn in between.
             const auto* content = source.target == target && source.initialized ? source.content.get() : nullptr;
             if (!content || !content->tiling || content->clearedSlots != (1U << clear.index) - 1 || !content->draws.empty() ||
                 content->clears.front().colorValue != clear.clear.colorValue || content->tiling->count != clear.tiling.count ||
@@ -1983,8 +2266,6 @@ struct NativeFrameAssembler::State
             source.partial = false;
         source.initialized = true;
         source.content     = std::make_shared<SourceContent>(std::move(next));
-        // The set may alias the presented EDRAM; presented extents are not
-        // decoded, so the next presented work needs a full clear.
         tilingUndefined = depthUndefined = stencilUndefined = true;
         undefinedByScanout                                  = false;
         colorAliased.clear();
@@ -1992,9 +2273,6 @@ struct NativeFrameAssembler::State
         return {};
     }
 
-    // Under mutex: one per-tile resolve of the tiled off-screen MRT source,
-    // which Resolve found modeled and complete. Returns the mark, or zero with
-    // `error` set and the source partial.
     std::uint64_t resolveTile(const GuestTarget& target, const GuestResolveCopy& copy, std::string& error)
     {
         const auto fail = [&](std::string detail)
@@ -2005,10 +2283,9 @@ struct NativeFrameAssembler::State
         };
         if (!source.content->tiling)
             return fail("resolve_source_unmodeled");
-        const auto& content = *source.content;
-        const auto& tiling  = *content.tiling;
-        const auto& entry   = *target.tiling;
-        // 0x8250AC90 predicates tile i's resolves to that tile alone (3 << 2i).
+        const auto&                  content = *source.content;
+        const auto&                  tiling  = *content.tiling;
+        const auto&                  entry   = *target.tiling;
         std::optional<std::uint32_t> tile;
         for (std::uint32_t i = 0; i < tiling.count; ++i)
             if (entry.predicated == 1 && entry.predicateMask == 3U << (2 * i))
@@ -2017,11 +2294,8 @@ struct NativeFrameAssembler::State
         if (!tile || copy.rectX != rect.x0 || copy.rectY != rect.y0 || copy.rectWidth != rect.x1 - rect.x0 || copy.rectHeight != rect.y1 - rect.y0 ||
             copy.destX != rect.x0 || copy.destY != rect.y0)
             return fail(std::format("tiled_resolve_form: tile {} rect {},{},{},{} point {},{} mask {:#x}", tile ? std::to_string(*tile) : std::string("none"), copy.rectX, copy.rectY, copy.rectX + copy.rectWidth, copy.rectY + copy.rectHeight, copy.destX, copy.destY, entry.predicateMask));
-        const auto slot  = target.slot;
-        const bool depth = slot == kGuestDepthSlot;
-        // A tiled single target that a draw overwrote, not cleared: color 0
-        // holds modeled content where that draw covered the whole tile, which
-        // then needs no background from an earlier tile.
+        const auto  slot        = target.slot;
+        const bool  depth       = slot == kGuestDepthSlot;
         const auto& defined     = content.defined;
         const bool  overwritten = !depth && slot == 0 && defined && defined->left <= std::int32_t(rect.x0) && defined->top <= std::int32_t(rect.y0) &&
                                   defined->right >= std::int32_t(rect.x1) && defined->bottom >= std::int32_t(rect.y1);
@@ -2051,7 +2325,6 @@ struct NativeFrameAssembler::State
             (select && target.native.sampleCount == 1) || (depth && (select == 4 || (control & kCopyClearBits))))
             return fail(std::format("resolve_form_unsupported: control {:08X}", control));
         const auto format = NativeRenderFrameSlotFormat(target.native, depth ? 0 : slot);
-        // A k_16_16 tile's clear word has no modeled layout.
         if (!depth && format == NativeDrawReplayTargetFormat::Rg16Snorm)
             return fail("resolve_form_unsupported: tiled k_16_16");
         if (auto full = pendingImagesFull())
@@ -2066,13 +2339,10 @@ struct NativeFrameAssembler::State
         epoch.work.push_back({ mark, {}, target.native, {}, resolved, source.content, slot });
         // 0x8250AC90 issues these inside the predicated bracket it ends at EndTiling.
         notePendingImage(mark, resolved, true);
-        // Recorded resolves keep the content they read.
         if (source.content.use_count() > 1)
             source.content = std::make_shared<SourceContent>(*source.content);
-        auto&      updated = *source.content;
-        const auto next    = *tile + 1;
-        // The clear bits leave the next tile's starting EDRAM; after the last
-        // tile they clear storage nothing models.
+        auto&      updated    = *source.content;
+        const auto next       = *tile + 1;
         const auto background = [&](std::uint32_t backgroundSlot, NativeRenderFramePass::Clear clear)
         {
             clear.rectangle = scissorOf(tiling.rects[next]);
@@ -2107,9 +2377,6 @@ struct NativeFrameAssembler::State
             ++updated.resolvedTile;
             updated.resolvedSlots = 0;
         }
-        // The pass ended: nothing resolves the set again. Only an MRT set
-        // stays bound as an ended set; a presented-shape pass leaves its
-        // EDRAM undefined until full presented clears.
         if (updated.resolvedTile == tiling.count)
         {
             if (target.native.extraColorTargets)
@@ -2119,8 +2386,6 @@ struct NativeFrameAssembler::State
         return mark;
     }
 
-    // A readable, nonpartial Resolve on the presented tiled target supplies one
-    // per-tile image; the first tile starts the source.
     std::uint64_t resolvePresentedTile(const GuestTarget& target, const GuestResolveCopy& copy, std::string& error)
     {
         if (source.initialized)
@@ -2140,7 +2405,6 @@ struct NativeFrameAssembler::State
                                         {
                                             return item.clear && item.sequence == *epoch.tiledClear;
                                         });
-        // A segment already rendered the clear as presented work.
         if (clear == epoch.work.end())
             return fail("tiled_texture_pass_segmented");
         const auto& issued = *epoch.tiledClearTiling;
@@ -2167,13 +2431,14 @@ struct NativeFrameAssembler::State
             if (item.sequence < first)
                 kept.push_back(std::move(item));
             else if (item.sequence > first)
+            {
+                next.needs = std::max(next.needs, item.needs);
                 next.draws.push_back(std::move(item.draw));
+            }
         }
         epoch.work = std::move(kept);
         epoch.tiledClear.reset();
         epoch.tiledClearTiling.reset();
-        // The tiled clear needed no presented work before it, and the rest
-        // left presentation.
         presentedWork   = false;
         tilingUndefined = depthUndefined = stencilUndefined = true;
         colorAliased.clear();
@@ -2235,18 +2500,138 @@ const char* NativeFrameStatusName(NativeFrameStatus status) noexcept
 NativeFrameAssembler::NativeFrameAssembler(NativeFrameAssemblerConfig config)
 : state(std::make_unique<State>())
 {
-    state->config = std::move(config);
+    const SceneInputMutation moved(SceneInputSource::Device);
+    state->config       = std::move(config);
+    state->splitPrepare = state->config.hitDirectAdmit && (state->config.drainHelp || state->config.prepareWorker);
+    if (state->config.hitDirectAdmit)
+    {
+        ReportNativeDrawHitDirect();
+        ReportNativeDrawHitLean();
+    }
+    if (state->config.hitDirectAdmit && (state->config.drainHelp || state->config.prepareWorker) && state->config.prepareAudit)
+        ReportNativeDrawPrepareAudit();
     if (state->config.surfaces)
         state->config.surfaces->SetSettle([owner = state.get()](const ResolveSurfaceLockRanges* locked)
                                           {
                                               owner->settle(locked);
                                           });
+    // Started here, not on first post, so Resolve never creates a thread.
+    if (state->config.eagerFlushThread && state->config.eagerGraphSegments)
+        try
+        {
+            state->flushThread = std::thread([this]
+                                             {
+                                                 std::unique_lock lock(state->flushMutex);
+                                                 for (;;)
+                                                 {
+                                                     state->flushWake.wait(lock, [&]
+                                                                           {
+                                                                               return state->flushStop || state->flushMark || !state->graveyard.empty();
+                                                                           });
+                                                     if (state->flushStop)
+                                                     {
+                                                         state->flushExited = true;
+                                                         state->flushExit.notify_all();
+                                                         return;
+                                                     }
+                                                     const auto mark     = std::exchange(state->flushMark, 0);
+                                                     const auto epoch    = state->flushEpoch;
+                                                     auto       buried   = std::exchange(state->graveyard, {});
+                                                     state->buryingCount = buried.size();
+                                                     lock.unlock();
+                                                     if (mark)
+                                                     {
+                                                         state->count(State::EagerFlushes);
+                                                         try
+                                                         {
+                                                             std::string error;
+                                                             for (bool retry = false, owed = true; owed;)
+                                                             {
+                                                                 owed = false;
+                                                                 flush(mark, error, retry, owed, &epoch);
+                                                             }
+                                                         }
+                                                         catch (...)
+                                                         {
+                                                         }
+                                                     }
+                                                     buried.clear();
+                                                     lock.lock();
+                                                     state->buryingCount = 0;
+                                                 }
+                                             });
+            std::lock_guard lock(state->flushMutex);
+            state->flushRunning = true;
+        }
+        catch (...)
+        {
+            if (state->config.surfaces)
+                state->config.surfaces->SetSettle(nullptr);
+            throw;
+        }
 }
 
 NativeFrameAssembler::~NativeFrameAssembler()
 {
+    const SceneInputMutation moved(SceneInputSource::Device);
+    if (state->flushThread.joinable())
+    {
+        {
+            std::lock_guard lock(state->flushMutex);
+            state->flushStop    = true;
+            state->flushRunning = false;
+        }
+        state->flushWake.notify_all();
+        if (state->config.helperStopping)
+            state->config.helperStopping();
+        state->flushThread.join();
+    }
+    state->graveyard.clear();
     if (state->config.surfaces)
         state->config.surfaces->SetSettle(nullptr);
+}
+
+bool NativeFrameAssembler::StopFlushWorker(std::chrono::steady_clock::time_point deadline)
+{
+    if (!state->flushThread.joinable())
+        return true;
+    std::unique_lock lock(state->flushMutex);
+    state->flushStop    = true;
+    state->flushRunning = false;
+    state->flushWake.notify_all();
+    return state->flushExit.wait_until(lock, deadline, [&]
+                                       {
+                                           return state->flushExited;
+                                       });
+}
+
+NativeFrameAssembler::HeldRelease NativeFrameAssembler::ReleaseHeldImages() noexcept
+{
+    HeldRelease result;
+    try
+    {
+        std::vector<std::uint64_t> marks;
+        {
+            std::lock_guard lock(state->mutex);
+            for (const auto& image : state->pendingImages)
+                if (image.held && !image.taking)
+                    marks.push_back(image.mark);
+        }
+        for (const auto mark : marks)
+        {
+            GuestImageSkipped(mark);
+            ++result.released;
+        }
+        state->imageTaken.notify_all();
+        std::lock_guard lock(state->mutex);
+        result.ok = state->heldImages == 0;
+    }
+    catch (...)
+    {
+        result.ok = false;
+    }
+    result.failedWrites = state->imageFailures();
+    return result;
 }
 
 void NativeFrameAssembler::SetGuestImageWrites(completion::GuestImageWrites writes)
@@ -2278,17 +2663,41 @@ void NativeFrameAssembler::Attach(NativeDrawDispatchConfig& dispatch)
     {
         Recorded(submission, verdict);
     };
+    dispatch.splitWorker = state->config.splitHits;
+    dispatch.hitBegan    = [this](const NativeDrawSubmission& submission, NativeDrawHit& hit)
+    {
+        BeganHit(submission, hit);
+    };
+    dispatch.hitRecorded = [this](const NativeDrawSubmission& submission, NativeDrawHit&, std::optional<NativeDrawReason> verdict)
+    {
+        Recorded(submission, verdict);
+    };
+    if ((state->config.drainHelp || state->config.prepareWorker) && state->config.hitDirectAdmit)
+    {
+        dispatch.drainHelp     = state->config.drainHelp;
+        dispatch.prepareWorker = state->config.prepareWorker;
+        dispatch.hitJoin       = [this](NativeDrawHit& hit, NativeDrawHitPrepared& prepared)
+        {
+            JoinHit(hit, prepared);
+        };
+        dispatch.hitPrepare = [this](const NativeDrawHit& hit, const NativeDrawHitPrepared& prepared, NativeDrawHitResult& out)
+        {
+            PrepareHit(hit, prepared, out);
+        };
+    }
 }
 
 void NativeFrameAssembler::Began(const NativeDrawSubmission& submission) noexcept
 {
-    auto& current     = draft;
-    current           = {};
-    current.owner     = this;
-    current.hook      = submission.hook;
-    current.caller    = submission.caller;
-    current.stack     = submission.stack;
-    current.arguments = submission.arguments;
+    auto& current = draft;
+    if (!draftClean)
+        resetDraft(current);
+    draftClean              = false;
+    current.light.owner     = this;
+    current.light.hook      = submission.hook;
+    current.light.caller    = submission.caller;
+    current.light.stack     = submission.stack;
+    current.light.arguments = submission.arguments;
     try
     {
         std::optional<GuestTiling> tiling;
@@ -2305,7 +2714,7 @@ void NativeFrameAssembler::Began(const NativeDrawSubmission& submission) noexcep
                 tiling = memo->tiling;
                 mapped = memo->mapped;
                 if (memo->decoded)
-                    current.decoded = target.native;
+                    current.light.decoded = target.native;
             }
             else
             {
@@ -2320,34 +2729,33 @@ void NativeFrameAssembler::Began(const NativeDrawSubmission& submission) noexcep
                     complete = complete && readable;
                     return readable;
                 };
-                std::uint32_t rt1 = 0;
-                // The bound set is the draw's target. A reader without the RT1
-                // word decodes RT0 alone, as before sets were decoded.
-                const bool sets = g <= UINT32_MAX - 0x3384 && journal(g + 0x309C, rt1);
+                std::uint32_t rt1  = 0;
+                const bool    sets = g <= UINT32_MAX - 0x3384 && journal(g + 0x309C, rt1);
                 if (sets ? ReadGuestTargetSet(journal, g, 0, target) : ReadGuestTarget(journal, g, 0, target))
                 {
-                    current.decoded = target.native;
-                    mapped          = target.tiling.has_value();
+                    current.light.decoded = target.native;
+                    mapped                = target.tiling.has_value();
                 }
                 if (GuestTiling value; ReadGuestTiling(journal, g, value))
                     tiling = value;
-                // A decode that met an unreadable word is not kept.
                 if (complete)
                 {
                     std::ranges::sort(words);
                     words.erase(std::unique(words.begin(), words.end()), words.end());
-                    memo = TargetDecode{ g, std::move(words), current.decoded.has_value(), mapped, target, tiling };
+                    memo = TargetDecode{ g, std::move(words), current.light.decoded.has_value(), mapped, target, tiling };
                 }
             }
-            current.tiling = tiling;
+            current.light.tiling = tiling;
         }
-        if (current.decoded && !mapped && current.decoded->extraColorTargets)
+        if (current.light.decoded && !mapped && current.light.decoded->extraColorTargets)
         {
             bool ended = false;
+            if (state->config.splitHits)
+                DrainNativeDraws(NativeDrawDrainSite::InlineBuild);
             {
                 std::lock_guard lock(state->mutex);
                 const auto&     set = state->endedSet;
-                ended               = set && sameStorage(set->target.native, *current.decoded) &&
+                ended               = set && sameStorage(set->target.native, *current.light.decoded) &&
                                       std::equal(target.ranges.begin(), target.ranges.begin() + target.colorCount, set->target.ranges.begin());
             }
             if (ended)
@@ -2358,17 +2766,15 @@ void NativeFrameAssembler::Began(const NativeDrawSubmission& submission) noexcep
                 std::uint32_t depthControl = 0, colorMask = 0, modes = 0, sampleControl = 0, sampleAddress = 0;
                 if (!read(g + 0x2934, depthControl) || !read(g + 0x28DC, colorMask) || !read(g + 0x2ABC, modes) ||
                     !read(g + 0x2A48, sampleControl) || !read(g + 0x2A4C, sampleAddress))
-                    current.detail = "ended_set_state_unreadable: set " + targetText(*current.decoded);
+                    current.heavy.detail = "ended_set_state_unreadable: set " + targetText(*current.light.decoded);
                 else if ((depthControl & 7) || (colorMask >> (4 * target.colorCount)))
-                    current.detail = std::format("ended_set_write_unsupported: depth_control {:08X} color_mask {:#x}", depthControl, colorMask);
+                    current.heavy.detail = std::format("ended_set_write_unsupported: depth_control {:08X} color_mask {:#x}", depthControl, colorMask);
                 else if (modes & 0x40004000U)
-                    current.detail = std::format("ended_set_conditional_or_recorded_shader: {:08X}", modes);
+                    current.heavy.detail = std::format("ended_set_conditional_or_recorded_shader: {:08X}", modes);
                 else if (sampleControl != 2 || sampleAddress)
-                    current.detail = std::format("ended_set_query_state: sample_count_ctl {:08X} addr {:08X}", sampleControl, sampleAddress);
+                    current.heavy.detail = std::format("ended_set_query_state: sample_count_ctl {:08X} addr {:08X}", sampleControl, sampleAddress);
                 else
                 {
-                    // The registers bound only attachments; the shaders bound
-                    // every other effect, such as a memory export.
                     NativeDrawShaderWords words;
                     std::string           error;
                     bool                  named = false;
@@ -2381,52 +2787,390 @@ void NativeFrameAssembler::Began(const NativeDrawSubmission& submission) noexcep
                         error = exception.what();
                     }
                     if (!named)
-                        current.detail = error.empty() ? "ended_set_shader_unreadable" : "ended_set_shader_unreadable: " + error;
+                        current.heavy.detail = error.empty() ? "ended_set_shader_unreadable" : "ended_set_shader_unreadable: " + error;
                     else if (std::none_of(kEndedSetForms.begin(), kEndedSetForms.end(), [&](const EndedSetForm& form)
                                           {
                                               return form.hook == submission.hook && form.caller == submission.caller &&
                                                      form.vertex == words.vertex && form.pixel == words.pixel;
                                           }))
-                        current.detail = std::format("ended_set_shader_unpinned: vs {} ps {}", words.vertex, words.pixel);
+                        current.heavy.detail = std::format("ended_set_shader_unpinned: vs {} ps {}", words.vertex, words.pixel);
                     else
                     {
-                        current.admitted      = true;
-                        current.endedSetWrite = true;
+                        current.light.admitted      = true;
+                        current.light.endedSetWrite = true;
                     }
                 }
                 return;
             }
         }
-        current.target = target;
-        current.mapped = mapped;
-        // Its geometry exists only once the caller fills and commits it.
+        current.light.target = target;
+        current.light.mapped = mapped;
         if (NativeDrawDefersToCommit(submission.hook, submission.caller))
         {
-            current.deferred = true;
+            current.light.deferred = true;
             return;
         }
     }
     catch (const std::exception& exception)
     {
-        current.admitted = false;
-        assign(current.detail, exception.what());
+        current.light.admitted = false;
+        assign(current.heavy.detail, exception.what());
         return;
     }
     catch (...)
     {
-        current.admitted = false;
-        assign(current.detail, "frame_draw_builder_failed");
+        current.light.admitted = false;
+        assign(current.heavy.detail, "frame_draw_builder_failed");
         return;
     }
+
+    struct HitMode
+    {
+        explicit HitMode(NativeDrawHitMode mode) noexcept
+        {
+            nativeDrawHitSlot.mode = mode;
+        }
+
+        ~HitMode()
+        {
+            nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+        }
+    } hitModeScope{ hitMode() };
+
+    DrawProfileMark(DrawProfileStage::Target);
     build(submission);
+}
+
+NativeDrawHitMode NativeFrameAssembler::hitMode() const noexcept
+{
+    return !state->config.splitHits                                                                ? NativeDrawHitMode::Off
+           : !state->config.surfaces                                                               ? NativeDrawHitMode::Alias
+           : !state->config.readTarget || (state->config.coverage && !state->config.coverageWords) ? NativeDrawHitMode::Unsupported
+                                                                                                   : NativeDrawHitMode::On;
+}
+
+NativeFrameAssembler::LaneBegin NativeFrameAssembler::BeginLane(const NativeDrawSubmission& submission) noexcept
+{
+    auto& current = draft;
+    if (!draftClean)
+        return LaneBegin::Draft;
+    if (hitMode() != NativeDrawHitMode::On || !state->config.build)
+        return LaneBegin::Mode;
+    const auto& memo = targetDecode;
+    if (!memo || memo->g != submission.Graphics() || !wordsUnchangedByRange(memo->words, state->config.readTarget, state->config.viewTarget, state->config.viewTargetDirect))
+        return LaneBegin::Target;
+    if (memo->decoded && !memo->mapped && memo->target.native.extraColorTargets)
+        return LaneBegin::EndedSet;
+    draftClean              = false;
+    current.light.owner     = this;
+    current.light.hook      = submission.hook;
+    current.light.caller    = submission.caller;
+    current.light.stack     = submission.stack;
+    current.light.arguments = submission.arguments;
+    if (memo->decoded)
+        current.light.decoded = memo->target.native;
+    current.light.tiling    = memo->tiling;
+    current.light.target    = memo->target;
+    current.light.mapped    = memo->mapped;
+    current.light.building  = true;
+    current.light.depthView = false;
+    current.light.needs     = 0;
+    return LaneBegin::Ready;
+}
+
+bool NativeFrameAssembler::LaneDecoded() const noexcept
+{
+    return draft.light.decoded.has_value();
+}
+
+void NativeFrameAssembler::ReplayLaneQueries(const SceneQueryCounts& counts) noexcept
+{
+    if (counts.depthViews)
+        draft.light.depthView = true;
+    if (const auto& surfaces = state->config.surfaces)
+    {
+        for (std::uint32_t i = 0; i < counts.hits; ++i)
+            surfaces->CountLookup(true);
+        for (std::uint32_t i = 0; i < counts.depthViews; ++i)
+            surfaces->CountDepthView();
+        for (std::uint32_t i = 0; i < counts.misses; ++i)
+            surfaces->CountLookup(false);
+        for (std::uint32_t i = 0; i < counts.pending; ++i)
+            surfaces->CountPending();
+        for (std::size_t kind = 0; kind < counts.missKinds.size(); ++kind)
+            for (std::uint32_t i = 0; i < counts.missKinds[kind]; ++i)
+                surfaces->CountMiss(static_cast<NativeResolvedTextureMiss>(kind));
+    }
+    if (state->config.timing)
+        for (std::size_t kind = 0; kind < counts.missKinds.size() && kind < state->aliasMisses.size(); ++kind)
+            if (counts.missKinds[kind])
+                LeanAdd(state->aliasMisses[kind], counts.missKinds[kind]);
+}
+
+void NativeFrameAssembler::AbandonLane() noexcept
+{
+    spendDraft(draft);
+    draftClean = true;
+}
+
+bool NativeFrameAssembler::FinishLane(NativeDrawHit& hit, const NativeDrawSubmission& submission) noexcept
+{
+    auto& current = draft;
+    try
+    {
+        captureHitTail(hit, submission, true);
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        DiscardNativeDrawHit();
+        current.light.admitted = false;
+        assign(current.heavy.detail, exception.what());
+    }
+    catch (...)
+    {
+        DiscardNativeDrawHit();
+        current.light.admitted = false;
+        assign(current.heavy.detail, "frame_draw_builder_failed");
+    }
+    current.light.building = false;
+    current.heavy.draw     = {};
+    return false;
+}
+
+void NativeFrameAssembler::RejectLane() noexcept
+{
+    auto& current = draft;
+    DiscardNativeDrawHit();
+    current.light.admitted = false;
+    assign(current.heavy.detail, "frame_draw_builder_failed");
+    current.light.building = false;
+    current.heavy.draw     = {};
+}
+
+void NativeFrameAssembler::BeganHit(const NativeDrawSubmission& submission, NativeDrawHit& hit) noexcept
+{
+    auto& current = draft;
+    if (!draftClean)
+        resetDraft(current);
+    draftClean              = false;
+    current.light.owner     = this;
+    current.light.hook      = submission.hook;
+    current.light.caller    = submission.caller;
+    current.light.stack     = submission.stack;
+    current.light.arguments = submission.arguments;
+    const auto& begin       = hit.begin;
+    current.light.decoded   = begin.decoded;
+    current.light.tiling    = begin.tiling;
+    current.light.target    = begin.target;
+    current.light.mapped    = begin.mapped;
+    current.light.depthView = begin.depthView;
+    current.light.needs     = begin.needs;
+    try
+    {
+        if (state->splitPrepare) [[unlikely]]
+            beganSplitHit(hit);
+        else if (state->config.hitDirectAdmit)
+            admitHit(hit);
+        else
+            FinishHit(hit.block, current.heavy.draw, current.heavy.detail, hit.delta);
+        current.light.admitted = true;
+        const auto g           = submission.Graphics();
+        settle(submission, [&](std::uint32_t address, std::uint32_t& word)
+               {
+                   return hit.ReadGuestWord(g, address, word);
+               },
+               true);
+        if (hit.missed)
+        {
+            current.light.admitted = false;
+            current.heavy.detail   = std::format("split_word_missing: {:08X}", *hit.missed);
+            current.heavy.dropRecipe();
+        }
+    }
+    catch (const std::exception& exception)
+    {
+        current.light.admitted = false;
+        assign(current.heavy.detail, exception.what());
+        current.heavy.dropRecipe();
+        if (dynamic_cast<const HitSequenceError*>(&exception) && hit.delta)
+            hit.delta->producer.Break();
+    }
+    catch (...)
+    {
+        current.light.admitted = false;
+        assign(current.heavy.detail, "frame_draw_builder_failed");
+        current.heavy.dropRecipe();
+    }
+}
+
+void NativeFrameAssembler::beganSplitHit(NativeDrawHit& hit)
+{
+    if (auto* const prepared = CurrentNativeDrawHitPrepared(); prepared && prepared->joined)
+    {
+        // The hit joined its chain already; one not prepared yet is prepared here, never joined again.
+        if (!prepared->Answer().done)
+        {
+            prepared->fromHelper = false;
+            prepared->result.Reset();
+            PrepareHit(hit, *prepared, prepared->result);
+        }
+        takePrepared(hit, *prepared);
+    }
+    else
+        admitHit(hit);
+}
+
+void NativeFrameAssembler::admitHit(NativeDrawHit& hit)
+{
+    auto&       heavy = draft.heavy;
+    std::string error;
+    bool        leaned = false;
+    if (!AdmitHitLean(hit.block, heavy.detail, hit.delta, heavy.admitted, heavy.refused, error, leaned))
+    {
+        RebuildHit(hit.block, heavy.draw, heavy.detail, hit.delta);
+        return;
+    }
+    CountNativeDrawHitDirect(NativeDrawHitDirectCount::Admit);
+    verifyDirect(hit, leaned, nullptr);
+}
+
+void NativeFrameAssembler::verifyDirect(NativeDrawHit& hit, bool leaned, const NativeDrawHitPrepared* prepared)
+{
+    auto&      heavy    = draft.heavy;
+    const auto interval = state->config.hitDirectAdmitVerify;
+    if (!interval || ++state->directHits % interval)
+        return;
+    try
+    {
+        NativeDrawReplayRecipe built;
+        std::string            builtDetail;
+        if (prepared && prepared->joined)
+            RebuildJoinedHit(hit.block, prepared->imaged ? prepared->image.data() : nullptr, built, builtDetail);
+        else
+            RebuildHit(hit.block, built, builtDetail, hit.delta);
+        if (verifyPerturbForTest.load(std::memory_order_relaxed))
+            built.vertexConstants.at(1) ^= 0x5A;
+        auto existing = shareDraw(std::move(built));
+        bool same     = heavy.detail == builtDetail && bool(heavy.admitted) == bool(existing.admitted) && !NativeRecipeDifference(heavy.recipe(), existing.recipe());
+        if (same && leaned)
+            same = !NativeDrawReplayAdmissionDifference(*heavy.admitted, *existing.admitted);
+        CountNativeDrawHitDirect(NativeDrawHitDirectCount::Verified);
+        if (same)
+            return;
+        CountNativeDrawHitDirect(NativeDrawHitDirectCount::Mismatch);
+        heavy.detail   = std::move(builtDetail);
+        heavy.admitted = std::move(existing.admitted);
+        heavy.refused  = std::move(existing.raw);
+    }
+    catch (...)
+    {
+    }
+}
+
+void NativeFrameAssembler::JoinHit(NativeDrawHit& hit, NativeDrawHitPrepared& prepared) noexcept
+{
+    prepared.joined = true;
+    try
+    {
+        prepared.imaged = guest_d3d::JoinHit(hit.block, hit.delta, prepared.image, prepared.sequenceError);
+    }
+    catch (...)
+    {
+        prepared.joinFailure = std::current_exception();
+    }
+}
+
+bool NativeFrameAssembler::admitJoined(const NativeDrawHit& hit, const NativeDrawHitPrepared& prepared, std::string& detail, std::shared_ptr<const NativeDrawReplayAdmission>& admission, std::shared_ptr<const NativeDrawReplayRecipe>& refused, bool& leaned, std::unique_ptr<NativeDrawReplayRecipe>& rebuilt, bool offTurn) const
+{
+    const auto* joined = prepared.imaged ? prepared.image.data() : nullptr;
+    std::string error;
+    leaned = false;
+    if (AdmitJoinedHitLean(hit.block, joined, detail, admission, refused, error, leaned, offTurn))
+        return true;
+    rebuilt = std::make_unique<NativeDrawReplayRecipe>();
+    RebuildJoinedHit(hit.block, joined, *rebuilt, detail);
+    return false;
+}
+
+void NativeFrameAssembler::PrepareHit(const NativeDrawHit& hit, const NativeDrawHitPrepared& prepared, NativeDrawHitResult& out) noexcept
+{
+    try
+    {
+        if (prepared.sequenceError)
+            throw HitSequenceError("scene_hit_sequence");
+        if (prepared.joinFailure)
+            std::rethrow_exception(prepared.joinFailure);
+        if (out.helped && prepareFailForTest.load(std::memory_order_relaxed) > 0 && prepareFailForTest.fetch_sub(1) > 0) [[unlikely]]
+            throw std::bad_alloc();
+        out.admitted = admitJoined(hit, prepared, out.detail, out.admission, out.refused, out.leaned, out.rebuilt, out.helped || out.early);
+        if (out.helped && preparePerturbForTest.load(std::memory_order_relaxed) && preparePerturbForTest.exchange(false)) [[unlikely]]
+            out.detail += '~';
+    }
+    catch (...)
+    {
+        if (out.helped || out.early)
+        {
+            out.Reset();
+            return;
+        }
+        out.failure = std::current_exception();
+    }
+    out.done = true;
+}
+
+void NativeFrameAssembler::takePrepared(NativeDrawHit& hit, NativeDrawHitPrepared& block)
+{
+    auto& heavy    = draft.heavy;
+    auto& prepared = block.Answer();
+    if (prepared.failure)
+        std::rethrow_exception(prepared.failure);
+    const auto audit = state->config.prepareAudit;
+    if (prepared.helped && audit && !(++state->offWorkerHits % audit))
+    {
+        std::string                                      detail;
+        std::shared_ptr<const NativeDrawReplayAdmission> admission;
+        std::shared_ptr<const NativeDrawReplayRecipe>    refused;
+        std::unique_ptr<NativeDrawReplayRecipe>          rebuilt;
+        bool                                             leaned   = false;
+        const bool                                       admitted = admitJoined(hit, block, detail, admission, refused, leaned, rebuilt);
+        bool                                             same     = admitted == prepared.admitted && detail == prepared.detail && bool(admission) == bool(prepared.admission) && bool(refused) == bool(prepared.refused);
+        if (same && admission)
+            same = !NativeRecipeDifference(admission->Recipe(), prepared.admission->Recipe()) && !NativeDrawReplayAdmissionDifference(*admission, *prepared.admission);
+        if (same && refused)
+            same = !NativeRecipeDifference(*refused, *prepared.refused);
+        if (same && rebuilt)
+            same = !NativeRecipeDifference(*rebuilt, *prepared.rebuilt);
+        CountNativeDrawPrepareAudit(NativeDrawPrepareAuditCount::Audited);
+        if (!same)
+        {
+            CountNativeDrawPrepareAudit(NativeDrawPrepareAuditCount::Mismatch);
+            prepared.admitted  = admitted;
+            prepared.detail    = std::move(detail);
+            prepared.admission = std::move(admission);
+            prepared.refused   = std::move(refused);
+            prepared.rebuilt   = std::move(rebuilt);
+            prepared.leaned    = leaned;
+        }
+    }
+    heavy.detail.swap(prepared.detail);
+    if (!prepared.admitted)
+    {
+        heavy.draw = std::move(*prepared.rebuilt);
+        return;
+    }
+    heavy.admitted = std::move(prepared.admission);
+    heavy.refused  = std::move(prepared.refused);
+    CountNativeDrawHitDirect(NativeDrawHitDirectCount::Admit);
+    verifyDirect(hit, prepared.leaned, &block);
 }
 
 void NativeFrameAssembler::Committed(const NativeDrawSubmission& submission) noexcept
 {
     auto& current = draft;
-    if (!current.Matches(this, submission) || !current.deferred)
+    if (!current.Matches(this, submission) || !current.light.deferred)
         return;
-    current.deferred = false;
+    current.light.deferred = false;
     build(submission);
 }
 
@@ -2435,38 +3179,344 @@ void NativeFrameAssembler::build(const NativeDrawSubmission& submission) noexcep
     auto& current = draft;
     try
     {
-        const auto& read   = state->config.readTarget;
-        const auto  g      = submission.Graphics();
-        const auto& target = current.target;
-        const auto& tiling = current.tiling;
-        const bool  mapped = current.mapped;
         if (!state->config.build)
             return;
 
-        // ResolvedTexture binds only for the draw this build makes.
         struct Building
         {
             Draft& draft;
 
             ~Building()
             {
-                draft.building = false;
+                draft.light.building = false;
             }
         } building{ current };
 
-        current.building  = true;
-        current.depthView = false;
-        current.admitted  = state->config.build(submission, current.draw, current.detail);
-        if (current.depthView && state->config.surfaces)
-            state->config.surfaces->NoteDepthConsumer(current.draw.pixelShaderHash, submission.caller);
-        if (current.admitted && !fitsTarget(current.draw))
+        current.light.building  = true;
+        current.light.depthView = false;
+        current.light.needs     = 0;
+        UiHitAdmissionScope uiHit(state->config.uiFastAdmission);
+        current.light.admitted = state->config.build(submission, current.heavy.draw, current.heavy.detail);
+        draftClean             = false;
+        if (auto admission = uiHit.Take())
+            current.heavy.admitted = std::move(admission);
+        if (auto* const hit = PendingNativeDrawHit())
         {
-            current.admitted = false;
-            current.detail   = "frame_target_mismatch: draw_form " + targetText(NativeRenderFrameDrawTarget(current.draw));
+            try
+            {
+                captureHitTail(*hit, submission);
+                ResolveUiHitStage(true);
+                DrawProfileMark(DrawProfileStage::Settle);
+                return;
+            }
+            catch (...)
+            {
+                // A UI table hit (native_ui_hit_split) whose capture fails is built and settled inline, so the inline
+                // checks decide it in their order.
+                if (submission.hook == NativeDrawHook::IndexedBuffer)
+                    throw;
+                DrainNativeDrawHits();
+                if (const auto hook = uiFallbackHookForTest.load(std::memory_order_relaxed))
+                    hook();
+                RebuildHit(hit->block, current.heavy.draw, current.heavy.detail, nullptr);
+                DiscardNativeDrawHit();
+                ResolveUiHitStage(false);
+            }
         }
-        else if (current.admitted)
+        if (current.light.depthView && state->config.surfaces)
+            state->config.surfaces->NoteDepthConsumer(current.heavy.recipe().pixelShaderHash, submission.caller);
+        DrainNativeDrawHits();
+        if (UiHitSplitCompareEnabled()) [[unlikely]]
+            settleChecked(submission, TakeUiHitCheck(submission));
+        else
+            settle(submission, state->config.readTarget, false);
+        DrawProfileMark(DrawProfileStage::Settle);
+        return;
+    }
+    catch (const std::exception& exception)
+    {
+        DiscardNativeDrawHit();
+        DropUiHitCheck();
+        ResolveUiHitStage(false);
+        current.light.admitted = false;
+        assign(current.heavy.detail, exception.what());
+    }
+    catch (...)
+    {
+        DiscardNativeDrawHit();
+        DropUiHitCheck();
+        ResolveUiHitStage(false);
+        current.light.admitted = false;
+        assign(current.heavy.detail, "frame_draw_builder_failed");
+    }
+    if (!current.light.admitted)
+        current.heavy.dropRecipe();
+}
+
+void NativeFrameAssembler::captureHitTail(NativeDrawHit& hit, const NativeDrawSubmission& submission, bool lane)
+{
+    auto& current = draft;
+    captureHitBegin(hit, lane);
+    const auto& recipe = *hit.block.plan->native;
+    if (current.light.depthView && state->config.surfaces)
+    {
+        auto& surfaces = *state->config.surfaces;
+        if (!lane)
+            surfaces.NoteDepthConsumer(recipe.pixelShaderHash, submission.caller);
+        else
+            NoteSceneLaneMemo(SceneLaneMemo::DepthConsumer, !surfaces.NoteDepthConsumerAgain(recipe.pixelShaderHash, submission.caller));
+    }
+    if (lane)
+        spendLaneDraft(current);
+    else
+        spendDraft(current);
+    draftClean = true;
+}
+
+void NativeFrameAssembler::captureHitBegin(NativeDrawHit& hit, bool lane)
+{
+    const auto& current = draft;
+    auto&       begin   = hit.begin;
+    begin               = {};
+    begin.decoded       = current.light.decoded;
+    begin.tiling        = current.light.tiling;
+    begin.target        = current.light.target;
+    begin.mapped        = current.light.mapped;
+    begin.depthView     = current.light.depthView;
+    begin.needs         = current.light.needs;
+    const auto& recipe  = *hit.block.plan->native;
+    if (const auto& read = state->config.readTarget;
+        read && (recipe.depth.enabled || recipe.stencil.enabled || (hit.block.guestWords[HitGuestWordIndex(0x2934)] & 5)))
+    {
+        begin.depthCaptured = true;
+        begin.depthSurface  = hit.block.guestWords[HitGuestWordIndex(0x30A8)];
+        if (begin.depthSurface && begin.depthSurface <= UINT32_MAX - 0x28)
         {
-            const auto                   shape = NativeRenderFrameDrawTarget(current.draw);
+            // The three words lie in one 16-byte range, which the lane reads as one view. A range that is not
+            // viewable as a whole, as one across a page the guest has not committed, reads word by word, as the chain does.
+            constexpr std::uint32_t kFirst = std::ranges::min(kHitDepthWords), kLast = std::ranges::max(kHitDepthWords);
+            static_assert(kLast - kFirst + 4 <= 16);
+            bool viewed = false;
+            if (lane && state->config.viewTarget)
+            {
+                const auto                    direct = state->config.viewTargetDirect;
+                std::span<const std::uint8_t> bytes;
+                try
+                {
+                    bytes = direct ? direct(begin.depthSurface + kFirst, 16) : state->config.viewTarget(begin.depthSurface + kFirst, 16);
+                }
+                catch (...)
+                {
+                    bytes = {};
+                }
+                if (bytes.size() == 16)
+                {
+                    for (std::size_t i = 0; i < kHitDepthWords.size(); ++i)
+                    {
+                        const auto* at      = bytes.data() + (kHitDepthWords[i] - kFirst);
+                        begin.depthWords[i] = (std::uint32_t(at[0]) << 24) | (std::uint32_t(at[1]) << 16) | (std::uint32_t(at[2]) << 8) | at[3];
+                    }
+                    viewed = true;
+                }
+            }
+            if (lane)
+                NoteSceneLaneMemo(SceneLaneMemo::DepthView, viewed);
+            if (!viewed)
+                for (std::size_t i = 0; i < kHitDepthWords.size(); ++i)
+                    if (std::uint32_t word = 0; read(begin.depthSurface + kHitDepthWords[i], word))
+                        begin.depthWords[i] = word;
+        }
+    }
+}
+
+namespace
+{
+
+bool sameTiling(const GuestTiling& a, const GuestTiling& b) noexcept
+{
+    return a.flags == b.flags && a.count == b.count && a.rects == b.rects && a.screenWidth == b.screenWidth && a.screenHeight == b.screenHeight && a.saved == b.saved &&
+           a.predicateMask == b.predicateMask && a.predicated == b.predicated;
+}
+
+bool sameTiling(const std::optional<GuestTiling>& a, const std::optional<GuestTiling>& b) noexcept
+{
+    return a.has_value() == b.has_value() && (!a || sameTiling(*a, *b));
+}
+
+bool sameTarget(const GuestTarget& a, const GuestTarget& b) noexcept
+{
+    return a.native == b.native && a.surface == b.surface && a.colorInfo == b.colorInfo && a.surfaceInfo == b.surfaceInfo && a.surfaceWidth == b.surfaceWidth &&
+           a.surfaceHeight == b.surfaceHeight && a.surfacePitch == b.surfacePitch && sameTiling(a.tiling, b.tiling) && a.slot == b.slot && a.colorCount == b.colorCount &&
+           a.surfaces == b.surfaces && a.ranges == b.ranges;
+}
+
+bool sameDepth(const GuestDepthSurface& a, const GuestDepthSurface& b) noexcept
+{
+    return a.surface == b.surface && a.depthInfo == b.depthInfo && a.edramBase == b.edramBase && a.width == b.width && a.height == b.height && a.sampleCount == b.sampleCount &&
+           a.tiled == b.tiled && a.range == b.range && a.pitch == b.pitch;
+}
+
+bool sameWrite(const std::optional<PresentedWrite>& a, const std::optional<PresentedWrite>& b) noexcept
+{
+    return a.has_value() == b.has_value() &&
+           (!a || (a->surface == b->surface && a->range == b->range && a->right == b->right && a->bottom == b->bottom && a->depth.has_value() == b->depth.has_value() &&
+                   (!a->depth || sameDepth(*a->depth, *b->depth))));
+}
+
+bool sameRect(const std::optional<NativeDrawReplayScissor>& a, const std::optional<NativeDrawReplayScissor>& b) noexcept
+{
+    return a.has_value() == b.has_value() && (!a || (a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom));
+}
+
+bool sameBegin(const NativeDrawHitBegin& begin, const DraftLight& light) noexcept
+{
+    return begin.decoded == light.decoded && sameTiling(begin.tiling, light.tiling) && sameTarget(begin.target, light.target) && begin.mapped == light.mapped &&
+           begin.depthView == light.depthView && begin.needs == light.needs;
+}
+
+bool sameSettle(const DraftLight& a, const DraftHeavy& x, const DraftLight& b, const DraftHeavy& y) noexcept
+{
+    return a.admitted == b.admitted && x.detail == y.detail && a.route == b.route && a.depthBase == b.depthBase && sameWrite(a.presentedWrite, b.presentedWrite) &&
+           x.presentedWriteRefusal == y.presentedWriteRefusal && sameRect(a.overwrite, b.overwrite) && sameTiling(a.overwriteTiling, b.overwriteTiling);
+}
+
+} // namespace
+
+void NativeFrameAssembler::settleChecked(const NativeDrawSubmission& submission, std::shared_ptr<UiHitCheck> check) noexcept
+{
+    auto&       current = draft;
+    const auto& live    = state->config.readTarget;
+    if (!check || !live)
+    {
+        settle(submission, live, false);
+        return;
+    }
+    PostUiHitCheck(check, current.heavy.recipe(), current.heavy.detail);
+    const auto                   g     = submission.Graphics();
+    const DraftLight             light = current.light;
+    std::optional<NativeDrawHit> captured;
+    std::optional<DraftHeavy>    heavy;
+    std::optional<DraftLight>    workerLight;
+    std::optional<DraftHeavy>    workerHeavy;
+    bool                         same = true;
+    try
+    {
+        captured.emplace();
+        captured->block = UiHitCheckBlock(*check);
+        captureHitBegin(*captured, false);
+    }
+    catch (...)
+    {
+        NoteUiHitCapture(false);
+        settle(submission, live, false);
+        return;
+    }
+    try
+    {
+        if (uiCheckPerturbForTest.load(std::memory_order_relaxed))
+            captured->begin.target.surface ^= 0x1000;
+        same = sameBegin(captured->begin, light);
+        heavy.emplace(current.heavy);
+        const auto& begin          = captured->begin;
+        current.light.decoded      = begin.decoded;
+        current.light.tiling       = begin.tiling;
+        current.light.target       = begin.target;
+        current.light.mapped       = begin.mapped;
+        current.light.depthView    = begin.depthView;
+        current.light.needs        = begin.needs;
+        const GuestWordReader held = [&](std::uint32_t address, std::uint32_t& word)
+        {
+            return captured->ReadGuestWord(g, address, word);
+        };
+        settle(submission, held, true);
+        if (captured->missed)
+        {
+            current.light.admitted = false;
+            current.heavy.detail   = std::format("split_word_missing: {:08X}", *captured->missed);
+        }
+        workerLight.emplace(current.light);
+        workerHeavy.emplace(std::move(current.heavy));
+    }
+    catch (...)
+    {
+        same = false;
+        workerLight.reset();
+    }
+    current.light = light;
+    if (heavy)
+    {
+        static_assert(std::is_nothrow_move_constructible_v<DraftHeavy>);
+        std::destroy_at(&current.heavy);
+        std::construct_at(&current.heavy, std::move(*heavy));
+    }
+    if (!workerLight)
+    {
+        settle(submission, live, false);
+        NoteUiHitWordCheck(false);
+        return;
+    }
+    try
+    {
+        const GuestWordReader compared = [&](std::uint32_t address, std::uint32_t& word)
+        {
+            const bool    read  = live(address, word);
+            std::uint32_t other = 0;
+            const bool    had   = captured->ReadGuestWord(g, address, other);
+            same &= read == had && (!read || other == word);
+            return read;
+        };
+        settle(submission, compared, false);
+    }
+    catch (...)
+    {
+        settle(submission, live, false);
+        NoteUiHitWordCheck(false);
+        return;
+    }
+    same &= sameSettle(current.light, current.heavy, *workerLight, *workerHeavy);
+    try
+    {
+        if (state->config.coverage && state->config.coverageWords)
+        {
+            const auto& draw = current.heavy.recipe();
+            const auto  rect = [&](const std::optional<NativeFrameDrawCover>& cover) -> std::optional<NativeDrawReplayScissor>
+            {
+                if (!cover)
+                    return std::nullopt;
+                return overwrittenRect(draw, *cover);
+            };
+            const GuestWordReader held = [&](std::uint32_t address, std::uint32_t& word)
+            {
+                return captured->ReadGuestWord(g, address, word);
+            };
+            same &= sameRect(rect(state->config.coverage(submission, draw)), rect(state->config.coverageWords(draw, g, held)));
+        }
+    }
+    catch (...)
+    {
+        same = false;
+    }
+    NoteUiHitWordCheck(same);
+}
+
+void NativeFrameAssembler::settle(const NativeDrawSubmission& submission, const GuestWordReader& read, bool captured) noexcept
+{
+    auto&       current = draft;
+    const auto& draw    = current.heavy.recipe();
+    try
+    {
+        const auto  g      = submission.Graphics();
+        const auto& target = current.light.target;
+        const auto& tiling = current.light.tiling;
+        const bool  mapped = current.light.mapped;
+        if (current.light.admitted && !fitsTarget(draw))
+        {
+            current.light.admitted = false;
+            current.heavy.detail   = "frame_target_mismatch: draw_form " + targetText(NativeRenderFrameDrawTarget(draw));
+        }
+        else if (current.light.admitted)
+        {
+            const auto                   shape = NativeRenderFrameDrawTarget(draw);
             std::optional<std::uint32_t> mainBase;
             bool                         undefined = false;
             {
@@ -2474,47 +3524,38 @@ void NativeFrameAssembler::build(const NativeDrawSubmission& submission) noexcep
                 mainBase  = state->mainBase;
                 undefined = state->tilingUndefined && state->undefinedByScanout;
             }
-            // Presented-shape draws keep their prior single-target route;
-            // off-screen or MRT draws require decoded targets.
-            if (current.decoded && sameShape(*current.decoded, shape))
-                current.route = current.decoded;
-            else if ((current.decoded && current.decoded->extraColorTargets) || !presentable(shape))
+            if (current.light.decoded && sameShape(*current.light.decoded, shape))
+                current.light.route = current.light.decoded;
+            else if ((current.light.decoded && current.light.decoded->extraColorTargets) || !presentable(shape))
             {
-                current.admitted = false;
-                current.detail   = current.decoded ? std::format("frame_target_mismatch: decoded {} draw {}", targetText(*current.decoded), targetText(shape))
-                                                   : "draw_target_unreadable: draw " + targetText(shape);
+                current.light.admitted = false;
+                current.heavy.detail   = current.light.decoded ? std::format("frame_target_mismatch: decoded {} draw {}", targetText(*current.light.decoded), targetText(shape))
+                                                               : "draw_target_unreadable: draw " + targetText(shape);
             }
-            // A readable decode elsewhere means the guest draws into another
-            // target, so the presented target would get a draw it never had.
-            // While no base is set, the first decode names the presented one.
-            else if (current.decoded && mainBase && current.decoded->edramBase != *mainBase)
+            // A readable decode elsewhere means the guest draws into another target; while no base is set, the
+            // first decode names the presented one.
+            else if (current.light.decoded && mainBase && current.light.decoded->edramBase != *mainBase)
             {
-                current.admitted = false;
-                current.detail   = std::format("frame_target_mismatch: presented base {:03X} decoded {}", *mainBase, targetText(*current.decoded));
+                current.light.admitted = false;
+                current.heavy.detail   = std::format("frame_target_mismatch: presented base {:03X} decoded {}", *mainBase, targetText(*current.light.decoded));
             }
-            // Unread predicate or layout words leave the draw's tile coverage
-            // unproven, and a depth-disabled draw would pass without them.
-            if (current.admitted && state->config.readTarget && !tiling)
+            if (current.light.admitted && state->config.readTarget && !tiling)
             {
-                current.admitted = false;
-                current.detail   = "draw_tiling_unreadable: draw " + targetText(shape);
+                current.light.admitted = false;
+                current.heavy.detail   = "draw_tiling_unreadable: draw " + targetText(shape);
             }
-            // The host renders the logical frame once, so a draw limited to
-            // some tiles would land on all of them.
-            else if (current.admitted && tiling && !coversEveryTile(*tiling))
+            else if (current.light.admitted && tiling && !coversEveryTile(*tiling))
             {
-                current.admitted = false;
-                current.detail   = std::format("draw_predicated {:#x}", tiling->predicateMask);
+                current.light.admitted = false;
+                current.heavy.detail   = std::format("draw_predicated {:#x}", tiling->predicateMask);
             }
-            // Depth work must hit the depth surface its pass holds: the
-            // presented one, or the one the off-screen source was cleared with.
-            if (current.admitted && (current.draw.depth.enabled || current.draw.stencil.enabled))
+            if (current.light.admitted && (draw.depth.enabled || draw.stencil.enabled))
             {
                 GuestDepthSurface depth;
-                if (!tiling || !ReadGuestDepthSurface(state->config.readTarget, submission.Graphics(), *tiling, depth))
+                if (!tiling || !ReadGuestDepthSurface(read, g, *tiling, depth))
                 {
-                    current.admitted = false;
-                    current.detail   = "draw_depth_unreadable: draw " + targetText(shape);
+                    current.light.admitted = false;
+                    current.heavy.detail   = "draw_depth_unreadable: draw " + targetText(shape);
                 }
                 else
                 {
@@ -2523,75 +3564,71 @@ void NativeFrameAssembler::build(const NativeDrawSubmission& submission) noexcep
                     const bool      matches = (mapped == depth.tiled) && depth.width == shape.width && depth.height == shape.height &&
                                               depth.sampleCount == shape.sampleCount &&
                                               (presentable(shape) ? state->mainDepthBase == depth.edramBase
-                                                                  : !source.initialized || source.target != current.route ||
+                                                                  : !source.initialized || source.target != current.light.route ||
                                                                         source.content->depthEdramBase == depth.edramBase);
                     // The host starts an off-screen pass's depth at the far
                     // clear, so a test needs the planes its clear defined.
-                    const auto* content   = !presentable(shape) && source.initialized && source.target == current.route ? source.content.get() : nullptr;
-                    const bool  undefined = content && ((current.draw.depth.enabled && current.draw.depth.compare != 8 && !content->depthDefined) ||
-                                                        (current.draw.stencil.enabled && !content->stencilDefined));
+                    const auto* content   = !presentable(shape) && source.initialized && source.target == current.light.route ? source.content.get() : nullptr;
+                    const bool  undefined = content && ((draw.depth.enabled && draw.depth.compare != 8 && !content->depthDefined) ||
+                                                        (draw.stencil.enabled && !content->stencilDefined));
                     if (matches && undefined)
                     {
-                        current.admitted = false;
-                        current.detail   = std::format("offscreen_depth_undefined: depth {:03X} draw {}", depth.edramBase, targetText(shape));
+                        current.light.admitted = false;
+                        current.heavy.detail   = std::format("offscreen_depth_undefined: depth {:03X} draw {}", depth.edramBase, targetText(shape));
                     }
                     else if (!matches)
                     {
-                        current.admitted = false;
-                        current.detail   = std::format("frame_depth_target_mismatch: depth {:03X} {}x{}x{}{} presented depth {} draw {}",
-                                                       depth.edramBase,
-                                                       depth.width,
-                                                       depth.height,
-                                                       depth.sampleCount,
-                                                       depth.tiled ? " tiled" : "",
-                                                       state->mainDepthBase ? std::format("{:03X}", *state->mainDepthBase) : std::string("none"),
-                                                       targetText(shape));
+                        current.light.admitted = false;
+                        current.heavy.detail   = std::format("frame_depth_target_mismatch: depth {:03X} {}x{}x{}{} presented depth {} draw {}",
+                                                             depth.edramBase,
+                                                             depth.width,
+                                                             depth.height,
+                                                             depth.sampleCount,
+                                                             depth.tiled ? " tiled" : "",
+                                                             state->mainDepthBase ? std::format("{:03X}", *state->mainDepthBase) : std::string("none"),
+                                                             targetText(shape));
                     }
                     else
-                        current.depthBase = depth.edramBase;
+                        current.light.depthBase = depth.edramBase;
                 }
             }
-            // Recorded holds such a draw for the next clear to cover.
-            if (current.admitted && undefined && current.decoded && !mapped && tiling && !tiling->Active() && !tiling->predicated)
+            if (current.light.admitted && undefined && current.light.decoded && !mapped && tiling && !tiling->Active() && !tiling->predicated)
             {
                 PresentedWrite write;
-                current.presentedWriteRefusal = boundPresentedWrite(read, g, target, *tiling, write);
-                if (current.presentedWriteRefusal.empty())
-                    current.presentedWrite = write;
+                current.heavy.presentedWriteRefusal = boundPresentedWrite(read, g, target, *tiling, write);
+                if (current.heavy.presentedWriteRefusal.empty())
+                    current.light.presentedWrite = write;
             }
-            // Recorded lets such a draw define an uncleared off-screen target.
-            // A tiled pass (K17) draws once per tile, so the draw stands for
-            // the logical target only when its tiles cover that screen.
-            const bool tiledTarget = mapped && tiling && tiling->Maps() && tilesCoverScreen(*tiling) && current.route &&
-                                     !current.route->extraColorTargets && tiling->screenWidth == current.route->width &&
-                                     tiling->screenHeight == current.route->height;
-            if (current.admitted && current.route && !presentable(*current.route) && (!mapped || tiledTarget) && state->config.coverage)
-                if (const auto covered = state->config.coverage(submission, current.draw))
+            const bool tiledTarget = mapped && tiling && tiling->Maps() && tilesCoverScreen(*tiling) && current.light.route &&
+                                     !current.light.route->extraColorTargets && tiling->screenWidth == current.light.route->width &&
+                                     tiling->screenHeight == current.light.route->height;
+            if (current.light.admitted && current.light.route && !presentable(*current.light.route) && (!mapped || tiledTarget) && state->config.coverage)
+                if (const auto covered = captured ? state->config.coverageWords(draw, g, read) : state->config.coverage(submission, draw))
                 {
-                    current.overwrite = overwrittenRect(current.draw, *covered);
-                    if (current.overwrite && mapped)
-                        current.overwriteTiling = tiling;
+                    current.light.overwrite = overwrittenRect(draw, *covered);
+                    if (current.light.overwrite && mapped)
+                        current.light.overwriteTiling = tiling;
                 }
         }
     }
     catch (const std::exception& exception)
     {
-        current.admitted = false;
-        assign(current.detail, exception.what());
+        current.light.admitted = false;
+        assign(current.heavy.detail, exception.what());
     }
     catch (...)
     {
-        current.admitted = false;
-        assign(current.detail, "frame_draw_builder_failed");
+        current.light.admitted = false;
+        assign(current.heavy.detail, "frame_draw_builder_failed");
     }
-    if (!current.admitted)
-        current.draw = {};
+    if (!current.light.admitted)
+        current.heavy.dropRecipe();
 }
 
 std::optional<NativeDrawReason> NativeFrameAssembler::Admit(const NativeDrawSubmission& submission) const noexcept
 {
     const auto& current = draft;
-    if (current.Matches(this, submission) && current.admitted)
+    if (current.Matches(this, submission) && current.light.admitted)
         return std::nullopt;
     return NativeDrawReason::NoNativeRoute;
 }
@@ -2601,8 +3638,34 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
     std::uint64_t mark    = 0;
     auto&         current = draft;
     const bool    matched = current.Matches(this, submission);
+    const bool    direct  = matched && current.heavy.direct();
+    bool          carried = false, sourced = false;
     try
     {
+        // Admission reads only the draft's recipe, so it runs outside the lock.
+        std::optional<SharedDraw> shared;
+        std::exception_ptr        unshared;
+        if (matched && !verdict && current.light.admitted && !current.light.endedSetWrite)
+        {
+            try
+            {
+                if (direct)
+                    shared = SharedDraw{ std::move(current.heavy.admitted), std::move(current.heavy.refused) };
+                else
+                    shared = shareDraw(std::move(current.heavy.draw));
+            }
+            catch (...)
+            {
+                unshared = std::current_exception();
+            }
+        }
+        const auto& drawn = shared ? shared->recipe() : current.heavy.draw;
+        const auto  take  = [&]
+        {
+            if (!shared)
+                std::rethrow_exception(unshared);
+            return std::move(*shared);
+        };
         std::lock_guard lock(state->mutex);
         auto&           epoch = state->epoch;
         ++epoch.coverage.attempted;
@@ -2615,53 +3678,48 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
         epoch.lastSequence  = std::max(epoch.lastSequence, mark);
         const auto describe = [&](const std::string& reason)
         {
-            return std::format("{} from {:#010x}: {}{}{}", NativeDrawHookName(submission.hook), submission.caller, reason, matched && !current.detail.empty() ? "; " : "", matched ? current.detail : std::string{});
+            return std::format("{} from {:#010x}: {}{}{}", NativeDrawHookName(submission.hook), submission.caller, reason, matched && !current.heavy.detail.empty() ? "; " : "", matched ? current.heavy.detail : std::string{});
         };
-        // Any draw but another bounded untiled one ends held writes first,
-        // so the failure names the draw that may read or keep them.
         bool       held = false;
         const auto then = [&]
         {
             return std::format("then {} from {:#010x}", NativeDrawHookName(submission.hook), submission.caller);
         };
-        if (epoch.presentedWrites && !(matched && !verdict && current.admitted && current.presentedWrite))
+        if (epoch.presentedWrites && !(matched && !verdict && current.light.admitted && current.light.presentedWrite))
             state->endPresentedWrites(then());
-        // The guest thread that drew it, which a sequencer's record is not.
         const auto thread = submission.thread != std::thread::id{} ? submission.thread : std::this_thread::get_id();
         if (!epoch.thread)
             epoch.thread = thread;
         else if (*epoch.thread != thread && epoch.failure.empty())
             epoch.failure = describe("second_draw_thread: " + threadName(*epoch.thread) + " and " + threadName(thread));
-        // Backstop for a record that arrives after its swap closed the epoch.
         if (submission.sequence <= state->closedSequence && epoch.failure.empty())
             epoch.failure = describe("draw_crossed_swap");
         if (!verdict)
         {
             ++epoch.coverage.admitted;
-            if (matched && current.admitted && current.endedSetWrite)
+            if (matched && current.light.admitted && current.light.endedSetWrite)
             {
                 // Dead color writes: a later resolve of this storage finds no
                 // modeled source, and presented work after the MRT pass already
                 // needs full color and depth clears (tilingUndefined, depthUndefined, stencilUndefined).
-                const auto& target = *current.decoded;
+                const auto& target = *current.light.decoded;
                 if (state->scanoutFrozen(target) && epoch.failure.empty())
                     epoch.failure = describe("tiled_scanout_in_progress: ended set " + targetText(target));
                 state->touch(target);
                 state->source.partial = true;
             }
-            else if (matched && current.admitted)
+            else if (matched && current.light.admitted)
             {
-                const auto target = current.route.value_or(Target{ kOutputWidth, kOutputHeight, 4, NativeDrawReplayTargetFormat::Rgba8, state->mainBase.value_or(current.decoded ? current.decoded->edramBase : 0) });
+                const auto target = current.light.route.value_or(Target{ kOutputWidth, kOutputHeight, 4, NativeDrawReplayTargetFormat::Rgba8, state->mainBase.value_or(current.light.decoded ? current.light.decoded->edramBase : 0) });
                 if (state->config.observeDraw && state->diagnosticDraws < 4)
                 {
                     const auto ordinal = ++state->diagnosticDraws;
                     try
                     {
-                        state->config.observeDraw(ordinal, submission, current.draw);
+                        state->config.observeDraw(ordinal, submission, drawn);
                     }
                     catch (...)
                     {
-                        // Diagnostics must not change admission or completion.
                     }
                 }
                 state->touch(target);
@@ -2671,54 +3729,49 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
                 // frame after it was copied. Any attachment of a set may alias it.
                 if (state->scanoutFrozen(target) && epoch.failure.empty() &&
                     (target.extraColorTargets || state->presented(target) || state->scannedOut(target.edramBase) ||
-                     (current.depthBase && state->scannedOut(*current.depthBase))))
+                     (current.light.depthBase && state->scannedOut(*current.light.depthBase))))
                     epoch.failure = describe("tiled_scanout_in_progress: target " + targetText(target));
                 if (presentable(target))
                 {
                     // Gamebryo tiled frame begins at 0x8250F988; 0x8250B168
                     // clears tile 0 only for nonzero mode, so prior EDRAM may
                     // show.
-                    const auto extras      = std::span(current.draw.extraTargets).first(std::min<std::size_t>(current.draw.extraTargetCount, current.draw.extraTargets.size()));
-                    const bool writesColor = (current.draw.blend.writeMask & 0xF) != 0 ||
+                    const auto extras      = std::span(drawn.extraTargets).first(std::min<std::size_t>(drawn.extraTargetCount, drawn.extraTargets.size()));
+                    const bool writesColor = (drawn.blend.writeMask & 0xF) != 0 ||
                                              std::ranges::any_of(extras, [](const NativeDrawReplayExtraTarget& extra)
                                                                  {
                                                                      return (extra.blend.writeMask & 0xF) != 0;
                                                                  });
                     if (state->tilingUndefined && writesColor && epoch.failure.empty())
                     {
-                        const auto& tiling  = current.tiling;
+                        const auto& tiling  = current.light.tiling;
                         auto        failure = describe(!state->colorAliased.empty() && !state->undefinedByScanout ? "presented_edram_aliased: " + state->colorAliased + " target " + targetText(target)
                                                        : !state->undefinedByScanout                               ? "tiled_target_uncleared: target " + targetText(target)
                                                        : !tiling                                                  ? std::string("presented_draw_before_clear: tiling unread")
                                                        : !tiling->Active()                                        ? std::string("presented_draw_before_clear: untiled")
                                                                                                                   : std::format("presented_draw_before_clear: tiles {} predicated {} mask {:#x}", tiling->count, tiling->predicated, tiling->predicateMask));
-                        // A dead write: the frame's tiled clear may still
-                        // overwrite it before any tile reads it (Clear).
-                        if (current.presentedWrite && state->holdPresentedWrite(*current.presentedWrite, failure, mark))
+                        if (current.light.presentedWrite && state->holdPresentedWrite(*current.light.presentedWrite, failure, mark))
                             held = true;
                         else if (epoch.failure.empty())
-                            epoch.failure = current.presentedWriteRefusal.empty() ? failure : failure + "; dead_write_unproven: " + current.presentedWriteRefusal;
+                            epoch.failure = current.heavy.presentedWriteRefusal.empty() ? failure : failure + "; dead_write_unproven: " + current.heavy.presentedWriteRefusal;
                     }
-                    // A decoded draw needs only the planes it uses: a depth
-                    // test or write needs depth, an enabled stencil needs stencil.
-                    else if (current.depthBase && epoch.failure.empty() &&
-                             (current.decoded ? (current.draw.depth.enabled && state->depthUndefined) || (current.draw.stencil.enabled && state->stencilUndefined)
-                                              : state->depthUndefined || state->stencilUndefined))
-                        epoch.failure = describe(std::format("{}: depth {:03X} target {}", state->depthAliased.empty() ? "tiled_depth_uncleared" : "presented_edram_aliased: " + state->depthAliased, *current.depthBase, targetText(target)));
+                    else if (current.light.depthBase && epoch.failure.empty() &&
+                             (current.light.decoded ? (drawn.depth.enabled && state->depthUndefined) || (drawn.stencil.enabled && state->stencilUndefined)
+                                                    : state->depthUndefined || state->stencilUndefined))
+                        epoch.failure = describe(std::format("{}: depth {:03X} target {}", state->depthAliased.empty() ? "tiled_depth_uncleared" : "presented_edram_aliased: " + state->depthAliased, *current.light.depthBase, targetText(target)));
                     if (!held)
                     {
-                        // An undecoded draw says nothing about the base.
-                        if (current.decoded)
+                        if (current.light.decoded)
                             state->adoptBase(target.edramBase);
-                        epoch.work.push_back({ mark, shareDraw(std::move(current.draw)), state->presentedPass(target) });
-                        state->presentedWork = true;
+                        epoch.work.push_back({ mark, take(), state->presentedPass(target) });
+                        epoch.work.back().needs = current.light.needs;
+                        carried                 = current.light.needs != 0;
+                        state->presentedWork    = true;
                     }
                 }
                 else if (source.initialized)
                 {
                     const auto& content = *source.content;
-                    // A tiled MRT pass draws once every slot is cleared and
-                    // before its first resolve, which starts the tile replay.
                     if (content.tiling && !content.defined && content.clearedSlots != (1U << (target.extraColorTargets + 1)) - 1)
                     {
                         if (epoch.failure.empty())
@@ -2729,26 +3782,24 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
                         if (epoch.failure.empty())
                             epoch.failure = describe(std::format("tiled_source_resolving: tile {} slots {:#x} target {}", content.resolvedTile, content.resolvedSlots, targetText(target)));
                     }
-                    // Resolves already recorded keep the content they read.
                     if (source.content.use_count() > 1)
                         source.content = std::make_shared<SourceContent>(*source.content);
-                    source.content->draws.push_back(shareDraw(std::move(current.draw)));
+                    source.content->draws.push_back(take());
+                    source.content->needs = std::max(source.content->needs, current.light.needs);
+                    sourced               = current.light.needs != 0;
                 }
-                else if (current.overwrite)
+                else if (current.light.overwrite)
                 {
-                    // Its overwrite defines the uncleared target within the
-                    // rectangle, whatever skipped work left there.
                     SourceContent content;
                     content.lineage = state->newLineage();
-                    content.draws.push_back(shareDraw(std::move(current.draw)));
-                    content.defined    = current.overwrite;
-                    content.tiling     = current.overwriteTiling;
+                    content.draws.push_back(take());
+                    content.needs      = current.light.needs;
+                    sourced            = current.light.needs != 0;
+                    content.defined    = current.light.overwrite;
+                    content.tiling     = current.light.overwriteTiling;
                     source.initialized = true;
                     source.partial     = false;
                     source.content     = std::make_shared<SourceContent>(std::move(content));
-                    // A tiled pass's storage may alias the presented EDRAM, as
-                    // a tiled MRT pass's may: the next presented work needs a
-                    // full clear.
                     if (content.tiling)
                     {
                         state->tilingUndefined    = true;
@@ -2756,22 +3807,18 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
                         state->colorAliased.clear();
                     }
                 }
-                // Any other off-screen draw over unmodeled content can never
-                // be resolved, so it has no host work.
             }
             else if (epoch.failure.empty())
                 epoch.failure = describe("admitted_without_native_draw");
         }
         else
         {
-            // The dropped draw still wrote its target on the guest.
-            if (matched && current.decoded)
-                state->touch(*current.decoded);
+            if (matched && current.light.decoded)
+                state->touch(*current.light.decoded);
             state->source.partial = true;
             if (state->config.mode != NativeDrawMode::Strict)
             {
                 ++epoch.coverage.skipped[static_cast<std::size_t>(*verdict)];
-                // Census mode skips every refusal; the ledger logs its form.
                 if (!rasterOnly(*verdict) && state->config.mode == NativeDrawMode::Skip)
                 {
                     if (epoch.failure.empty())
@@ -2792,7 +3839,6 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
     }
     catch (...)
     {
-        // A lost record must still fail the frame rather than vanish from it.
         try
         {
             std::lock_guard lock(state->mutex);
@@ -2804,20 +3850,44 @@ std::uint64_t NativeFrameAssembler::Recorded(const NativeDrawSubmission& submiss
         {
         }
     }
+    if (carried)
+        state->count(State::ReservedPresented);
+    else if (sourced)
+        state->count(State::ReservedSource);
+    else if (matched && current.light.needs)
+    {
+        try
+        {
+            state->count(State::ReserveGuard);
+            FlushThrough(current.light.needs);
+        }
+        catch (...)
+        {
+        }
+    }
     if (matched)
     {
         if (refusal && verdict)
         {
             try
             {
-                *refusal = current.detail;
+                *refusal = current.heavy.detail;
             }
             catch (...)
             {
-                // Diagnostics must not change the record.
             }
         }
-        current = {};
+        if (direct)
+        {
+            current.heavy.detail.clear();
+            current.heavy.presentedWriteRefusal.clear();
+            current.heavy.admitted.reset();
+            current.heavy.refused.reset();
+            spendDraft(current);
+        }
+        else
+            resetDraft(current);
+        draftClean = true;
     }
     return mark;
 }
@@ -2848,7 +3918,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     {
         return rejectFormed(detail + " (" + clearText(clear) + ")");
     };
-    // A clear of the presented target that no skip can drop.
     const auto refuse = [&](std::string detail)
     {
         detail += " (" + clearText(clear) + ")";
@@ -2856,8 +3925,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
             epoch.failure = detail;
         return rejectFormed(std::move(detail));
     };
-    // The guest overwrote the held writes whether or not this clear is
-    // modeled below; they never reach a resolve.
     if (epoch.presentedWrites)
     {
         if (const auto gap = state->presentedWritesUncovered(clear); gap.empty())
@@ -2873,17 +3940,12 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     const bool  ended     = state->endedDepth(clear);
     if (!ended)
         state->endedSet.reset();
-    // Tile 0 was already scanned out, so a clear of the presented color or
-    // depth EDRAM, in any shape or form and through either attachment, changes
-    // the guest frame after the copy. Any attachment of a set may alias it.
     if (state->scanoutFrozen(target) &&
         (target.extraColorTargets || state->presented(target) || (clear.clear.color && state->scannedOut(target.edramBase)) ||
          (clear.depth && (clear.clear.depth || clear.clear.stencil) && state->scannedOut(clear.depth->edramBase))))
         return refuse("tiled_scanout_in_progress");
     if (ended)
     {
-        // Loading depth is cleared before batches and never read; aliased
-        // presented depth stays undefined until full clears.
         if (clear.predicate || (clear.flags & ~0x30U) || clear.clear.color)
         {
             state->endedSet.reset();
@@ -2901,11 +3963,9 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     {
         if (const auto form = tiledClearForm(clear); !form.empty())
             return reject("clear_form_unsupported: " + form);
-        // Tile 1 skips this clear but replays the presented work before it.
         if (presentable(target) && state->presentedWork)
             return reject("clear_form_unsupported: tiled_clear_after_work");
     }
-    // A depth clear stands for the logical frame only when every tile runs it.
     else if (clear.predicate && depthOnly)
         return reject(std::format("clear_form_unsupported: depth_clear_predicated {:#x}", clear.tiling.predicateMask));
     else if (clear.predicate)
@@ -2926,8 +3986,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     std::optional<Target> work;
     if (depthOnly)
     {
-        // Only the presented target's own depth surface is modeled. No pass
-        // holds another one, and a clear-only depth pass has no known consumer.
         if (state->failure || (clear.flags & ~0x30U) || clear.clear.color || !clear.depth)
             return reject("clear_form_unsupported: depth_only " + failed({ { state->failure.has_value(), "after_failure" },
                                                                            { (clear.flags & ~0x30U) != 0, "flags" },
@@ -2935,8 +3993,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
                                                                            { !clear.depth, "no_depth_surface" } }));
         if (!presentable(target) || !state->mainBase || state->mainDepthBase != clear.depth->edramBase)
             return reject(std::format("depth_clear_target_unmodeled: {:03X}", clear.depth->edramBase));
-        // Whole-depth clears cover the presented surface; stencil-only clears
-        // cover the logical rectangle on every tile.
         const bool whole = !rect.left && !rect.top && rect.right == static_cast<std::int32_t>(kOutputWidth) && rect.bottom == static_cast<std::int32_t>(kOutputHeight);
         if (!whole && (clear.clear.depth || !clear.clear.stencil))
             return reject(std::format("clear_form_unsupported: depth_clear_rect {},{},{},{}", rect.left, rect.top, rect.right, rect.bottom));
@@ -2951,14 +4007,11 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
                                { !wholeTarget && !originRect, "rect" } }));
     else if ((clear.clear.depth || clear.clear.stencil) && !clear.depth)
         return reject("clear_form_unsupported: depth_surface_undecoded");
-    // The host replays k_2_10_10_10 and k_16_16 targets without a depth surface.
     else if ((clear.clear.depth || clear.clear.stencil) && target.format != NativeDrawReplayTargetFormat::Rgba8)
         return reject("clear_form_unsupported: depth_clear_packed_target");
     else if (presentable(target))
     {
         work = state->presentedPass(target);
-        // The clear covers the whole target, so a fresh pass on a new depth
-        // surface loses nothing the model keeps.
         if (clear.depth)
             work->depthEdramBase = clear.depth->edramBase;
     }
@@ -2972,9 +4025,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     pass.target.depthEdramBase = work ? work->depthEdramBase : depthBase;
     pass.presented             = work.has_value();
     pass.clears.push_back(value);
-    // Only producer frames replay off-screen content, and they admit the
-    // signed target the presented prefix refuses; the clear's own checks
-    // do not depend on the format.
     if (!work && pass.target.format == NativeDrawReplayTargetFormat::Rg16Snorm)
         pass.target.format = NativeDrawReplayTargetFormat::Rgba8;
     validation.passes.push_back(std::move(pass));
@@ -2988,8 +4038,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     auto& source       = state->source;
     if (depthOnly)
     {
-        // Depth alone leaves the presented color as it was. A full clear
-        // defines its planes; a stencil rectangle defines nothing whole.
         if (!rect.left && !rect.top && rect.right == static_cast<std::int32_t>(kOutputWidth) && rect.bottom == static_cast<std::int32_t>(kOutputHeight))
             state->definePresentedDepth(clear.clear.depth, clear.clear.stencil);
         state->touch(Target{ kOutputWidth, kOutputHeight, 4, NativeDrawReplayTargetFormat::Rgba8, *state->mainBase });
@@ -3001,7 +4049,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     source.partial = false;
     if (work)
     {
-        // A tiled texture pass over the presented EDRAM ends here.
         source.initialized = false;
         source.content.reset();
         state->adoptBase(target.edramBase);
@@ -3029,9 +4076,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
     }
     else
     {
-        // Off-screen content is replayed by each resolve that reads it. The
-        // host clears the same rectangle, and resolves must lie inside it:
-        // depth, stencil and color outside it stay as the guest left them.
         source.initialized             = true;
         source.content                 = std::make_shared<SourceContent>(SourceContent{ { value }, {}, depthBase });
         source.content->lineage        = state->newLineage();
@@ -3039,8 +4083,6 @@ std::uint64_t NativeFrameAssembler::Clear(const GuestClear& clear, std::string& 
         source.content->stencilDefined = clear.depth && clear.clear.stencil;
         if (!depthOnly && !wholeTarget)
             source.content->defined = rect;
-        // Only the tiles the rectangle touches change; a tiled or
-        // pitchless surface counts as its whole range.
         const auto cause   = "off-screen clear " + targetText(target);
         const auto touched = [&](const GuestEdramRange& range, std::uint32_t pitch, std::uint32_t samples, bool tiled)
         {
@@ -3084,13 +4126,9 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
     partial                   = !frontbuffer && reads && source.partial;
 
     state->endPresentedWrites("then resolve");
-    // The guest wrote the destination whatever the verdict below; a modeled
-    // scanout records its own form below. A frontbuffer tile continues the
-    // open tiled scanout or fails the epoch.
     state->applyWrites();
     state->dropScanouts(&copy, !(frontbuffer && target.tiling));
 
-    // A resolve that records no surface entry still wrote the destination.
     struct SurfaceOverwrite
     {
         NativeFrameAssembler::State& state;
@@ -3120,14 +4158,9 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
         }
     };
 
-    // Tiled scanout clear bits initialize EDRAM only for the next tile; swap
-    // uses them as that tile's background. Uncleared guard applies to target
-    // afterward; off-screen tiles use next-tile backgrounds too.
     const bool tiled = frontbuffer && target.tiling;
     ClearAfter clearAfter{ *state, native, !tiled && !(!frontbuffer && target.tiling) && (copy.copyControl & kCopyClearBits) != 0 };
 
-    // The presented target is a swap's frame or, under predicated tiling, a
-    // tiled texture pass whose per-tile resolves make textures.
     const bool presentedTiles = !frontbuffer && presentable(native) && target.tiling;
     if (!state->failure && !frontbuffer && presentable(native) && !presentedTiles)
     {
@@ -3167,21 +4200,35 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
     if (frontbuffer && state->tilingUndefined && (!tiled || !epoch.tiled))
         return refuse((state->colorAliased.empty() || state->undefinedByScanout ? std::string("tiled_target_uncleared") : "presented_edram_aliased: " + state->colorAliased) + " (" +
                       copyText(target, copy) + ")");
-    // Submit graph segments before guest image reads so GPU work overlaps guest
-    // execution. Each tile retains the content it read, so cuts between tiles
-    // are self-contained; unready sources leave resolve submission to the read.
     const auto submitsEagerly = [&](std::uint64_t mark)
     {
         return mark && !frontbuffer && state->config.resolveGraph && state->config.eagerGraphSegments && state->config.completion && !epoch.work.empty() &&
-               epoch.work.back().sequence == mark && state->graphable(epoch.work.back()) && state->config.completion->ReadyForSegment();
+               epoch.work.back().sequence == mark &&
+               (state->graphable(epoch.work.back()) || (state->flushThread.joinable() && epoch.work.back().source)) && state->config.completion->ReadyForSegment();
     };
-    // Runs the cut unlocked, as a read's flush does; clearAfter is settled first.
     const auto submitted = [&](std::uint64_t mark)
     {
         if (submitsEagerly(mark))
         {
+            const auto epochs   = state->epochs;
+            const bool terminal = !state->graphable(epoch.work.back());
             lock.unlock();
-            (void)FlushThrough(mark);
+            if (state->flushThread.joinable())
+            {
+                {
+                    std::lock_guard post(state->flushMutex);
+                    state->flushMark   = std::max(state->flushMark, mark);
+                    state->flushEpoch  = epochs;
+                    state->postedMark  = state->postedEpoch == epochs ? std::max(state->postedMark, mark) : mark;
+                    state->postedEpoch = epochs;
+                }
+                state->flushWake.notify_one();
+                state->count(State::EagerPosted);
+                if (terminal)
+                    state->count(State::EagerTerminalPosted);
+            }
+            else
+                (void)FlushThrough(mark);
         }
         return mark;
     };
@@ -3193,16 +4240,12 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
         return refuse(std::format("resolve_frontbuffer_dest_unsupported: {:08X}", copy.destInfo));
     if (frontbuffer && copy.destPitch != kScanoutDestPitch)
         return refuse(std::format("resolve_frontbuffer_pitch_unsupported: {:08X}", copy.destPitch));
-    // An untiled scanout replaces the frontbuffer's form, so it must be the
-    // whole presented frame resolved as the host presents it.
     if (frontbuffer && !tiled &&
         (copy.rectX || copy.rectY || copy.rectWidth != kOutputWidth || copy.rectHeight != kOutputHeight || copy.destX || copy.destY ||
          (copy.copyControl & ~kCopyClearBits) != kScanoutControl))
         return refuse(std::format("resolve_frontbuffer_form: rect {},{},{},{} point {},{} control {:08X}", copy.rectX, copy.rectY, copy.rectX + copy.rectWidth, copy.rectY + copy.rectHeight, copy.destX, copy.destY, copy.copyControl));
     if (tiled)
     {
-        // Each tile copies its own rectangle to the same place in the
-        // frontbuffer; together they scan out the logical target once.
         if (!epoch.tiled)
         {
             const auto end = resolveDestEnd(copy);
@@ -3210,7 +4253,6 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
         }
         auto&      scanout = *epoch.tiled;
         const auto index   = scanout.received;
-        // One scanout has one form; separate scanouts may differ.
         if (copy.destBase != scanout.destBase || copy.destInfo != scanout.destInfo)
             return refuse(std::format("resolve_frontbuffer_dest_mismatch: tile {} {:08X} at {:08X} after {:08X} at {:08X}", index, copy.destInfo, copy.destBase, scanout.destInfo, scanout.destBase));
         if (scanout.target != native || scanout.tiling.count != target.tiling->count || scanout.tiling.rects != target.tiling->rects ||
@@ -3218,7 +4260,6 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
             return refuse(std::format("tiled_scanout_form: tile {} of {}", index, target.tiling->count));
         const auto& rect = scanout.tiling.rects[index];
         const bool  last = index + 1 == scanout.tiling.count;
-        // 0x8250AC90 predicates tile i's resolve to that tile alone (3 << 2i).
         if (target.tiling->predicated != 1 || target.tiling->predicateMask != 3U << (2 * index))
             return refuse(std::format("tiled_scanout_form: tile {} predicate {} mask {:#x}", index, target.tiling->predicated, target.tiling->predicateMask));
         if (copy.rectX != rect.x0 || copy.rectY != rect.y0 || copy.rectWidth != rect.x1 - rect.x0 || copy.rectHeight != rect.y1 - rect.y0 ||
@@ -3227,21 +4268,16 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
             return refuse(std::format("tiled_scanout_form: tile {} rect {},{},{},{} point {},{} control {:08X}", index, copy.rectX, copy.rectY, copy.rectX + copy.rectWidth, copy.rectY + copy.rectHeight, copy.destX, copy.destY, copy.copyControl));
         if (!last)
         {
-            // Every tile renders into the same EDRAM, so the next tile starts
-            // from this resolve's clear, which spans only this tile's extent.
             const auto& next = scanout.tiling.rects[index + 1];
             if (next.x1 - next.x0 > rect.x1 - rect.x0 || next.y1 - next.y0 > rect.y1 - rect.y0)
                 return refuse(std::format("tiled_background_extent: tile {} is {}x{}, tile {} cleared {}x{}", index + 1, next.x1 - next.x0, next.y1 - next.y0, index, rect.x1 - rect.x0, rect.y1 - rect.y0));
             scanout.backgrounds.push_back(scanoutClear(copy, next));
         }
         ++scanout.received;
-        // The clear bits also cleared the presented depth for the next tile.
         state->tilingUndefined = state->depthUndefined = state->stencilUndefined = true;
         state->undefinedByScanout                                                = true;
         state->depthAliased.clear();
     }
-    // Off-screen modeling admits only one copied supported surface inside
-    // modeled content without clear bits; other forms name a refusal.
     auto resolved = copy;
     if (!frontbuffer)
     {
@@ -3283,10 +4319,7 @@ std::uint64_t NativeFrameAssembler::Resolve(const GuestTarget& target, const Gue
     }
     else
     {
-        // A scanout resolve is host-only; its clear bits drop the source above.
         state->touch(native);
-        // Only the last tile completes a tiled scanout; the swap checks the
-        // rest. A complete scanout replaces the frontbuffer's form.
         if (!tiled || epoch.tiled->received == epoch.tiled->tiling.count)
         {
             epoch.frontbuffer = true;
@@ -3315,8 +4348,6 @@ completion::GuestImageTake NativeFrameAssembler::TakeGuestImage(std::uint64_t ma
         return { std::nullopt, "no_completion_source", false };
     if (state->config.surfaces && state->writesGate())
         return takeHeld(mark);
-    // A read that finds the source's image gone waits for this take, which
-    // keeps a copy laid over guest memory until the ledger reports it written.
     const auto pending = [&](auto&& apply)
     {
         std::lock_guard lock(state->mutex);
@@ -3371,7 +4402,6 @@ completion::GuestImageTake NativeFrameAssembler::takeHeld(std::uint64_t mark)
     {
         take = state->config.completion->HoldGuestImage(mark, held);
         {
-            // With the registry's answer, so a settle after an ending sees this hold.
             std::lock_guard lock(state->mutex);
             const auto      found = find();
             decision              = surfaces.Holds(mark);
@@ -3380,9 +4410,6 @@ completion::GuestImageTake NativeFrameAssembler::takeHeld(std::uint64_t mark)
             const bool dropped    = found != state->pendingImages.end() && (found->dropped || std::ranges::find(dropping, mark) != dropping.end());
             if (dropped && !take.closing && take.error.empty())
             {
-                // Dropped before this take: guest memory no longer needs the
-                // image, so it ends here unencoded, as a settle's drop does,
-                // and the ledger counts its record applied.
                 state->pendingImageEnded(*found);
                 state->pendingImages.erase(found);
                 take      = {};
@@ -3390,7 +4417,7 @@ completion::GuestImageTake NativeFrameAssembler::takeHeld(std::uint64_t mark)
             }
             else if (found != state->pendingImages.end())
             {
-                if (held && decision == ResolveSurfaceHold::Hold && state->heldImages < kHeldImages && state->heldBytes + bytes <= kHeldBytes)
+                if (held && decision == ResolveSurfaceHold::Hold && state->heldImages < state->config.heldImageLimit)
                 {
                     found->held      = std::move(held);
                     found->heldBytes = bytes;
@@ -3426,8 +4453,6 @@ completion::GuestImageTake NativeFrameAssembler::takeHeld(std::uint64_t mark)
                                                  },
                                                  writing);
             }
-            // One that fails to encode ends as skipped, failing the session
-            // outside census mode, as a failed write does; the rest land.
             auto takes = state->encodeClaimed(claimed);
             for (std::size_t i = 0; i < claimed.size(); ++i)
             {
@@ -3437,6 +4462,7 @@ completion::GuestImageTake NativeFrameAssembler::takeHeld(std::uint64_t mark)
                     continue;
                 }
                 {
+                    state->failImage(claimed[i].mark);
                     std::lock_guard lock(state->mutex);
                     if (!state->failure && state->config.mode != NativeDrawMode::Census)
                         state->failure = std::format("held_image_unwritten: op mark {}: {}", claimed[i].mark, takes[i].error);
@@ -3474,9 +4500,16 @@ void NativeFrameAssembler::GuestImageWritten(std::uint64_t mark)
     state->imageEnded(mark, true);
 }
 
+void NativeFrameAssembler::BindGuestImageDebt(std::shared_ptr<completion::GuestImageDebt> debt)
+{
+    // Start allows one ledger per service, so a live binding is kept and a second is refused.
+    std::lock_guard lock(state->imageDebtMutex);
+    if (state->imageDebt.expired())
+        state->imageDebt = debt;
+}
+
 void NativeFrameAssembler::GuestImageSkipped(std::uint64_t mark)
 {
-    // Guest memory keeps its old bytes; reads stop waiting for the image.
     state->imageEnded(mark, false);
 }
 
@@ -3487,19 +4520,49 @@ NativeResolveGraphStats NativeFrameAssembler::ResolveGraphStats() const noexcept
         return state->graphCounts[which].load(std::memory_order_relaxed);
     };
     NativeResolveGraphStats stats;
-    stats.continuations = read(State::Continuation);
-    stats.replays       = read(State::Replay);
-    stats.notReady      = read(State::NotReady);
-    stats.signed16      = read(State::Signed16);
-    stats.noSource      = read(State::NoSource);
-    stats.swapBatch     = read(State::SwapBatch);
+    stats.continuations                 = read(State::Continuation);
+    stats.replays                       = read(State::Replay);
+    stats.notReady                      = read(State::NotReady);
+    stats.signed16                      = read(State::Signed16);
+    stats.noSource                      = read(State::NoSource);
+    stats.swapBatch                     = read(State::SwapBatch);
+    stats.eagerPosted                   = read(State::EagerPosted);
+    stats.eagerFlushes                  = read(State::EagerFlushes);
+    stats.lookupFlushUnposted           = read(State::LookupFlushUnposted);
+    stats.lookupFlushPosted             = read(State::LookupFlushPosted);
+    stats.lookupFlushNs                 = read(State::LookupFlushNs);
+    stats.eagerTerminalPosted           = read(State::EagerTerminalPosted);
+    stats.lookupFlushPresentedSingle    = read(State::LookupFlushPresentedSingle);
+    stats.lookupFlushPresentedAssembled = read(State::LookupFlushPresentedAssembled);
+    stats.lookupFlushOtherSingle        = read(State::LookupFlushOtherSingle);
+    stats.lookupFlushOtherAssembled     = read(State::LookupFlushOtherAssembled);
+    stats.reserved                      = read(State::Reserved);
+    stats.reservedPresented             = read(State::ReservedPresented);
+    stats.reservedSource                = read(State::ReservedSource);
+    stats.reserveCuts                   = read(State::ReserveCut);
+    stats.reserveGuards                 = read(State::ReserveGuard);
+    stats.reserveSwapSplits             = read(State::ReserveSwapSplit);
+    stats.reserveRefusedCensus          = read(State::ReserveRefusedCensus);
+    stats.reserveRefusedAssembled       = read(State::ReserveRefusedAssembled);
+    stats.reserveRefusedNotPosted       = read(State::ReserveRefusedNotPosted);
+    stats.reserveRefusedTiledClear      = read(State::ReserveRefusedTiledClear);
+    stats.reservedAssembled             = read(State::ReservedAssembled);
+    stats.reservedAssembledRefused      = read(State::ReservedAssembledRefused);
     for (std::size_t which = 0; which < stats.aliasMisses.size(); ++which)
-        stats.aliasMisses[which] = state->aliasMisses[which].load(std::memory_order_relaxed);
+        stats.aliasMisses[which] = state->aliasMisses[which].Read();
     for (std::size_t which = 0; which < stats.aliasForms.size(); ++which)
-        stats.aliasForms[which] = state->aliasForms[which].load(std::memory_order_relaxed);
+        stats.aliasForms[which] = state->aliasForms[which].Read();
     stats.castable = state->config.castableGuestWords;
     return stats;
 }
+
+#if REREVVED_DEVELOPER
+bool NativeFrameAssembler::HostStampsFor(std::uint64_t target, completion::HostStamps& out) const
+{
+    return state->config.completion && state->config.completion->HostStampsFor(target, out);
+}
+
+#endif
 
 std::uint64_t NativeFrameAssembler::LastSubmitted() const
 {
@@ -3510,8 +4573,6 @@ std::uint64_t NativeFrameAssembler::LastSubmitted() const
 void NativeFrameAssembler::DiscardGuestImagesThrough(std::uint64_t mark)
 {
     {
-        // The ledger dropped these spans; their images are never written,
-        // unless in part before a failed run, so watched reads over them end.
         std::lock_guard lock(state->mutex);
         std::erase_if(state->pendingImages, [&](const PendingImage& image)
                       {
@@ -3545,8 +4606,6 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
     };
     try
     {
-        // Held images over the range land before the read; one whose drop
-        // a store queued never does.
         state->flushHeld(begin, end);
         for (const auto& [mark, image] : overlapping())
         {
@@ -3557,10 +4616,8 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
             }
             if (image)
                 continue;
-            // A dropped image never lands: the read takes guest memory.
             if (state->droppingAt(mark))
                 continue;
-            // Held by a take since the flush above: it lands now.
             if (state->heldAt(mark))
             {
                 state->flushHeld(begin, end);
@@ -3573,7 +4630,6 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
                 error = "resolve_image_unavailable: no_completion_source";
                 return false;
             }
-            // The resolve's producer frame may still be in the open epoch.
             completion::DrawFlush flush;
             const auto            deadline = std::chrono::steady_clock::now() + kResolvedWait;
             while (!(flush = FlushThrough(mark)).fence && flush.retry && std::chrono::steady_clock::now() < deadline)
@@ -3589,8 +4645,6 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
             {
                 return std::ranges::find(state->pendingImages, mark, &PendingImage::mark);
             };
-            // A take that removed the image from the source finishes by
-            // keeping a copy here or reporting it written.
             if (!take.image)
                 state->imageTaken.wait_until(lock, deadline + kResolvedWait, [&]
                                              {
@@ -3608,6 +4662,8 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
             }
             if (!take.image)
             {
+                if (take.closing)
+                    state->stopped = true;
                 error = std::format("resolve_image_unavailable: op mark {}: {}", mark, take.closing ? std::string(kNativeCompletionClosing) : take.error);
                 return false;
             }
@@ -3665,7 +4721,6 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
     bool                                       overlapped = false;
     std::shared_ptr<std::vector<std::uint8_t>> watched;
     {
-        // With the scan, so a pending image's write cannot fall between them.
         const auto      locking = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::lock_guard lock(state->mutex);
         if (trace)
@@ -3694,8 +4749,8 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
             std::lock_guard mirror(state->readMirrorMutex);
             if (const auto found = state->readMirror.find(key); found != state->readMirror.end() && found->second.watched)
             {
-                watched            = found->second.bytes;
-                found->second.used = ++state->readMirrorClock;
+                watched = found->second.bytes;
+                state->touchMirror(found->second);
             }
         }
     }
@@ -3714,7 +4769,6 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
         bytes = std::move(copy);
         return true;
     }
-    // Without an overlapping image the read above is one copy of guest memory.
     try
     {
         const auto source = view();
@@ -3723,7 +4777,6 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
             bytes = std::vector<std::uint8_t>(source.begin(), source.end());
             return true;
         }
-        // No write reached the range since it compared equal under the watch.
         if (watched && watched->size() == source.size())
         {
             if (state->config.timing)
@@ -3745,17 +4798,16 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
             std::lock_guard lock(state->readMirrorMutex);
             if (const auto found = state->readMirror.find(key); found != state->readMirror.end())
             {
-                held               = found->second.bytes;
-                found->second.used = ++state->readMirrorClock;
-                id                 = found->second.id;
-                writes             = found->second.writes;
-                arm                = held && state->config.watchMirror && found->second.equalRun + 1 >= found->second.armAfter;
+                held = found->second.bytes;
+                state->touchMirror(found->second);
+                id     = found->second.id;
+                writes = found->second.writes;
+                arm    = held && state->config.watchMirror && found->second.equalRun + 1 >= found->second.armAfter;
             }
         }
         // Armed before the compare, so a write after it is reported and one
         // before it is in the bytes compared.
         const bool covered = arm && state->config.watchMirror(address, size);
-        // Equal bytes are what a copy made now would hold.
         if (held && held->size() == source.size() && std::memcmp(held->data(), source.data(), source.size()) == 0)
         {
             std::lock_guard lock(state->readMirrorMutex);
@@ -3790,45 +4842,17 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
         {
             std::atomic_thread_fence(std::memory_order_acquire);
             std::memcpy(found->second.bytes->data(), source.data(), source.size());
-            found->second.used     = ++state->readMirrorClock;
+            state->touchMirror(found->second);
             found->second.equalRun = 0;
             found->second.watched  = false;
             bytes                  = GuestBytes::Shared(found->second.bytes);
             return true;
         }
-        // A buffer a holder keeps stays counted until its last holder drops it.
-        // The range keeps its arming backoff.
         const auto armAfter = found != state->readMirror.end() ? found->second.armAfter : 1;
         if (found != state->readMirror.end())
+        {
+            state->readMirrorOrder.erase(found->second.order);
             state->readMirror.erase(found);
-        const auto over = [&]
-        {
-            return live.load(std::memory_order_relaxed) + size > state->config.mirroredReadBudget;
-        };
-        // Least recently read first. One eviction scans for the oldest entry;
-        // a read that needs more orders the entries once instead of rescanning.
-        if (over() && !state->readMirror.empty())
-            state->readMirror.erase(std::ranges::min_element(state->readMirror, {}, [](const auto& item)
-                                                             {
-                                                                 return item.second.used;
-                                                             }));
-        if (over() && !state->readMirror.empty())
-        {
-            std::vector<decltype(state->readMirror)::iterator> order;
-            order.reserve(state->readMirror.size());
-            for (auto it = state->readMirror.begin(); it != state->readMirror.end(); ++it)
-                order.push_back(it);
-            std::ranges::sort(order, {}, [](const auto& it)
-                              {
-                                  return it->second.used;
-                              });
-            for (auto it = order.begin(); it != order.end() && over(); ++it)
-                state->readMirror.erase(*it);
-        }
-        if (over())
-        {
-            bytes = std::vector<std::uint8_t>(source.begin(), source.end());
-            return true;
         }
         std::unique_ptr<std::vector<std::uint8_t>> copy(new std::vector<std::uint8_t>(source.begin(), source.end()));
         live.fetch_add(size, std::memory_order_relaxed);
@@ -3837,7 +4861,20 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
                                                               delete released;
                                                               counter->fetch_sub(size, std::memory_order_relaxed);
                                                           });
-        state->readMirror[key]   = { .bytes = buffer, .used = ++state->readMirrorClock, .id = ++state->readMirrorIds, .armAfter = armAfter };
+        // The map first, the order second; if the order cannot grow the map entry goes too, so the two stay one set.
+        auto& slot = state->readMirror[key];
+        try
+        {
+            if (state->failMirrorOrderInsert)
+                throw std::bad_alloc();
+            state->readMirrorOrder.push_back(key);
+        }
+        catch (...)
+        {
+            state->readMirror.erase(key);
+            throw;
+        }
+        slot                     = { .bytes = buffer, .order = std::prev(state->readMirrorOrder.end()), .id = ++state->readMirrorIds, .swap = state->readMirrorSwaps, .armAfter = armAfter };
         state->readMirrorLongest = std::max<std::size_t>(state->readMirrorLongest, size);
         bytes                    = GuestBytes::Shared(std::move(buffer));
         return true;
@@ -3852,60 +4889,144 @@ bool NativeFrameAssembler::ReadResolved(std::uint32_t                           
 std::optional<NativeResolvedTexture> NativeFrameAssembler::ResolvedTexture(const std::array<std::uint32_t, 6>& fetch, std::uint64_t opMark, NativeResolvedTextureMiss& miss) noexcept
 {
     static_cast<void>(opMark);
-    miss = NativeResolvedTextureMiss::Unmodeled;
+    miss        = NativeResolvedTextureMiss::Unmodeled;
+    auto& notes = CurrentSceneQueryNotes();
+    if (notes.armed)
+        ++notes.asked;
     if (const auto& surfaces = state->config.surfaces)
     {
-        // Design 3.4: any draw whose target decoded, inside this build.
-        const bool                          building    = draft.owner == this && draft.building && draft.decoded;
+        const bool                          building    = draft.light.owner == this && draft.light.building && draft.light.decoded;
         std::size_t                         formRefusal = kNativeAliasFormNames.size();
         ResolveSurfaceFormPair              pair;
         bool                                pending     = false;
-        std::uint64_t                       unsubmitted = 0;
+        std::uint64_t                       unsubmitted = 0, reserved = 0;
         std::optional<ResolveSurfaceLookup> lookup;
+        const bool                          optioned   = building && state->config.reserveSurfaceBinding;
+        const bool                          reservable = optioned && state->config.mode != NativeDrawMode::Census && state->flushThread.joinable();
         try
         {
-            lookup = surfaces->Find(fetch, state->config.castableGuestWords, &formRefusal, &pair, &pending, building ? &unsubmitted : nullptr);
-            // The entry's resolve frames are still in the open epoch, so it
-            // is not yet an import. Submitting them now, as a read of its
-            // bytes would, binds the host texture without the readback.
-            if (unsubmitted)
+            lookup = surfaces->Find(fetch, state->config.castableGuestWords, &formRefusal, &pair, &pending, building ? &unsubmitted : nullptr, reservable ? &reserved : nullptr, state->config.reserveAssembledSurfaces);
+            if (notes.armed && (unsubmitted || reserved))
+                notes.impure = true;
+            if (unsubmitted && optioned && !reservable)
             {
+                if (state->config.mode == NativeDrawMode::Census)
+                    state->count(State::ReserveRefusedCensus);
+            }
+            else if (unsubmitted && reservable && !reserved)
+                state->count(State::ReserveRefusedAssembled);
+            bool bound = false;
+            if (reserved && lookup && std::holds_alternative<ResolveSurfaceBinding>(*lookup))
+            {
+                std::uint64_t epochs = 0;
+                bool          open   = false;
+                {
+                    std::lock_guard lock(state->mutex);
+                    epochs = state->epochs;
+                    open   = state->epoch.tiledClear && !state->epoch.tiled && reserved > *state->epoch.tiledClear;
+                }
+                bool posted = false;
+                {
+                    std::lock_guard post(state->flushMutex);
+                    posted = state->postedEpoch == epochs && reserved <= state->postedMark;
+                }
+                const bool assembled = state->config.reserveAssembledSurfaces && [&]
+                {
+                    const auto view = surfaces->View(reserved);
+                    return view && view->width != 0;
+                }();
+                if (open)
+                    state->count(State::ReserveRefusedTiledClear);
+                else if (!posted)
+                    state->count(State::ReserveRefusedNotPosted);
+                else
+                {
+                    bound             = true;
+                    draft.light.needs = std::max(draft.light.needs, reserved);
+                    state->count(State::Reserved);
+                }
+                if (assembled)
+                    state->count(bound ? State::ReservedAssembled : State::ReservedAssembledRefused);
+            }
+            if (unsubmitted && !bound)
+            {
+                const bool timing = state->config.timing;
+                bool       posted = false;
+                if (timing)
+                {
+                    std::uint64_t epochs = 0;
+                    {
+                        std::lock_guard lock(state->mutex);
+                        epochs = state->epochs;
+                    }
+                    std::lock_guard post(state->flushMutex);
+                    posted = state->postedEpoch == epochs && unsubmitted <= state->postedMark;
+                }
+                bool       assembled = false;
+                const bool presented = timing && building && presentable(*draft.light.decoded);
+                if (timing)
+                    if (const auto view = surfaces->View(unsubmitted))
+                        assembled = view->width != 0;
+                const auto began = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 FlushThrough(unsubmitted);
+                if (timing)
+                {
+                    state->count(posted ? State::LookupFlushPosted : State::LookupFlushUnposted);
+                    state->count(presented ? (assembled ? State::LookupFlushPresentedAssembled : State::LookupFlushPresentedSingle) : (assembled ? State::LookupFlushOtherAssembled : State::LookupFlushOtherSingle));
+                    state->count(State::LookupFlushNs, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+                }
                 lookup = surfaces->Find(fetch, state->config.castableGuestWords, &formRefusal, &pair, &pending);
                 if (lookup && std::holds_alternative<ResolveSurfaceBinding>(*lookup))
                     surfaces->CountSubmit();
             }
             if (lookup && std::holds_alternative<NativeResolvedTextureMiss>(*lookup) && std::get<NativeResolvedTextureMiss>(*lookup) == NativeResolvedTextureMiss::Form)
+            {
                 surfaces->NoteFormPair(pair);
+                notes.impure |= notes.armed;
+            }
         }
         catch (...)
         {
+            notes.impure |= notes.armed;
             return std::nullopt;
         }
         if (!lookup)
         {
             if (pending)
+            {
                 surfaces->CountPending();
+                notes.counts.pending += notes.armed;
+            }
             return std::nullopt;
         }
         const auto* binding = std::get_if<ResolveSurfaceBinding>(&*lookup);
         if (binding && building)
         {
             surfaces->CountLookup(true);
+            notes.counts.hits += notes.armed;
             if (binding->texture.frameTextureId & kResolveSurfaceDepthTag)
             {
                 surfaces->CountDepthView();
-                draft.depthView = true;
+                draft.light.depthView = true;
+                notes.counts.depthViews += notes.armed;
             }
             return binding->texture;
         }
         miss = binding ? NativeResolvedTextureMiss::Offscreen : std::get<NativeResolvedTextureMiss>(*lookup);
         surfaces->CountLookup(false);
         surfaces->CountMiss(miss);
+        if (notes.armed)
+        {
+            ++notes.counts.misses;
+            if (const auto kind = static_cast<std::size_t>(miss); kind < notes.counts.missKinds.size())
+                ++notes.counts.missKinds[kind];
+            else
+                notes.impure = true;
+        }
         if (const auto which = static_cast<std::size_t>(miss); state->config.timing && which < state->aliasMisses.size())
-            state->aliasMisses[which].fetch_add(1, std::memory_order_relaxed);
+            LeanAdd(state->aliasMisses[which], 1);
         if (state->config.timing && miss == NativeResolvedTextureMiss::Form && formRefusal < state->aliasForms.size())
-            state->aliasForms[formRefusal].fetch_add(1, std::memory_order_relaxed);
+            LeanAdd(state->aliasForms[formRefusal], 1);
         return std::nullopt;
     }
     return std::nullopt;
@@ -3942,10 +5063,10 @@ void NativeFrameAssembler::BeganSequenced(const NativeDrawSubmission& submission
     auto& current = draft;
     if (!refused || !current.Matches(this, submission))
         return;
-    current.admitted = false;
+    current.light.admitted = false;
     try
     {
-        current.detail = std::format("deferred_snapshot_incomplete: {} reads outside the snapshot", late);
+        current.heavy.detail = std::format("deferred_snapshot_incomplete: {} reads outside the snapshot", late);
     }
     catch (...)
     {
@@ -4014,9 +5135,22 @@ NativeFrameAssembler::ReadMirrorStats NativeFrameAssembler::ReadMirror() const
     std::lock_guard mirror(state->readMirrorMutex);
     auto            stats = state->readMirrorStats;
     stats.retainedBytes   = state->readMirrorLive->load(std::memory_order_relaxed);
+    stats.mapped          = state->readMirror.size();
+    stats.ordered         = state->readMirrorOrder.size();
     stats.smallReads      = state->smallReads;
     stats.smallBytes      = state->smallBytes;
     return stats;
+}
+
+void NativeFrameAssembler::SeamFailMirrorOrderInsert(bool fail) noexcept
+{
+    std::lock_guard lock(state->readMirrorMutex);
+    state->failMirrorOrderInsert = fail;
+}
+
+void NativeFrameAssembler::SeamReadMirror(std::size_t bytes) noexcept
+{
+    state->readMirrorLive->fetch_add(bytes, std::memory_order_relaxed);
 }
 
 bool NativeFrameAssembler::ScanoutCandidate(const GuestTarget& target, const GuestResolveCopy& copy) const
@@ -4025,7 +5159,6 @@ bool NativeFrameAssembler::ScanoutCandidate(const GuestTarget& target, const Gue
         return false;
     std::lock_guard lock(state->mutex);
     const auto&     source = state->source;
-    // Only resolvePresentedTile gives the presented target a tiled source.
     return !(target.tiling && source.initialized && source.target && *source.target == target.native && source.content && source.content->tiling);
 }
 
@@ -4062,7 +5195,6 @@ void NativeFrameAssembler::GuestWrote(std::uint32_t physical, std::uint32_t leng
 
 void NativeFrameAssembler::HostWriting(std::uint32_t physical, std::uint32_t length) noexcept
 {
-    // Its images drop: a later landing would overwrite the host's words.
     if (state->config.surfaces)
         state->config.surfaces->Overwritten(physical, std::uint64_t(physical) + length, false);
     {
@@ -4096,8 +5228,6 @@ void NativeFrameAssembler::ClearUnreadable(const std::optional<GuestTarget>& dec
 {
     std::lock_guard lock(state->mutex);
     state->endPresentedWrites("then clear_state_unreadable");
-    // As a rejected clear: the touched target, or without a decode the
-    // current source, reports partial to a later guest-memory resolve.
     if (decoded)
     {
         state->touch(decoded->native);
@@ -4118,7 +5248,6 @@ void NativeFrameAssembler::DeviceAcquired() noexcept
     }
     catch (...)
     {
-        // A failed lock leaves the owner; a later draw names both threads.
     }
 }
 
@@ -4202,24 +5331,18 @@ std::uint64_t NativeFrameAssembler::submit(NativeCompletionSpan span, std::uint6
 
 void NativeFrameAssembler::abandonEpoch(std::uint64_t epoch)
 {
-    state->graph = {};
-    // Kept until the ending submits, which clears it with openSegments, so a
-    // rejected ending can be retried.
+    state->graph     = {};
     const auto graph = state->openGraph;
     {
         std::lock_guard lock(state->mutex);
         state->chain.reset();
         state->lastTarget.reset();
     }
-    // Census flush leaves epoch open and bound resolves orphaned for the next
-    // chain/terminal; swap closes epoch and retires them. Source refuses later
-    // epochs while segments remain open.
     if (!state->openSegments || !state->config.completion || state->stopped)
         return;
     NativeRenderFrame frame;
     std::string       error;
     const bool        identity = state->config.resolveGraph;
-    // A graph chain of only off-screen passes ends without presenting.
     if (identity && !graph.presented)
     {
         const auto saved = std::exchange(state->graph, graph);
@@ -4251,7 +5374,6 @@ void NativeFrameAssembler::abandonEpoch(std::uint64_t epoch)
     frame.returnResolvedOutput = state->config.readback;
     if (!BatchNativeRenderFrame(frame, error) || !ValidateNativeRenderFrame(frame, error))
         return;
-    // A graph chain resumes its presented target after off-screen passes.
     if (identity && !graph.lastPresented)
         frame.passes.front().resumeAttachments = true;
     else
@@ -4274,9 +5396,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         state->endPresentedWrites("then swap");
         epoch        = std::exchange(state->epoch, {});
         result.epoch = ++state->epochs;
-        // An epoch with a scanout presents it or fails the session, so its
-        // record becomes the displayed image now, while later writes still
-        // reach it; the swap adds the interpretation.
         if (epoch.scanout)
             state->displayed = DisplayedImage{ *epoch.scanout };
         state->endedSet.reset();
@@ -4303,17 +5422,14 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         result.detail = std::string(kNativeCompletionClosing);
         return std::move(result);
     };
-    // A closing source takes no more work; the epoch is dropped, not failed.
     if (state->stopped)
         return stop();
-    // Recording order can differ from numbering order across threads.
     std::sort(epoch.work.begin(), epoch.work.end(), [](const Work& left, const Work& right)
               {
                   return left.sequence < right.sequence;
               });
     const auto fail = [&](std::string error)
     {
-        // Census mode drops only this epoch; the caller reports the failure.
         if (state->config.mode == NativeDrawMode::Census)
             abandonEpoch(result.epoch);
         std::lock_guard lock(state->mutex);
@@ -4330,13 +5446,17 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
     if (swap.sequence <= state->lastSwap)
         return fail("swap_sequence_not_increasing");
     state->lastSwap = swap.sequence;
+    // A swap that is not refused is a presented frame: the idle caches age by it, with no read or decode
+    // needed. Called at the two returns that accept; every refusal returns before them.
+    const auto age = [&]
+    {
+        state->sweepReadMirror();
+        LeaderTextureCache::TickAll();
+    };
 
     std::string error;
     const bool  skipped = epoch.Skipped();
     const bool  graph   = state->config.resolveGraph;
-    // resolveGraph: open off-screen resolves go first as one segment of their
-    // source passes when the source can cut one and the graph takes each;
-    // otherwise each is its own producer frame, as below.
     if (graph && state->config.completion && std::any_of(epoch.work.begin(), epoch.work.end(), [](const Work& item)
                                                          {
                                                              return item.resolve.has_value();
@@ -4359,7 +5479,17 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
                                                                                : State::SwapBatch);
                 }
         }
-        if (ready)
+        const auto firstOpen = std::find_if(epoch.work.begin(), epoch.work.end(), [](const Work& item)
+                                            {
+                                                return item.resolve.has_value();
+                                            });
+        const bool split     = ready && std::any_of(epoch.work.begin(), epoch.work.end(), [&](const Work& item)
+                                                    {
+                                                    return item.resolve && needsOf(item) >= firstOpen->sequence;
+                                                    });
+        if (split)
+            state->count(State::ReserveSwapSplit);
+        if (ready && !split)
         {
             std::vector<Work> resolves, kept;
             for (auto item = epoch.work.begin(); item != epoch.work.end();)
@@ -4381,8 +5511,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
             state->admitResolves();
         }
     }
-    // Off-screen resolves still open go first as their own producer frames.
-    // Terminal frames never wait for an earlier one, so nothing here retries.
     for (auto item = epoch.work.begin(); item != epoch.work.end();)
     {
         if (!item->resolve)
@@ -4411,8 +5539,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
             state->config.surfaces->Admit(item->sequence, surfaceImport(*item));
         item = epoch.work.erase(item);
     }
-    // Tile 0 runs the predicated clear; later tiles start from the preceding
-    // scanout clear, with differing clears narrowed to tile 0.
     const auto isTiledClear = [&](const Work& item)
     {
         return item.clear && item.sequence == epoch.tiledClear;
@@ -4429,10 +5555,9 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         }
     if (tiledClear)
     {
-        const auto& value = *tiledClear->clear;
-        // A pass without a depth surface models the color alone.
-        const bool depth   = tiledClear->target.depthEdramBase != kNoDepthEdramBase;
-        bool       differs = false;
+        const auto& value   = *tiledClear->clear;
+        const bool  depth   = tiledClear->target.depthEdramBase != kNoDepthEdramBase;
+        bool        differs = false;
         for (auto background : epoch.tiled->backgrounds)
         {
             background.depth = background.stencil = depth;
@@ -4444,14 +5569,10 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
             backgrounds.clear();
         replay = replay && differs;
     }
-    // Earlier segments of this epoch may already hold its target.
     auto segmentTarget = std::exchange(state->lastTarget, std::nullopt);
     if (replay)
         segmentTarget.reset();
-    // Host work starts after any replayed operations, which completed earlier.
     const auto first = epoch.work.empty() ? 0 : epoch.work.front().sequence;
-    // A terminal frame ended the segment chain, so the final span starts the
-    // presented target again from the work those segments submitted.
     if ((!state->chain || replay) && !submittedMain.empty())
     {
         epoch.work.insert(epoch.work.begin(), std::make_move_iterator(submittedMain.begin()), std::make_move_iterator(submittedMain.end()));
@@ -4460,7 +5581,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
                              return left.sequence < right.sequence;
                          });
     }
-    // The graph chain the final span continues, unless it replays the epoch.
     const bool chainOpen = state->chain.has_value();
     const auto context   = chainOpen && !replay ? std::exchange(state->graph, {}) : State::GraphChain{};
     state->graph         = {};
@@ -4475,8 +5595,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
     }
 
     std::optional<NativeRenderFrame> output;
-    // An epoch without presented work keeps the prior image, so swap checks the
-    // unwritten frontbuffer the same way.
     if (epoch.work.empty() && !epoch.frontbuffer && !(graph ? context.presented : segmentTarget))
     {
         if (graph && chainOpen)
@@ -4505,7 +5623,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
             if (!record.destInfo)
                 return fail(std::format("swap_display_overwritten: {:#010x} by {}", swap.frontbufferPhysical, record.overwriter));
             composeScanoutSwap(*record.destInfo, swizzle);
-            // An adopted table changes nothing shown; the next presented frame carries the swap's table.
             if (shown->swizzle != swizzle || (shown->gamma != swap.gammaTable && !state->config.adoptGammaWithoutWork))
                 return fail(std::format("swap_display_form_changed: {:#010x}", swap.frontbufferPhysical));
         }
@@ -4516,8 +5633,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         NativeRenderFrame frame;
         if (!selectOutput(swap, frame.outputSwizzle, error))
             return fail(std::move(error));
-        // The swapped frontbuffer must match this epoch's last complete modeled
-        // scanout; other writes make its bytes unknown.
         const auto& scanout = epoch.scanout;
         if (scanout && scanout->base != swap.frontbufferPhysical)
             return fail(std::format("swap_scanout_destination_mismatch: {:#010x} is not swap {:#010x}", scanout->base, swap.frontbufferPhysical));
@@ -4531,11 +5646,9 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
             state->displayed->swizzle = frame.outputSwizzle;
             state->displayed->gamma   = swap.gammaTable;
         }
-        // No guest frontbuffer resolve is applied yet, so the target and resolve are assumed.
         result.assumptions = { true, true, swap.gammaAssumed };
         result.status      = skipped ? NativeFrameStatus::Partial : NativeFrameStatus::Provisional;
         frame.textures.push_back({ kOutputTexture, kOutputWidth, kOutputHeight, NativeDrawReplayTextureFormat::Rgba8 });
-        // A graph frame's passes start fresh here; the chain flags follow validation.
         frame.identityAttachments = graph;
         for (auto& work : epoch.work)
         {
@@ -4547,7 +5660,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
                 appendWork(frame.passes, work);
         }
         state->graph = {};
-        // With every operation already in segments, the pass continues their target.
         if (frame.passes.empty())
         {
             frame.passes.emplace_back();
@@ -4569,9 +5681,6 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
         declareSurfaces(frame, state->config.surfaces.get());
         if (!BatchNativeRenderFrame(frame, error) || !ValidateNativeRenderFrame(frame, error))
             return fail("frame_invalid: " + error);
-        // Validated as a fresh target; the source continues the segment chain
-        // instead, but only on the target the last segment ended with. A graph
-        // chain resumes its latest presented target after off-screen passes.
         auto&      front = frame.passes.front();
         const auto start = GetNativeRenderFrameTarget(front);
         if (graph)
@@ -4588,15 +5697,16 @@ NativeAssembledFrame NativeFrameAssembler::assemble(const NativeFrameSwap& swap)
     if (!state->config.completion)
     {
         result.frame = std::move(output);
+        age();
         return result;
     }
-    // Ended surfaces leave the renderer's store once the swap's frame recorded.
     if (output)
         state->releaseSurfaces(*output);
     const auto fence = submit({ result.epoch, result.firstSequence, result.lastSequence, result.status, result.coverage, result.assumptions, std::move(output) }, first, error);
     if (!fence)
         return state->stopped ? stop() : fail(std::move(error));
     result.hostFence = fence;
+    age();
     return result;
 }
 
@@ -4618,8 +5728,6 @@ std::uint64_t NativeFrameAssembler::Completed() const
 
 completion::DrawFlush NativeFrameAssembler::FlushThrough(std::uint64_t sequence)
 {
-    // Every resolve through `sequence` is submitted by this call, each its own
-    // terminal frame in op-mark order, instead of one per caller retry.
     completion::DrawFlush result;
     bool                  resolveOwed = false;
     do
@@ -4631,7 +5739,7 @@ completion::DrawFlush NativeFrameAssembler::FlushThrough(std::uint64_t sequence)
     return result;
 }
 
-std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& error, bool& retry, bool& resolveOwed)
+std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& error, bool& retry, bool& resolveOwed, const std::uint64_t* onlyEpoch)
 {
     try
     {
@@ -4649,9 +5757,8 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
                                        return item.sequence <= sequence;
                                    });
             };
-            // Held draws release as no-op(no host work), so ring waits reach
-            // the deciding operation. On hold failure, nothing from its first
-            // draw completes; no later span crosses that frontier.
+            if (onlyEpoch && (state->epochs != *onlyEpoch || !owed()))
+                return 0;
             if (epoch.heldFrom && epoch.heldFrom <= sequence && !epoch.failure.empty())
             {
                 error = epoch.failure;
@@ -4670,8 +5777,6 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
                         fence = std::max(fence, entry.fence);
                     exact |= entry.first <= sequence && sequence <= entry.last;
                 }
-                // A failed epoch's work was dropped, so only a span that
-                // contains `sequence` counts after a failure.
                 if ((exact || !state->failure) && (fence || state->lastFence))
                     return fence ? fence : state->lastFence;
             }
@@ -4680,7 +5785,6 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
                 error = "no_completion_source";
                 return 0;
             }
-            // A closing source never completes the span; the ledger keeps holding it.
             if (state->stopped)
             {
                 retry = true;
@@ -4708,27 +5812,32 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
                       {
                           return left.sequence < right.sequence;
                       });
-            epochNumber = state->epochs + 1;
-            skipped     = epoch.Skipped();
-            // One terminal resolve frame per call keeps later segments pending
-            // in the epoch until ledger retry.
+            epochNumber        = state->epochs + 1;
+            skipped            = epoch.Skipped();
             const auto resolve = std::find_if(epoch.work.begin(), epoch.work.end(), [&](const Work& item)
                                               {
                                                   return item.resolve && item.sequence <= sequence;
                                               });
-            // resolveGraph: one segment takes every owed operation, resolves
-            // included, up to the first resolve the graph cannot take, which
-            // the next pass of FlushThrough submits as its own frame.
             if (state->config.resolveGraph && owed() && state->config.completion->ReadyForSegment())
             {
-                const auto cut  = std::find_if(epoch.work.begin(), epoch.work.end(), [&](const Work& item)
-                                               {
+                const auto    cut          = std::find_if(epoch.work.begin(), epoch.work.end(), [&](const Work& item)
+                                                          {
                                                   return item.sequence > sequence;
-                                               });
-                const auto stop = std::find_if(epoch.work.begin(), cut, [&](const Work& item)
-                                               {
-                                                   return item.resolve && !state->graphable(item);
-                                               });
+                                                          });
+                std::uint64_t firstResolve = 0;
+                const auto    stop         = std::find_if(epoch.work.begin(), cut, [&](const Work& item)
+                                                          {
+                                                   if (item.resolve && !state->graphable(item))
+                                                       return true;
+                                                   if (firstResolve && needsOf(item) >= firstResolve)
+                                                   {
+                                                       state->count(State::ReserveCut);
+                                                       return true;
+                                                   }
+                                                   if (item.resolve && !firstResolve)
+                                                       firstResolve = item.sequence;
+                                                   return false;
+                                                          });
                 if (stop != epoch.work.begin())
                 {
                     work.assign(std::make_move_iterator(epoch.work.begin()), std::make_move_iterator(stop));
@@ -4785,7 +5894,7 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
         span.epoch              = epochNumber;
         span.status             = skipped ? NativeFrameStatus::Partial : NativeFrameStatus::Provisional;
         std::uint64_t     first = 0;
-        std::vector<Work> kept; // a segment's work, recorded once submitted
+        std::vector<Work> kept;
         if (terminal)
         {
             const auto& item   = work.front();
@@ -4812,8 +5921,6 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
             span.firstSequence = first = work.front().sequence;
             span.lastSequence          = work.back().sequence;
             NativeRenderFrame frame;
-            // The source runs open segments inside any terminal frame and then
-            // drops their target, so a new chain replays them first.
             if (!state->chain)
                 for (auto item : state->mainSubmitted)
                     appendWork(frame.passes, item);
@@ -4827,7 +5934,6 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
                 }
                 appendWork(frame.passes, item);
             }
-            // Only the target the previous segment ended with carries over.
             frame.passes.front().preservePreviousAttachments = state->lastTarget && *state->lastTarget == frame.passes.front().target;
             span.assumptions.clearAssumed                    = !frame.passes.front().preservePreviousAttachments && frame.passes.front().clears.empty();
             declareSurfaces(frame, state->config.surfaces.get());
@@ -4840,8 +5946,6 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
         }
         else
         {
-            // Only operations without host work are owed (off-screen clears and
-            // draws, which their resolve replays), and nothing was submitted yet.
             span.status        = NativeFrameStatus::Empty;
             span.firstSequence = span.lastSequence = sequence;
         }
@@ -4872,6 +5976,12 @@ std::uint64_t NativeFrameAssembler::flush(std::uint64_t sequence, std::string& e
     catch (...)
     {
         assign(error, "flush_failed");
+        if (state->config.reserveSurfaceBinding && state->config.mode != NativeDrawMode::Census)
+        {
+            std::lock_guard lock(state->mutex);
+            if (!state->failure)
+                state->failure = "flush_failed";
+        }
         return 0;
     }
 }
@@ -4885,7 +5995,7 @@ bool ReadSolidPanelInputs(const NativeDrawSubmission& submission, const ReadMemo
     std::uint32_t stride = 0;
     try
     {
-        // Indexed-UP passes its vertex stride at r1+84, read at entry as M1a did.
+        // Indexed-UP passes its vertex stride at r1+84, read at entry.
         stride = word(read(std::uint64_t(submission.stack) + 84, 4, false));
     }
     catch (const std::exception& exception)
@@ -4994,8 +6104,10 @@ std::string DescribeNativeDrawVisibility(const NativeDrawSubmission& submission,
 
 std::string DescribeNativeDrawSubmission(const NativeDrawSubmission& submission, const ReadMemory& read)
 {
-    const auto field = [](const auto& value)
+    const auto field = [&read](const auto& value)
     {
+        if (!read)
+            return std::string("not_read");
         try
         {
             return value();
@@ -5065,7 +6177,7 @@ namespace
 
 thread_local GuestReadSnapshotScope* snapshotScope = nullptr;
 
-using GuestSpans = std::vector<std::pair<std::uint64_t, std::uint64_t>>; // [begin, end), by begin
+using GuestSpans = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
 } // namespace
 
@@ -5101,6 +6213,55 @@ std::optional<std::span<const std::uint8_t>> GuestReadSnapshotScope::View(std::u
         return held;
     ++scope->late;
     return std::nullopt;
+}
+
+std::optional<std::span<const std::uint8_t>> GuestReadSnapshotScope::Held(std::uint64_t address, std::uint64_t size) noexcept
+{
+    auto* scope = snapshotScope;
+    if (!scope || address > UINT32_MAX || size > UINT32_MAX - address)
+        return std::nullopt;
+    if (scope->reads)
+        try
+        {
+            scope->reads->emplace_back(static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(size));
+        }
+        catch (...)
+        {
+        }
+    if (!scope->snapshot)
+        return std::nullopt;
+    if (const auto held = scope->snapshot->Find(address, size); held.size() == size)
+        return held;
+    return std::nullopt;
+}
+
+std::optional<std::uint64_t> GuestReadSnapshotScope::CleanEpoch() noexcept
+{
+    const auto* scope = snapshotScope;
+    if (!scope || !scope->snapshot || scope->late)
+        return std::nullopt;
+    return scope->snapshot->shaderEpoch;
+}
+
+ReadMemory HeldReads(ReadMemory read)
+{
+    auto held                           = read;
+    static_cast<GuestMemoryRead&>(held) = [inner = static_cast<const GuestMemoryRead&>(read)](std::uint64_t address, std::uint64_t size, bool physical)
+    {
+        if (physical)
+            return inner(address, size, physical);
+        if (const auto bytes = GuestReadSnapshotScope::Held(address, size))
+            return GuestBytes(std::vector<std::uint8_t>(bytes->begin(), bytes->end()));
+        return GuestBytes{};
+    };
+    if (read.view)
+        held.view = [inner = read.view](std::uint64_t address, std::uint64_t size, bool physical) -> std::span<const std::uint8_t>
+        {
+            if (physical)
+                return inner(address, size, physical);
+            return GuestReadSnapshotScope::Held(address, size).value_or(std::span<const std::uint8_t>{});
+        };
+    return held;
 }
 
 ReadMemory SnapshotReads(ReadMemory read)
@@ -5176,7 +6337,6 @@ GuestReadSet GuestReadTemplates::DynamicReads(const NativeDrawSubmission& submis
     GuestReadSet  dynamic;
     const auto    g           = submission.Graphics();
     std::uint32_t indexBuffer = 0;
-    // ReadIndexedBufferDrawInputs reads the 32-byte header of G+0x3094's object.
     if (submission.hook == NativeDrawHook::IndexedBuffer && read && g <= UINT32_MAX - 0x3098 && read(g + 0x3094, indexBuffer) && indexBuffer && indexBuffer <= UINT32_MAX - 32)
         dynamic.emplace_back(indexBuffer, 32);
     return dynamic;
@@ -5216,7 +6376,6 @@ void GuestReadTemplates::Learn(const NativeDrawSubmission& submission, const Gue
                                     return range.first <= begin && end <= std::uint64_t(range.first) + range.second;
                                 }))
             continue;
-        // A read inside a known range changes nothing.
         const auto after = std::ranges::upper_bound(spans, begin, {}, &GuestSpans::value_type::first);
         if (after != spans.begin() && end <= std::prev(after)->second)
             continue;
@@ -5255,7 +6414,6 @@ bool GuestReadTemplates::Capture(const NativeDrawSubmission& submission, const G
     }
     if (!entry || entry->overgrown || entry->ranges.empty() || !view || submission.hook == NativeDrawHook::IndexedUp || submission.hook == NativeDrawHook::NonindexedUp)
         return false;
-    // The template's ranges with this draw's own, merged.
     GuestSpans spans   = entry->ranges;
     const auto dynamic = DynamicReads(submission, [&](std::uint32_t address, std::uint32_t& word)
                                       {
@@ -5274,6 +6432,7 @@ bool GuestReadTemplates::Capture(const NativeDrawSubmission& submission, const G
             merged.back().second = std::max(merged.back().second, span.second);
         else
             merged.push_back(span);
+    snapshot.shaderEpoch = GuestShaderEpoch();
     snapshot.ranges.resize(merged.size());
     for (std::size_t i = 0; i < merged.size(); ++i)
     {

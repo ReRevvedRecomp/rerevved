@@ -6,6 +6,7 @@ game_root = "game"
 [entrypoint]
 file_path = "game/default.xex"
 out_directory_path = "generated/default"
+elide_atomic_interrupt_windows = true
 includes = [
     "config/rerevved_functions.toml",
     "config/gameplay_hooks.toml",

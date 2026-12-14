@@ -12,18 +12,12 @@
 namespace rerevved::gpu::guest_d3d
 {
 
-// Here with the reader that takes them, so every target linking the adapter
-// library has them.
 namespace
 {
 
 thread_local std::vector<std::uint8_t> spareState;
-// This thread's spare reader storage, emptied: ReturnDrawInputs keeps a
-// draw's vectors here and the next ReadIndexedBufferDrawInputs reuses them.
-thread_local IndexedBufferDrawInputs spareInputs;
+thread_local IndexedBufferDrawInputs   spareInputs;
 
-// Applies `move(to, from)` to every vector of the inputs but the state, which
-// the state buffer recycles. A vector missing here only loses its storage.
 template <typename Move>
 void eachInputVector(IndexedBufferDrawInputs& to, IndexedBufferDrawInputs& from, Move&& move)
 {
@@ -55,10 +49,9 @@ void eachInputVector(IndexedBufferDrawInputs& to, IndexedBufferDrawInputs& from,
     move(to.textureBaseBytes, from.textureBaseBytes);
     move(to.textureMipBytes, from.textureMipBytes);
     move(to.textureResolved, from.textureResolved);
+    move(to.resourceStamps, from.resourceStamps);
 }
 
-// Resets `inputs` to a default value whose vectors keep the larger storage
-// of its own and the spare's, emptied.
 void resetInputs(IndexedBufferDrawInputs& inputs)
 {
     inputs.indexBytes = {};
@@ -153,8 +146,6 @@ std::uint64_t codeBytes(std::span<const std::uint8_t> metadata)
     return size;
 }
 
-// GetNativeTextureMemoryRanges, which depends on the fetch words alone, from
-// this thread's last answers for them.
 bool textureMemoryRanges(const NativeTextureFetch& fetch, NativeTextureMemoryRanges& ranges, std::string& error)
 {
     struct Answer
@@ -183,9 +174,7 @@ bool textureMemoryRanges(const NativeTextureFetch& fetch, NativeTextureMemoryRan
     return answer.ok;
 }
 
-// Per-thread mirror hints group caller, index object, shaders, declaration/form
-// bind sites(index, streams, texture base/mips, fetch 16/Menu texture). Group
-// key is no validation: a hint serves only an identical read.
+// Group key is no validation: a hint serves only an identical read.
 class ReadPlans
 {
 public:
@@ -198,7 +187,6 @@ public:
 
     static constexpr std::size_t kIndexSite = 0, kStreamSite = 1, kTextureSite = 17, kVertexTextureSite = 17 + 2 * 32, kMenuTextureSite = kVertexTextureSite + 2;
 
-    // The draw's hints while this lives; none for a nested read.
     explicit ReadPlans(const Key& key)
     {
         if (busy)
@@ -218,16 +206,32 @@ public:
     ReadPlans(const ReadPlans&)            = delete;
     ReadPlans& operator=(const ReadPlans&) = delete;
 
-    // `read`'s bytes for `request` through the site's hint.
-    GuestBytes Resource(const ReadMemory& read, GuestResourceRead request, std::size_t site) const
+    GuestBytes Resource(const ReadMemory& read, GuestResourceRead request, std::size_t site, IndexedBufferDrawInputs& inputs) const
     {
-        if (hints && read.mirroredResource)
+        GuestResourceStamp stamp;
+        if (read.mirroredResource)
         {
-            if (hints->size() <= site)
-                hints->resize(site + 1);
-            request.hint = &(*hints)[site];
+            request.stamp = &stamp;
+            if (hints)
+            {
+                if (hints->size() <= site)
+                    hints->resize(site + 1);
+                request.hint = &(*hints)[site];
+            }
         }
-        return read.Resource(request);
+        auto bytes = read.Resource(request);
+        if (stamp.counter)
+            inputs.resourceStamps.push_back(std::move(stamp));
+        else if (request.size)
+        {
+            if (!inputs.resourceUnmirrored)
+            {
+                inputs.unmirroredKind = request.kind;
+                inputs.unmirroredSize = request.size;
+            }
+            inputs.resourceUnmirrored = true;
+        }
+        return bytes;
     }
 
 private:
@@ -250,7 +254,6 @@ private:
     std::vector<GuestResourceBindHint>* hints = nullptr;
 };
 
-// The reader's resolved texture for a fetch at the draw's op mark, if any.
 std::optional<NativeResolvedTexture> resolvedTexture(const ReadMemory& read, const std::array<std::uint32_t, 6>& fetch, std::uint64_t opMark)
 {
     if (!read.resolvedTexture)
@@ -272,7 +275,6 @@ void readLiterals(const ReadMemory& read, std::uint64_t headerAddress, std::span
         literals = read(headerAddress + relative, 20 + size, false);
 }
 
-// The pixel shader object's header, metadata and microcode.
 void readPixelStage(const ReadMemory& read, IndexedBufferDrawInputs& inputs)
 {
     inputs.pixelHeader = read(inputs.pixelObject, 68, false);
@@ -303,10 +305,7 @@ void readVertexStage(const ReadMemory& read, IndexedBufferDrawInputs& inputs)
     }
 }
 
-// The VS fetch records, templates and any linkage lists, and the vertex
-// declaration, after readPixelStage and readVertexStage: what the fold and
-// the fetch patch read besides the code.
-void readPatchInterface(const ReadMemory& read, IndexedBufferDrawInputs& inputs, bool linkage = true)
+void readPatchInterface(const ReadMemory& read, IndexedBufferDrawInputs& inputs, bool linkage = true, bool corpusInterface = false)
 {
     const auto vsHeader          = std::span<const std::uint8_t>(inputs.vertexHeader).subspan(872, 40);
     const auto vsMetadataAddress = std::uint64_t(inputs.vertexObject) + word(vsHeader, 24 + 8 * inputs.variant) + 872;
@@ -320,15 +319,20 @@ void readPatchInterface(const ReadMemory& read, IndexedBufferDrawInputs& inputs,
     {
         inputs.fetchRecords   = read(vsMetadataAddress + recordsOffset, fetchCount * 4, false);
         inputs.fetchTemplates = read(std::uint64_t(inputs.vertexObject) + 68, fetchCount * 12, false);
+        require(!corpusInterface || (inputs.fetchRecords.size() == fetchCount * 4 && inputs.fetchTemplates.size() == fetchCount * 12), "indexed_buffer_fetch_record_extent");
     }
     const bool link          = linkage && inputs.pixelObject && needsLinkage(inputs.vertexMetadata, inputs.pixelMetadata);
-    const auto vsCount       = link ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
-    const auto psCount       = link ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
+    const auto vsCount       = link || corpusInterface ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
+    const auto psCount       = link || (corpusInterface && linkage && inputs.pixelObject) ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
     const auto linkageOffset = recordsOffset + fetchCount * 4;
     require(linkageOffset + vsCount * 4 <= kMaxCodeBytes, "indexed_buffer_linkage_metadata_extent");
     inputs.vertexMetadata = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
+    require(!corpusInterface || inputs.vertexMetadata.size() == std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), "indexed_buffer_vertex_metadata_extent");
     if (linkage && inputs.pixelObject)
+    {
         inputs.pixelMetadata = read(psMetadataAddress, 32 + psCount * 4, false);
+        require(!corpusInterface || inputs.pixelMetadata.size() == 32 + psCount * 4, "indexed_buffer_pixel_metadata_extent");
+    }
     const auto listsOffset = linkageOffset + vsCount * 4;
     for (unsigned i = 0; i < vsCount; ++i)
     {
@@ -359,10 +363,7 @@ void readPatchInterface(const ReadMemory& read, IndexedBufferDrawInputs& inputs,
     inputs.formatTable  = read(0x820913A8, 64, false);
 }
 
-// Both stages' literals, the VS fetch records, templates and any linkage
-// lists, and the vertex declaration, after readPixelStage and readVertexStage.
-// Without a pixel shader only the vertex stage's are read.
-void readShaderInterface(const ReadMemory& read, IndexedBufferDrawInputs& inputs, IndexedBufferForm form)
+void readShaderInterface(const ReadMemory& read, IndexedBufferDrawInputs& inputs, IndexedBufferForm form, bool corpusInterface = false)
 {
     const auto vsHeader = std::span<const std::uint8_t>(inputs.vertexHeader).subspan(872, 40);
     const auto psHeader = inputs.pixelObject ? std::span<const std::uint8_t>(inputs.pixelHeader).subspan(40, 28) : std::span<const std::uint8_t>();
@@ -394,11 +395,25 @@ void readShaderInterface(const ReadMemory& read, IndexedBufferDrawInputs& inputs
             inputs.pixelLiteralRegisters = std::move(pixelRegisters);
     }
 
-    readPatchInterface(read, inputs);
+    const bool wholeTable = corpusInterface && (form == IndexedBufferForm::Menu || form == IndexedBufferForm::Leader || form == IndexedBufferForm::SceneLeader);
+    if (form == IndexedBufferForm::Scene || wholeTable)
+    {
+        inputs.vertexLiterals.clear();
+        if (const auto relative = word(vsHeader, 20))
+        {
+            const auto address = std::uint64_t(inputs.vertexObject) + 872 + relative;
+            const auto head    = read(address, 20, false);
+            require(head.size() == 20, "indexed_buffer_literal_table_extent");
+            const auto size = word(head, 16);
+            require(size % 4 == 0 && size <= kShaderLiteralMaxTableBytes, "indexed_buffer_literal_table_extent");
+            inputs.vertexLiterals = read(address, 20 + size, false);
+            require(!corpusInterface || inputs.vertexLiterals.size() == 20 + size, "indexed_buffer_literal_table_extent");
+        }
+    }
+
+    readPatchInterface(read, inputs, true, corpusInterface);
 }
 
-// The shader objects the device shadow at `device` names, from two words; a
-// vertex-only draw names no pixel shader.
 bool readShaderObjects(std::uint32_t device, const ReadMemory& read, IndexedBufferDrawInputs& inputs)
 {
     const auto objects  = read(std::uint64_t(device) + 0x3194, 8, false);
@@ -407,17 +422,9 @@ bool readShaderObjects(std::uint32_t device, const ReadMemory& read, IndexedBuff
     return inputs.vertexObject != 0;
 }
 
-// A guest read a cache entry was built from, with the bytes it returned.
-struct JournaledRead
-{
-    std::uint64_t             address = 0, size = 0;
-    bool                      physical = false;
-    std::vector<std::uint8_t> bytes;
-};
+using JournaledRead = GuestReadJournal::Read;
+using ReadJournal   = std::vector<JournaledRead>;
 
-using ReadJournal = std::vector<JournaledRead>;
-
-// `read`, appending each read to `journal`.
 ReadMemory journaled(const ReadMemory& read, ReadJournal& journal)
 {
     ReadMemory recorder                     = read;
@@ -442,9 +449,7 @@ ReadMemory countedShaderReads(const ReadMemory& read)
     return counted;
 }
 
-// Whether every journaled read returned all the bytes it asked for; a failed
-// read, such as one under a resolve image without its readback, returns
-// fewer and is not kept.
+// A failed read, such as one under a resolve image without its readback, returns fewer bytes and is not kept.
 bool complete(const ReadJournal& journal)
 {
     return std::ranges::all_of(journal, [](const JournaledRead& entry)
@@ -453,13 +458,19 @@ bool complete(const ReadJournal& journal)
                                });
 }
 
-// Whether guest memory still holds every journaled read's bytes, in full.
 bool current(const ReadJournal& journal, const GuestMemoryView& view)
 {
     return std::ranges::all_of(journal, [&](const JournaledRead& entry)
                                {
                                    const auto bytes = view(entry.address, entry.size, entry.physical);
-                                   return bytes.size() == entry.size && std::ranges::equal(bytes, entry.bytes);
+                                   if (bytes.size() != entry.size)
+                                       return false;
+                                   if (entry.compared.empty())
+                                       return std::ranges::equal(bytes, entry.bytes);
+                                   return std::ranges::all_of(entry.compared, [&](const auto& range)
+                                                              {
+                                                                  return std::equal(bytes.begin() + range.first, bytes.begin() + range.second, entry.bytes.begin() + range.first);
+                                                              });
                                });
 }
 
@@ -474,12 +485,13 @@ struct GuestShaderReadCache::Impl
         std::string               digest;
     };
 
-    // What readVertexStage then readShaderInterface for `form` read.
     struct InterfaceKey
     {
         std::uint32_t     vertex = 0, pixel = 0, declaration = 0;
-        IndexedBufferForm form                                  = IndexedBufferForm::Prepass;
-        bool              operator==(const InterfaceKey&) const = default;
+        IndexedBufferForm form = IndexedBufferForm::Prepass;
+        // The corpus route reads more of the metadata, so its snapshots are its own.
+        bool corpus                                = false;
+        bool operator==(const InterfaceKey&) const = default;
     };
 
     struct InterfaceKeyHash
@@ -487,21 +499,18 @@ struct GuestShaderReadCache::Impl
         std::size_t operator()(const InterfaceKey& key) const noexcept
         {
             const auto objects = (std::uint64_t(key.vertex) << 32) | key.pixel;
-            const auto rest    = (std::uint64_t(key.declaration) << 8) | std::uint64_t(key.form);
+            const auto rest    = (std::uint64_t(key.declaration) << 8) | std::uint64_t(key.form) | (key.corpus ? 0x80ULL : 0ULL);
             return std::hash<std::uint64_t>{}(objects ^ (rest * 0x9E3779B97F4A7C15ULL));
         }
     };
 
-    // Also valid only for the pixel header and metadata it was read with,
-    // which locate the pixel stage's records.
     struct Interface
     {
         ReadJournal               journal;
         std::vector<std::uint8_t> pixelHeader, pixelMetadata;
-        IndexedBufferDrawInputs   shader; // the fields both reads set
+        IndexedBufferDrawInputs   shader;
     };
 
-    // Entries a map keeps before it starts over.
     static constexpr std::size_t kMaxEntries = 4096;
 
     template <typename Map>
@@ -559,8 +568,6 @@ GuestShaderReadCache::Impl* shaderCache(const ReadMemory& read) noexcept
     return read.shaderCache && read.view ? &read.shaderCache->State() : nullptr;
 }
 
-// readPixelStage and the pixel microcode's word digest, from the cache when
-// guest memory still holds what its entry read.
 std::string readPixelStageDigest(const ReadMemory& read, IndexedBufferDrawInputs& inputs)
 {
     auto* cache = shaderCache(read);
@@ -588,7 +595,6 @@ std::string readPixelStageDigest(const ReadMemory& read, IndexedBufferDrawInputs
     return digest;
 }
 
-// The fields readVertexStage and readShaderInterface set.
 void adoptShaderInterface(const IndexedBufferDrawInputs& from, IndexedBufferDrawInputs& to)
 {
     to.variant                = from.variant;
@@ -658,6 +664,110 @@ bool ReadDrawShaderInputs(std::uint32_t device, const ReadMemory& read, IndexedB
     }
 }
 
+bool GuestReadJournal::Complete() const
+{
+    return complete(reads);
+}
+
+bool GuestReadJournal::Current(const GuestMemoryView& view) const
+{
+    return view && current(reads, view);
+}
+
+bool GuestReadJournal::FirstStale(const GuestMemoryView& view, Stale& stale) const
+{
+    stale = {};
+    if (!view)
+        return false;
+    const auto wordAt = [](std::span<const std::uint8_t> bytes, std::size_t offset)
+    {
+        std::uint32_t value = 0;
+        for (std::size_t i = 0; i < 4; ++i)
+            value = value << 8 | (offset + i < bytes.size() ? bytes[offset + i] : 0);
+        return value;
+    };
+    for (const auto& entry : reads)
+    {
+        const auto bytes = view(entry.address, entry.size, entry.physical);
+        stale.address    = entry.address;
+        if (bytes.size() != entry.size || entry.bytes.size() != bytes.size())
+            return true;
+        const auto first = [&](std::size_t begin, std::size_t end)
+        {
+            for (std::size_t i = begin; i < end; ++i)
+                if (bytes[i] != entry.bytes[i])
+                {
+                    stale.address = entry.address + i;
+                    stale.had     = wordAt(entry.bytes, i & ~std::size_t(3));
+                    stale.now     = wordAt(bytes, i & ~std::size_t(3));
+                    return true;
+                }
+            return false;
+        };
+        if (entry.compared.empty() ? first(0, bytes.size()) : std::ranges::any_of(entry.compared, [&](const auto& range)
+                                                                                  {
+                                                                                      return first(range.first, range.second);
+                                                                                  }))
+            return true;
+    }
+    stale = {};
+    return false;
+}
+
+ReadMemory JournalGuestReads(const ReadMemory& read, GuestReadJournal& journal)
+{
+    ReadMemory recorder = read;
+    recorder.view       = nullptr;
+    recorder.shaderCache.reset();
+    static_cast<GuestMemoryRead&>(recorder) = [base = static_cast<const GuestMemoryRead&>(read), &journal](std::uint64_t address, std::uint64_t size, bool physical)
+    {
+        auto bytes = base(address, size, physical);
+        journal.reads.push_back({ address, size, physical, std::vector<std::uint8_t>(bytes.begin(), bytes.end()) });
+        return bytes;
+    };
+    return recorder;
+}
+
+void NarrowShaderObjectReads(GuestReadJournal& journal, std::uint32_t vertexObject, std::uint32_t pixelObject)
+{
+    // The vertex object's 912-byte header is consumed at +32 (code base) and +872..+911 (shader header); the pixel
+    // object's 68-byte header at +24 (code base) and +40..+67. Offsets of readVertexStage, readPixelStage,
+    // readShaderInterface and ReadCorpusVertexIdentity.
+    for (auto& entry : journal.reads)
+    {
+        if (entry.physical)
+            continue;
+        if (entry.address == vertexObject && entry.size == 912)
+            entry.compared = { { 32, 36 }, { 872, 912 } };
+        else if (pixelObject && entry.address == pixelObject && entry.size == 68)
+            entry.compared = { { 24, 28 }, { 40, 68 } };
+    }
+}
+
+bool ReadSceneShaderState(const ReadMemory& read, const IndexedBufferDrawInputs& inputs, std::string& error, IndexedBufferDrawInputs* out)
+{
+    error.clear();
+    try
+    {
+        IndexedBufferDrawInputs scratch;
+        scratch.vertexObject       = inputs.vertexObject;
+        scratch.pixelObject        = inputs.pixelObject;
+        scratch.declarationAddress = inputs.declarationAddress;
+        if (scratch.pixelObject)
+            readPixelStage(read, scratch);
+        readVertexStage(read, scratch);
+        readShaderInterface(read, scratch, IndexedBufferForm::Scene, true);
+        if (out)
+            *out = std::move(scratch);
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
+}
+
 std::string IndexedBufferMicrocodeWordDigest(std::span<const std::uint8_t> bytes)
 {
     require(bytes.size() % 4 == 0, "indexed_buffer_microcode_extent");
@@ -671,11 +781,9 @@ bool ReadHostPatchInputs(std::uint32_t device, std::uint32_t stride, const ReadM
     error.clear();
     try
     {
-        // Identity needs only bindings, never constants, PS code, or a shadow copy.
         ReadMemory identityRead                     = read;
         static_cast<GuestMemoryRead&>(identityRead) = [&read, diagnostic](std::uint64_t address, std::uint64_t size, bool physical)
         {
-            // Content validation borrows bytes in place; count only actual copies.
             if (read.view)
             {
                 const auto bytes = read.view(address, size, physical);
@@ -759,7 +867,7 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
     return ReadIndexedBufferDrawInputs(submission, read, pixelShaders, inputs, error, form);
 }
 
-bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const ReadMemory& read, std::span<const IndexedBufferPixelShader> pixelShaders, IndexedBufferDrawInputs& inputs, std::string& error, IndexedBufferForm form, std::span<const std::string_view> depthOnlyVertexShaders, const PatchedVertexDigest& patchedVertexDigest)
+bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const ReadMemory& read, std::span<const IndexedBufferPixelShader> pixelShaders, IndexedBufferDrawInputs& inputs, std::string& error, IndexedBufferForm form, std::span<const std::string_view> depthOnlyVertexShaders, const PatchedVertexDigest& patchedVertexDigest, bool corpusInterface)
 {
     resetInputs(inputs);
     error.clear();
@@ -770,8 +878,6 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
     const bool ours     = form == IndexedBufferForm::Scene ? std::ranges::find(kSceneDrawCallers, submission.caller) != kSceneDrawCallers.end() : submission.caller == caller;
     if (submission.hook != (particle ? NativeDrawHook::IndexedUpLowerer : NativeDrawHook::IndexedBuffer) || !ours)
         return false;
-    // State uses the device shadow, or inputs.state when the shadow had to be
-    // read; Scene draws retain it for reuse.
     std::span<const std::uint8_t> state;
     const auto                    keepState = [&]
     {
@@ -804,23 +910,35 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
             state        = inputs.state;
         }
         require(state.size() == 0x3500, "indexed_buffer_shadow_extent");
+        ShadowReadSet* const reads = ShadowReadScope::Current() ? &ShadowReadScope::Current()->Reads() : nullptr;
+        inputs.shadowReads         = reads;
+        const auto stateWord       = [&](std::size_t offset)
+        {
+            if (reads)
+                reads->MarkWord(offset);
+            return word(state, offset);
+        };
+        const auto stateByte = [&](std::size_t offset)
+        {
+            if (reads)
+                reads->MarkWord(offset);
+            return state[offset];
+        };
         if (scene)
             keepState();
-        inputs.vertexObject       = word(state, 0x3198);
-        inputs.pixelObject        = word(state, 0x3194);
-        inputs.declarationAddress = word(state, 0x2E2C);
+        inputs.vertexObject       = stateWord(0x3198);
+        inputs.pixelObject        = stateWord(0x3194);
+        inputs.declarationAddress = stateWord(0x2E2C);
         if (!inputs.vertexObject || (!inputs.pixelObject && (!scene || depthOnlyVertexShaders.empty())))
             return false;
-        const ReadPlans plan({ static_cast<std::uint32_t>(submission.caller), particle ? 0 : word(state, 0x3094), inputs.vertexObject, inputs.pixelObject, inputs.declarationAddress, form });
-        std::uint32_t   textureFetches = 0;
-        bool            vertexTexture  = false;
-        // The vertex stage and shader interface come from the cache's entry
-        // while guest memory holds what it read; otherwise `shaderRead`
-        // journals the reads that build a new one.
+        const ReadPlans plan({ static_cast<std::uint32_t>(submission.caller), particle ? 0 : stateWord(0x3094), inputs.vertexObject, inputs.pixelObject, inputs.declarationAddress, form });
+        std::uint32_t   textureFetches                            = 0;
+        bool            vertexTexture                             = false;
+        std::uint32_t   textureMask                               = 0;
         using Interface                                           = GuestShaderReadCache::Impl::Interface;
         auto* const                                    cache      = shaderCache(read);
         const auto                                     shaderForm = particle ? IndexedBufferForm::Scene : form;
-        const GuestShaderReadCache::Impl::InterfaceKey key{ inputs.vertexObject, inputs.pixelObject, inputs.declarationAddress, shaderForm };
+        const GuestShaderReadCache::Impl::InterfaceKey key{ inputs.vertexObject, inputs.pixelObject, inputs.declarationAddress, shaderForm, corpusInterface };
         std::shared_ptr<const Interface>               cached;
         std::shared_ptr<Interface>                     building;
         std::optional<ReadMemory>                      journaling;
@@ -862,6 +980,7 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
                 return false;
             inputs.pixelShader    = static_cast<std::size_t>(pixel - pixelShaders.begin());
             textureFetches        = pixel->textureFetches;
+            textureMask           = pixel->textureMask;
             vertexTexture         = scene && pixel->vertexTexture;
             inputs.sceneCandidate = true;
             keepState();
@@ -872,17 +991,19 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
             // A depth-only draw: no PS stage, and a VS from the list as this
             // draw's fetch patch leaves it. The words in guest memory depend on
             // whether the guest patched for this state, so they never decide.
+            // The patched-digest callback may resolve the VS from these two.
+            inputs.arguments.graphics = r[0];
+            inputs.arguments.stride   = particle ? r[6] : stateByte(0x30F0) * 4U;
             vertexStage();
             const auto listed = [&](const std::string& digest)
             {
                 return std::ranges::find(depthOnlyVertexShaders, std::string_view(digest)) != depthOnlyVertexShaders.end();
             };
-            // A cached entry's fields already hold the interface.
             try
             {
                 if (!cached)
                 {
-                    readShaderInterface(shaderRead(), inputs, IndexedBufferForm::Scene);
+                    readShaderInterface(shaderRead(), inputs, IndexedBufferForm::Scene, corpusInterface);
                     interfaceRead = true;
                 }
             }
@@ -890,7 +1011,7 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
             {
                 return false;
             }
-            if (!patchedVertexDigest || !listed(patchedVertexDigest(inputs, state[0x30F0] * 4U)))
+            if (!patchedVertexDigest || !listed(patchedVertexDigest(inputs, stateByte(0x30F0) * 4U)))
             {
                 // Only the name: listed words as read still report the fetch patch the draw does not match.
                 if (patchedVertexDigest && listed(IndexedBufferMicrocodeWordDigest(inputs.vertexCode)))
@@ -902,7 +1023,7 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
         if (!cached)
         {
             if (!interfaceRead)
-                readShaderInterface(shaderRead(), inputs, shaderForm);
+                readShaderInterface(shaderRead(), inputs, shaderForm, corpusInterface);
             if (cache)
             {
                 adoptShaderInterface(inputs, building->shader);
@@ -945,16 +1066,21 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
             // SetIndices (0x8268FCB0) leaves the index buffer object at G+0x3094:
             // flags (+0) bit 31 selects 32-bit indices, bits 29..30 the endian;
             // +0x18 is the CPU address of index zero.
-            inputs.indexBuffer = word(state, 0x3094);
+            inputs.indexBuffer = stateWord(0x3094);
             require(inputs.indexBuffer, "indexed_buffer_index_buffer_unbound");
-            const auto header  = read(inputs.indexBuffer, 32, false);
+            const auto header = read(inputs.indexBuffer, 32, false);
+            if (header.size() == inputs.indexHeader.size())
+            {
+                std::copy(header.begin(), header.end(), inputs.indexHeader.begin());
+                inputs.indexHeaderRead = true;
+            }
             const auto flags   = word(header, 0);
             width              = (flags & 0x80000000U) ? 4U : 2U;
             inputs.indexFormat = width == 4 ? 1 : 0;
             inputs.indexEndian = (flags >> 29) & 3;
             require(inputs.indexCount && std::uint64_t(inputs.indexCount) * width <= kMaxGeometry, "indexed_buffer_index_extent");
             inputs.indexAddress = static_cast<std::uint32_t>(physical(std::uint64_t(word(header, 24)) + std::uint64_t(inputs.startIndex) * width));
-            inputs.indexBytes   = plan.Resource(read, { GuestResourceKind::IndexBuffer, inputs.indexAddress, static_cast<std::uint32_t>(std::uint64_t(inputs.indexCount) * width), inputs.indexBuffer, { word(header, 24), word(header, 28) } }, ReadPlans::kIndexSite);
+            inputs.indexBytes   = plan.Resource(read, { GuestResourceKind::IndexBuffer, inputs.indexAddress, static_cast<std::uint32_t>(std::uint64_t(inputs.indexCount) * width), inputs.indexBuffer, { word(header, 24), word(header, 28) } }, ReadPlans::kIndexSite, inputs);
             require(indexBytes(inputs).size() == std::uint64_t(inputs.indexCount) * width, "indexed_buffer_index_extent");
         }
 
@@ -979,46 +1105,53 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
         }
         for (const auto stream : particle ? std::vector<std::uint32_t>{} : inputs.streams)
         {
-            const std::array<std::uint32_t, 2> fetch{ word(state, 0x480 + (95 - stream) * 8), word(state, 0x484 + (95 - stream) * 8) };
+            const std::array<std::uint32_t, 2> fetch{ stateWord(0x480 + (95 - stream) * 8), stateWord(0x484 + (95 - stream) * 8) };
             require((fetch[0] & 3) == 3, "indexed_buffer_vertex_fetch_type");
             const auto size = std::uint64_t((fetch[1] >> 2) & 0xFFFFFF) * 4;
             require(size && size <= kMaxGeometry, "indexed_buffer_stream_extent");
             inputs.streamFetches.push_back(fetch);
-            inputs.streamBytes.push_back(plan.Resource(read, { GuestResourceKind::VertexBuffer, fetch[0] & ~3U, static_cast<std::uint32_t>(size), 0, { fetch[0], fetch[1] } }, ReadPlans::kStreamSite + stream));
+            inputs.streamBytes.push_back(plan.Resource(read, { GuestResourceKind::VertexBuffer, fetch[0] & ~3U, static_cast<std::uint32_t>(size), 0, { fetch[0], fetch[1] } }, ReadPlans::kStreamSite + stream, inputs));
             require(inputs.streamBytes.back().size() == size, "indexed_buffer_stream_extent");
         }
         if (form == IndexedBufferForm::Menu)
         {
-            // Snapshot texture fetch 0's base level as the shadow names it.
             for (std::size_t i = 0; i < inputs.textureFetch.size(); ++i)
-                inputs.textureFetch[i] = word(state, 0x480 + i * 4);
+                inputs.textureFetch[i] = stateWord(0x480 + i * 4);
             NativeTextureMemoryRange range;
             std::string              textureError;
             if (!GetNativeTextureMemoryRange(inputs.textureFetch, range, textureError))
                 throw std::runtime_error("indexed_buffer_texture_range: " + textureError);
             inputs.textureAddress = range.address;
-            inputs.textureBytes   = plan.Resource(read, { GuestResourceKind::Texture, range.address, range.size, 0, inputs.textureFetch }, ReadPlans::kMenuTextureSite);
+            inputs.textureBytes   = plan.Resource(read, { GuestResourceKind::Texture, range.address, range.size, 0, inputs.textureFetch }, ReadPlans::kMenuTextureSite, inputs);
             require(inputs.textureBytes.size() == range.size, "indexed_buffer_texture_extent");
         }
         if (leader)
         {
-            // Snapshot each sampled fetch's base level and mip storage.
             require(textureFetches <= 32, "indexed_buffer_texture_range: fetch slot extent");
             for (std::uint32_t slot = 0; slot < textureFetches; ++slot)
             {
+                if (textureMask && !(textureMask >> slot & 1U))
+                {
+                    inputs.textureFetches.emplace_back();
+                    inputs.textureRanges.emplace_back();
+                    inputs.textureResolved.emplace_back();
+                    inputs.textureBaseBytes.emplace_back();
+                    inputs.textureMipBytes.emplace_back();
+                    continue;
+                }
                 auto& fetch = inputs.textureFetches.emplace_back();
                 for (std::size_t i = 0; i < fetch.size(); ++i)
-                    fetch[i] = word(state, 0x480 + slot * 24 + i * 4);
+                    fetch[i] = stateWord(0x480 + slot * 24 + i * 4);
                 auto&       ranges = inputs.textureRanges.emplace_back();
                 std::string textureError;
                 if (!textureMemoryRanges(fetch, ranges, textureError))
                     throw std::runtime_error("indexed_buffer_texture_range: " + textureError);
-                // A resolved texture replaces the slot's bytes; a miss reads them.
                 const auto& resolved = inputs.textureResolved.emplace_back(resolvedTexture(read, fetch, submission.operationMark));
-                std::size_t site     = ReadPlans::kTextureSite + slot * 2;
+                inputs.textureQueried |= 1U << slot;
+                std::size_t site = ReadPlans::kTextureSite + slot * 2;
                 for (const auto& [range, bytes] : { std::pair{ ranges.base, &inputs.textureBaseBytes }, std::pair{ ranges.mips, &inputs.textureMipBytes } })
                 {
-                    bytes->push_back(range.size && !resolved ? plan.Resource(read, { GuestResourceKind::Texture, range.address, range.size, 0, fetch }, site) : GuestBytes{});
+                    bytes->push_back(range.size && !resolved ? plan.Resource(read, { GuestResourceKind::Texture, range.address, range.size, 0, fetch }, site, inputs) : GuestBytes{});
                     ++site;
                     require(resolved || bytes->back().size() == range.size, "indexed_buffer_texture_extent");
                 }
@@ -1029,14 +1162,14 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
                 // so storage it fails to name leaves empty bytes, not a refusal.
                 auto& fetch = inputs.textureFetches.emplace_back();
                 for (std::size_t i = 0; i < fetch.size(); ++i)
-                    fetch[i] = word(state, 0x480 + 16 * 24 + i * 4);
+                    fetch[i] = stateWord(0x480 + 16 * 24 + i * 4);
                 auto&       ranges = inputs.textureRanges.emplace_back();
                 std::string textureError;
                 GuestBytes  base, mips;
                 if (textureMemoryRanges(fetch, ranges, textureError))
                 {
-                    base = ranges.base.size ? plan.Resource(read, { GuestResourceKind::Texture, ranges.base.address, ranges.base.size, 0, fetch }, ReadPlans::kVertexTextureSite) : GuestBytes{};
-                    mips = ranges.mips.size ? plan.Resource(read, { GuestResourceKind::Texture, ranges.mips.address, ranges.mips.size, 0, fetch }, ReadPlans::kVertexTextureSite + 1) : GuestBytes{};
+                    base = ranges.base.size ? plan.Resource(read, { GuestResourceKind::Texture, ranges.base.address, ranges.base.size, 0, fetch }, ReadPlans::kVertexTextureSite, inputs) : GuestBytes{};
+                    mips = ranges.mips.size ? plan.Resource(read, { GuestResourceKind::Texture, ranges.mips.address, ranges.mips.size, 0, fetch }, ReadPlans::kVertexTextureSite + 1, inputs) : GuestBytes{};
                     if (base.size() != ranges.base.size || mips.size() != ranges.mips.size)
                     {
                         base.clear();
@@ -1051,14 +1184,13 @@ bool ReadIndexedBufferDrawInputs(const NativeDrawSubmission& submission, const R
         }
         // The fetch patch reads stream 0's stride from the UP argument slot;
         // the lowerer's r9 replaces G+0x30F0 until it restores it (0x826A32E4).
-        inputs.arguments      = { r[0], r[1], 0, 0, r[4], 0, inputs.indexFormat ? 4U : 0U, 0, particle ? r[6] : state[0x30F0] * 4U, submission.caller };
+        inputs.arguments      = { r[0], r[1], 0, 0, r[4], 0, inputs.indexFormat ? 4U : 0U, 0, particle ? r[6] : stateByte(0x30F0) * 4U, submission.caller };
         inputs.inputsComplete = true;
         return true;
     }
     catch (const std::exception& exception)
     {
         error = exception.what();
-        // A refused read keeps the state it read.
         try
         {
             keepState();

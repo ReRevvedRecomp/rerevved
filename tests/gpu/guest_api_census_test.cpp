@@ -1,4 +1,5 @@
 #include "gpu/guest_d3d/guest_api_census.h"
+#include "gpu/guest_d3d/leaf_setter_hooks.h"
 #include "gpu/guest_d3d/native_draw_hook.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -55,6 +56,31 @@ void tableHoldsKnownAnchors()
     CHECK(hasRole(0x8268F140, GuestApiRole::SetSamplerState));
     UNSCOPED_INFO("the draw commit is not a census entry");
     CHECK(!FindGuestApiEntry(kNativeDrawCommitAddress));
+}
+
+// The leaf marks cover the four setter roles; the one render-state body that calls the hooked scissor body is not
+// marked.
+void leafMarksCoverTheSetterRoles()
+{
+    std::size_t leaves = 0;
+    for (const auto& entry : kGuestApiEntries)
+    {
+        const bool setter = entry.role == GuestApiRole::SetSamplerState || entry.role == GuestApiRole::SetRenderState ||
+                            entry.role == GuestApiRole::SetShaderConstants || entry.role == GuestApiRole::SetVertexDeclaration;
+        UNSCOPED_INFO("only setter roles carry a leaf mark");
+        CHECK((!entry.leaf || setter));
+        UNSCOPED_INFO("the predicate is the inventory mark");
+        CHECK(LeafSetterHook(entry.address) == entry.leaf);
+        UNSCOPED_INFO("a leaf is unhooked exactly when the build omits leaf hooks");
+        CHECK(LeafSetterUnhooked(entry.address) == (entry.leaf && !kHookLeafSetters));
+        leaves += entry.leaf;
+    }
+    UNSCOPED_INFO("20 sampler, 92 render state, 6 constants and 2 declaration setters");
+    CHECK(leaves == 120);
+    UNSCOPED_INFO("the render-state setter that calls the scissor body stays hooked");
+    CHECK(!LeafSetterHook(0x82690390));
+    UNSCOPED_INFO("an address outside the table is not a leaf");
+    CHECK(!LeafSetterHook(0x826A2FF0));
 }
 
 // One hooked guest call: the scope a hook holds while Original runs.
@@ -158,6 +184,7 @@ void everyRoleHasAField()
 TEST_CASE("guest_api_census", "[ctest][guest-api-census]")
 {
     tableHoldsKnownAnchors();
+    leafMarksCoverTheSetterRoles();
     disabledCensusCountsNothing();
     enabledCensusCountsByRole();
     disabledScopeLeavesNoDepth();

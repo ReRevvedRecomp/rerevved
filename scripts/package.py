@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -40,6 +41,25 @@ BINARIES = {
     "macos": ["rerevved", *MACOS_LIBRARIES.values()],
 }
 
+XENOS_PLUGIN = {
+    "windows": "rexgpu-xenos.dll",
+    "linux": "librexgpu-xenos.so",
+    "macos": "librexgpu-xenos.dylib",
+}
+
+VARIANTS = ("xenos", "native")
+NATIVE_PLATFORMS = ("windows",)
+NATIVE_PACK_DIR = "native-shaders"
+NATIVE_PACK_MANIFEST = "pack.toml"
+# The pack paths the loader builds: pack.toml, stages/<id>/stage.toml (.cpp:888),
+# <name>/family.toml (.cpp:924) and objects/<digest><ext> (.cpp:605), with ids per
+# validId (.cpp:559-569). The size bounds are .cpp:455-456, enforced at 587 and 613.
+PACK_METADATA_BOUND = 1024 * 1024
+PACK_OBJECT_BOUND = 4 * 1024 * 1024
+_PACK_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_PACK_OBJECT = re.compile(r"[0-9a-f]{64}\.(?:ucode\.be\.bin|dxil|spv)")
+_WINDOWS_RESERVED = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])")
+
 FORBIDDEN_SUFFIXES = {".xex", ".xexp", ".iso", ".sve", ".log", ".trace"}
 
 BUNDLED_ASSET_FILES = (
@@ -48,17 +68,14 @@ BUNDLED_ASSET_FILES = (
     "rerevved-logo/assets/file-data/GFX_MainMenu_logo.dds",
 )
 
-# Use the generator's key table so only generated keyboard icons ship.
 KEYBOARD_ICON_DIR = "button-icons/xelu-light"
 KEYBOARD_ICON_FILES = tuple(f"{name}.dds" for name in KEYBOARD_ICON_KEYS)
 
 XELU_NOTICES = ("Readme.txt", "PROVENANCE.md")
 
-# SDL loads the community controller mappings from beside the executable.
 CONTROLLER_DB = "gamecontrollerdb.txt"
 CONTROLLER_DB_NOTICES = ("LICENSE",)
 
-# First-party Lua mods shipped disabled under mods/.
 BUNDLED_MODS = (
     "air-upgrades",
     "cataphracts-defense",
@@ -75,7 +92,6 @@ BUNDLED_MODS = (
     "stonehenge-religion",
 )
 MOD_FILES = ("mod.toml", "main.lua")
-# Bundled mods that also ship an icon archive.
 MODS_WITH_ASSETS = ("air-upgrades", "naval-warfare")
 MOD_ASSET_DIR = "content"
 MOD_ASSET_FILE = "dlc.fpk"
@@ -94,12 +110,9 @@ MAP_FILES = (MAP_MANIFEST, MAP_ARCHIVE)
 
 DLC_README = "dlc/README.txt"
 
-# The optional launcher ships in Windows packages only, and only when the title
-# pins a release in this lock file.
 LAUNCHER_LOCK = REPO / "rerevved-launcher.lock.json"
 LAUNCHER_EXE = "rerevved-launcher.exe"
 LAUNCHER_LICENSES = "licenses/rerevved-launcher-licenses.txt"
-# Each shipped launcher file and the lock key that holds its SHA-256.
 LAUNCHER_FILES = ((LAUNCHER_EXE, "sha256"), (LAUNCHER_LICENSES, "licenses_sha256"))
 
 RELEASE_MANIFEST = "rerevved-release.json"
@@ -111,7 +124,6 @@ LAUNCHER_PROFILE = {
     "start": {"program": ["rerevved.exe", "rerevved"]},
 }
 RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}"
-# <version>.md holds the player notes the release page and the launcher show.
 RELEASE_NOTES = REPO / "docs" / "release-notes"
 
 
@@ -120,11 +132,146 @@ def launcher_locked():
     return LAUNCHER_LOCK.is_file()
 
 
-def expected_entries(platform, launcher=False):
+def binaries(platform, variant="xenos"):
+    if variant == "native":
+        return [b for b in BINARIES[platform] if b != XENOS_PLUGIN[platform]]
+    return BINARIES[platform]
+
+
+def valid_pack_id(name):
+    """The loader's id rule, minus names Windows cannot extract faithfully."""
+    return bool(
+        _PACK_ID.fullmatch(name)
+        and ".." not in name
+        and not name.endswith(".")
+        and not _WINDOWS_RESERVED.fullmatch(name.split(".", 1)[0])
+    )
+
+
+def is_plugin_name(name):
+    """Whether a path's final component names a Xenos plugin on Windows.
+
+    Windows ignores case, trailing dots and spaces and an alternate data stream.
+    """
+    base = name.rsplit("/", 1)[-1].split(":", 1)[0].rstrip(" .").casefold()
+    return base in {plugin.casefold() for plugin in XENOS_PLUGIN.values()}
+
+
+def is_pack_object(relative):
+    return relative.startswith("objects/") and bool(
+        _PACK_OBJECT.fullmatch(relative[len("objects/") :])
+    )
+
+
+def native_pack_member_ok(relative, kind):
+    """The layout rule: pack.toml, stage.toml per stage id, objects by digest, family.toml per name.
+
+    A family name is any valid id, so objects/family.toml and stages/family.toml
+    are family paths. Directories are those leading to such files.
+    """
+    parts = relative.split("/")
+    if kind == "dir":
+        if len(parts) == 1:
+            return valid_pack_id(parts[0])
+        return len(parts) == 2 and parts[0] == "stages" and valid_pack_id(parts[1])
+    if relative == NATIVE_PACK_MANIFEST or is_pack_object(relative):
+        return True
+    if len(parts) == 3:
+        return (
+            parts[0] == "stages"
+            and valid_pack_id(parts[1])
+            and parts[2] == "stage.toml"
+        )
+    return len(parts) == 2 and valid_pack_id(parts[0]) and parts[1] == "family.toml"
+
+
+def pack_file_problem(name, stream):
+    """Stream one pack file: non-empty, within its bound, objects hash to their name.
+
+    pack.toml is the only file kept in memory; it must parse as UTF-8 TOML.
+    """
+    object_file = is_pack_object(name)
+    limit = PACK_OBJECT_BOUND if object_file else PACK_METADATA_BOUND
+    hasher, size = hashlib.sha256(), 0
+    kept = [] if name == NATIVE_PACK_MANIFEST else None
+    while True:
+        chunk = stream.read(min(65536, limit + 1 - size))
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > limit:
+            return f"over the size bound: {name}"
+        if object_file:
+            hasher.update(chunk)
+        if kept is not None:
+            kept.append(chunk)
+    if not size:
+        return f"empty file: {name}"
+    if object_file and hasher.hexdigest() != name.split("/")[1].split(".")[0]:
+        return f"object does not match its SHA-256: {name}"
+    if kept is not None:
+        try:
+            tomllib.loads(b"".join(kept).decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return f"invalid TOML: {name}"
+    return None
+
+
+def native_pack_content_problems(files, opener):
+    """pack_file_problem over pack-relative files; opener(name) returns a binary stream.
+
+    Everything else about a pack (keys, versions, digests, references) is the
+    loader's own check when the game starts.
+    """
+    problems = []
+    for name in sorted(files):
+        with opener(name) as stream:
+            problem = pack_file_problem(name, stream)
+        if problem:
+            problems.append(problem)
+    if NATIVE_PACK_MANIFEST not in files:
+        problems.append(f"missing file: {NATIVE_PACK_MANIFEST}")
+    return problems
+
+
+def walk_entries(root):
+    """List (relative name, kind, executable) below root without entering links.
+
+    Links, junctions, dangling links and special files have kind other.
+    """
+    entries = []
+
+    def visit(directory, prefix):
+        for item in sorted(directory.iterdir()):
+            name = prefix + item.name
+            if is_link(item):
+                entries.append((name, "other", False))
+                continue
+            mode = item.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                entries.append((name, "dir", False))
+                visit(item, name + "/")
+            elif stat.S_ISREG(mode):
+                entries.append((name, "file", bool(mode & 0o111)))
+            else:
+                entries.append((name, "other", False))
+
+    visit(root, "")
+    return entries
+
+
+def expected_entries(platform, variant="xenos", launcher=False):
     """Return the (directories, files) an archive holds, relative to its root.
 
-    launcher says whether a Windows archive carries the pinned launcher."""
-    files = set(BINARIES[platform])
+    The native variant lists only the manifest of its variable-size
+    native-shaders tree; native_pack_member_ok vets the rest. launcher says
+    whether a Windows archive carries the pinned launcher.
+    """
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown variant: {variant}")
+    if variant == "native" and platform not in NATIVE_PLATFORMS:
+        raise ValueError(f"the native variant does not support {platform}")
+    files = set(binaries(platform, variant))
     files |= {"README.txt", "LICENSE.txt", "licenses/REXGLUE-LICENSE.txt"}
     if platform == "windows":
         files |= {
@@ -149,6 +296,8 @@ def expected_entries(platform, launcher=False):
         files |= {f"maps/{map_id}/{name}" for name in MAP_FILES}
     files.add(DLC_README)
     files |= {RELEASE_MANIFEST, LAUNCHER_MANIFEST}
+    if variant == "native":
+        files.add(f"{NATIVE_PACK_DIR}/{NATIVE_PACK_MANIFEST}")
     directories = {"game"}
     for name in files:
         directories |= {str(parent) for parent in pathlib.PurePosixPath(name).parents}
@@ -209,7 +358,25 @@ def parse_args():
         required=True,
         help="bundled map packs assembled by scripts/assemble_mods.py",
     )
+    parser.add_argument(
+        "--variant",
+        choices=VARIANTS,
+        default="xenos",
+        help="native is opt-in: no Xenos plugin, ships the native shader pack",
+    )
+    parser.add_argument(
+        "--native-shader-pack",
+        type=pathlib.Path,
+        help="published native shader pack directory (--variant native)",
+    )
     args = parser.parse_args()
+    if args.variant == "native":
+        if args.platform not in NATIVE_PLATFORMS or args.arch not in (None, "x64"):
+            parser.error("--variant native supports Windows x64 only")
+        if args.native_shader_pack is None:
+            parser.error("--variant native requires --native-shader-pack")
+    elif args.native_shader_pack is not None:
+        parser.error("--native-shader-pack requires --variant native")
     args.arch = args.arch or ("arm64" if args.platform == "macos" else "x64")
     if args.platform == "macos" and args.arch != "arm64":
         parser.error("macOS packages support arm64 only")
@@ -256,7 +423,6 @@ def find_rexglue(build_dir, sdk_bin):
             re.M,
         )
         if match:
-            # The installed package lives at <sdk>/lib/cmake/rexglue.
             source = pathlib.Path(match.group(1)) / "../../../bin/rexglue.exe"
             if source.is_file():
                 return source.resolve()
@@ -286,6 +452,25 @@ def reject_developer_build(build_dir):
         raise SystemExit(
             f"error: {build_dir} is a developer build (REREVVED_DEVELOPER=ON); "
             "package a release build"
+        )
+
+
+def native_player_selection_accepted(build_dir):
+    """Whether a player build can select the native renderer without the Xenos plugin.
+
+    src/app.cpp honors renderer=native only when REREVVED_DEVELOPER is on and
+    ignores it otherwise, so no packageable build qualifies yet. Change this
+    one function when the app accepts a non-developer native selection.
+    """
+    return False
+
+
+def require_native_player_build(build_dir):
+    if not native_player_selection_accepted(build_dir):
+        raise SystemExit(
+            "error: --variant native needs an accepted non-developer native "
+            "renderer selection in src/app.cpp; the app selects native only in "
+            f"developer builds, which this packager rejects ({build_dir})"
         )
 
 
@@ -378,6 +563,63 @@ def check_maps(maps_dir):
         )
     for map_id in BUNDLED_MAPS:
         check_map(maps_dir / map_id, map_id)
+
+
+def check_native_pack(pack_dir):
+    """Apply the native pack contract to a directory: layout, no links, file contents."""
+    if not pack_dir.exists() or is_link(pack_dir) or not pack_dir.is_dir():
+        raise SystemExit(f"error: --native-shader-pack is not a directory: {pack_dir}")
+    files = set()
+    for name, kind, _ in walk_entries(pack_dir):
+        if kind == "other":
+            raise SystemExit(
+                f"error: link or special entry in native shader pack: {name}"
+            )
+        if not native_pack_member_ok(name, kind):
+            raise SystemExit(f"error: unexpected entry in native shader pack: {name}")
+        if kind == "file":
+            files.add(name)
+    problems = native_pack_content_problems(
+        files, lambda name: (pack_dir / name).open("rb")
+    )
+    if problems:
+        raise SystemExit(f"error: native shader pack: {problems[0]}")
+
+
+def copy_native_pack(pack_dir, destination):
+    """Copy a pack file by file. The caller checks the staged copy, which is authoritative."""
+    destination.mkdir()
+    for name, kind, _ in walk_entries(pack_dir):
+        if kind == "dir":
+            (destination / name).mkdir()
+        elif kind == "file":
+            shutil.copyfile(pack_dir / name, destination / name)
+        else:
+            raise SystemExit(
+                f"error: link or special entry in native shader pack: {name}"
+            )
+
+
+def reject_native_pack_overlap(pack_dir, out_dir):
+    """The pack must not sit inside the output directory, nor the output inside the pack."""
+    pack, out = pack_dir.resolve(), out_dir.resolve()
+    if pack == out or pack.is_relative_to(out) or out.is_relative_to(pack):
+        raise SystemExit(
+            f"error: --native-shader-pack overlaps the output directory: {pack_dir}"
+        )
+
+
+def reject_plugin_input(build_dir):
+    """A native package input must hold no Xenos plugin and no link at any depth."""
+    for name, kind, _ in walk_entries(build_dir) if build_dir.is_dir() else ():
+        if is_plugin_name(name):
+            raise SystemExit(
+                f"error: native variant input holds the Xenos plugin: {build_dir / name}"
+            )
+        if kind == "other":
+            raise SystemExit(
+                f"error: link or special entry in native variant input: {build_dir / name}"
+            )
 
 
 def macos_tool(*command):
@@ -569,15 +811,24 @@ def release_files(stage):
 def main():
     args = parse_args()
     version = read_version()
+    native = args.variant == "native"
+    if native:
+        require_native_player_build(args.build_dir)
     reject_developer_build(args.build_dir)
-    name = f"rerevved-v{version}-{args.platform}-{args.arch}"
-    # Windows players host the private online server from the package.
+    if native:
+        reject_plugin_input(args.build_dir)
+    name = f"rerevved-v{version}-{args.platform}-{args.arch}" + (
+        "-native" if native else ""
+    )
     online = args.platform == "windows"
     if online:
         rexglue = find_rexglue(args.build_dir, args.sdk_bin)
     check_launcher(args)
     check_mods(args.mods_dir)
     check_maps(args.maps_dir)
+    if native:
+        check_native_pack(args.native_shader_pack)
+        reject_native_pack_overlap(args.native_shader_pack, args.out_dir)
 
     stage = args.out_dir / "pkg" / name
     if stage.exists():
@@ -585,7 +836,7 @@ def main():
     stage.mkdir(parents=True)
 
     missing = []
-    for binary in BINARIES[args.platform]:
+    for binary in binaries(args.platform, args.variant):
         source = args.build_dir / binary
         if not source.is_file():
             missing.append(str(source))
@@ -639,7 +890,10 @@ def main():
         shutil.copy2(source, destination)
         prepare_macos_runtime(stage)
 
-    # Preserve the selector's target without staging retail content.
+    if native:
+        copy_native_pack(args.native_shader_pack, stage / NATIVE_PACK_DIR)
+        check_native_pack(stage / NATIVE_PACK_DIR)
+
     (stage / "game").mkdir()
 
     bundled_assets = stage / "asset-overrides"
@@ -675,11 +929,9 @@ def main():
             controller_db / filename, licenses / f"sdl-gamecontrollerdb-{filename}"
         )
 
-    # No mod_order.txt ships, so every bundled mod starts disabled.
     for package_id in BUNDLED_MODS:
         shutil.copytree(args.mods_dir / package_id, stage / "mods" / package_id)
 
-    # Omit map_order.txt so bundled map packs start disabled.
     for map_id in BUNDLED_MAPS:
         shutil.copytree(args.maps_dir / map_id, stage / "maps" / map_id)
 

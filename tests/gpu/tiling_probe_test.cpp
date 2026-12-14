@@ -2,12 +2,16 @@
 // EndTiling snapshot, worker parking, 0x8269BD98 submits, list words/stores.
 // No guest/kernel is involved; hook entries still count and return.
 
+#include "gpu/guest_d3d/completion_probe.h"
+#include "gpu/guest_d3d/original_census.h"
+#include "gpu/guest_d3d/ring_stubs.h"
 #include "gpu/guest_d3d/tiling_probe.h"
 
 #include <rex/cvar.h>
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +22,7 @@
 #endif
 
 REXCVAR_DECLARE(bool, native_tiling_quiesce_check);
+REXCVAR_DECLARE(bool, native_original_census);
 
 using namespace rerevved::gpu::guest_d3d;
 
@@ -230,6 +235,11 @@ void testWriteClass()
     REQUIRE(ClassifyTilingWrite(0xA1000000, device, ring - 4, ring, ringBytes) == TilingWriteClass::Other);
     UNSCOPED_INFO("no ring registered");
     REQUIRE(ClassifyTilingWrite(0xA1000000, device, ring, 0, 0) == TilingWriteClass::Other);
+    UNSCOPED_INFO("the chunk allocation is bounded by its physical extent");
+    REQUIRE(ClassifyTilingWrite(0xBEBB0000, device, kCompletionExtentBegin, ring, ringBytes) == TilingWriteClass::Chunk);
+    REQUIRE(ClassifyTilingWrite(0xBF1AFFFC, device, kCompletionExtentEnd - 4, ring, ringBytes) == TilingWriteClass::Chunk);
+    REQUIRE(ClassifyTilingWrite(0xBF1AFFFD, device, kCompletionExtentEnd - 3, ring, ringBytes) == TilingWriteClass::Other);
+    REQUIRE(ClassifyTilingWrite(0xBEBAFFFC, device, kCompletionExtentBegin - 4, ring, ringBytes) == TilingWriteClass::Other);
     UNSCOPED_INFO("a ring at the top of the space is not wrapped");
     REQUIRE(ClassifyTilingWrite(0xA1000000, device, 0xFFFFFFFC, 0xFFFFFFF0, 0x40) == TilingWriteClass::Ring);
     UNSCOPED_INFO("a device at the top of the space does not wrap");
@@ -697,10 +707,84 @@ void testRingSinksWatchdog()
 void testErrors()
 {
     TilingProbe probe;
-    probe.NoteError();
-    probe.NoteError();
-    UNSCOPED_INFO("errors are taken with the window");
-    REQUIRE((probe.Take().errors == 2 && probe.Take().errors == 0));
+    UNSCOPED_INFO("only the first list word failures are logged");
+    for (std::size_t i = 0; i < kTilingLogLimit; ++i)
+        REQUIRE(probe.NoteError(TilingErrorSite::ListWord));
+    REQUIRE(!probe.NoteError(TilingErrorSite::ListWord));
+    REQUIRE(!probe.NoteError(TilingErrorSite::Callback));
+    const auto counts = probe.Take();
+    UNSCOPED_INFO("errors are taken with the window, with their sites");
+    REQUIRE((counts.errors == kTilingLogLimit + 2 && counts.errorSite[static_cast<std::size_t>(TilingErrorSite::ListWord)] == kTilingLogLimit + 1 &&
+             counts.errorSite[static_cast<std::size_t>(TilingErrorSite::Callback)] == 1 && probe.Take().errors == 0));
+    TilingProbeCounts sites;
+    sites.errors                                                          = 2;
+    sites.errorSite[static_cast<std::size_t>(TilingErrorSite::Install8C)] = 2;
+    const auto text                                                       = FormatTilingProbeCounts(sites);
+    UNSCOPED_INFO("a site is printed only when nonzero: " + text);
+    REQUIRE((text.find(" tiling_probe_error=2 tiling_error_install_8c=2 ") != std::string::npos && text.find("tiling_error_callback") == std::string::npos));
+}
+
+std::uint64_t rootCount(const TilingProbeCounts& counts, TilingRoot kind)
+{
+    return counts.root[static_cast<std::size_t>(kind)];
+}
+
+TilingRootLog logBit(TilingRoot kind)
+{
+    return TilingRootLog(1) << static_cast<unsigned>(kind);
+}
+
+void testRootLedger()
+{
+    constexpr std::uint32_t g = 0x40010000, rootA = 0x7000A000, rootB = 0x7000B000;
+    TilingProbe             probe;
+    // The direct path: emit, add 1, deliver twice, select fresh then resume, exit as participant, then final.
+    probe.NoteRootEmit(g, rootA);
+    REQUIRE(probe.NoteRootAdd(g, 1, 1, rootA) == 0);
+    REQUIRE(probe.NoteRootDelivered(g, rootA) == 0);
+    REQUIRE(probe.NoteRootDelivered(g, rootA) == 0);
+    REQUIRE(probe.NoteRootSelected(g, rootA, rootA + 4, 1) == 0);
+    REQUIRE(probe.NoteRootSelected(g, rootA, 0x70001234, 2) == 0);
+    REQUIRE(probe.NoteRootExit(g, 1, 0, rootA, false, 1) == 0);
+    UNSCOPED_INFO("a participant exit retires nothing");
+    REQUIRE(probe.LiveRoots().size() == 1);
+    REQUIRE(probe.NoteRootExit(g, 0, 0, rootA, true, 0) == 0);
+    UNSCOPED_INFO("the final exit retires the obligation");
+    REQUIRE(probe.LiveRoots().empty());
+    auto counts = probe.Take();
+    REQUIRE((rootCount(counts, TilingRoot::Emitted) == 1 && rootCount(counts, TilingRoot::Added) == 1 && rootCount(counts, TilingRoot::Delivered) == 2 &&
+             rootCount(counts, TilingRoot::SelectedFresh) == 1 && rootCount(counts, TilingRoot::SelectedResume) == 1 && rootCount(counts, TilingRoot::ExitParticipant) == 1 &&
+             rootCount(counts, TilingRoot::ExitFinal) == 1 && rootCount(counts, TilingRoot::Retired) == 1));
+    UNSCOPED_INFO("nothing is anomalous on the normal path");
+    for (const auto kind : { TilingRoot::AddUnbound, TilingRoot::DeliveredUnknown, TilingRoot::SelectedUnknown, TilingRoot::RetiredUnknown, TilingRoot::RetiredUndelivered, TilingRoot::ExitStoreMismatch, TilingRoot::Underflow, TilingRoot::ReuseLive })
+        REQUIRE(rootCount(counts, kind) == 0);
+    UNSCOPED_INFO("the gauges are current values");
+    const auto gauges = probe.RootGauges();
+    REQUIRE((gauges.live == 0 && gauges.liveMax == 1 && gauges.nFirst == 0 && gauges.nLast == 0));
+
+    // An add with no emission to bind; a delivery and a retirement of roots the ledger never saw.
+    REQUIRE(probe.NoteRootAdd(g, 1, 1, std::nullopt) == logBit(TilingRoot::AddUnbound));
+    REQUIRE(probe.NoteRootDelivered(g, rootB) == logBit(TilingRoot::DeliveredUnknown));
+    REQUIRE(probe.NoteRootExit(g, 0, 0, rootB, true, 0) == logBit(TilingRoot::RetiredUnknown));
+    // A zero add creates nothing; a retirement with nothing live underflows and N stays at the baseline.
+    REQUIRE(probe.NoteRootAdd(g, 0, 0, rootB) == 0);
+    REQUIRE(probe.NoteRootExit(g, 0, 0, rootB, true, 0) == (logBit(TilingRoot::Underflow) | logBit(TilingRoot::RetiredUnknown)));
+    // A retirement that was never delivered.
+    probe.NoteRootEmit(g, rootB);
+    REQUIRE(probe.NoteRootAdd(g, 1, 5, rootB) == 0);
+    REQUIRE((probe.NoteRootExit(g, 0, 0, rootB, true, 0) & logBit(TilingRoot::RetiredUndelivered)) != 0);
+    // A second device is dropped and counted.
+    probe.NoteRootEmit(g + 0x10000, rootA);
+    counts = probe.Take();
+    UNSCOPED_INFO("the anomaly counters");
+    REQUIRE((rootCount(counts, TilingRoot::AddUnbound) == 1 && rootCount(counts, TilingRoot::DeliveredUnknown) == 1 && rootCount(counts, TilingRoot::RetiredUnknown) == 2 &&
+             rootCount(counts, TilingRoot::AddZero) == 1 && rootCount(counts, TilingRoot::Underflow) == 1 &&
+             rootCount(counts, TilingRoot::RetiredUndelivered) == 1 && rootCount(counts, TilingRoot::DeviceChange) == 1 && rootCount(counts, TilingRoot::Emitted) == 1));
+    UNSCOPED_INFO("a final exit without the store is a mismatch");
+    REQUIRE(probe.NoteRootExit(g, 0, 0, 0, false, 0) == logBit(TilingRoot::ExitStoreMismatch));
+    UNSCOPED_INFO("the watchdog reset counts");
+    probe.NoteWatchdog(2);
+    REQUIRE(rootCount(probe.Take(), TilingRoot::Reset) == 1);
 }
 
 // The fields the timing line carries, in order. The runtime document lists the same names.
@@ -725,12 +809,411 @@ constexpr const char* kExpectedFormat =
     " tiling_token_86=0 tiling_token_87=0 tiling_token_88=0 tiling_token_89=0 tiling_token_8a=0 tiling_token_8b=0 tiling_token_8e=0"
     " tiling_token_8c=0 tiling_token_8d=0 tiling_token_end=0 tiling_token_link=0 tiling_token_other=0"
     " tiling_callback_calls=0 tiling_callback_distinct=0 tiling_token_8c_installs=0"
-    " tiling_write_b120_device=0 tiling_write_b120_ring=0 tiling_write_b120_other=0"
-    " tiling_write_b4c8_device=0 tiling_write_b4c8_ring=0 tiling_write_b4c8_other=0"
-    " tiling_write_b60c_device=0 tiling_write_b60c_ring=0 tiling_write_b60c_other=0"
-    " tiling_write_b6fc_device=0 tiling_write_b6fc_ring=0 tiling_write_b6fc_other=0"
+    " tiling_write_b120_device=0 tiling_write_b120_ring=0 tiling_write_b120_chunk=0 tiling_write_b120_other=0"
+    " tiling_write_b4c8_device=0 tiling_write_b4c8_ring=0 tiling_write_b4c8_chunk=0 tiling_write_b4c8_other=0"
+    " tiling_write_b60c_device=0 tiling_write_b60c_ring=0 tiling_write_b60c_chunk=0 tiling_write_b60c_other=0"
+    " tiling_write_b6fc_device=0 tiling_write_b6fc_ring=0 tiling_write_b6fc_chunk=0 tiling_write_b6fc_other=0"
     " tiling_ring_registered=0 tiling_sink_publisher=0 tiling_sink_541c=0 tiling_sink_5b0c=0"
-    " tiling_watchdog_enter=0 tiling_watchdog_global=0 tiling_watchdog_reset=0 tiling_watchdog_zero=0 tiling_probe_error=0";
+    " tiling_watchdog_enter=0 tiling_watchdog_global=0 tiling_watchdog_reset=0 tiling_watchdog_zero=0 tiling_probe_error=0"
+    " tiling_begin_checked=0 tiling_begin_count0=0 tiling_begin_over=0 tiling_begin_alloc_failure=0 tiling_begin_unreadable=0"
+    " tiling_begin_mismatch_flag=0 tiling_begin_mismatch_tiling=0 tiling_begin_mismatch_previous=0 tiling_begin_mismatch_saved=0"
+    " tiling_begin_mismatch_descriptor=0 tiling_begin_mismatch_head=0 tiling_begin_mismatch_rectangle=0 tiling_begin_mismatch_cursor=0"
+    " tiling_begin_mismatch_result=0 tiling_begin_mismatch_abi=0"
+    " tiling_end_stub=0 tiling_end_guest=0 tiling_end_failure=0 tiling_end_bypass=0 tiling_end_optional=0 tiling_end_root_zero=0 tiling_end_unreadable=0"
+    " tiling_end_stub_mismatch_cleared=0 tiling_end_stub_mismatch_result=0 tiling_end_stub_mismatch_mode=0 tiling_end_stub_mismatch_restore=0"
+    " tiling_end_stub_mismatch_list=0 tiling_end_stub_mismatch_callback=0 tiling_end_stub_mismatch_fence=0 tiling_end_stub_mismatch_submit=0"
+    " tiling_end_stub_mismatch_coherency=0 tiling_end_stub_mismatch_abi=0"
+    " tiling_end_guest_mismatch_cleared=0 tiling_end_guest_mismatch_result=0 tiling_end_guest_mismatch_mode=0 tiling_end_guest_mismatch_restore=0"
+    " tiling_end_guest_mismatch_list=0 tiling_end_guest_mismatch_callback=0 tiling_end_guest_mismatch_fence=0 tiling_end_guest_mismatch_submit=0"
+    " tiling_end_guest_mismatch_coherency=0 tiling_end_guest_mismatch_abi=0"
+    " tiling_root_emitted=0 tiling_root_emitted_null=0 tiling_root_added=0 tiling_root_add_zero=0 tiling_root_add_unbound=0 tiling_root_reuse_live=0"
+    " tiling_root_delivered=0 tiling_root_delivered_unknown=0 tiling_root_delivered_null=0"
+    " tiling_root_selected_fresh=0 tiling_root_selected_resume=0 tiling_root_selected_pending=0 tiling_root_selected_unknown=0"
+    " tiling_root_exit_participant=0 tiling_root_exit_final_pending=0 tiling_root_exit_final=0 tiling_root_exit_store_mismatch=0"
+    " tiling_root_underflow=0 tiling_root_retired=0 tiling_root_retired_undelivered=0 tiling_root_retired_unknown=0"
+    " tiling_root_device_change=0 tiling_root_reset=0 tiling_root_overflow=0"
+    " tiling_dep_sink_dispatch=0 tiling_dep_sink_set=0 tiling_dep_sink_set_nonnull=0 tiling_dep_sink_init_checks=0 tiling_dep_sink_init_nonnull=0"
+    " tiling_dep_pool_reselect=0 tiling_dep_pool_reselect_pending=0 tiling_dep_pool_reselect_active=0"
+    " tiling_dep_guard_calls=0 tiling_dep_guard_waited=0 tiling_dep_guard_waited_pending=0 tiling_dep_guard_waited_active=0 tiling_dep_guard_unsatisfied=0"
+    " tiling_dep_ring_init=0 tiling_dep_ring_init_unequal=0 tiling_dep_worker_stop=0 tiling_dep_worker_stop_threads=0 tiling_dep_worker_stopped=0"
+    " tiling_dep_suspend=0 tiling_dep_suspend_to_worker=0 tiling_dep_suspend_pending=0 tiling_dep_unreadable=0";
+
+void testBeginCompare()
+{
+    constexpr std::uint32_t chunk = 0x10000;
+    TilingBeginEntry        entry;
+    entry.device       = 0x50000000;
+    entry.flagSource   = 1;
+    entry.tilingSource = 0x21;
+    entry.list         = { 1, 2, 3, 4, 5 };
+    entry.published    = { 6, 7, 8, 9, 10, 11 };
+    entry.r1           = 0x7000;
+    entry.r30          = 0xAAAA00000001;
+    entry.r31          = 0xBBBB00000002;
+    entry.lr           = 0x8269D280;
+    TilingBeginExit exit;
+    exit.flag     = 2;
+    exit.tiling   = 0x21;
+    exit.flags    = 0x40;
+    exit.count    = 1;
+    exit.originX  = 16;
+    exit.originY  = 32;
+    exit.previous = entry.list;
+    exit.saved    = entry.published;
+    for (std::uint32_t i = 0; i < exit.lists.size(); ++i)
+    {
+        const auto h  = chunk + 0x2000 * i;
+        exit.lists[i] = { h, h, h + 4, h + 4220, entry.device };
+    }
+    exit.lists[0][2] = chunk + 4 + 252;
+    exit.head        = { 0x80000000, 0x40, 1 };
+    exit.source[0]   = { 16, 32, 80, 96 };
+    exit.stored[0]   = { 0, 0, 64, 64 };
+    exit.result      = chunk + 4;
+    exit.r1          = entry.r1;
+    exit.r30         = entry.r30;
+    exit.r31         = entry.r31;
+    exit.lr          = entry.lr;
+    UNSCOPED_INFO("the model's own results");
+    REQUIRE(CompareTilingBegin(entry, exit) == 0);
+
+    const auto differs = [&](TilingBeginField field, auto change)
+    {
+        auto changedEntry = entry;
+        auto changedExit  = exit;
+        change(changedEntry, changedExit);
+        UNSCOPED_INFO(std::string("the mismatch names ") + TilingBeginFieldName(field));
+        REQUIRE(CompareTilingBegin(changedEntry, changedExit) == std::uint32_t(1) << static_cast<unsigned>(field));
+    };
+    differs(TilingBeginField::Flag, [](auto&, auto& e)
+            {
+                e.flag = 1;
+            });
+    differs(TilingBeginField::Tiling, [](auto&, auto& e)
+            {
+                e.tiling = 0;
+            });
+    differs(TilingBeginField::Previous, [](auto&, auto& e)
+            {
+                e.previous[4] = 0;
+            });
+    differs(TilingBeginField::Saved, [](auto&, auto& e)
+            {
+                e.saved[5] = 0;
+            });
+    differs(TilingBeginField::Descriptor, [](auto&, auto& e)
+            {
+                e.lists[6][4] = 0;
+            });
+    differs(TilingBeginField::Descriptor, [](auto&, auto& e)
+            {
+                e.lists[3][2] += 4;
+            });
+    differs(TilingBeginField::Descriptor, [](auto&, auto& e)
+            {
+                e.lists[1][0] = 8;
+            });
+    differs(TilingBeginField::Head, [](auto&, auto& e)
+            {
+                e.head[1] = 0;
+            });
+    differs(TilingBeginField::Rectangle, [](auto&, auto& e)
+            {
+                e.stored[0][3] = 0;
+            });
+    differs(TilingBeginField::Cursor, [](auto&, auto& e)
+            {
+                e.lists[0][2] += 4;
+            });
+    differs(TilingBeginField::Result, [](auto&, auto& e)
+            {
+                e.result |= std::uint64_t(1) << 32;
+            });
+    differs(TilingBeginField::Abi, [](auto&, auto& e)
+            {
+                e.r31 ^= std::uint64_t(1) << 32;
+            });
+    differs(TilingBeginField::Abi, [](auto&, auto& e)
+            {
+                e.lr = 0;
+            });
+
+    UNSCOPED_INFO("a failed take leaves a zero first word");
+    auto failed        = exit;
+    failed.lists[2][0] = 0;
+    REQUIRE(CompareTilingBegin(entry, failed) == 0);
+
+    UNSCOPED_INFO("count 0 compares no rectangle");
+    auto empty    = exit;
+    empty.count   = 0;
+    empty.head[2] = 0;
+    empty.stored  = {};
+    REQUIRE(CompareTilingBegin(entry, empty) == 0);
+
+    UNSCOPED_INFO("a count past the record compares only what it holds");
+    auto over    = exit;
+    over.count   = kTilingBeginRectangles + 1;
+    over.head[2] = over.count;
+    for (std::size_t i = 1; i < kTilingBeginRectangles; ++i)
+    {
+        over.source[i] = over.source[0];
+        over.stored[i] = over.stored[0];
+    }
+    REQUIRE(CompareTilingBegin(entry, over) == 0);
+
+    TilingProbe probe;
+    REQUIRE(!probe.NoteBegin(0, 0, false));
+    for (std::size_t i = 0; i < kTilingLogLimit; ++i)
+        REQUIRE(probe.NoteBegin(1, 1, true));
+    REQUIRE(!probe.NoteBegin(1, kTilingBeginRectangles + 1, false));
+    probe.NoteBeginUnreadable();
+    const auto counts = probe.Take();
+    REQUIRE(counts.beginChecked == kTilingLogLimit + 2);
+    REQUIRE(counts.beginCount0 == 1);
+    REQUIRE(counts.beginOver == 1);
+    REQUIRE(counts.beginAllocationFailure == kTilingLogLimit);
+    REQUIRE(counts.beginUnreadable == 1);
+    REQUIRE(counts.beginMismatch[0] == kTilingLogLimit + 1);
+}
+
+void testEndCompare()
+{
+    constexpr std::uint32_t device = 0x50000000, callbackBuffer = 0x20000, fenceBuffer = 0x21000;
+    const auto              callOf = [](TilingEndEntry& e, TilingEndCall call) -> TilingEndCallRecord&
+    {
+        return e.call[static_cast<std::size_t>(call)];
+    };
+    TilingEndEntry entry;
+    entry.device    = device;
+    entry.flags     = 0x30000000;
+    entry.mode      = 0x40;
+    entry.published = { 6, 7, 8, 9, 10, 1000 };
+    entry.r1        = 0x7000;
+    entry.lr        = 0x8269D794;
+    entry.saved     = { 1, 2, 3, 4, 5, 6, 7, 0xBBBB00000002 };
+    entry.calls     = 4;
+    TilingEndExit exit;
+    exit.mode      = 0x40;
+    exit.sink      = 1;
+    exit.coherency = ring_layout::kEmptyCoherencyRange;
+    exit.saved     = entry.saved;
+    exit.r1        = entry.r1;
+    exit.lr        = entry.lr;
+    for (std::uint32_t i = 0; i < entry.lists.size(); ++i)
+    {
+        const auto h         = 0x10000 + 0x2000 * i;
+        entry.lists[i]       = { h, h, h + 0x40, 0 };
+        entry.links[i]       = CommandBufferPhysical(h + 0x40) + 0xC0000000U;
+        entry.terminators[i] = 0xC0000000U;
+    }
+    callOf(entry, TilingEndCall::Callback) = { .count = 1, .order = 1, .r4 = callbackBuffer - 4, .r5 = entry.flags | 1, .r6 = ring_layout::kWorkerKick, .r7 = CommandBufferPhysical(0x10000) + 0xC0000000U, .result = callbackBuffer - 4 + 140 };
+    callOf(entry, TilingEndCall::Fence)    = { .count = 1, .order = 2, .r4 = fenceBuffer - 4, .result = fenceBuffer - 4 + 40 };
+    callOf(entry, TilingEndCall::Middle)   = { .count = 1, .order = 3, .r4 = 0x30000, .r5 = CommandBufferPhysical(callbackBuffer), .r6 = 35, .r7 = 1, .r8 = device + ring_layout::kPreviousList, .result = 0x30010 };
+    callOf(entry, TilingEndCall::Final)    = { .count = 1, .order = 4, .r4 = 0x30010, .r5 = CommandBufferPhysical(fenceBuffer), .r6 = 10, .r7 = 0, .r8 = device + ring_layout::kTileList, .result = 0x30020 };
+    UNSCOPED_INFO("the model's own success");
+    REQUIRE(CompareTilingEnd(entry, exit) == 0);
+
+    const auto differsFrom = [&](const TilingEndEntry& baseEntry, const TilingEndExit& baseExit, TilingEndField field, auto change)
+    {
+        auto changedEntry = baseEntry;
+        auto changedExit  = baseExit;
+        change(changedEntry, changedExit);
+        UNSCOPED_INFO(std::string("the mismatch names ") + TilingEndFieldName(field));
+        REQUIRE(CompareTilingEnd(changedEntry, changedExit) == std::uint32_t(1) << static_cast<unsigned>(field));
+    };
+    const auto differs = [&](TilingEndField field, auto change)
+    {
+        differsFrom(entry, exit, field, change);
+    };
+    differs(TilingEndField::Cleared, [](auto&, auto& e)
+            {
+                e.tilingNext = 1;
+            });
+    differs(TilingEndField::Result, [](auto&, auto& e)
+            {
+                e.result = std::uint64_t(1) << 32;
+            });
+    differs(TilingEndField::Mode, [](auto&, auto& e)
+            {
+                e.mode = 0x60;
+            });
+    differs(TilingEndField::Mode, [](auto&, auto& e)
+            {
+                e.mode = 0x41;
+            });
+    differs(TilingEndField::List, [](auto& n, auto&)
+            {
+                n.lists[2][3] = 1;
+            });
+    differs(TilingEndField::List, [](auto& n, auto&)
+            {
+                n.terminators[6] = 0;
+            });
+    differs(TilingEndField::List, [](auto& n, auto&)
+            {
+                n.links[1] = 0;
+            });
+    differs(TilingEndField::Callback, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Callback).r5 = entry.flags;
+            });
+    differs(TilingEndField::Callback, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Callback).r6 = 0;
+            });
+    differs(TilingEndField::Callback, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Callback).r7 = 0;
+            });
+    differs(TilingEndField::Callback, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Callback).count = 2;
+            });
+    differs(TilingEndField::Fence, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Fence).order = 0;
+            });
+    differs(TilingEndField::Submit, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Middle).count = 0;
+            });
+    differs(TilingEndField::Submit, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Middle).r7 = 0;
+            });
+    differs(TilingEndField::Submit, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Middle).r6 = 34;
+            });
+    differs(TilingEndField::Submit, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Middle).r8 = device + ring_layout::kTileList;
+            });
+    differs(TilingEndField::Submit, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Final).r4 = 0x30000;
+            });
+    differs(TilingEndField::Submit, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Final).r5 = 0;
+            });
+    differs(TilingEndField::Submit, [&](auto& n, auto&)
+            {
+                callOf(n, TilingEndCall::Final).order = 3;
+            });
+    differs(TilingEndField::Coherency, [](auto&, auto& e)
+            {
+                e.coherency = 0;
+            });
+    differs(TilingEndField::Abi, [](auto&, auto& e)
+            {
+                e.saved[7] ^= std::uint64_t(1) << 32;
+            });
+    differs(TilingEndField::Abi, [](auto&, auto& e)
+            {
+                e.lr = 0;
+            });
+
+    UNSCOPED_INFO("the bypass skips the middle submit, so the final one takes the allocated token");
+    auto bypassEntry                                 = entry;
+    auto bypassExit                                  = exit;
+    bypassExit.sink                                  = 0;
+    bypassExit.mode                                  = 0x42;
+    bypassEntry.mode                                 = 0x42;
+    callOf(bypassEntry, TilingEndCall::Middle).count = 0;
+    callOf(bypassEntry, TilingEndCall::Final).r4     = 0x30000;
+    REQUIRE(CompareTilingEnd(bypassEntry, bypassExit) == 0);
+    differsFrom(bypassEntry, bypassExit, TilingEndField::Submit, [&](auto& n, auto&)
+                {
+                    callOf(n, TilingEndCall::Middle).count = 1;
+                });
+
+    UNSCOPED_INFO("the guest's optional submit comes first in the token chain");
+    auto optionalEntry                                 = entry;
+    callOf(optionalEntry, TilingEndCall::Optional)     = { .count = 1, .order = 3, .r4 = 0x2FFF0, .r5 = 0x40000, .r6 = 11, .r7 = 0, .r8 = device + ring_layout::kPreviousList, .result = 0x30000 };
+    callOf(optionalEntry, TilingEndCall::Middle).order = 4;
+    callOf(optionalEntry, TilingEndCall::Final).order  = 5;
+    REQUIRE(CompareTilingEnd(optionalEntry, exit) == 0);
+    differsFrom(optionalEntry, exit, TilingEndField::Submit, [&](auto& n, auto&)
+                {
+                    callOf(n, TilingEndCall::Optional).r7 = 1;
+                });
+
+    UNSCOPED_INFO("a list without a tail takes no link");
+    auto empty        = entry;
+    empty.lists[3][1] = 0;
+    empty.links[3] = empty.terminators[3] = 0;
+    REQUIRE(CompareTilingEnd(empty, exit) == 0);
+
+    UNSCOPED_INFO("the model's own failure, with the entry already failed");
+    TilingEndEntry failedEntry = entry;
+    failedEntry.call           = {};
+    failedEntry.calls          = 0;
+    failedEntry.restored       = true;
+    failedEntry.mode           = 0x60;
+    TilingEndExit failedExit   = exit;
+    failedExit.result          = 1;
+    failedExit.coherency       = 0;
+    failedExit.published       = { 6, 7, 8, 9, 10, 1000, 7U - 160 };
+    REQUIRE(CompareTilingEnd(failedEntry, failedExit) == 0);
+    UNSCOPED_INFO("a failed 0x8269BAE8 allocation leaves the coherency range");
+    auto cleanEntry = failedEntry;
+    cleanEntry.mode = 0x40;
+    REQUIRE(CompareTilingEnd(cleanEntry, failedExit) == 0);
+    const auto failureDiffers = [&](TilingEndField field, auto change)
+    {
+        differsFrom(failedEntry, failedExit, field, change);
+    };
+    failureDiffers(TilingEndField::Restore, [](auto&, auto& e)
+                   {
+                       e.published[3] = 0;
+                   });
+    failureDiffers(TilingEndField::Restore, [](auto&, auto& e)
+                   {
+                       e.published[6] = 7;
+                   });
+    failureDiffers(TilingEndField::Result, [](auto&, auto& e)
+                   {
+                       e.result = 0;
+                   });
+    failureDiffers(TilingEndField::Mode, [](auto&, auto& e)
+                   {
+                       e.mode = 0x60;
+                   });
+    failureDiffers(TilingEndField::Callback, [&](auto& n, auto&)
+                   {
+                       callOf(n, TilingEndCall::Callback).count = 1;
+                   });
+    failureDiffers(TilingEndField::Fence, [&](auto& n, auto&)
+                   {
+                       callOf(n, TilingEndCall::Fence).count = 1;
+                   });
+    failureDiffers(TilingEndField::Submit, [&](auto& n, auto&)
+                   {
+                       callOf(n, TilingEndCall::Final).count = 1;
+                   });
+
+    TilingProbe probe;
+    UNSCOPED_INFO("a clean call logs nothing");
+    REQUIRE(!probe.NoteEnd(true, 0, false, true, false, true));
+    REQUIRE(probe.NoteEnd(false, 0b1000000001, true, false, true, false));
+    for (std::size_t i = 1; i < kTilingLogLimit; ++i)
+        REQUIRE(probe.NoteEnd(true, 2, false, false, false, false));
+    UNSCOPED_INFO("the log stops at its limit");
+    REQUIRE(!probe.NoteEnd(true, 2, false, false, false, false));
+    probe.NoteEndUnreadable();
+    const auto counts = probe.Take();
+    REQUIRE(counts.endStub == kTilingLogLimit + 1);
+    REQUIRE(counts.endGuest == 1);
+    REQUIRE(counts.endFailure == 1);
+    REQUIRE(counts.endBypass == 1);
+    REQUIRE(counts.endOptional == 1);
+    REQUIRE(counts.endRootZero == 1);
+    REQUIRE(counts.endUnreadable == 1);
+    REQUIRE(counts.endMismatch[0][1] == kTilingLogLimit);
+    REQUIRE(counts.endMismatch[1][0] == 1);
+    REQUIRE(counts.endMismatch[1][9] == 1);
+}
 
 void testFormat()
 {
@@ -742,8 +1225,9 @@ void testFormat()
     counts.token[static_cast<std::size_t>(TilingToken::T8C)]                                                        = 5;
     counts.write[static_cast<std::size_t>(TilingWriteSite::B6FC)][static_cast<std::size_t>(TilingWriteClass::Ring)] = 6;
     counts.watchdogZero                                                                                             = 7;
+    counts.root[static_cast<std::size_t>(TilingRoot::RetiredUnknown)]                                               = 8;
     const auto text                                                                                                 = FormatTilingProbeCounts(counts);
-    for (const char* field : { " tiling_quiesce_ok=3 ", " tiling_submit_final_r7_1=4 ", " tiling_token_8c=5 ", " tiling_write_b6fc_ring=6 ", " tiling_watchdog_zero=7 " })
+    for (const char* field : { " tiling_quiesce_ok=3 ", " tiling_submit_final_r7_1=4 ", " tiling_token_8c=5 ", " tiling_write_b6fc_ring=6 ", " tiling_watchdog_zero=7 ", " tiling_root_retired_unknown=8 " })
     {
         UNSCOPED_INFO(std::string("formatted field") + field);
         REQUIRE(text.find(field) != std::string::npos);
@@ -773,9 +1257,32 @@ void testHookEntries()
         ObserveTilingPublisher(0x40010000);
         ObserveTilingWatchdog(2, 0x40010000);
         ObserveTilingRing(0x01000000, 16);
+        ObserveTilingRootEmit(0x40010000, 0x826AC020, 0x70000000);
+        ObserveTilingRootAdd(0x40010000, 1, 1);
+        ObserveTilingRootDelivered(0x40012C3C, 0x70000000);
+        ObserveTilingRootSelected(0x40012AC0, 0x40012C3C, 0x70000000, 0x70000004);
+        ObserveTilingRootExitBegin();
+        ObserveTilingRootExit(0x40012AC0, 0);
     }
     UNSCOPED_INFO("the entries count nothing while the probe is off");
     REQUIRE(FormatTilingProbeCounts(PublishedTilingProbe().Take()) == kExpectedFormat);
+
+    // The census counts the dispatched tokens and list words with the probe off, and the
+    // probe counts nothing for them.
+    (void)TakeCensusCounts();
+    REXCVAR_SET(native_original_census, true);
+    ObserveTilingHandlerToken(0x81000000);
+    ObserveTilingHandlerToken(0xC0000000);
+    ObserveTilingListWord(0x70000000);
+    {
+        const auto census = TakeCensusCounts();
+        UNSCOPED_INFO("census on, probe off: the tokens are counted and an unreadable list word is its own class");
+        REQUIRE((census.workerTokens[0x81 - kWorkerTokenFirst] == 1 && census.workerTokens[kWorkerTokenTerminator] == 1 && census.workerTokens[kWorkerTokenOther] == 0 &&
+                 census.listWords[static_cast<std::size_t>(ListWord::Unreadable)] == 1));
+        UNSCOPED_INFO("the probe stays untouched by the census option");
+        REQUIRE(FormatTilingProbeCounts(PublishedTilingProbe().Take()) == kExpectedFormat);
+    }
+    REXCVAR_SET(native_original_census, false);
 
     // On, with no kernel: each entry counts what it can and an error for what it cannot read, and returns.
     REXCVAR_SET(native_tiling_quiesce_check, true);
@@ -813,12 +1320,27 @@ void testHookEntries()
     // Without a kernel the reads of the list word, callback, idle, publisher and submit fail and are errors; a bracket counts as unreadable.
     UNSCOPED_INFO("unreadable guest memory counts errors: " + std::to_string(counts.errors));
     REQUIRE((counts.bracketUnreadable == 1 && counts.errors == 5));
+    for (const auto site : { TilingErrorSite::ListWord, TilingErrorSite::Callback, TilingErrorSite::IdleUnreadable, TilingErrorSite::Publisher, TilingErrorSite::SubmitUnreadable })
+    {
+        UNSCOPED_INFO(std::string("the failed read is counted at its site: ") + TilingErrorSiteName(site));
+        REQUIRE(counts.errorSite[static_cast<std::size_t>(site)] == 1);
+    }
     REXCVAR_SET(native_tiling_quiesce_check, false);
     UNSCOPED_INFO("the cvar turns the probe off again");
     REQUIRE((TilingProbeRequested() && !RefreshTilingProbeRequested() && !TilingProbeRequested()));
 }
 
 } // namespace
+
+TEST_CASE("tiling_guard_predicate", "[ctest][tiling-probe]")
+{
+    // Worked from 0x8269B158: d = (g - E) & 3, satisfied at d 0, or d 1 with a <= E & ~3.
+    CHECK(TilingGuardSatisfied(0x105, 0x105, 0xFFFFFFFF));
+    CHECK(TilingGuardSatisfied(0x105, 0x106, 0x104));
+    CHECK_FALSE(TilingGuardSatisfied(0x105, 0x106, 0x105));
+    CHECK_FALSE(TilingGuardSatisfied(0x105, 0x107, 0));
+    CHECK_FALSE(TilingGuardSatisfied(0x105, 0x104, 0));
+}
 
 TEST_CASE("tiling_probe", "[ctest][tiling-probe][timeout-60]")
 {
@@ -840,6 +1362,9 @@ TEST_CASE("tiling_probe", "[ctest][tiling-probe][timeout-60]")
     testWrites();
     testRingSinksWatchdog();
     testErrors();
+    testRootLedger();
+    testBeginCompare();
+    testEndCompare();
     testFormat();
     testHookEntries();
 }

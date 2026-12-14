@@ -622,6 +622,121 @@ void closeCapsOutstandingLeases()
     REQUIRE((claimed->State() == OutputLeaseState::Failed && submitted->State() == OutputLeaseState::Failed));
 }
 
+// The producer reuses an output slot only when its lease is Retired or
+// Cancelled, and the next terminal frame (hence the next swap's guest
+// effects) waits for that slot. A minimized or zero-extent window must
+// therefore never leave a lease it would not retire.
+void suspendedWindowFreesProducerSlots()
+{
+    OfferGate    gate;
+    SurfaceModel surface;
+    // NativePresentation::SetMinimized and RequestExtent mirror the surface
+    // into the gate in this order.
+    const auto sync = [&]
+    {
+        gate.setSuspended(surface.Suspended());
+    };
+    const auto offer = [&]
+    {
+        std::lock_guard lock(gate.mutex);
+        return gate.offerLocked({});
+    };
+    auto queued = offer();
+    UNSCOPED_INFO("a visible window queues the offer for the consumer");
+    REQUIRE(queued->State() == OutputLeaseState::Published);
+    surface.SetMinimized(true);
+    sync();
+    UNSCOPED_INFO("minimizing cancels the queued offer and the producer may reuse its slot at once");
+    REQUIRE((queued->State() == OutputLeaseState::Cancelled && queued->AwaitReuse(0ms)));
+    for (int i = 0; i < 6; ++i)
+    {
+        auto arriving = offer();
+        UNSCOPED_INFO("an offer arriving while minimized is cancelled and reusable, never queued");
+        REQUIRE((arriving->State() == OutputLeaseState::Cancelled && arriving->AwaitReuse(0ms)));
+    }
+    UNSCOPED_INFO("the consumer sees none of them, and each counts as a suspended drop");
+    REQUIRE((!gate.claimNewest() && gate.ledger.Counters().droppedWhileSuspended == 7 && gate.ledger.Counters().dropped == 0));
+    surface.SetMinimized(false);
+    sync();
+    auto shown = offer();
+    UNSCOPED_INFO("restoring queues the next offer for the consumer");
+    REQUIRE((gate.claimNewest() == shown && surface.TakeRepaint()));
+    UNSCOPED_INFO("a claimed offer holds its slot until the copy retires");
+    REQUIRE((!shown->AwaitReuse(0ms) && shown->MarkCopySubmitted(1) && shown->Retire() && shown->AwaitReuse(0ms)));
+
+    // A zero client area suspends the same way and resumes on a real extent.
+    surface.RequestExtent({ 0, 0 });
+    sync();
+    auto empty = offer();
+    UNSCOPED_INFO("a zero extent cancels arriving offers");
+    REQUIRE((empty->State() == OutputLeaseState::Cancelled && empty->AwaitReuse(0ms) && !gate.claimNewest()));
+    surface.RequestExtent({ 1280, 720 });
+    sync();
+    auto resumed = offer();
+    UNSCOPED_INFO("a real extent resumes the queue");
+    REQUIRE(gate.claimNewest() == resumed);
+}
+
+// The consumer copy retires its lease before the host Present, so the
+// Present outcome cannot hold the producer's slot. A tolerated outcome
+// (Occluded, OutOfDate) leaves admission open; any other ends it, which
+// fails the title's next output and so stops the swap handshake.
+void presentOutcomeNeverHoldsRetiredSlot()
+{
+    for (const auto status : { HostStatus::Occluded, HostStatus::OutOfDate })
+    {
+        OfferGate  gate;
+        const auto offer = [&]
+        {
+            std::lock_guard lock(gate.mutex);
+            return gate.offerLocked({});
+        };
+        auto lease = offer();
+        REQUIRE((gate.claimNewest() == lease && lease->MarkCopySubmitted(1) && lease->Retire()));
+        gate.ledger.OnCopyRetired(lease->Token());
+        gate.ledger.OnPresent(lease->Token(), status);
+        UNSCOPED_INFO("an occluded or out-of-date present leaves the retired slot reusable");
+        REQUIRE((lease->State() == OutputLeaseState::Retired && lease->AwaitReuse(0ms)));
+        UNSCOPED_INFO("it presents no frame and does not close admission");
+        REQUIRE((gate.ledger.Counters().presentedFrames == 0 && gate.accepting));
+        auto next = offer();
+        UNSCOPED_INFO("the next frame is accepted");
+        REQUIRE((next && next->State() == OutputLeaseState::Published));
+    }
+
+    for (const auto status : { HostStatus::Failed, HostStatus::DeviceLost, HostStatus::Timeout })
+    {
+        OfferGate  gate;
+        const auto offer = [&]
+        {
+            std::lock_guard lock(gate.mutex);
+            return gate.offerLocked({});
+        };
+        auto retired = offer();
+        REQUIRE((gate.claimNewest() == retired && retired->MarkCopySubmitted(1) && retired->Retire()));
+        auto claimed = offer();
+        REQUIRE((gate.claimNewest() == claimed && claimed->MarkCopySubmitted(2)));
+        auto unclaimed = offer();
+        gate.ledger.OnPresent(retired->Token(), status);
+        // terminateAdmission, as NativePresentation runs it on such a status.
+        {
+            std::lock_guard lock(gate.mutex);
+            gate.accepting = false;
+            gate.terminateLocked(status == HostStatus::DeviceLost ? OutputLeaseFailure::DeviceLost : OutputLeaseFailure::HostClosed);
+        }
+        UNSCOPED_INFO("a failed present counts as a failure and presents nothing");
+        REQUIRE((gate.ledger.Counters().presentFailed == 1 && gate.ledger.Counters().presentedFrames == 0));
+        UNSCOPED_INFO("a slot already retired stays reusable");
+        REQUIRE((retired->State() == OutputLeaseState::Retired && retired->AwaitReuse(0ms)));
+        UNSCOPED_INFO("an unclaimed offer is cancelled and reusable");
+        REQUIRE((unclaimed->State() == OutputLeaseState::Cancelled && unclaimed->AwaitReuse(0ms)));
+        UNSCOPED_INFO("an in-flight copy ends Failed and its slot is never reusable");
+        REQUIRE((claimed->State() == OutputLeaseState::Failed && !claimed->AwaitReuse(0ms)));
+        UNSCOPED_INFO("later offers are rejected, so the producer gets no lease");
+        REQUIRE((!offer() && gate.ledger.Counters().rejected == 1));
+    }
+}
+
 void frameRateCountsNewFrames()
 {
     PresentResult shown;
@@ -722,6 +837,8 @@ TEST_CASE("native_presentation", "[ctest][release-smoke][native-presentation]")
 {
     offerGatePolicy();
     closeCapsOutstandingLeases();
+    suspendedWindowFreesProducerSlots();
+    presentOutcomeNeverHoldsRetiredSlot();
     leaseHappyPath();
     cancelBeforeClaim();
     cancelAfterClaimBeforeSubmit();

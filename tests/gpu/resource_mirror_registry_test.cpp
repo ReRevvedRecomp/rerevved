@@ -1,14 +1,22 @@
+#include "gpu/guest_d3d/native_frame_assembler.h"
+#include "gpu/guest_d3d/resource_mirror_hooks.h"
 #include "gpu/guest_d3d/resource_mirror_registry.h"
+#include "gpu/guest_d3d/scene_input_epoch.h"
 
 #include <array>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -157,6 +165,232 @@ void uploadThenHit()
     counts = mirrors.TakeCounts();
     UNSCOPED_INFO("TakeCounts resets");
     CHECK((!counts.hits && !counts.uploads));
+}
+
+// A read that returns a retained buffer, as the assembler's read mirror does:
+// shareRead keeps it as the copy; its compare copies and checks the two.
+void shareRead()
+{
+    Memory     memory;
+    const auto retained = std::make_shared<std::vector<std::uint8_t>>(memory.bytes(0x0A000000, 256));
+    int        reads    = 0;
+    const auto reader   = [&](std::uint32_t, std::uint32_t)
+    {
+        ++reads;
+        return GuestBytes::Shared(retained);
+    };
+    {
+        auto config      = watched();
+        config.shareRead = true;
+        GuestResourceMirrors mirrors(config);
+        mirrors.Register(vertexBuffer());
+        const auto first = mirrors.Bind(stream(), reader);
+        UNSCOPED_INFO("the registry keeps the read's buffer without copying it");
+        CHECK((first && first->Buffer() == retained && *first == memory.bytes(0x0A000000, 256)));
+        const auto second = mirrors.Bind(stream(), reader);
+        UNSCOPED_INFO("a clean bind serves the kept buffer without a read");
+        CHECK((second && second->Buffer() == retained && reads == 1));
+        const auto counts = mirrors.TakeCounts();
+        CHECK((counts.sharedReads == 1 && counts.uploads == 1 && counts.hits == 2 && !counts.shareVerified));
+        UNSCOPED_INFO("an owned read is kept as before");
+        GuestResourceMirrors owned(config);
+        owned.Register(vertexBuffer());
+        CHECK((owned.Bind(stream(), memory.reader()) && owned.TakeCounts().sharedReads == 0));
+    }
+    {
+        auto config            = watched();
+        config.shareReadVerify = 1;
+        GuestResourceMirrors mirrors(config);
+        mirrors.Register(vertexBuffer());
+        const auto first = mirrors.Bind(stream(), reader);
+        UNSCOPED_INFO("the compare serves a copy of its own");
+        CHECK((first && first->IsShared() && first->Buffer() != retained && *first == memory.bytes(0x0A000000, 256)));
+        CHECK(mirrors.Bind(stream(), reader));
+        auto counts = mirrors.TakeCounts();
+        UNSCOPED_INFO("a hit compares the held buffer with the copy");
+        CHECK((counts.sharedReads == 0 && counts.shareVerified == 1 && counts.shareMismatches == 0));
+        // A writer the rule does not allow: the compare reports it.
+        (*retained)[7] ^= 0xFF;
+        CHECK(mirrors.Bind(stream(), reader));
+        counts = mirrors.TakeCounts();
+        CHECK((counts.shareVerified == 1 && counts.shareMismatches == 1));
+        UNSCOPED_INFO("the counters print when nonzero");
+        CHECK(FormatGuestResourceMirrorCounts(GuestResourceMirrorCounts{ .sharedReads = 2, .shareVerified = 3, .shareMismatches = 1 }).find("mirror_shared_reads=2 mirror_share_verified=3 mirror_share_mismatches=1") != std::string::npos);
+        CHECK(FormatGuestResourceMirrorCounts({}).find("mirror_share") == std::string::npos);
+    }
+}
+
+// The compare samples each copy at its own Nth bind, and a copy a draw still
+// holds after the registry drops it is compared once more at its last release.
+// The counters outlive the registry and read without it.
+void shareVerifyPairs()
+{
+    Memory     memory;
+    const auto retained = std::make_shared<std::vector<std::uint8_t>>(memory.bytes(0x0A000000, 256));
+    const auto shared   = [&](std::uint32_t, std::uint32_t)
+    {
+        return GuestBytes::Shared(retained);
+    };
+    auto config            = watched();
+    config.shareReadVerify = 2;
+    auto       mirrors     = std::make_unique<GuestResourceMirrors>(config);
+    const auto counters    = mirrors->ShareVerifyCounters();
+    REQUIRE(counters);
+    mirrors->Register(vertexBuffer());
+    mirrors->Register(vertexBuffer(kVertexHeader + 0x100, 0x0B000000, 256));
+    auto held = mirrors->Bind(stream(), shared);
+    REQUIRE((held && mirrors->Bind(stream(0x0B000000, 256), memory.reader())));
+    UNSCOPED_INFO("a read without a retained buffer is counted as skipped");
+    REQUIRE((counters->Snapshot().skipped == 1 && counters->Snapshot().open == 1));
+    mirrors->TakeCounts();
+    for (int i = 0; i < 2; ++i)
+    {
+        REQUIRE(mirrors->Bind(stream(0x0B000000, 256), memory.reader()));
+        REQUIRE(mirrors->Bind(stream(), shared));
+    }
+    UNSCOPED_INFO("binds of an unpaired copy do not use up a paired copy's samples");
+    REQUIRE(mirrors->TakeCounts().shareVerified == 1);
+
+    // A dropped copy a draw still holds: its pair lives with it.
+    mirrors->Written(0x0A000000, 0x0A000100);
+    REQUIRE(mirrors->Bind(stream(), shared));
+    UNSCOPED_INFO("the drop compares, and both copies are still open");
+    REQUIRE((mirrors->TakeCounts().shareVerified == 1 && counters->Snapshot().open == 2));
+    // A writer the rule does not allow, while the draw still holds the old copy.
+    (*retained)[3] ^= 0xFF;
+    const auto before = counters->Snapshot();
+    held.reset();
+    const auto after = counters->Snapshot();
+    UNSCOPED_INFO("the last release compares the dropped copy and finds the change");
+    REQUIRE((after.compared == before.compared + 1 && after.mismatched == before.mismatched + 1 && after.open == 1));
+    mirrors.reset();
+    const auto closed = counters->Snapshot();
+    UNSCOPED_INFO("the registry's own copy is compared at its release, and the counters read after the registry is gone");
+    REQUIRE((closed.compared == after.compared + 1 && closed.mismatched == after.mismatched + 1 && closed.open == 0 && closed.skipped == 1));
+}
+
+// The same through the assembler's read mirror: a refresh while the registry
+// holds a buffer, the compare's drop and close checks, and buffers that
+// outlive the assembler and the registry.
+void shareReadThroughAssembler()
+{
+    constexpr std::uint32_t   kBase = 0x0A000000, kSize = 256;
+    std::vector<std::uint8_t> guest(8 * kSize);
+    const auto                write = [&](std::uint32_t index, std::uint8_t value)
+    {
+        std::fill_n(guest.begin() + index * kSize, kSize, value);
+    };
+    for (std::uint32_t i = 0; i < 8; ++i)
+        write(i, std::uint8_t(i + 1));
+    const auto region = [&](std::uint32_t index)
+    {
+        return std::vector<std::uint8_t>(guest.begin() + index * kSize, guest.begin() + (index + 1) * kSize);
+    };
+    NativeFrameAssemblerConfig config;
+    config.mirroredReadMinBytes = kSize;
+    auto       assembler        = std::make_unique<NativeFrameAssembler>(config);
+    const auto read             = [&](std::uint32_t address, std::uint32_t size)
+    {
+        GuestBytes  bytes;
+        std::string error;
+        REQUIRE(assembler->ReadResolved(address, size, [&]
+                                        {
+                                            return std::span<const std::uint8_t>(guest).subspan(address - kBase, size);
+                                        },
+                                        bytes,
+                                        error));
+        return bytes;
+    };
+    const auto retainedBytes = [&]
+    {
+        return assembler->ReadMirror().retainedBytes;
+    };
+    std::optional<GuestBytes> outlives;
+    {
+        auto mirrorsConfig      = watched();
+        mirrorsConfig.shareRead = true;
+        GuestResourceMirrors mirrors(mirrorsConfig);
+        mirrors.Register(vertexBuffer(kVertexHeader, kBase, kSize));
+        const auto first = mirrors.Bind(stream(kBase, kSize), read);
+        UNSCOPED_INFO("the registry keeps the read mirror's buffer");
+        REQUIRE((first && first->IsShared() && *first == region(0) && mirrors.TakeCounts().sharedReads == 1 && retainedBytes() == kSize));
+
+        // A guest write the registry hears of: the read mirror cannot rewrite
+        // a buffer the registry and a draw hold, so it reads into a new one.
+        write(0, 0x40);
+        mirrors.Written(kBase, kBase + kSize);
+        const auto second = mirrors.Bind(stream(kBase, kSize), read);
+        UNSCOPED_INFO("a refresh while held leaves the held buffer as it was");
+        REQUIRE((second && *second == region(0) && !second->SharesBuffer(*first) && *first == std::vector<std::uint8_t>(kSize, 1)));
+
+        // Another reader of the range after a write the registry has not
+        // heard of yet: the buffer the registry keeps still does not change.
+        write(0, 0x41);
+        const auto other = read(kBase, kSize);
+        const auto kept  = mirrors.Bind(stream(kBase, kSize), read);
+        UNSCOPED_INFO("a read by someone else does not rewrite the kept buffer");
+        REQUIRE((kept && kept->SharesBuffer(*second) && *kept == std::vector<std::uint8_t>(kSize, 0x40) && other == region(0)));
+
+        // Four more ranges: the read mirror keeps them all, whatever the bytes held so far.
+        for (std::uint32_t i = 1; i < 5; ++i)
+            mirrors.Register(vertexBuffer(kVertexHeader + 0x100 * i, kBase + i * kSize, kSize));
+        mirrors.TakeCounts();
+        std::vector<GuestBytes> bound;
+        for (std::uint32_t i = 1; i < 5; ++i)
+        {
+            const auto bytes = mirrors.Bind(stream(kBase + i * kSize, kSize), read);
+            REQUIRE((bytes && *bytes == region(i)));
+            bound.push_back(*bytes);
+        }
+        const auto counts = mirrors.TakeCounts();
+        UNSCOPED_INFO("every read is shared, and the charge counts them all");
+        REQUIRE((counts.uploads == 4 && counts.sharedReads == 4 && retainedBytes() >= 4 * kSize));
+        UNSCOPED_INFO("a buffer the registry keeps still serves its bytes");
+        for (std::uint32_t i = 1; i < 5; ++i)
+        {
+            const auto again = mirrors.Bind(stream(kBase + i * kSize, kSize), read);
+            REQUIRE((again && again->SharesBuffer(bound[i - 1]) && *again == region(i)));
+        }
+
+        // Released objects go at the next drain; their charge goes with the
+        // last holder, here the draws' bound bytes.
+        const auto charged = retainedBytes();
+        for (std::uint32_t i = 1; i < 5; ++i)
+            mirrors.Released(kVertexHeader + 0x100 * i);
+        mirrors.Register(vertexBuffer(kVertexHeader + 0x900, kBase + 7 * kSize, kSize));
+        UNSCOPED_INFO("a buffer a draw still holds stays charged after release");
+        REQUIRE(retainedBytes() == charged);
+        bound.clear();
+        UNSCOPED_INFO("the read mirror still keeps its buffers after the last holder's release");
+        REQUIRE(retainedBytes() == charged);
+        outlives = kept;
+    }
+    UNSCOPED_INFO("a buffer outlives the registry that kept it");
+    REQUIRE(*outlives == std::vector<std::uint8_t>(kSize, 0x40));
+    std::shared_ptr<GuestResourceMirrorShareVerify> verifyCounters;
+    {
+        auto mirrorsConfig            = watched();
+        mirrorsConfig.shareReadVerify = 1;
+        GuestResourceMirrors mirrors(mirrorsConfig);
+        mirrors.Register(vertexBuffer(kVertexHeader, kBase + 5 * kSize, kSize));
+        mirrors.Register(vertexBuffer(kVertexHeader + 0x100, kBase + 6 * kSize, kSize));
+        const auto served = mirrors.Bind(stream(kBase + 5 * kSize, kSize), read);
+        UNSCOPED_INFO("the compare serves its own copy");
+        REQUIRE((served && *served == region(5) && mirrors.TakeCounts().sharedReads == 0));
+        REQUIRE(mirrors.Bind(stream(kBase + 6 * kSize, kSize), read));
+        write(5, 0x50);
+        mirrors.Written(kBase + 5 * kSize, kBase + 6 * kSize);
+        REQUIRE(mirrors.Bind(stream(kBase + 5 * kSize, kSize), read));
+        UNSCOPED_INFO("a refresh compares the dropped copy with its held buffer");
+        REQUIRE((mirrors.TakeCounts().shareVerified == 1 && mirrors.ShareVerifyCounters()->Snapshot().open == 3));
+        verifyCounters = mirrors.ShareVerifyCounters();
+    }
+    const auto totals = verifyCounters->Snapshot();
+    UNSCOPED_INFO("every copy, including one bound once and the served old copy, is compared at its last release");
+    REQUIRE((totals.compared == 4 && totals.mismatched == 0 && totals.open == 0 && totals.skipped == 0));
+    assembler.reset();
+    UNSCOPED_INFO("a buffer outlives the assembler that made it");
+    REQUIRE(*outlives == std::vector<std::uint8_t>(kSize, 0x40));
 }
 
 void recheck()
@@ -331,7 +565,7 @@ void dirtyRanges()
     CHECK((counts.resolved == 2 && counts.fallbacks == 0));
 }
 
-void watchAndBudget()
+void watchAndHeldBytes()
 {
     Memory               memory;
     GuestResourceMirrors unwatched({});
@@ -346,16 +580,16 @@ void watchAndBudget()
     UNSCOPED_INFO("a range the watch cannot cover falls back");
     CHECK((!refused.Bind(stream(), memory.reader()) && refused.TakeCounts().fallbacks == 1 && memory.reads == 0));
 
-    auto config   = watched();
-    config.budget = 100;
-    GuestResourceMirrors small(config);
-    small.Register(vertexBuffer());
-    const auto over = small.Bind(stream(0x0A000040, 192), memory.reader());
-    UNSCOPED_INFO("a range over the budget returns its read and keeps nothing");
-    CHECK((over && *over == memory.bytes(0x0A000040, 192) && small.HeldBytes() == 0));
-    const auto counts = small.TakeCounts();
-    UNSCOPED_INFO("a capture over the budget is a fallback");
-    CHECK((counts.fallbacks == 1 && counts.uploads == 0));
+    // Counted bytes past the former 1 GiB do not turn a capture into a fallback.
+    GuestResourceMirrors heavy(watched());
+    heavy.SeamHeldBytes(std::size_t(1) << 30);
+    heavy.Register(vertexBuffer());
+    const auto kept = heavy.Bind(stream(0x0A000040, 192), memory.reader());
+    UNSCOPED_INFO("a capture beside 1 GiB of counted bytes is kept");
+    CHECK((kept && *kept == memory.bytes(0x0A000040, 192) && heavy.HeldBytes() > (std::size_t(1) << 30)));
+    const auto counts = heavy.TakeCounts();
+    UNSCOPED_INFO("and is an upload, not a fallback");
+    CHECK((counts.fallbacks == 0 && counts.uploads == 1));
 
     GuestResourceMirrors truncated(watched());
     truncated.Register(vertexBuffer());
@@ -374,8 +608,8 @@ void retire()
     const auto           first = mirrors.Register(vertexBuffer());
     const auto           held  = mirrors.Bind(stream(), memory.reader());
     mirrors.Released(kVertexHeader);
-    UNSCOPED_INFO("a released object stops binding at once");
-    CHECK((mirrors.Objects() == 0 && mirrors.Entries() == 1 && mirrors.SerialOf(kVertexHeader) == first));
+    UNSCOPED_INFO("a released object stops binding at once and has no serial");
+    CHECK((first && mirrors.Objects() == 0 && mirrors.Entries() == 1 && !mirrors.SerialOf(kVertexHeader)));
     UNSCOPED_INFO("a released object falls back and drops its buffer");
     CHECK((!mirrors.Bind(stream(), memory.reader()) && mirrors.HeldBytes() == 0));
     UNSCOPED_INFO("the next bind erases the released entry");
@@ -581,17 +815,17 @@ void views()
     UNSCOPED_INFO("a held view is shared");
     CHECK((again && same && again->SharesBuffer(*same)));
 
-    // A view the budget cannot hold is served from the copy without keeping it.
-    auto config   = watched();
-    config.budget = 4096 + 100;
-    GuestResourceMirrors small(config);
-    small.Register(vertexBuffer(kVertexHeader, 0x0A000000, 4096));
-    const auto offset = small.Bind(stream(0x0A000010, 4096 - 16), memory.reader());
-    UNSCOPED_INFO("a view over the budget is not kept");
-    CHECK((offset && *offset == memory.bytes(0x0A000010, 4096 - 16) && small.HeldBytes() == 4096));
-    counts = small.TakeCounts();
-    UNSCOPED_INFO("an unkept view is counted as an eviction");
-    CHECK((counts.viewEvictions == 1 && counts.hits == 1 && counts.fallbacks == 0));
+    // A view is kept beside any count of held bytes: only the view count limits it.
+    GuestResourceMirrors heavy(watched());
+    heavy.SeamHeldBytes(std::size_t(1) << 30);
+    heavy.Register(vertexBuffer(kVertexHeader, 0x0A000000, 4096));
+    const auto offset = heavy.Bind(stream(0x0A000010, 4096 - 16), memory.reader());
+    const auto total  = heavy.HeldBytes();
+    UNSCOPED_INFO("a view beside 1 GiB of counted bytes is kept");
+    CHECK((offset && *offset == memory.bytes(0x0A000010, 4096 - 16) && total == (std::size_t(1) << 30) + 4096 + 4096 - 16));
+    counts = heavy.TakeCounts();
+    UNSCOPED_INFO("and is no eviction");
+    CHECK((counts.viewEvictions == 0 && counts.hits == 1 && counts.fallbacks == 0));
 }
 
 void bindsAndLocks()
@@ -627,6 +861,17 @@ void bindsAndLocks()
     mirrors.Register(logoTexture(), true);
     UNSCOPED_INFO("a texture is held by its storage words");
     CHECK((mirrors.Holds(GuestResourceKind::Texture, kTextureHeader, sampled) && mirrors.TakeCounts().bindRegistrations == 1));
+
+    // A repeated answer follows registry changes.
+    const std::array<std::uint32_t, 6> indexWords{ 0x8B000000, 128, 2 };
+    UNSCOPED_INFO("a repeated Holds answer is stable");
+    CHECK((mirrors.Holds(GuestResourceKind::IndexBuffer, kIndexHeader, indexWords) && mirrors.Holds(GuestResourceKind::IndexBuffer, kIndexHeader, indexWords)));
+    mirrors.Released(kIndexHeader);
+    UNSCOPED_INFO("a release ends a cached true answer");
+    CHECK(!mirrors.Holds(GuestResourceKind::IndexBuffer, kIndexHeader, indexWords));
+    mirrors.Register(index);
+    UNSCOPED_INFO("a registration ends a cached false answer");
+    CHECK(mirrors.Holds(GuestResourceKind::IndexBuffer, kIndexHeader, indexWords));
 
     // A level lock names its texture; locks are counted by the locked kind.
     const GuestResourceRead read{ GuestResourceKind::Texture, 0x1BBBA000, kLogoBytes, 0, kLogo };
@@ -788,20 +1033,706 @@ void formatAndPublish()
     CHECK((!PublishedGuestResourceMirrors() && !guestResourceMirrorsEnabled.load()));
 }
 
+// The stamp a bind returns stays current only while nothing that can change the
+// bind's bytes happens to its range.
+struct StampedBind
+{
+    bool               served = false;
+    GuestResourceStamp stamp;
+};
+
+StampedBind stamped(GuestResourceMirrors& mirrors, Memory& memory, std::uint32_t address = 0x0A000000, std::uint32_t size = 256)
+{
+    StampedBind result;
+    auto        read = stream(address, size);
+    read.stamp       = &result.stamp;
+    result.served    = mirrors.Bind(read, memory.reader()).has_value();
+    return result;
+}
+
+void stamps()
+{
+    const auto settled = [](GuestResourceMirrors& mirrors, Memory& memory)
+    {
+        const auto bound = stamped(mirrors, memory);
+        UNSCOPED_INFO("a bind that a mirror serves carries a current stamp");
+        CHECK((bound.served && bound.stamp.counter && bound.stamp.Current()));
+        return bound;
+    };
+    const auto fresh = []
+    {
+        auto mirrors = std::make_unique<GuestResourceMirrors>(watched());
+        mirrors->Register(vertexBuffer());
+        return mirrors;
+    };
+
+    Memory memory;
+    {
+        auto       mirrors = fresh();
+        const auto first   = settled(*mirrors, memory);
+        const auto hit     = stamped(*mirrors, memory);
+        UNSCOPED_INFO("a hit returns the same counter and value");
+        CHECK((hit.stamp.counter == first.stamp.counter && hit.stamp.value == first.stamp.value));
+        const auto sub = stamped(*mirrors, memory, 0x0A000040, 192);
+        UNSCOPED_INFO("a sub-view shares its range's stamp");
+        CHECK((sub.served && sub.stamp.counter == first.stamp.counter && sub.stamp.value == first.stamp.value));
+        UNSCOPED_INFO("a bind that no mirror serves leaves the stamp empty");
+        const auto missing = stamped(*mirrors, memory, 0x0C000000, 16);
+        CHECK((!missing.served && !missing.stamp.counter && !missing.stamp.Current()));
+    }
+
+    // Each event that can change what a bind returns retires the stamp; a rebind
+    // that a mirror serves carries a new current one.
+    struct Event
+    {
+        const char*                                name;
+        std::function<void(GuestResourceMirrors&)> apply;
+        bool                                       serves;
+    };
+
+    const std::vector<Event> events{
+        { "a write notice over the range", [](auto& mirrors)
+          {
+              mirrors.Written(0x0A0000F0, 0x0A000100);
+          },
+          true },
+        { "a write over its first byte", [](auto& mirrors)
+          {
+              mirrors.Written(0x09FFFFFF, 0x0A000001);
+          },
+          true },
+        { "a resolve over the range", [](auto& mirrors)
+          {
+              mirrors.Written(0x0A000000, 0x0A000100, true);
+          },
+          false },
+        { "a lock", [](auto& mirrors)
+          {
+              mirrors.Locked(GuestResourceKind::VertexBuffer, kVertexHeader);
+          },
+          false },
+        { "an unlock", [](auto& mirrors)
+          {
+              mirrors.Unlocked(kVertexHeader);
+          },
+          true },
+        { "a guest write notice", [](auto& mirrors)
+          {
+              GuestResourceMirrors::WriteNotice(&mirrors, 0x0A000000, 4, false);
+          },
+          true },
+        { "a release", [](auto& mirrors)
+          {
+              mirrors.Released(kVertexHeader);
+          },
+          false },
+        { "a free over the range", [](auto& mirrors)
+          {
+              mirrors.Freed(0x0A000000, 256);
+          },
+          false },
+        { "an unsized free", [](auto& mirrors)
+          {
+              mirrors.Freed(0x0A000000);
+          },
+          false },
+        { "a device release", [](auto& mirrors)
+          {
+              mirrors.ReleasedAll();
+          },
+          false },
+        { "a registration of the same header", [](auto& mirrors)
+          {
+              mirrors.Register(vertexBuffer());
+          },
+          true },
+        { "a registration of another object over the range", [](auto& mirrors)
+          {
+              mirrors.Register(vertexBuffer(kVertexHeader + 0x100, 0x0A000080, 64));
+          },
+          true },
+    };
+    for (const auto& event : events)
+    {
+        auto       mirrors = fresh();
+        const auto before  = settled(*mirrors, memory);
+        // A neighbor the event does not touch.
+        mirrors->Register(vertexBuffer(kVertexHeader + 0x200, 0x0B000000, 64));
+        const auto neighbor = stamped(*mirrors, memory, 0x0B000000, 64);
+        UNSCOPED_INFO(std::string("the stamp is current before ") + event.name);
+        REQUIRE((before.stamp.Current() && neighbor.stamp.Current()));
+        event.apply(*mirrors);
+        UNSCOPED_INFO(std::string(event.name) + " retires the stamp");
+        CHECK(!before.stamp.Current());
+        const auto after = stamped(*mirrors, memory);
+        UNSCOPED_INFO(std::string("the rebind after ") + event.name);
+        CHECK(after.served == event.serves);
+        if (event.serves)
+            CHECK((after.stamp.counter && after.stamp.Current()));
+        else
+            CHECK(!after.stamp.counter);
+        const bool touchesNeighbor = std::string_view(event.name) == "a device release";
+        UNSCOPED_INFO(std::string("an untouched range keeps its stamp across ") + event.name);
+        CHECK(neighbor.stamp.Current() == !touchesNeighbor);
+    }
+
+    // A range registered over the selected one while its bytes are read leaves
+    // no current stamp on the bind: a later change to the new range could not
+    // retire it.
+    {
+        auto               mirrors = fresh();
+        GuestResourceStamp stamp;
+        auto               read = stream();
+        read.stamp              = &stamp;
+        bool       registered   = false;
+        const auto served       = mirrors->Bind(read, [&](std::uint32_t address, std::uint32_t size)
+                                                {
+                                              if (!registered)
+                                              {
+                                                  registered = true;
+                                                  mirrors->Register(vertexBuffer(kVertexHeader + 0x100, 0x0A000000, 256));
+                                              }
+                                              return GuestBytes(memory.bytes(address, size));
+                                                });
+        UNSCOPED_INFO("an overlapping registration during the read leaves no current stamp");
+        CHECK(registered);
+        CHECK(!stamp.Current());
+        UNSCOPED_INFO("the bytes still serve this bind");
+        CHECK((served && served->size() == 256));
+        const auto next = stamped(*mirrors, memory);
+        UNSCOPED_INFO("the next bind selects afresh and stamps current");
+        CHECK((next.served && next.stamp.Current()));
+        mirrors->Locked(GuestResourceKind::VertexBuffer, kVertexHeader + 0x100);
+        UNSCOPED_INFO("a change to the newer range retires the stamp the next bind took");
+        CHECK(!next.stamp.Current());
+    }
+
+    // A write beside the range changes nothing.
+    {
+        auto       mirrors = fresh();
+        const auto before  = settled(*mirrors, memory);
+        mirrors->Written(0x0A000100, 0x0A000200);
+        mirrors->Written(0x09000000, 0x0A000000);
+        mirrors->Locked(GuestResourceKind::VertexBuffer, kVertexHeader + 0x500);
+        mirrors->Unlocked(kVertexHeader + 0x500);
+        UNSCOPED_INFO("writes and locks beside the range keep the stamp");
+        CHECK(before.stamp.Current());
+    }
+
+    // The shader epoch advances on its own and is shared by every reader.
+    const auto epoch = GuestShaderEpoch();
+    AdvanceGuestShaderEpoch();
+    UNSCOPED_INFO("the shader epoch advances");
+    CHECK(GuestShaderEpoch() > epoch);
+}
+
+void shaderEpochHooks()
+{
+    static_assert(FindGuestResourceHook(0x826944D8) == GuestResourceHook::CreatePixelShader);
+    static_assert(FindGuestResourceHook(0x826945E8) == GuestResourceHook::CreateVertexShader);
+    static_assert(FindGuestResourceHook(0x82692FA8) == GuestResourceHook::CreateVertexDeclaration);
+    PPCContext ctx{};
+    for (const auto hook : { GuestResourceHook::CreatePixelShader, GuestResourceHook::CreateVertexShader, GuestResourceHook::CreateVertexDeclaration })
+    {
+        const auto epoch = GuestShaderEpoch();
+        const auto input = SceneInputBumps(SceneInputSource::Shader);
+        ObserveGuestResourceCall(hook, 0, 0, ctx);
+        UNSCOPED_INFO("a shader or declaration create advances the epoch");
+        CHECK(GuestShaderEpoch() > epoch);
+        UNSCOPED_INFO("and the scene input epoch");
+        CHECK(SceneInputBumps(SceneInputSource::Shader) > input);
+    }
+
+    auto mirrors = std::make_shared<GuestResourceMirrors>(watched());
+    PublishGuestResourceMirrors(mirrors);
+    mirrors->Register(vertexBuffer());
+    ctx.r3.u32       = 0;
+    const auto known = GuestShaderEpoch();
+    ObserveGuestResourceCall(GuestResourceHook::ReleaseResource, kVertexHeader, 0, ctx);
+    UNSCOPED_INFO("the last release of a header a mirror also names advances the epoch");
+    CHECK(GuestShaderEpoch() > known);
+    ObserveGuestResourceCall(GuestResourceHook::ReleaseResource, 0x40005000, 0, ctx);
+    UNSCOPED_INFO("the last release of an object no mirror holds advances it");
+    CHECK(GuestShaderEpoch() > known);
+    const auto unknown = GuestShaderEpoch();
+    ctx.r3.u32         = 1;
+    ObserveGuestResourceCall(GuestResourceHook::ReleaseResource, 0x40005000, 0, ctx);
+    UNSCOPED_INFO("a release that leaves a reference does not");
+    CHECK(GuestShaderEpoch() == unknown);
+
+    // A final release of a header the entry found to be the registered buffer leaves the epoch alone.
+    const auto releaseOther = GuestShaderEpochAdvances(GuestShaderEpochCause::ReleaseOther);
+    const auto skips        = GuestShaderEpochSkips();
+    const auto kept         = GuestShaderEpoch();
+    ctx.r3.u32              = 0;
+    ObserveGuestResourceCall(GuestResourceHook::ReleaseResource, kVertexHeader, kGuestReleasedRegisteredBuffer, ctx);
+    UNSCOPED_INFO("the last release of a registered buffer leaves the epoch and counts a skip");
+    CHECK((GuestShaderEpoch() == kept && GuestShaderEpochSkips() == skips + 1 && GuestShaderEpochAdvances(GuestShaderEpochCause::ReleaseOther) == releaseOther));
+    ObserveGuestResourceCall(GuestResourceHook::ReleaseResource, kVertexHeader, 0, ctx);
+    UNSCOPED_INFO("the last release of any other object advances it, counted as a release");
+    CHECK((GuestShaderEpoch() > kept && GuestShaderEpochAdvances(GuestShaderEpochCause::ReleaseOther) == releaseOther + 1 && GuestShaderEpochSkips() == skips + 1));
+    mirrors.reset();
+
+    // The entry takes a header for a registered buffer only when its bytes still are one: a shader
+    // created at a freed buffer's header, or a buffer of other words, is not.
+    {
+        const auto registered = std::make_shared<GuestResourceMirrors>(watched());
+        registered->Register(vertexBuffer(kVertexHeader, 0x0A000000, 64));
+        std::array<std::uint8_t, kGuestBufferHeaderBytes> buffer{};
+        put(buffer, 0x00, 1);
+        put(buffer, 0x18, 0x8A000003);
+        put(buffer, 0x1C, 64 << 2);
+        UNSCOPED_INFO("the registered vertex buffer's header is held");
+        CHECK(GuestRegisteredBufferBytes(*registered, kVertexHeader, buffer));
+        UNSCOPED_INFO("another header is not");
+        CHECK(!GuestRegisteredBufferBytes(*registered, kVertexHeader + 0x100, buffer));
+        for (const std::uint32_t type : { 0U, 3U, 4U, 5U, 6U, 9U })
+        {
+            auto object = buffer;
+            put(object, 0x00, type);
+            UNSCOPED_INFO("an object of another common type at the header is not");
+            CHECK(!GuestRegisteredBufferBytes(*registered, kVertexHeader, object));
+        }
+        auto index = buffer;
+        put(index, 0x00, 2);
+        UNSCOPED_INFO("an index buffer at a vertex buffer's header is not");
+        CHECK(!GuestRegisteredBufferBytes(*registered, kVertexHeader, index));
+        auto moved = buffer;
+        put(moved, 0x18, 0x8B000003);
+        UNSCOPED_INFO("a buffer of other fetch words is not");
+        CHECK(!GuestRegisteredBufferBytes(*registered, kVertexHeader, moved));
+        UNSCOPED_INFO("a short image is not");
+        CHECK(!GuestRegisteredBufferBytes(*registered, kVertexHeader, std::span<const std::uint8_t>(buffer).first(8)));
+    }
+}
+
+// Every change of a stamp, a registration or a release is counted as a scene input change
+// (scene_input_epoch.h), and none moves the epoch word: the scene lane checks the stamps on every root. The
+// device's publication of the registry does move it, as it changes the view the lane's queries are given.
+void sceneInputEpochMoves()
+{
+    const auto moves = [](const char* what, SceneInputSource source, const auto& change)
+    {
+        const auto epoch = SceneInputEpoch();
+        const auto bumps = SceneInputBumps(source);
+        change();
+        UNSCOPED_INFO(what);
+        CHECK(SceneInputBumps(source) > bumps);
+        CHECK((SceneInputEpoch() > epoch) == SceneInputMovesEpoch(source));
+    };
+    constexpr auto       kMirror = SceneInputSource::Mirror;
+    GuestResourceMirrors mirrors(watched());
+    moves("a registration", kMirror, [&]
+          {
+              mirrors.Register(vertexBuffer());
+          });
+    moves("a lock of the object", kMirror, [&]
+          {
+              mirrors.Locked(GuestResourceKind::VertexBuffer, kVertexHeader);
+          });
+    moves("an unlock of the object", kMirror, [&]
+          {
+              mirrors.Unlocked(kVertexHeader);
+          });
+    moves("a guest write over its range", kMirror, [&]
+          {
+              mirrors.Written(0x0A000000, 0x0A000100);
+          });
+    moves("the write notice over its range", kMirror, [&]
+          {
+              GuestResourceMirrors::WriteNotice(&mirrors, 0x0A000000, 0x100, true);
+          });
+    moves("a release of its header", kMirror, [&]
+          {
+              mirrors.Released(kVertexHeader);
+          });
+    moves("a registration after it", kMirror, [&]
+          {
+              mirrors.Register(vertexBuffer(kIndexHeader, 0x0B000000));
+          });
+    moves("a physical free over its range", kMirror, [&]
+          {
+              mirrors.Freed(0x0B000000, 256);
+          });
+    moves("a registration for the device release", kMirror, [&]
+          {
+              mirrors.Register(vertexBuffer(kTextureHeader, 0x0C000000));
+          });
+    moves("the device's release of every object", kMirror, [&]
+          {
+              mirrors.ReleasedAll();
+          });
+    moves("an object restored as a capture held it", kMirror, [&]
+          {
+              mirrors.Restore(vertexBuffer(kSurfaceHeader, 0x0D000000), 0, {}, {});
+          });
+    moves("a shader epoch advance", SceneInputSource::Shader, []
+          {
+              AdvanceGuestShaderEpoch();
+          });
+    const auto published = std::make_shared<GuestResourceMirrors>(watched());
+    moves("a registry published", SceneInputSource::Device, [&]
+          {
+              PublishGuestResourceMirrors(published);
+          });
+    moves("a registry withdrawn", SceneInputSource::Device, []
+          {
+              PublishGuestResourceMirrors(nullptr);
+          });
+}
+
+// Holds keeps its answers per header: a registration of one header leaves the cached answers of the others, yet
+// every answer, cached or not, is the registry's own. A long mixed sequence of registrations, replacements,
+// releases, frees and device releases over more headers than the cache or the counters have slots is checked
+// against a model of the registered objects after every operation.
+void holdsFollowsRegistry()
+{
+    struct Model
+    {
+        GuestResourceKind            kind = GuestResourceKind::VertexBuffer;
+        std::array<std::uint32_t, 6> words{};
+        std::uint32_t                address  = 0;
+        bool                         released = false;
+    };
+
+    constexpr std::uint32_t kHeaders = 3000;
+    const auto              header   = [](std::uint32_t i)
+    {
+        return 0x40000000U + i * 0x40;
+    };
+    const auto address = [](std::uint32_t i)
+    {
+        return 0x0A000000U + i * 0x400;
+    };
+    const auto make = [&](GuestResourceKind kind, std::uint32_t i, std::uint32_t size)
+    {
+        GuestResourceRegistration registration;
+        registration.kind      = kind;
+        registration.header    = header(i);
+        registration.words     = kind == GuestResourceKind::VertexBuffer ? std::array<std::uint32_t, 6>{ address(i) | 3, size << 2 } : std::array<std::uint32_t, 6>{ address(i), size, 2 };
+        registration.ranges[0] = { address(i), size };
+        return registration;
+    };
+
+    GuestResourceMirrors                     mirrors(watched());
+    std::unordered_map<std::uint32_t, Model> model;
+    std::uint64_t                            state = 0x9E3779B97F4A7C15ULL;
+    const auto                               next  = [&](std::uint32_t bound)
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>((state >> 33) % bound);
+    };
+    const auto check = [&](std::uint32_t i, GuestResourceKind kind, std::uint32_t size)
+    {
+        const auto asked = make(kind, i, size);
+        const auto found = model.find(i);
+        const bool want  = found != model.end() && !found->second.released && found->second.kind == kind && found->second.words == asked.words;
+        UNSCOPED_INFO("Holds answers as the registered objects say");
+        REQUIRE(mirrors.Holds(kind, header(i), asked.words) == want);
+        // Asked twice, the second answer comes from the thread's cache.
+        REQUIRE(mirrors.Holds(kind, header(i), asked.words) == want);
+    };
+    std::size_t held = 0;
+    for (std::size_t step = 0; step < 24000; ++step)
+    {
+        const auto i    = next(kHeaders);
+        const auto kind = next(2) ? GuestResourceKind::VertexBuffer : GuestResourceKind::IndexBuffer;
+        const auto size = next(2) ? 256U : 128U;
+        switch (next(10))
+        {
+            case 0:
+            case 1:
+            case 2:
+            case 3:
+            case 4:
+            {
+                const auto registration = make(kind, i, size);
+                mirrors.Register(registration, next(2) != 0);
+                model[i] = { kind, registration.words, address(i), false };
+                break;
+            }
+            case 5:
+            case 6:
+                mirrors.Released(header(i));
+                if (const auto found = model.find(i); found != model.end())
+                    found->second.released = true;
+                break;
+            case 7:
+                mirrors.Freed(address(i), 256);
+                if (const auto found = model.find(i); found != model.end())
+                    found->second.released = true;
+                break;
+            case 8:
+                if (next(40) == 0)
+                {
+                    mirrors.ReleasedAll();
+                    for (auto& [_, object] : model)
+                        object.released = true;
+                }
+                break;
+            default:
+            {
+                const auto registration = make(kind, i, size);
+                mirrors.Restore(registration, 0, {}, {});
+                model[i] = { kind, registration.words, address(i), false };
+                break;
+            }
+        }
+        // The header just touched, a few others, and one never registered.
+        check(i, kind, size);
+        check(i, kind == GuestResourceKind::VertexBuffer ? GuestResourceKind::IndexBuffer : GuestResourceKind::VertexBuffer, size);
+        for (int probe = 0; probe < 3; ++probe)
+            check(next(kHeaders), next(2) ? GuestResourceKind::VertexBuffer : GuestResourceKind::IndexBuffer, next(2) ? 256U : 128U);
+        const auto live = model.find(i);
+        held += live != model.end() && !live->second.released;
+    }
+    UNSCOPED_INFO("the sequence held objects as well as releasing them");
+    REQUIRE(held > 4000);
+    // A registration of one header does not end the cached answer of another.
+    GuestResourceMirrors keep(watched());
+    const auto           first  = make(GuestResourceKind::VertexBuffer, 1, 256);
+    const auto           second = make(GuestResourceKind::VertexBuffer, 2, 256);
+    keep.Register(first);
+    UNSCOPED_INFO("a first answer misses the cache and takes the mutex");
+    REQUIRE((keep.Holds(first.kind, first.header, first.words) && keep.TakeCounts().holdMisses == 1));
+    UNSCOPED_INFO("a repeated answer is cached");
+    REQUIRE((keep.Holds(first.kind, first.header, first.words) && keep.TakeCounts().holdMisses == 0));
+    keep.Register(second);
+    UNSCOPED_INFO("registering another header leaves this one cached");
+    REQUIRE((keep.Holds(first.kind, first.header, first.words) && keep.TakeCounts().holdMisses == 0));
+    keep.Released(first.header);
+    UNSCOPED_INFO("releasing this header ends its cached answer");
+    REQUIRE((!keep.Holds(first.kind, first.header, first.words) && keep.TakeCounts().holdMisses == 1));
+}
+
+// A thread's snapshot of a header is the registry's state for it, whatever words are asked: three headers of
+// one bucket take turns in its two ways, absent and released headers are kept as answers too, and another
+// thread's cache ends with the registry change it never made itself.
+void holdsSnapshots()
+{
+    const auto bucket = [](std::uint32_t header)
+    {
+        return (header * 2654435761U) >> 22;
+    };
+    std::vector<std::uint32_t> same;
+    for (std::uint32_t header = 0x40000000; same.size() < 3; header += 0x20)
+        if (bucket(header) == bucket(0x40000000))
+            same.push_back(header);
+    const auto make = [&](std::size_t i, std::uint32_t address)
+    {
+        return vertexBuffer(same[i], address, 256);
+    };
+
+    GuestResourceMirrors                     mirrors(watched());
+    std::array<GuestResourceRegistration, 3> registered;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        registered[i] = make(i, 0x0A000000 + std::uint32_t(i) * 0x1000);
+        mirrors.Register(registered[i]);
+    }
+    const auto holds = [&](std::size_t header, std::size_t words)
+    {
+        return mirrors.Holds(GuestResourceKind::VertexBuffer, same[header], registered[words].words);
+    };
+    for (int round = 0; round < 4; ++round)
+        for (std::size_t header = 0; header < 3; ++header)
+            for (std::size_t words = 0; words < 3; ++words)
+            {
+                UNSCOPED_INFO("headers sharing a bucket answer with their own words");
+                REQUIRE(holds(header, words) == (header == words));
+            }
+    mirrors.Released(same[1]);
+    for (std::size_t header = 0; header < 3; ++header)
+    {
+        UNSCOPED_INFO("a release ends only that header's answer, though its bucket-mates reload");
+        REQUIRE((holds(header, header) == (header != 1)));
+    }
+    // The header registers again at the same header with other words: the old words are no longer held.
+    const auto again = make(1, 0x0A800000);
+    mirrors.Register(again);
+    UNSCOPED_INFO("a re-registration at the same header holds its new words and not its old");
+    REQUIRE((mirrors.Holds(GuestResourceKind::VertexBuffer, same[1], again.words) && !holds(1, 1)));
+
+    // Absent and released headers are answered from the cache after one miss.
+    GuestResourceMirrors keep(watched());
+    const auto           bound = make(0, 0x0A000000);
+    UNSCOPED_INFO("an unregistered header misses once, then answers false from the cache");
+    REQUIRE((!keep.Holds(bound.kind, bound.header, bound.words) && keep.TakeCounts().holdMisses == 1));
+    REQUIRE((!keep.Holds(bound.kind, bound.header, bound.words) && keep.TakeCounts().holdMisses == 0));
+    keep.Register(bound, true);
+    UNSCOPED_INFO("registering it ends the cached false");
+    REQUIRE((keep.Holds(bound.kind, bound.header, bound.words) && keep.TakeCounts().holdMisses == 1));
+    keep.Released(bound.header);
+    REQUIRE((!keep.Holds(bound.kind, bound.header, bound.words) && keep.TakeCounts().holdMisses == 1));
+    UNSCOPED_INFO("a released header stays answered from the cache");
+    REQUIRE((!keep.Holds(bound.kind, bound.header, bound.words) && keep.TakeCounts().holdMisses == 0));
+    keep.Register(bound, true);
+    UNSCOPED_INFO("registering it again at the same header holds it");
+    REQUIRE((keep.Holds(bound.kind, bound.header, bound.words) && keep.TakeCounts().holdMisses == 1));
+
+    // Other words of one header do not miss: the snapshot is the registry's, compared on every call.
+    GuestResourceMirrors textures(watched());
+    textures.Register(logoTexture());
+    auto sampler = kLogo;
+    sampler[0] ^= 1U << 10;
+    UNSCOPED_INFO("a texture asked with sampler bits flipped is held without another miss");
+    REQUIRE((textures.Holds(GuestResourceKind::Texture, kTextureHeader, kLogo) && textures.TakeCounts().holdMisses == 1));
+    REQUIRE((textures.Holds(GuestResourceKind::Texture, kTextureHeader, sampler) && textures.TakeCounts().holdMisses == 0));
+    auto storage = kLogo;
+    storage[2] ^= 1;
+    UNSCOPED_INFO("a storage word that differs is not held, and needs no miss to say so");
+    REQUIRE((!textures.Holds(GuestResourceKind::Texture, kTextureHeader, storage) && textures.TakeCounts().holdMisses == 0));
+
+    // Another thread's cached answers follow changes this thread makes.
+    GuestResourceMirrors shared(watched());
+    const auto           object = make(0, 0x0A000000);
+    shared.Register(object);
+    std::promise<void> filled, changed, sawRelease, reregistered, done;
+    std::atomic<int>   wrong{ 0 };
+    std::thread        worker(
+        [&]
+        {
+            const auto ask = [&](bool want)
+            {
+                if (shared.Holds(object.kind, object.header, object.words) != want)
+                    ++wrong;
+            };
+            ask(true);
+            ask(true);
+            filled.set_value();
+            changed.get_future().wait();
+            ask(false);
+            ask(false);
+            sawRelease.set_value();
+            reregistered.get_future().wait();
+            ask(true);
+            done.set_value();
+        });
+    filled.get_future().wait();
+    shared.Released(object.header);
+    changed.set_value();
+    sawRelease.get_future().wait();
+    shared.Register(object);
+    reregistered.set_value();
+    done.get_future().wait();
+    worker.join();
+    UNSCOPED_INFO("a thread that cached a held header sees its release and its re-registration");
+    REQUIRE(wrong == 0);
+}
+
+// What a bind registers: the header's bytes as the bind hook reads them. A repeat of what the registry holds
+// registers nothing; a release, a header rewrite, a free or a device release makes the next bind register.
+void registerBoundBytes()
+{
+    GuestResourceMirrors                              mirrors(watched());
+    std::array<std::uint8_t, kGuestBufferHeaderBytes> buffer{};
+    put(buffer, 0x00, 1);
+    put(buffer, 0x18, 0x8A000003);
+    put(buffer, 0x1C, 64 << 2);
+    const auto bind = [&](std::span<const std::uint8_t> bytes)
+    {
+        return GuestRegisterBoundBytes(mirrors, GuestResourceKind::VertexBuffer, kVertexHeader, bytes);
+    };
+    UNSCOPED_INFO("a header the registry does not hold registers at its bind");
+    REQUIRE(bind(buffer));
+    UNSCOPED_INFO("the same bytes again register nothing");
+    REQUIRE((!bind(buffer) && !bind(buffer) && mirrors.TakeCounts().bindRegistrations == 1));
+    mirrors.Released(kVertexHeader);
+    UNSCOPED_INFO("a release makes the same bytes register again");
+    REQUIRE((bind(buffer) && !bind(buffer)));
+    auto moved = buffer;
+    put(moved, 0x18, 0x8B000003);
+    UNSCOPED_INFO("a header write that moves the storage registers the new words");
+    REQUIRE((bind(moved) && !bind(moved)));
+    UNSCOPED_INFO("and the old words register again over them");
+    REQUIRE((bind(buffer) && !bind(buffer)));
+    mirrors.Freed(0x0A000000, 256);
+    UNSCOPED_INFO("a free of the storage makes the next bind register");
+    REQUIRE((bind(buffer) && !bind(buffer)));
+    mirrors.ReleasedAll();
+    UNSCOPED_INFO("a device release makes the next bind register");
+    REQUIRE((bind(buffer) && !bind(buffer)));
+    UNSCOPED_INFO("a short image registers nothing");
+    REQUIRE(!bind(std::span<const std::uint8_t>(buffer).first(8)));
+    UNSCOPED_INFO("a surface holds no storage, so a bind of one registers nothing");
+    REQUIRE(!GuestRegisterBoundBytes(mirrors, GuestResourceKind::Surface, kSurfaceHeader, std::array<std::uint8_t, kGuestSurfaceHeaderBytes>{}));
+}
+
 } // namespace
+
+TEST_CASE("resource_mirror_scene_input_epoch", "[ctest][resource-mirror-registry]")
+{
+    sceneInputEpochMoves();
+}
 
 TEST_CASE("resource_mirror_registry", "[ctest][resource-mirror-registry]")
 {
     describe();
     uploadThenHit();
+    shareRead();
+    shareVerifyPairs();
+    shareReadThroughAssembler();
     recheck();
     hints();
     dirtyRanges();
-    watchAndBudget();
+    watchAndHeldBytes();
     retire();
     pendingLocks();
     views();
     bindsAndLocks();
     manyObjects();
     formatAndPublish();
+    stamps();
+    shaderEpochHooks();
+    holdsFollowsRegistry();
+    holdsSnapshots();
+    registerBoundBytes();
 }
+
+#if REREVVED_DEVELOPER
+namespace
+{
+
+class InertTap final : public rerevved::gpu::guest_d3d::GuestMirrorTap
+{
+public:
+    bool WantsPrime(std::uint64_t, std::uint64_t) noexcept override
+    {
+        return false;
+    }
+
+    void Event(rerevved::gpu::guest_d3d::GuestMirrorEvent&&) noexcept override
+    {
+    }
+};
+
+} // namespace
+
+// A hold pins the tap and is counted; the withdrawal returns once the hold ends.
+TEST_CASE("resource_mirror_tap_hold_is_counted_until_withdrawal_returns", "[ctest][resource-mirror-registry]")
+{
+    using namespace rerevved::gpu::guest_d3d;
+    InertTap        tap;
+    GuestMirrorTap* none = nullptr;
+    REQUIRE(guestMirrorTap.compare_exchange_strong(none, &tap));
+
+    std::optional<GuestMirrorTapUse> held;
+    held.emplace();
+    REQUIRE(bool(*held));
+    REQUIRE(guestMirrorTapUsers.load() == 1);
+
+    std::thread withdrawer([&]
+                           {
+                               WithdrawGuestMirrorTap(&tap);
+                           });
+    CHECK(guestMirrorTapUsers.load() == 1);
+    held.reset();
+    withdrawer.join();
+
+    CHECK(guestMirrorTap.load() == nullptr);
+    CHECK(guestMirrorTapUsers.load() == 0);
+    UNSCOPED_INFO("a call that starts after the withdrawal sees no tap");
+    const GuestMirrorTapUse late;
+    CHECK_FALSE(bool(late));
+}
+#endif

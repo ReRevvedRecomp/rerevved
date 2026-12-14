@@ -60,8 +60,7 @@ def vertex_texture_header(common_text, words):
     if not textures:
         return common_text
     for a, b, c in textures:
-        # Vertex computed LOD has no screen derivatives. This path only admits
-        # ordinary normalized 2D fetches without explicit LOD or gradients.
+        # Vertex computed LOD has no screen derivatives, so only plain 2D fetches are admitted.
         if (
             (a & 31) != 1
             or a & (1 << 25)
@@ -128,8 +127,7 @@ def render_shared_header(common_text, slots, independent_samplers, dimensions=No
     return bindings + common_text
 
 
-# Xenos alpha functions to the pass condition against RB_ALPHA_REF. A NaN
-# alpha fails both, as the guest comparison does.
+# A NaN alpha fails both comparisons, as the guest comparison does.
 ALPHA_PASS = {4: ">", 6: ">="}
 
 
@@ -138,8 +136,6 @@ def pixel_state(recipe, words):
     if type(rasterized_depth) is not bool:
         raise ValueError("invalid rasterized depth setting")
     alpha_test = bool(words[0x2202] & 8)
-    # The exercised gameplay cutouts use Greater (4) and GreaterEqual (6).
-    # Other guest comparisons need their own verified shader specialization.
     if alpha_test and (not rasterized_depth or (words[0x2202] & 7) not in ALPHA_PASS):
         raise ValueError("unsupported shader alpha comparison")
     generated_pixel_parameter(words)
@@ -276,9 +272,8 @@ def specialize_pixel_source(
             )
     parameter = generated_pixel_parameter(words)
     if parameter is not None:
-        # SQ_PROGRAM_CNTL/SQ_CONTEXT_MISC replace this interpolator with the
-        # integer pixel address. For the supported triangle draws, X carries
-        # the face sign and ZW are zero (SDK DxbcShaderTranslator PS prologue).
+        # SQ_PROGRAM_CNTL/SQ_CONTEXT_MISC replace this interpolator with the pixel
+        # address; X carries the face sign, ZW are zero (SDK DxbcShaderTranslator PS prologue).
         text = replace_once(
             text,
             f"\tfloat4 r{parameter} = iTexCoord{parameter};",
@@ -373,40 +368,279 @@ def spirv_shared_header(text):
     )
 
 
+# Match DXIL's world-Z product order without changing world X/Y.
+WORLD_Z_BEFORE = (
+    "\t\tps = cos(r0.y);\n"
+    "\t\tr0.z = ps;\n"
+    "\t\tr3.x = r1.w * r0.z;\n"
+    "\t\tps = sin(r0.y);\n"
+    "\t\tr0.z = ps;\n"
+    "\t\tr3.w = r0.z * -r1.w;\n"
+    "\t\tps = sin(r0.x);\n"
+    "\t\tr3.z = ps;\n"
+    "\t\tr0.xyz = r3.wyx * r3.yzy;"
+)
+WORLD_Z_AFTER = (
+    "\t\tps = cos(r0.y);\n"
+    "\t\tr0.z = ps;\n"
+    "\t\tfloat worldZCosB = r0.z;\n"
+    "\t\tr3.x = r3.y * r1.w;\n"
+    "\t\tps = sin(r0.y);\n"
+    "\t\tr0.z = ps;\n"
+    "\t\tr3.w = r0.z * -r1.w;\n"
+    "\t\tps = sin(r0.x);\n"
+    "\t\tr3.z = ps;\n"
+    "\t\tr0.xyz = r3.wyx * float3(r3.y, r3.z, worldZCosB);"
+)
+
+
 def specialize_spirv_vertex(text, shader_hash):
     if shader_hash != "C3BAB94E67553E12":
         return text
-    # Match DXIL's world-Z product order without changing world X/Y.
-    before = (
-        "\t\tps = cos(r0.y);\n"
-        "\t\tr0.z = ps;\n"
-        "\t\tr3.x = r1.w * r0.z;\n"
-        "\t\tps = sin(r0.y);\n"
-        "\t\tr0.z = ps;\n"
-        "\t\tr3.w = r0.z * -r1.w;\n"
-        "\t\tps = sin(r0.x);\n"
-        "\t\tr3.z = ps;\n"
-        "\t\tr0.xyz = r3.wyx * r3.yzy;"
+    return replace_once(text, WORLD_Z_BEFORE, WORLD_Z_AFTER)
+
+
+class SpirvRefused(ValueError):
+    """A SPIR-V-only source edit that cannot be applied safely, with a name."""
+
+    def __init__(self, reason, detail=""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+        self.detail = detail
+
+
+def _loose(statements):
+    """A regex for statements that tolerates any whitespace between tokens.
+
+    "@H@" is the shared operand: a register component, captured first and
+    then required to repeat, so one register feeds both uses.
+    """
+    parts, seen = [], False
+    for token in re.findall(r"@H@|\w+|\S", statements):
+        if token == "@H@":
+            parts.append("(?P=h)" if seen else r"(?P<h>r\d+\.[xyzw])")
+            seen = True
+        else:
+            parts.append(re.escape(token))
+    return re.compile(r"(?<!\w)" + r"\s*".join(parts))
+
+
+# The catalog-hash path rewrites one exact block and never checks whether r3.x,
+# whose value the rewrite changes, is read afterwards. The corpus rewrite takes the
+# same block with its operand register free and requires r3.x dead.
+WORLD_Z_LOOSE = _loose(
+    "ps = cos(r0.y); r0.z = ps; r3.x = @H@ * r0.z; ps = sin(r0.y); r0.z = ps; "
+    "r3.w = r0.z * -@H@; ps = sin(r0.x); r3.z = ps; r0.xyz = r3.wyx * r3.yzy;"
+)
+WORLD_Z_ANCHOR = _loose("r0.xyz = r3.wyx * r3.yzy;")
+_R3_MENTION = re.compile(
+    r"(?<![\w.])r3(?!\w)(?:\s*\.\s*(?P<swizzle>[xyzwrgba]+)(?!\w))?"
+)
+
+
+def _mentions_r3_x(text):
+    return any(
+        match["swizzle"] is None or re.search("[xr]", match["swizzle"])
+        for match in _R3_MENTION.finditer(text)
     )
-    after = (
-        "\t\tps = cos(r0.y);\n"
-        "\t\tr0.z = ps;\n"
-        "\t\tfloat worldZCosB = r0.z;\n"
-        "\t\tr3.x = r3.y * r1.w;\n"
-        "\t\tps = sin(r0.y);\n"
-        "\t\tr0.z = ps;\n"
-        "\t\tr3.w = r0.z * -r1.w;\n"
-        "\t\tps = sin(r0.x);\n"
-        "\t\tr3.z = ps;\n"
-        "\t\tr0.xyz = r3.wyx * float3(r3.y, r3.z, worldZCosB);"
+
+
+def _mask(text):
+    """The text with comments blanked, keeping every offset and newline."""
+    return re.sub(
+        r"//[^\n]*|/\*.*?\*/",
+        lambda match: re.sub(r"[^\n]", " ", match.group()),
+        text,
+        flags=re.S,
     )
-    return replace_once(text, before, after)
+
+
+def _scope_kind(masked, opened):
+    """ "plain" for an if/else/bare/main scope, "loop" for for/while/do/switch,
+    None when the header is none of these (then the caller refuses)."""
+    index = opened - 1
+    while index >= 0 and masked[index].isspace():
+        index -= 1
+    if index < 0 or masked[index] in ";{}":
+        return "plain"
+    if masked[index] == ")":
+        depth = 0
+        while index >= 0:
+            depth += {")": 1, "(": -1}.get(masked[index], 0)
+            if depth == 0:
+                break
+            index -= 1
+        if index < 0:
+            return None
+    word = re.search(
+        r"(\w+)\s*$", masked[:index] if masked[index] == "(" else masked[: index + 1]
+    )
+    word = word.group(1) if word else ""
+    if masked[index] == "(":
+        if word in ("for", "while", "switch"):
+            return "loop"
+        return "plain" if word in ("if", "main") else None
+    if word == "do":
+        return "loop"
+    return "plain" if word == "else" else None
+
+
+_DIRECTIVE = re.compile(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", re.M)
+
+
+def _preprocessor_problem(masked, stack, header_length):
+    """True when preprocessing could change what the textual scan sees.
+
+    A directive line inside the function body holding the block, or a #define
+    after the shared header that names r3 or expands to braces.
+    """
+    if stack:
+        depth, close = 0, len(masked)
+        for index in range(stack[0], len(masked)):
+            depth += {"{": 1, "}": -1}.get(masked[index], 0)
+            if depth == 0:
+                close = index
+                break
+        if _DIRECTIVE.search(masked, stack[0], close):
+            return True
+    for match in _DIRECTIVE.finditer(masked, header_length):
+        line = match.group()
+        defined = re.match(r"[ \t]*#\s*define\b(.*)", line, re.S)
+        if defined and re.search(r"(?<!\w)r3(?!\w)|[{}]", defined.group(1)):
+            return True
+    return False
+
+
+def world_z_proof(text, start, end, header_length=0):
+    """None when the rewrite of the block at [start, end) is sound, else why.
+
+    The block is in no for, while, do or switch scope (a later pass could read
+    the changed r3.x), every enclosing scope is classified, and r3.x is dead:
+    its first later mention is a write that does not read r3.x, on every path
+    from the block, with no break, continue or goto before it that could
+    bypass the write. No mention leaves it dead at the end of the stage.
+    """
+    masked = _mask(text)
+    stack = []
+    for index in range(start):
+        if masked[index] == "{":
+            stack.append(index)
+        elif masked[index] == "}" and stack:
+            stack.pop()
+    if _preprocessor_problem(masked, stack, header_length):
+        return "preprocessor"
+    for opened in stack:
+        kind = _scope_kind(masked, opened)
+        if kind is None:
+            return "enclosing_scope_unclassified"
+        if kind == "loop":
+            return "block_in_loop_or_switch"
+    rest = masked[end:]
+    first = next(
+        (
+            match
+            for match in _R3_MENTION.finditer(rest)
+            if match["swizzle"] is None or re.search("[xr]", match["swizzle"])
+        ),
+        None,
+    )
+    if first is None:
+        return None
+    if re.search(r"\b(?:break|continue|goto)\b", rest[: first.start()]):
+        return "jump_before_overwrite"
+    # Only a mention at the shallowest depth reached is on every path; one inside a
+    # block opened after leaving a scope (else) or nested deeper is conditional.
+    depth = lowest = 0
+    for char in rest[: first.start()]:
+        if char in "{}":
+            depth += 1 if char == "{" else -1
+            lowest = min(lowest, depth)
+    before = rest[: first.start()]
+    if depth != lowest or before.count("(") != before.count(")"):
+        return "first_mention_in_nested_block"
+    close = rest.find(";", first.end())
+    assignment = re.compile(r"\s*=(?!=)")
+    if (
+        close < 0
+        or first["swizzle"] is None
+        or not assignment.match(rest, first.end())
+        or re.search(r"[{}]", rest[first.end() : close])
+    ):
+        return "r3_x_read_or_partial_write"
+    statement_start = max(rest.rfind(mark, 0, first.start()) for mark in ";{}") + 1
+    if rest[statement_start : first.start()].strip():
+        return "r3_x_read_or_partial_write"
+    if _mentions_r3_x(rest[assignment.match(rest, first.end()).end() : close]):
+        return "r3_x_read_or_partial_write"
+    return None
+
+
+def spirv_world_z(text, header_length=0):
+    """The text of a corpus vertex stage with its world-Z product reordered.
+
+    A stage without the product is returned unchanged. Every
+    occurrence of the product must be one recognized block, and the block must
+    pass world_z_proof; otherwise SpirvRefused, so a stage is never rewritten
+    in part, on an unproven edit, or skipped while it holds the construct.
+    The shared operand may not be r0 (the block writes r0.z) or r3 (the
+    rewrite changes r3.x and r3.w).
+    """
+    anchors = len(WORLD_Z_ANCHOR.findall(text))
+    matches = list(WORLD_Z_LOOSE.finditer(text))
+    if anchors == 0 and not matches:
+        return text
+    if len(matches) != anchors:
+        raise SpirvRefused(
+            "spirv_world_z_unrecognized",
+            f"{anchors} products, {len(matches)} recognized blocks",
+        )
+    if len(matches) > 1:
+        raise SpirvRefused("spirv_world_z_repeated", f"{len(matches)} blocks")
+    match = matches[0]
+    if match["h"].startswith(("r0.", "r3.")):
+        raise SpirvRefused("spirv_world_z_live", "operand_register_is_written")
+    reason = world_z_proof(text, match.start(), match.end(), header_length)
+    if reason is not None:
+        raise SpirvRefused("spirv_world_z_live", reason)
+    after = WORLD_Z_AFTER.lstrip().replace("r1.w", match["h"])
+    return text[: match.start()] + after + text[match.end() :]
+
+
+_FACE_UINT = re.compile(r"(?<!\w)in\s+uint\s+(\w+)\s*:\s*SV_IsFrontFace(?!\w)")
+_FACE_BOOL = re.compile(r"(?<!\w)in\s+bool\s+\w+\s*:\s*SV_IsFrontFace(?!\w)")
+
+
+def spirv_face_input(text):
+    """Declare the face input bool wherever the translation names SV_IsFrontFace.
+
+    A mention that is neither the uint declaration nor a bool one is refused.
+    """
+    if "SV_IsFrontFace" not in text:
+        return text
+    adapted, count = _FACE_UINT.subn(r"in bool \1 : SV_IsFrontFace", text)
+    if count > 1 or (count == 0 and not _FACE_BOOL.search(text)):
+        raise SpirvRefused("spirv_face_input_unrecognized", f"{count} declarations")
+    if len(_FACE_BOOL.findall(adapted)) != 1 or adapted.count("SV_IsFrontFace") != 1:
+        raise SpirvRefused("spirv_face_input_unrecognized", "unexpected mentions")
+    return adapted
+
+
+def spirv_container_text(text, stage, header_length=0):
+    """The SPIR-V-only source edits for a corpus stage, then its interface check.
+
+    The world-Z reorder (vertex) and the bool face input (pixel) are decided
+    from the translation's structure, not from exact whitespace; see
+    spirv_world_z and spirv_face_input for the refusals.
+    """
+    if stage == "vs":
+        text = spirv_world_z(text, header_length)
+    else:
+        text = spirv_face_input(text)
+    return spirv_source(text, stage)
 
 
 def spirv_front_face(text):
-    # The raw translation declares the face as uint, which D3D accepts. Vulkan
-    # requires the FrontFacing built-in to be bool, so a pixel shader that
-    # reads it (the generated pixel address) declares it as bool for SPIR-V.
+    # D3D accepts the raw uint face; Vulkan needs the FrontFacing built-in as bool.
     return replace_once(
         text, "\tin uint iFace : SV_IsFrontFace,", "\tin bool iFace : SV_IsFrontFace,"
     )
@@ -516,28 +750,7 @@ def compile_artifact(tools, stage, source, artifact, output_format, prefix):
         )
 
 
-def generate(recipe_path, check=False):
-    recipe_path = recipe_path.resolve(strict=True)
-    root = recipe_path.parent
-    recipe = json.loads(recipe_path.read_text(encoding="ascii"))
-    if recipe["schema_version"] != 1:
-        raise ValueError("unsupported shader recipe schema")
-    output_format = recipe.get("output_format", "dxil")
-    if output_format not in ("dxil", "spirv", "dual"):
-        raise ValueError("unsupported shader output format")
-    if output_format != "dxil":
-        if "dxc" not in recipe["tools"]:
-            raise ValueError("SPIR-V requires standalone pinned dxc")
-        if "spirv_val" not in recipe["tools"]:
-            raise ValueError("missing pinned tool: spirv_val")
-    depth_only = recipe.get("depth_only", False)
-    if type(depth_only) is not bool:
-        raise ValueError("invalid depth-only setting")
-    if depth_only and output_format != "dual":
-        raise ValueError("depth-only recipes require dual output")
-    # A dual run compiles today's DXIL output unchanged, then derives the
-    # SPIR-V variant of each stage into spirv/ from the same translation.
-    primary_format = "spirv" if output_format == "spirv" else "dxil"
+def pinned_tools(root, recipe):
     tools = {name: pinned(root, item) for name, item in recipe["tools"].items()}
     compiler_tools = (
         ("dxc",) if "dxc" in tools else ("vertex_compiler", "pixel_compiler")
@@ -553,6 +766,278 @@ def generate(recipe_path, check=False):
             raise ValueError("shader recipe must select one compiler interface")
         if tools["dxcompiler"] != tools["dxc"].with_name("dxcompiler.dll"):
             raise ValueError("DXC executable must be beside the pinned dxcompiler.dll")
+    return tools
+
+
+def replace_every(source, before, after):
+    if before not in source:
+        raise ValueError(f"unexpected translated interface: {before}")
+    return source.replace(before, after)
+
+
+def texture_bindings(stage_metadata):
+    """One descriptor table for every stage of a recipe, keyed by fetch slot.
+
+    A guest fetch slot is one constant for both stages, so the slots of all
+    stages share a single mapping (their rank among the sorted union); a slot
+    used with two dimensions has no consistent binding and is refused.
+    """
+    dimensions = {}
+    for metadata in stage_metadata:
+        for texture in metadata["textures"]:
+            known = dimensions.setdefault(texture["slot"], texture["dimension"])
+            if known != texture["dimension"]:
+                raise ValueError(
+                    f"conflicting texture dimensions for slot {texture['slot']}"
+                )
+    return [
+        {"slot": slot, "descriptor_index": index, "dimension": dimensions[slot]}
+        for index, slot in enumerate(sorted(dimensions))
+    ]
+
+
+def render_container_header(common_text, bindings, vertex_fetch):
+    """Size the descriptor heaps and name each slot's descriptor index."""
+    count = max(1, len(bindings))
+    # A 1D slot is sampled through the 2D helper, so it names a 2D descriptor.
+    names = {"1d": "2D", "2d": "2D", "3d": "3D", "cube": "Cube"}
+    common_text = replace_once(
+        common_text,
+        "g_Texture2DDescriptorHeap[1]",
+        f"g_Texture2DDescriptorHeap[{count}]",
+    )
+    common_text = replace_once(
+        common_text, "g_SamplerDescriptorHeap[1]", f"g_SamplerDescriptorHeap[{count}]"
+    )
+    for dimension, heap in (("3d", "3D"), ("cube", "Cube")):
+        if any(item["dimension"] == dimension for item in bindings):
+            common_text = replace_once(
+                common_text,
+                f"g_Texture{heap}DescriptorHeap[1]",
+                f"g_Texture{heap}DescriptorHeap[{count}]",
+            )
+    if vertex_fetch:
+        common_text = replace_once(
+            common_text,
+            "return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord + offset / getTexture2DDimensions(texture));",
+            "return texture.SampleLevel(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord + offset / getTexture2DDimensions(texture), 0.0);",
+        )
+    defines = ""
+    for item in bindings:
+        if item["dimension"] not in names:
+            raise ValueError("unsupported container texture dimension")
+        slot, index = item["slot"], item["descriptor_index"]
+        defines += (
+            f"#define s{slot}_Texture{names[item['dimension']]}DescriptorIndex {index}\n"
+            f"#define s{slot}_SamplerDescriptorIndex {index}\n"
+        )
+    return defines + common_text
+
+
+def centroid_inputs(recipe, pixel_metadata):
+    """Validate the pixel interpolation variant: centroid inputs among the declared ones."""
+    selected = recipe.get("centroid_inputs", [])
+    if (
+        not isinstance(selected, list)
+        or any(type(item) is not int for item in selected)
+        or len(set(selected)) != len(selected)
+    ):
+        raise ValueError("invalid centroid input list")
+    if selected and pixel_metadata is None:
+        raise ValueError("centroid inputs require a pixel container")
+    declared = pixel_metadata["inputs"] if pixel_metadata else []
+    if any(item not in declared for item in selected):
+        raise ValueError("centroid input is not declared by the pixel shader")
+    return sorted(selected)
+
+
+def container_executable_text(text, stage, screen_space, user_clip, centroid=()):
+    """Apply the pixel interpolation and vertex position variants."""
+    for index in centroid:
+        text = replace_once(
+            text,
+            f"\tin float4 iTexCoord{index} : TEXCOORD{index},",
+            f"\tcentroid in float4 iTexCoord{index} : TEXCOORD{index},",
+        )
+    if stage == "vs" and screen_space:
+        text = replace_every(
+            text,
+            "\toPos.xy += g_HalfPixelOffset * oPos.w;",
+            "\toPos.xy = oPos.xy * float2(1.0 / 640.0, -1.0 / 360.0) + float2(-1.0, 1.0) * oPos.w;\n"
+            "\toPos.xy += g_HalfPixelOffset * oPos.w;",
+        )
+    if stage == "vs" and user_clip:
+        text = replace_once(
+            text,
+            "\tDEFINE_SHARED_CONSTANTS();\n",
+            "\tDEFINE_SHARED_CONSTANTS();\n\tfloat4 g_UserClipPlane0 : packoffset(c29);\n",
+        )
+        text = replace_once(
+            text,
+            "\tout float4 oTexCoord15 : TEXCOORD15)",
+            "\tout float4 oTexCoord15 : TEXCOORD15,\n\tout float oClipDistance0 : SV_ClipDistance0)",
+        )
+        text = replace_every(
+            text,
+            "\toPos.xy += g_HalfPixelOffset * oPos.w;",
+            "\toClipDistance0 = dot(oPos, g_UserClipPlane0);\n\toPos.xy += g_HalfPixelOffset * oPos.w;",
+        )
+    return text
+
+
+def container_entries(root, recipe):
+    entries = recipe["containers"]
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 2:
+        raise ValueError("container recipe requires one or two containers")
+    inputs = []
+    for entry in entries:
+        if entry["stage"] not in ("vs", "ps") or not re.fullmatch(
+            r"[0-9A-F]{16}", entry["hash"]
+        ):
+            raise ValueError("invalid shader stage or hash")
+        inputs.append((entry, pinned(root, entry["container"])))
+    if len({entry["stage"] for entry, _ in inputs}) != len(inputs):
+        raise ValueError("container recipe repeats a stage")
+    return inputs
+
+
+def generate_container(recipe_path, recipe, check=False):
+    """Translate shader containers without a register snapshot.
+
+    Texture bindings, exports and the fetch and export sites that take
+    draw-time controls come from the metadata the adapter reports.
+    """
+    root = recipe_path.parent
+    if recipe.get("output_format", "dxil") != "dxil":
+        raise ValueError("container recipes produce DXIL only")
+    tools = pinned_tools(root, recipe)
+    common = pinned(root, recipe["shared_header"])
+    output = (root / recipe["output"]).resolve()
+    if output.exists():
+        raise ValueError(f"shader output must be a fresh directory: {output}")
+    inputs = container_entries(root, recipe)
+    screen_space = recipe.get("screen_space_position", False)
+    user_clip = recipe.get("user_clip_plane", False)
+    if type(screen_space) is not bool or type(user_clip) is not bool:
+        raise ValueError("invalid vertex position variant")
+    if screen_space and user_clip:
+        raise ValueError("vertex position variants are exclusive")
+    if (screen_space or user_clip) and not any(
+        entry["stage"] == "vs" for entry, _ in inputs
+    ):
+        raise ValueError("vertex position variant requires a vertex container")
+    if check:
+        print("native shader inputs: PASS")
+        return
+    common_bytes = common.read_bytes()
+    common_text = common_bytes.decode("ascii")
+    output.mkdir(parents=True)
+    translated = []
+    for entry, container in inputs:
+        stage, shader_hash = entry["stage"], entry["hash"]
+        prefix = f"{stage}_{shader_hash}"
+        source = output / f"{prefix}.hlsl"
+        metadata_path = output / f"{prefix}.metadata.json"
+        # The adapter inlines the header it is given, and the texture bindings
+        # come from its own report, so the rendered header replaces that prefix.
+        run_logged(
+            [
+                str(tools["adapter"]),
+                "--container",
+                str(container),
+                str(source),
+                str(common),
+                str(metadata_path),
+            ],
+            output / f"{prefix}.translation.log",
+        )
+        metadata = json.loads(metadata_path.read_text(encoding="ascii"))
+        if metadata["stage"] != stage:
+            raise ValueError("container stage does not match its recipe entry")
+        body = source.read_bytes()
+        if not body.startswith(common_bytes):
+            raise ValueError("translated source does not begin with its header")
+        translated.append(
+            (entry, container, prefix, source, metadata_path, metadata, body)
+        )
+    bindings = texture_bindings([item[5] for item in translated])
+    pixel_metadata = next(
+        (item[5] for item in translated if item[0]["stage"] == "ps"), None
+    )
+    centroid = centroid_inputs(recipe, pixel_metadata)
+    records = []
+    for entry, container, prefix, source, metadata_path, metadata, body in translated:
+        stage, shader_hash = entry["stage"], entry["hash"]
+        record = {
+            "stage": stage,
+            "hash": shader_hash,
+            "container_sha256": digest(container),
+            "metadata_sha256": digest(metadata_path),
+        }
+        rendered = render_container_header(
+            common_text,
+            bindings,
+            stage == "vs" and metadata["vertex_texture_fetch"],
+        )
+        (output / f"shader_common_{stage}.h").write_text(rendered, encoding="ascii")
+        hlsl = rendered.encode("ascii") + body[len(common_bytes) :]
+        source.write_bytes(hlsl)
+        executable = output / f"{prefix}.executable.hlsl"
+        executable.write_text(
+            container_executable_text(
+                hlsl.decode("ascii"),
+                stage,
+                screen_space,
+                user_clip,
+                centroid if stage == "ps" else (),
+            ),
+            encoding="ascii",
+        )
+        artifact = output / f"{prefix}.dxil"
+        compile_artifact(tools, stage, executable, artifact, "dxil", prefix)
+        record["dxil_sha256"] = digest(artifact)
+        if stage == "ps":
+            record["centroid_inputs"] = centroid
+        if stage == "vs" and screen_space:
+            record["screen_space_position"] = True
+        if stage == "vs" and user_clip:
+            record["user_clip_plane"] = True
+        records.append(record)
+    generation = {
+        "recipe": str(recipe_path),
+        "container_mode": True,
+        "texture_bindings": bindings,
+        "shaders": records,
+    }
+    (output / "generation.json").write_text(
+        json.dumps(generation, indent=2) + "\n", encoding="ascii"
+    )
+    print(json.dumps(records, indent=2))
+
+
+def generate(recipe_path, check=False):
+    recipe_path = recipe_path.resolve(strict=True)
+    root = recipe_path.parent
+    recipe = json.loads(recipe_path.read_text(encoding="ascii"))
+    if recipe["schema_version"] == 2:
+        return generate_container(recipe_path, recipe, check)
+    if recipe["schema_version"] != 1:
+        raise ValueError("unsupported shader recipe schema")
+    output_format = recipe.get("output_format", "dxil")
+    if output_format not in ("dxil", "spirv", "dual"):
+        raise ValueError("unsupported shader output format")
+    if output_format != "dxil":
+        if "dxc" not in recipe["tools"]:
+            raise ValueError("SPIR-V requires standalone pinned dxc")
+        if "spirv_val" not in recipe["tools"]:
+            raise ValueError("missing pinned tool: spirv_val")
+    depth_only = recipe.get("depth_only", False)
+    if type(depth_only) is not bool:
+        raise ValueError("invalid depth-only setting")
+    if depth_only and output_format != "dual":
+        raise ValueError("depth-only recipes require dual output")
+    primary_format = "spirv" if output_format == "spirv" else "dxil"
+    tools = pinned_tools(root, recipe)
     registers = pinned(root, recipe["registers"])
     common = pinned(root, recipe["shared_header"])
     output = (root / recipe["output"]).resolve()
@@ -585,7 +1070,6 @@ def generate(recipe_path, check=False):
         raise ValueError("invalid captured register extent")
     words = struct.unpack("<20483I", register_bytes)
     if depth_only:
-        # No pixel shader runs, so no target or alpha state specializes one.
         rasterized_depth = recipe.get("rasterized_depth", False)
         if type(rasterized_depth) is not bool:
             raise ValueError("invalid rasterized depth setting")
@@ -600,8 +1084,7 @@ def generate(recipe_path, check=False):
         targets = color_targets(recipe, words)
     if output_format != "dxil":
         spirv_common_text = spirv_shared_header(common.read_text(encoding="ascii"))
-    # Validate the raw vertex clauses before creating output, including in
-    # check-only runs. A pinned digest alone cannot validate recipe byte order.
+    # Validate the raw vertex clauses before creating output, including in check-only runs.
     if rasterized_depth:
         for shader, source_path in inputs:
             if shader["stage"] == "vs":
@@ -643,8 +1126,6 @@ def generate(recipe_path, check=False):
     def executable_text(text, stage, screen_space, user_clip):
         """Apply the format-independent edits to one translated stage."""
         if stage == "vs" and screen_space:
-            # Disabled guest clipping/viewport treats XY as pixel coordinates.
-            # Map those to the native full viewport before the half-pixel shift.
             text = replace_once(
                 text,
                 "\toPos.xy += g_HalfPixelOffset * oPos.w;",
@@ -735,9 +1216,8 @@ def generate(recipe_path, check=False):
                     ),
                     encoding="ascii",
                 )
-            # The raw adapter inlines its stage header ahead of the translation.
-            # Swapping in the SPIR-V header equals translating with it, so each
-            # stage is translated once and the DXIL files stay untouched.
+            # The adapter inlines its stage header ahead of the translation; swapping in
+            # the SPIR-V header equals translating with it, so each stage is translated once.
             translated = source.read_bytes()
             header = stage_shared.read_bytes()
             if not translated.startswith(header):
@@ -760,11 +1240,9 @@ def generate(recipe_path, check=False):
                 tools, stage, spirv_executable, spirv_artifact, "spirv", prefix
             )
             record["spirv_sha256"] = digest(spirv_artifact)
-        # The catalog entry for this pair carries screen_space_position = true.
         # The key is absent otherwise, so other records keep their bytes.
         if screen_space:
             record["screen_space_position"] = True
-        # Set user_clip_plane = true only for a VS that clips against plane 0.
         if user_clip:
             record["user_clip_plane"] = True
         records.append(record)

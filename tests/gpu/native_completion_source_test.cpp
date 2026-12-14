@@ -96,7 +96,7 @@ NativeFrameSwap makeSwap(std::uint64_t sequence, std::uint64_t numbered)
 // A modeled untiled scanout of the presented target to makeSwap's
 // frontbuffer in the title's 1280x720 view with its k01 control; each
 // presenting swap needs one in its own epoch.
-void scanOut(NativeFrameAssembler& assembler)
+std::uint64_t scanOut(NativeFrameAssembler& assembler)
 {
     GuestTarget main;
     main.native = { 1280, 720, 4, NativeDrawReplayTargetFormat::Rgba8, 0 };
@@ -110,7 +110,9 @@ void scanOut(NativeFrameAssembler& assembler)
     std::string error;
     bool        partial = false;
     UNSCOPED_INFO("the presented target is scanned out: " + error);
-    REQUIRE(assembler.Resolve(main, copy, true, partial, error) != 0);
+    const auto mark = assembler.Resolve(main, copy, true, partial, error);
+    REQUIRE(mark != 0);
+    return mark;
 }
 
 std::vector<std::uint8_t> passTags(const NativeRenderFramePass& pass)
@@ -1335,6 +1337,248 @@ void testGraphResolves()
              producer->queued[0].frame.textures.size() == 2));
 }
 
+// What the guest observes around a swap, in release order. From the ring
+// research for the ordinary zero-address flip (callback 0x826A3FB8, vblank
+// handler 0x826A3EB8) and the ledger's release rule:
+//   1. No guest word changes before the span's host work completed.
+//   2. Records apply in guest order: the flip word S2+4 = 1, the callback
+//      slots (S2+0x10, S2+0x14, S2+0), the source-1 interrupt, the retired
+//      marker in S2+0x10, then the fence cursor (B+4) and fence (B+0).
+//   3. The span's RPTR write is last.
+//   4. The flip word is cleared only by the guest (callback or vblank); a
+//      finished host frame never clears it, so the span holds until then.
+//   5. Spans release in swap order whatever order their host work settles in.
+constexpr std::uint32_t kScratch      = 0x1FC9B000;
+constexpr std::uint32_t kFlip         = kScratch + completion::kScratchFlipOffset;
+constexpr std::uint32_t kFront        = 0x1F000000;
+constexpr std::uint32_t kFlipCallback = 0x826A3FB8;
+
+struct GuestEvent
+{
+    enum class Kind : std::uint8_t
+    {
+        Write,
+        Interrupt
+    };
+
+    Kind          kind    = Kind::Write;
+    std::uint32_t address = 0, value = 0;
+
+    bool operator==(const GuestEvent&) const = default;
+};
+
+GuestEvent guestWrite(std::uint32_t address, std::uint32_t value)
+{
+    return { GuestEvent::Kind::Write, address, value };
+}
+
+const GuestEvent kInterrupt{ GuestEvent::Kind::Interrupt, 0, 0 };
+
+// Guest memory as words, with every ledger write and interrupt logged in
+// order. The source-1 handler clears its CPU's bit in S2+0 and, when
+// clearsFlip is set, the pending flip as callback 0x826A3FB8 does.
+struct GuestSink final : completion::IGuestProgressSink
+{
+    std::mutex                             mutex;
+    std::map<std::uint32_t, std::uint32_t> words;
+    std::vector<GuestEvent>                events;
+    bool                                   clearsFlip = true;
+
+    bool WritePhysical(std::uint32_t address, std::uint32_t value) override
+    {
+        std::lock_guard lock(mutex);
+        words[address] = value;
+        events.push_back(guestWrite(address, value));
+        return true;
+    }
+
+    std::optional<std::uint32_t> ReadPhysical(std::uint32_t address) override
+    {
+        std::lock_guard lock(mutex);
+        const auto      found = words.find(address);
+        return found == words.end() ? 0 : found->second;
+    }
+
+    completion::InterruptResult RaiseCallbackInterrupt(std::uint32_t) override
+    {
+        std::lock_guard lock(mutex);
+        events.push_back(kInterrupt);
+        words[kScratch + completion::kScratchMaskOffset] &= ~(1U << completion::kCallbackCpu);
+        if (clearsFlip)
+            words[kFlip] = 0;
+        return completion::InterruptResult::Raised;
+    }
+
+    std::vector<GuestEvent> Events()
+    {
+        std::lock_guard lock(mutex);
+        return events;
+    }
+
+    void Set(std::uint32_t address, std::uint32_t value)
+    {
+        std::lock_guard lock(mutex);
+        words[address] = value;
+    }
+};
+
+// The effects of one released swap span through the callback and its wait.
+std::vector<GuestEvent> flipEvents()
+{
+    return { guestWrite(kFlip, 1),
+             guestWrite(kScratch + completion::kScratchCallbackOffset, kFlipCallback),
+             guestWrite(kScratch + completion::kScratchParameterOffset, 0x100),
+             guestWrite(kScratch + completion::kScratchMaskOffset, completion::kCallbackMask),
+             kInterrupt,
+             guestWrite(kScratch + completion::kScratchCallbackOffset, completion::kRetiredCallback) };
+}
+
+std::vector<GuestEvent> fenceEvents(std::uint32_t fence, std::uint32_t cursor, std::uint32_t writePointer)
+{
+    return { guestWrite(kBlock + completion::kCursorOffset, cursor), guestWrite(kBlock + completion::kFenceOffset, fence), guestWrite(kWriteback, writePointer) };
+}
+
+std::vector<GuestEvent> join(std::vector<GuestEvent> first, const std::vector<GuestEvent>& second)
+{
+    first.insert(first.end(), second.begin(), second.end());
+    return first;
+}
+
+// The app's fan-out for one guest frame: its draw, the scanout resolve, the
+// pre-swap flip handshake of 0x826A4150, the swap (assembler first, then the
+// ledger), the fence and the kick.
+struct SwapRig
+{
+    Rig                          rig;
+    GuestSink                    sink;
+    std::vector<std::string>     failures;
+    completion::CompletionLedger ledger;
+
+    SwapRig()
+    : ledger(completion::LedgerConfig{ NativeDrawMode::Strict, &sink, &rig.assembler, [this](const completion::LedgerFailure& failure)
+                                       {
+                                           failures.push_back(failure.detail);
+                                       } })
+    {
+        ledger.BeginRingEpoch();
+        ledger.RegisterWriteback(kWriteback);
+    }
+
+    void frame(std::uint64_t sequence, std::uint32_t fence, std::uint32_t cursor, std::uint32_t writePointer)
+    {
+        const auto draw = submission(sequence, static_cast<std::uint32_t>(sequence));
+        rig.assembler.Began(draw);
+        ledger.BeginDraw(draw.hook, draw.caller);
+        const auto verdict = rig.assembler.Admit(draw);
+        rig.assembler.Recorded(draw, verdict);
+        ledger.FinishDraw(draw.sequence, draw.hook, draw.caller, verdict);
+        ledger.Resolve(completion::kFrontbufferResolveCall, kFront);
+        ledger.FinishResolve(scanOut(rig.assembler), true, false);
+        ledger.ScratchWrite(kFlip, 1, 0x826A419C);
+        ledger.GpuWait(kFlip, 1, 0x826A419C);
+        ledger.Callback(kScratch, kFlipCallback, 0x100, 0, std::nullopt);
+        ledger.GpuWait(kFlip, 0, 0x826A42BC);
+        rig.assembler.Swap(makeSwap(sequence, sequence));
+        ledger.Swap(kFront);
+        ledger.Fence(kBlock, fence, cursor);
+        ledger.Kick(writePointer);
+    }
+
+    void pump()
+    {
+        while (ledger.Pump())
+        {
+        }
+    }
+};
+
+// The host frame completes first; then the flip handshake, fence and RPTR
+// follow in guest order. Whether the window showed the frame never enters.
+void testSwapEffectOrder()
+{
+    // A published output (token and pixels) and a frame nobody presented
+    // (suspended or minimized window) complete identically.
+    for (const std::uint64_t token : { std::uint64_t{ 0 }, std::uint64_t{ 5 } })
+    {
+        SwapRig h;
+        h.frame(1, 9, 0x44, 0x30);
+        h.pump();
+        UNSCOPED_INFO("nothing reaches the guest while the frame's host work is unsettled");
+        REQUIRE((h.sink.Events().empty() && h.rig.producer->Count() == 1));
+        h.rig.producer->Settle(0, true, 0, {}, token, token ? std::vector<std::uint8_t>{ 1, 2, 3, 4 } : std::vector<std::uint8_t>{});
+        h.pump();
+        UNSCOPED_INFO("the flip handshake, fence and RPTR release in guest order, RPTR last");
+        CHECK(h.sink.Events() == join(flipEvents(), fenceEvents(9, 0x44, 0x30)));
+        const auto snapshot = h.ledger.Snapshot();
+        UNSCOPED_INFO("one callback, one released fence, nothing pending, no failure");
+        CHECK((snapshot.callbacksReleased == 1 && snapshot.lastReleasedFence == 9 && !snapshot.pending && h.failures.empty() && h.rig.failures.Details().empty()));
+    }
+}
+
+// The host finishing its frame does not clear the pending flip. With the
+// callback leaving it set (the vblank handler clears it later), the span
+// holds after the callback and writes neither fence nor RPTR until then.
+void testFlipHeldUntilGuestClears()
+{
+    SwapRig h;
+    h.sink.clearsFlip = false;
+    h.frame(1, 9, 0x44, 0x30);
+    h.rig.producer->Settle(0);
+    h.pump();
+    UNSCOPED_INFO("the host frame completed");
+    REQUIRE(h.rig.source.Completed() >= 1);
+    UNSCOPED_INFO("the callback ran and retired, then the span holds at the unmet flip wait with no fence or RPTR");
+    CHECK(h.sink.Events() == flipEvents());
+    UNSCOPED_INFO("polling again repeats no effect");
+    h.pump();
+    CHECK(h.sink.Events() == flipEvents());
+    h.sink.Set(kFlip, 0); // vblank handler 0x826A3EB8 clears the pending flip
+    h.pump();
+    UNSCOPED_INFO("the guest's clear releases the fence and then RPTR");
+    CHECK(h.sink.Events() == join(flipEvents(), fenceEvents(9, 0x44, 0x30)));
+    UNSCOPED_INFO("the callback is not raised again");
+    CHECK((h.ledger.Snapshot().callbacksReleased == 1 && h.failures.empty()));
+}
+
+// Host work settling out of order cannot reorder what the guest sees.
+void testSwapsReleaseInOrder()
+{
+    SwapRig h;
+    h.frame(1, 9, 0x44, 0x30);
+    h.frame(2, 10, 0x88, 0x60);
+    UNSCOPED_INFO("both frames are queued");
+    REQUIRE(h.rig.producer->Count() == 2);
+    h.rig.producer->Settle(1);
+    h.pump();
+    UNSCOPED_INFO("a later frame settling first releases nothing");
+    CHECK((h.sink.Events().empty() && h.rig.source.Completed() == 0));
+    h.rig.producer->Settle(0);
+    h.pump();
+    UNSCOPED_INFO("the first swap's effects and RPTR precede every effect of the second");
+    CHECK(h.sink.Events() == join(join(flipEvents(), fenceEvents(9, 0x44, 0x30)), join(flipEvents(), fenceEvents(10, 0x88, 0x60))));
+    UNSCOPED_INFO("both callbacks ran, nothing failed");
+    CHECK((h.ledger.Snapshot().callbacksReleased == 2 && h.failures.empty() && h.rig.failures.Details().empty()));
+}
+
+// A frame whose host work failed (including a consumer copy that never
+// retired) never completes, so none of its guest effects apply.
+void testFailedFrameReleasesNothing()
+{
+    SwapRig h;
+    h.frame(1, 9, 0x44, 0x30);
+    h.rig.producer->Settle(0, false, 0, "native GPU output consumer copy did not retire");
+    h.pump();
+    h.pump();
+    UNSCOPED_INFO("no flip write, callback, fence or RPTR reaches the guest");
+    CHECK(h.sink.Events().empty());
+    const auto details = h.rig.failures.Details();
+    UNSCOPED_INFO("the source reports the failure once and stays incomplete");
+    CHECK((details.size() == 1 && details[0] == "native_frame_failed: native GPU output consumer copy did not retire" && h.rig.source.Completed() == 0));
+    const auto snapshot = h.ledger.Snapshot();
+    UNSCOPED_INFO("the span stays held on its unfinished host work");
+    CHECK((snapshot.pending && snapshot.hostCompleted < snapshot.hostTarget));
+}
+
 } // namespace
 
 TEST_CASE("native_completion_source", "[ctest][native-completion-source][timeout-60]")
@@ -1363,4 +1607,8 @@ TEST_CASE("native_completion_source", "[ctest][native-completion-source][timeout
     testCensusRecovery();
     testCensusChainFailure();
     testShutdownWritesNothing();
+    testSwapEffectOrder();
+    testFlipHeldUntilGuestClears();
+    testSwapsReleaseInOrder();
+    testFailedFrameReleasesNothing();
 }

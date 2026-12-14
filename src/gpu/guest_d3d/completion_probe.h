@@ -13,9 +13,10 @@ struct PPCContext;
 namespace rerevved::gpu::guest_d3d
 {
 
-inline constexpr std::size_t kCompletionRecords = 128;
-inline constexpr std::size_t kCompletionCalls   = 64;
-inline constexpr std::size_t kCompletionDevices = 8;
+inline constexpr std::size_t   kCompletionRecords     = 128;
+inline constexpr std::size_t   kCompletionCalls       = 64;
+inline constexpr std::size_t   kCompletionDevices     = 8;
+inline constexpr std::uint32_t kCompletionExtentBegin = 0x1EBB0000, kCompletionExtentEnd = 0x1F1B0000;
 // P, mask, B, S2, N, optional slots, manager, deferred queue, worker and CPU queues.
 inline constexpr std::array<std::uint32_t, 29> kCompletionOffsets = {
     0x2A9C, 0x2AA0, 0x2A90, 0x2A94, 0x2B00, 0x347C, 0x409C, 0x40A0, 0x34CC, 0x34D0, 0x34D4, 0x34D8, 0x2AFC, 0x2B08, 0x2B0C, 0x2B04, 0x2C74, 0x2C78, 0x2CC4, 0x2CC8, 0x2D14, 0x2D18, 0x2D64, 0x2D68, 0x2DB4, 0x2DB8, 0x2E04, 0x2E08, 0x2AC0
@@ -64,7 +65,7 @@ struct CompletionCounts
     std::array<std::uint64_t, 5> slotSamples{}, slotNonzero{}, slotChange{};
     std::uint64_t                callbacks = 0, extentHit = 0, extentOwnerJoined = 0;
     std::uint64_t                unreadable = 0, eventDrop = 0, pairError = 0, epochAmbiguous = 0, watchdogReset = 0;
-    std::uint64_t                unmatched = 0;
+    std::uint64_t                unmatched = 0, recordDrop = 0;
 };
 
 struct CompletionRecord

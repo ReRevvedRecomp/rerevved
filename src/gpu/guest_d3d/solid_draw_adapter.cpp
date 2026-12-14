@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <optional>
 #include <rex/crypto/sha256.h>
 #include <stdexcept>
@@ -79,9 +80,8 @@ bool validVertexCode(std::span<const std::uint8_t> code)
     return !code.empty() && code.size() % 12 == 0 && code.size() <= 64 * 1024;
 }
 
-// Fetch slots of each exec clause in the control-flow pairs before the lowest
-// exec address, each slot once, as build-native-shaders.py fetch_instructions.
-std::vector<std::array<std::uint32_t, 3>> fetchInstructions(std::span<const std::uint8_t> code)
+// As build-native-shaders.py fetch_instructions; `order`, when given, receives each slot in the same order.
+std::vector<std::array<std::uint32_t, 3>> fetchInstructions(std::span<const std::uint8_t> code, std::vector<std::uint32_t>* order = nullptr)
 {
     require(!code.empty() && code.size() % 12 == 0, "adapter_fetch_walk_extent");
     const auto                                slots    = code.size() / 12;
@@ -107,6 +107,8 @@ std::vector<std::array<std::uint32_t, 3>> fetchInstructions(std::span<const std:
                     seen[address + i] = true;
                     const auto at     = (address + i) * 12;
                     result.push_back({ word(code, at), word(code, at + 4), word(code, at + 8) });
+                    if (order)
+                        order->push_back(static_cast<std::uint32_t>(address + i));
                 }
         }
     }
@@ -134,21 +136,20 @@ std::string microcodeWordDigest(std::vector<std::uint8_t> bytes)
 }
 
 constexpr std::string_view kSolidVertexWordDigest = "7a8473e246709b45e6895b7e20ebff38949e02da014ac760cfc6caa71d13cb77";
-constexpr std::string_view kSolidPixelWordDigest  = "f15792acab07e97384dbaff573da53b2641cedd0e4ecbf1c5f3e1b34d2171921";
+constexpr std::string_view kSolidPixelWordDigest  = kSolidPanelPixelWordDigest;
 
 } // namespace
 
-bool IsSolidDrawCandidate(const SolidDrawInputs& inputs)
+bool IsSolidDrawCandidate(const SolidDrawInputs& inputs, std::string_view pixelDigest)
 {
     if (inputs.vertexMetadata.size() < 32 || inputs.pixelMetadata.size() < 32 ||
         word(inputs.vertexMetadata, 4) != 132 || word(inputs.pixelMetadata, 4) != 36 || inputs.pixelCode.size() != 36)
         return false;
-    return microcodeWordDigest(inputs.pixelCode) == kSolidPixelWordDigest;
+    return microcodeWordDigest(inputs.pixelCode) == pixelDigest;
 }
 
 std::string PixelShaderWordDigest(std::uint32_t pixelObject, const ReadMemory& read)
 {
-    // The same header, metadata and code reads as ReadSolidDrawInputs.
     const auto header = read(pixelObject, 68, false);
     CountVertexShaderIdentityBytes(header.size());
     const auto metadata = read(std::uint64_t(pixelObject) + word(header, 64) + 40, 32, false);
@@ -163,7 +164,6 @@ std::string PixelShaderWordDigest(std::uint32_t pixelObject, const ReadMemory& r
 
 std::string VertexShaderWordDigest(std::uint32_t vertexObject, const ReadMemory& read)
 {
-    // Variant zero's header, metadata and code reads, as ReadSolidDrawInputs makes them.
     const auto header = read(vertexObject, 912, false);
     CountVertexShaderIdentityBytes(header.size());
     require(header.size() == 912, "vertex_shader_header_extent");
@@ -184,7 +184,6 @@ bool LoadSolidPanelShader(const std::filesystem::path& capture, NativeGameplaySh
     try
     {
         const auto adapter = capture / "adapter";
-        // The saved guest words must be the pinned panel pair this interface names.
         require(microcodeWordDigest(readFile(adapter / "vs-patched.be.bin")) == kSolidVertexWordDigest &&
                     microcodeWordDigest(readFile(adapter / "ps.be.bin")) == kSolidPixelWordDigest,
                 "panel_capture_shader_identity");
@@ -192,24 +191,22 @@ bool LoadSolidPanelShader(const std::filesystem::path& capture, NativeGameplaySh
         {
             return rex::crypto::sha256(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
         };
-        shader.vertexShaderHash      = 0x11213E38D7154104ULL;
-        shader.pixelShaderHash       = 0x3A92D78FE55C7B83ULL;
-        shader.vertexShaderDxil      = readFile(adapter / "vs.dxil");
-        shader.pixelShaderDxil       = readFile(adapter / "ps.dxil");
-        shader.vertexDxilDigest      = digest(shader.vertexShaderDxil);
-        shader.pixelDxilDigest       = digest(shader.pixelShaderDxil);
-        shader.vertexGuestWordDigest = std::string(kSolidVertexWordDigest);
-        shader.pixelGuestWordDigest  = std::string(kSolidPixelWordDigest);
-        shader.vertexAttributes      = { { 95, 8, 0, 25, true, false }, { 95, 8, 4, 6, false, true } };
-        // Program and render-target state come from the capture's folded state.
-        const auto state           = readFile(adapter / "effective-state.be.bin");
-        const auto color           = word(state, 0x2884);
-        shader.colorTargetFormat   = (color >> 16) & 0xFU;
-        shader.colorExpBias        = static_cast<std::int32_t>(((color >> 20) & 0x3FU) ^ 0x20U) - 0x20;
-        shader.shaderProgram       = word(state, 0x2920);
-        shader.shaderContext       = word(state, 0x2924);
-        shader.shaderInterpolators = word(state, 0x2928);
-        // Every admitted catalog entry declares both translator properties.
+        shader.vertexShaderHash         = 0x11213E38D7154104ULL;
+        shader.pixelShaderHash          = 0x3A92D78FE55C7B83ULL;
+        shader.vertexShaderDxil         = readFile(adapter / "vs.dxil");
+        shader.pixelShaderDxil          = readFile(adapter / "ps.dxil");
+        shader.vertexDxilDigest         = digest(shader.vertexShaderDxil);
+        shader.pixelDxilDigest          = digest(shader.pixelShaderDxil);
+        shader.vertexGuestWordDigest    = std::string(kSolidVertexWordDigest);
+        shader.pixelGuestWordDigest     = std::string(kSolidPixelWordDigest);
+        shader.vertexAttributes         = { { 95, 8, 0, 25, true, false }, { 95, 8, 4, 6, false, true } };
+        const auto state                = readFile(adapter / "effective-state.be.bin");
+        const auto color                = word(state, 0x2884);
+        shader.colorTargetFormat        = (color >> 16) & 0xFU;
+        shader.colorExpBias             = static_cast<std::int32_t>(((color >> 20) & 0x3FU) ^ 0x20U) - 0x20;
+        shader.shaderProgram            = word(state, 0x2920);
+        shader.shaderContext            = word(state, 0x2924);
+        shader.shaderInterpolators      = word(state, 0x2928);
         shader.rasterizedDepth          = true;
         shader.independentSamplers      = true;
         shader.generatedPixelParameters = (shader.shaderProgram & (1U << 18)) != 0;
@@ -224,7 +221,7 @@ bool LoadSolidPanelShader(const std::filesystem::path& capture, NativeGameplaySh
     }
 }
 
-bool ReadSolidDrawInputs(const IndexedUpArguments& a, const ReadMemory& read, SolidDrawInputs& inputs, std::string& error)
+bool ReadSolidDrawInputs(const IndexedUpArguments& a, const ReadMemory& read, SolidDrawInputs& inputs, std::string& error, std::string_view pixelDigest, bool corpusInterface)
 {
     inputs = {};
     error.clear();
@@ -256,7 +253,7 @@ bool ReadSolidDrawInputs(const IndexedUpArguments& a, const ReadMemory& read, So
             return false;
         const auto psResource = word(inputs.pixelHeader, 24);
         inputs.pixelCode      = read(physical(std::uint64_t(psResource) + word(inputs.pixelMetadata, 0), true), 36, true);
-        if (!IsSolidDrawCandidate(inputs))
+        if (!IsSolidDrawCandidate(inputs, pixelDigest))
             return false;
         inputs.solidCandidate   = true;
         const auto vsResource   = word(inputs.vertexHeader, 32);
@@ -285,12 +282,13 @@ bool ReadSolidDrawInputs(const IndexedUpArguments& a, const ReadMemory& read, So
             inputs.fetchTemplates = read(std::uint64_t(inputs.vertexObject) + 68, fetchCount * 12, false);
         }
         const bool link          = needsLinkage(inputs.vertexMetadata, inputs.pixelMetadata);
-        const auto vsCount       = link ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
-        const auto psCount       = link ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
+        const auto vsCount       = link || corpusInterface ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
+        const auto psCount       = link || corpusInterface ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
         const auto linkageOffset = recordsOffset + fetchCount * 4;
         require(linkageOffset + vsCount * 4 <= 64 * 1024, "adapter_linkage_metadata_extent");
-        inputs.vertexMetadata  = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
-        inputs.pixelMetadata   = read(psMetadataAddress, 32 + psCount * 4, false);
+        inputs.vertexMetadata = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
+        inputs.pixelMetadata  = read(psMetadataAddress, 32 + psCount * 4, false);
+        require(!corpusInterface || inputs.pixelMetadata.size() == 32 + psCount * 4, "adapter_pixel_metadata_extent");
         const auto listsOffset = linkageOffset + vsCount * 4;
         for (unsigned i = 0; i < vsCount; ++i)
         {
@@ -336,15 +334,62 @@ bool ReadSolidDrawInputs(const IndexedUpArguments& a, const ReadMemory& read, So
     }
 }
 
+bool CheckFetchDeclarationOffsets(const SolidDrawInputs& in, std::span<const std::uint32_t> admittedOffsets, std::string& error)
+{
+    error.clear();
+    const auto admitted = [&](std::uint32_t offset)
+    {
+        return std::find(admittedOffsets.begin(), admittedOffsets.end(), offset) != admittedOffsets.end();
+    };
+    const auto count    = word(in.vertexMetadata, 28);
+    const auto elements = static_cast<unsigned>(in.declaration.size() / 12);
+    if (in.fetchRecords.size() != count * 4)
+    {
+        error = "adapter_patch_input_extent";
+        return false;
+    }
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const auto record = word(in.fetchRecords, i * 4);
+        const auto usage = rotate(record, 20, 28, 31), usageIndex = rotate(record, 16, 28, 31);
+        unsigned   element = 0;
+        while (element < elements && (in.declaration[element * 12 + 9] != usage || in.declaration[element * 12 + 10] != usageIndex))
+            ++element;
+        if (element == elements)
+        {
+            if (!admitted(0))
+            {
+                error = "adapter_attribute_offset";
+                return false;
+            }
+            continue;
+        }
+        if ((word(in.declaration, element * 12) >> 16) != 0)
+        {
+            error = "adapter_nonzero_vertex_stream";
+            return false;
+        }
+        const auto byteOffset = word(in.declaration, element * 12) & 0xFFFF;
+        if (!admitted(byteOffset) || byteOffset >= in.arguments.stride)
+        {
+            error = "adapter_attribute_offset";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool PatchVertexFetch(const SolidDrawInputs& in, std::span<const std::uint32_t> admittedOffsets, std::vector<std::uint8_t>& code, std::string& error)
 {
     return PatchVertexFetch(in, in.vertexCode, admittedOffsets, code, error);
 }
 
-bool PatchVertexFetch(const SolidDrawInputs& in, std::span<const std::uint8_t> vertexCode, std::span<const std::uint32_t> admittedOffsets, std::vector<std::uint8_t>& code, std::string& error, std::optional<std::uint32_t> strideOverride)
+bool PatchVertexFetch(const SolidDrawInputs& in, std::span<const std::uint8_t> vertexCode, std::span<const std::uint32_t> admittedOffsets, std::vector<std::uint8_t>& code, std::string& error, std::optional<std::uint32_t> strideOverride, std::vector<PatchedFetchSite>* sites)
 {
     identityPatches.fetch_add(1, std::memory_order_relaxed);
     code.clear();
+    if (sites)
+        sites->clear();
     try
     {
         const auto stride = strideOverride.value_or(in.arguments.stride);
@@ -359,8 +404,9 @@ bool PatchVertexFetch(const SolidDrawInputs& in, std::span<const std::uint8_t> v
                     stride % 4 == 0 && stride / 4 <= 0xFF,
                 "adapter_patch_input_extent");
         std::vector<std::array<std::uint32_t, 3>> fetches(count);
-        std::vector<unsigned>                     elementIndices(count);
-        std::array<std::uint8_t, 16>              patchState{};
+        std::vector<unsigned>                     elementIndices(count), origin(count);
+        std::iota(origin.begin(), origin.end(), 0U);
+        std::array<std::uint8_t, 16> patchState{};
         // Nonzero streams are refused below; only stream zero affects the words.
         // The UP lowerers supply stream zero's stride temporarily.
         patchState[0]      = static_cast<std::uint8_t>(stride / 4);
@@ -501,7 +547,10 @@ bool PatchVertexFetch(const SolidDrawInputs& in, std::span<const std::uint8_t> v
                         swap = difference > 0;
                     }
                     if (swap)
+                    {
                         std::swap(a, b);
+                        std::swap(origin[open + i], origin[open + j]);
+                    }
                 }
             // The coalescing comparisons are unsigned, as in the guest.
             for (unsigned anchor = open, i = open + 1; i <= close; ++i)
@@ -529,27 +578,36 @@ bool PatchVertexFetch(const SolidDrawInputs& in, std::span<const std::uint8_t> v
                     "adapter_fetch_code_offset");
             for (unsigned j = 0; j < 3; ++j)
                 store(code, targets[i] * 12 + j * 4, fetches[i][j]);
+            if (sites)
+                sites->push_back({ targets[i], origin[i], elementIndices[origin[i]] == elements ? kNoDeclarationElement : elementIndices[origin[i]] });
         }
         return true;
     }
     catch (const std::exception& exception)
     {
         code.clear();
+        if (sites)
+            sites->clear();
         error = exception.what();
         return false;
     }
 }
 
-bool DecodeShaderVertexFetches(std::span<const std::uint8_t> vertexCode, std::vector<NativeGameplayVertexAttribute>& attributes, std::vector<std::array<std::uint32_t, 3>>* textures)
+bool DecodeShaderVertexFetches(std::span<const std::uint8_t> vertexCode, std::vector<NativeGameplayVertexAttribute>& attributes, std::vector<std::array<std::uint32_t, 3>>* textures, std::vector<std::uint32_t>* vertexSlots)
 {
     attributes.clear();
     if (textures)
         textures->clear();
+    if (vertexSlots)
+        vertexSlots->clear();
     try
     {
         std::optional<std::pair<std::uint32_t, std::uint32_t>> full; // fetch constant, stride dwords
-        for (const auto& [w0, w1, w2] : fetchInstructions(vertexCode))
+        std::vector<std::uint32_t>                             slots;
+        const auto                                             fetches = fetchInstructions(vertexCode, &slots);
+        for (std::size_t index = 0; index < fetches.size(); ++index)
         {
+            const auto& [w0, w1, w2] = fetches[index];
             if (textures && (w0 & 31))
             {
                 textures->push_back({ w0, w1, w2 });
@@ -565,12 +623,16 @@ bool DecodeShaderVertexFetches(std::span<const std::uint8_t> vertexCode, std::ve
                 return false;
             // The dword offset is a signed 23-bit field at bit 8.
             attributes.push_back({ full->first, full->second * 4, (static_cast<std::int32_t>(w2 << 1) >> 9) * 4, w1 >> 16 & 63, bool(w1 >> 12 & 1), !(w1 >> 13 & 1) });
+            if (vertexSlots)
+                vertexSlots->push_back(slots[index]);
         }
         return true;
     }
     catch (const std::exception&)
     {
         attributes.clear();
+        if (vertexSlots)
+            vertexSlots->clear();
         return false;
     }
 }
@@ -642,10 +704,34 @@ std::vector<std::uint32_t> GuestDrawRegisters(std::span<const std::uint8_t> stat
     return registers;
 }
 
+namespace
+{
+
+struct RegisterBlock
+{
+    unsigned source, target, count;
+};
+
+// VS and PS bools at G+0x2780 and 0x2790, VS and PS loops at 0x27A0 and 0x27E0, as
+// the state-block copy sub_826A4CD0 moves them; user clip planes 0..5
+// (PA_CL_UCP_0_X..5_W) from G+0x2820, as sub_826ACD20 writes them to 0x2388 + 4 * i.
+constexpr std::array<RegisterBlock, 10> kRegisterBlocks{ { { 0x2880, 0x2000, 16 },
+                                                           { 0x28C0, 0x2080, 3 },
+                                                           { 0x28CC, 0x2100, 21 },
+                                                           { 0x2920, 0x2180, 5 },
+                                                           { 0x2934, 0x2200, 12 },
+                                                           { 0x29B8, 0x2300, 38 },
+                                                           { 0x780, 0x4000, 1024 },
+                                                           { 0x1780, 0x4400, 896 },
+                                                           { 0x2780, 0x4900, 40 },
+                                                           { 0x2820, 0x2388, 24 } } };
+
+} // namespace
+
 void FillGuestDrawRegisters(std::span<const std::uint8_t> state, std::span<std::uint32_t> registers)
 {
     require(registers.size() == kGuestDrawRegisterCount, "adapter_register_extent");
-    const auto copy = [&](unsigned source, unsigned target, unsigned count)
+    for (const auto& [source, target, count] : kRegisterBlocks)
     {
         if (source > state.size() || (state.size() - source) / 4 < count)
             throw std::runtime_error("adapter_input_extent");
@@ -657,21 +743,28 @@ void FillGuestDrawRegisters(std::span<const std::uint8_t> state, std::span<std::
             std::memcpy(&value, from + i * 4, 4);
             to[i] = std::byteswap(value);
         }
-    };
-    copy(0x2880, 0x2000, 16);
-    copy(0x28C0, 0x2080, 3);
-    copy(0x28CC, 0x2100, 21);
-    copy(0x2920, 0x2180, 5);
-    copy(0x2934, 0x2200, 12);
-    copy(0x29B8, 0x2300, 38);
-    copy(0x780, 0x4000, 1024);
-    copy(0x1780, 0x4400, 896);
-    // VS and PS bools at G+0x2780 and 0x2790, VS and PS loops at 0x27A0 and
-    // 0x27E0, as the state-block copy sub_826A4CD0 moves them.
-    copy(0x2780, 0x4900, 40);
-    // User clip planes 0..5 (PA_CL_UCP_0_X..5_W) from G+0x2820, as
-    // sub_826ACD20 writes them to 0x2388 + 4 * i.
-    copy(0x2820, 0x2388, 24);
+    }
+}
+
+// User clip planes 1..5 (registers 0x238C..0x23A3) are copied but no consumer of the scene colour
+// build reads them: the recipe's plane constant is plane 0 alone (0x2388..0x238B, refreshed).
+constexpr std::size_t kUnconsumedPlanesBegin = 0x2830, kUnconsumedPlanesEnd = 0x2880;
+
+// Render-target copy registers 0x2318..0x2323: no build or recipe consumer reads them; the
+// resolve events read them from the live shadow, so they must not key a repeat draw.
+constexpr std::size_t kUnconsumedCopyBegin = 0x2A18, kUnconsumedCopyEnd = 0x2A48;
+
+void MarkGuestDrawRegisterReads(ShadowReadSet& reads, std::span<const std::size_t> skipped)
+{
+    for (const auto& [source, target, count] : kRegisterBlocks)
+    {
+        // The float constants are refreshed on a repeat, not keyed.
+        if (source >= kShadowFloatBegin && source + std::size_t(count) * 4 <= kShadowFloatEnd)
+            continue;
+        for (std::size_t offset = source; offset < source + std::size_t(count) * 4; offset += 4)
+            if (!ShadowRefreshedWord(offset) && !(offset >= kUnconsumedPlanesBegin && offset < kUnconsumedPlanesEnd) && !(offset >= kUnconsumedCopyBegin && offset < kUnconsumedCopyEnd) && std::ranges::find(skipped, offset) == skipped.end())
+                reads.MarkWord(offset);
+    }
 }
 
 bool FoldSolidShaderMetadata(const SolidDrawInputs& in, std::vector<std::uint8_t>& code, std::vector<std::uint8_t>& state, std::string& error, bool codeOnly)
@@ -738,6 +831,8 @@ bool FoldSolidShaderMetadata(const SolidDrawInputs& in, std::vector<std::uint8_t
         if (codeOnly)
             return true;
         state = in.state;
+        if (in.shadowReads)
+            in.shadowReads->MarkWord(0x2954);
         // loc_826AE1F0 uses the possibly linked program word and PS metadata.
         store(state, 0x2920, program | word(ps, 8));
         store(state, 0x2924, word(vs, 12) | word(ps, 12));
@@ -812,6 +907,16 @@ std::shared_ptr<const VertexShaderIdentity> MemoizedVertexShaderIdentity(const S
         entry.key[i].assign(key[i].begin(), key[i].end());
     entry.result = result;
     return result;
+}
+
+void CountVertexShaderIdentityHit() noexcept
+{
+    identityHits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CountVertexShaderIdentityMiss() noexcept
+{
+    identityMisses.fetch_add(1, std::memory_order_relaxed);
 }
 
 VertexShaderIdentityCounts TakeVertexShaderIdentityCounts() noexcept
@@ -895,8 +1000,7 @@ bool BuildSolidDrawRecipe(const SolidDrawInputs& inputs, const NativeGameplaySha
                     inputs.indices.size() == std::uint64_t(a.indexCount) * 2 && !(a.vertices & 3U),
                 "adapter_geometry_extent_or_alignment");
         auto registers = GuestDrawRegisters(state);
-        // The converter's fetch descriptor describes our CPU source span. It
-        // does not borrow the Original lowerer's allocation or its packet.
+        // The converter's fetch descriptor describes our CPU source span, not the Original lowerer's allocation.
         const auto base   = static_cast<std::uint32_t>(physical(a.vertices));
         registers[0x48BE] = base | 3U;
         registers[0x48BF] = static_cast<std::uint32_t>(inputs.vertices.size()) | 0x10000002U;
@@ -1017,7 +1121,6 @@ bool CompleteIndexedUpAbi(const IndexedUpArguments& a, const IndexedUpStorage& s
         const auto vs = range(std::uint64_t(a.vertices) + std::uint64_t(a.minimumVertex) * a.stride, vertexBytes);
         const auto is = range(a.indices, indexBytes);
         const auto vd = range(storage.vertexOutput, vertexBytes), id = range(storage.indexOutput, indexBytes);
-        // Validate all ranges before making any guest-visible change.
         std::memmove(memory.data() + vd, memory.data() + vs, static_cast<std::size_t>(vertexBytes));
         std::memmove(memory.data() + id, memory.data() + is, static_cast<std::size_t>(indexBytes));
         store(memory, g + 0x3484, storage.pendingCursor);

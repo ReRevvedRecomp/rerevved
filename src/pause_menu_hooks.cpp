@@ -1,6 +1,7 @@
-// Exit Game uses the native quit question; Back reopens Special Functions or Game Over.
 
+#include "close_deadline.h"
 #include "game_language.h"
+#include "gpu/guest_d3d/producer_park.h"
 #include "pause_menu.h"
 
 #include <cstdint>
@@ -17,6 +18,14 @@
 #include <rex/ppc.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
+#include <rex/system/xthread.h>
+
+#if REREVVED_DEVELOPER
+#include "gpu/guest_d3d/guest_memory.h"
+#include "gpu/guest_d3d/original_census.h"
+#include "gpu/guest_d3d/ring_stubs.h"
+#include <atomic>
+#endif
 
 REX_EXTERN(__imp__sub_82CE8338);
 REX_EXTERN(__imp__sub_82E6A3E0);
@@ -37,7 +46,6 @@ uint32_t loadU32(const uint8_t* base, uint32_t address)
            uint32_t{ source[3] };
 }
 
-// Process-lifetime heap block per distinct text; allocation failure returns 0.
 uint32_t retainedText(std::string_view source)
 {
     auto* kernel = REX_KERNEL_STATE();
@@ -55,6 +63,59 @@ uint32_t retainedText(std::string_view source)
     bytes[source.size()] = '\0';
     gTexts.emplace(std::string(source), block);
     return block;
+}
+
+#if REREVVED_DEVELOPER
+// One guest word, read only after the heap reports the page committed and then through the
+// guarded copy, so a page that goes away in between reads as empty instead of faulting.
+std::optional<uint32_t> readValidatedWord(uint32_t address)
+{
+    try
+    {
+        const auto view = rerevved::gpu::guest_d3d::ViewGuestMemory(address, 4, false);
+        uint8_t    bytes[4];
+        if (!rerevved::gpu::guest_d3d::CopyGuestGuarded(bytes, view.data(), sizeof(bytes)))
+            return std::nullopt;
+        return uint32_t{ bytes[0] } << 24 | uint32_t{ bytes[1] } << 16 | uint32_t{ bytes[2] } << 8 | uint32_t{ bytes[3] };
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+#endif
+
+// A failed diagnostic must not block quitting. The ring lease stays unknown: ring_stubs.h has no per-thread query.
+void logQuitThread()
+{
+#if REREVVED_DEVELOPER
+    try
+    {
+        static std::atomic<bool> logged{ false };
+        if (!pm::NativeSessionActive() || logged.exchange(true))
+            return;
+        pm::QuitThreadObservation observation;
+        if (auto* thread = rex::system::XThread::GetCurrentThread())
+            observation.guestThread = thread->guest_object();
+        pm::ObserveDeviceCriticalSection(readValidatedWord,
+                                         rerevved::gpu::guest_d3d::ringStubsValidatedDevice.load(std::memory_order_acquire),
+                                         observation);
+        const auto depths           = rerevved::gpu::guest_d3d::SnapshotHookDepths();
+        observation.hookDepthTotal  = depths.total;
+        observation.hookDepthStable = depths.stable;
+        REXLOG_INFO("{}", pm::FormatQuitThreadReceipt(observation));
+    }
+    catch (...)
+    {
+    }
+#endif
+}
+
+// A confirmed quit is irreversible. This thread is the frame producer and holds no hook, so it stops here
+// after the quit request left. A thread holding the device critical section, or a build without a bounded close, carries on.
+void parkAtQuit() noexcept
+{
+    rerevved::gpu::guest_d3d::ParkProducerAtBoundary();
 }
 
 constexpr size_t kMaxTextLength = 2048;
@@ -135,7 +196,6 @@ int32_t showQuitQuestion(PPCContext& ctx, uint8_t* base, const PPCContext& show,
     return static_cast<int32_t>(callGuest(ctx, base, __imp__sub_82CE8338, args));
 }
 
-// The guest built the list text; Exit Game follows its last row.
 void showGameOverList(PPCContext& ctx, uint8_t* base)
 {
     const uint32_t manager = loadU32(base, pm::kTextManagerGlobal);
@@ -158,8 +218,11 @@ void showGameOverList(PPCContext& ctx, uint8_t* base)
         return;
     if (showQuitQuestion(ctx, base, show, manager, false) == pm::kQuitConfirmYes)
     {
+        rerevved::close_deadline::Commit();
         REXLOG_INFO("Game Over menu: Exit Game confirmed");
+        logQuitThread();
         pm::RequestQuit();
+        parkAtQuit();
     }
     ctx.r3.s64 = retailRows;
 }
@@ -179,7 +242,6 @@ REX_HOOK_RAW(sub_82CE8338)
         __imp__sub_82CE8338(ctx, base);
         return;
     }
-    // Missing pieces preserve retail rows; translate retail before inserting rows.
     const uint32_t manager = loadU32(base, pm::kTextManagerGlobal);
     if (manager == 0)
     {
@@ -205,7 +267,6 @@ REX_HOOK_RAW(sub_82CE8338)
         return;
     }
 
-    // Restore the retail header on later lists when No/Back returns here.
     formatText(ctx, base, show, manager, text);
     __imp__sub_82CE8338(ctx, base);
     for (;;)
@@ -220,8 +281,11 @@ REX_HOOK_RAW(sub_82CE8338)
             case pm::Choice::Kind::kExitGame:
                 if (showQuitQuestion(ctx, base, show, manager, true) == pm::kQuitConfirmYes)
                 {
+                    rerevved::close_deadline::Commit();
                     REXLOG_INFO("Pause menu: Exit Game confirmed");
+                    logQuitThread();
                     pm::RequestQuit();
+                    parkAtQuit();
                     ctx.r3.s64 = -1;
                     return;
                 }

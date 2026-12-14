@@ -6,10 +6,22 @@ if(WIN32 AND NOT REREVVED_TESTS_ONLY)
     # hidden window; it does not start the title or its guest.
     add_executable(rerevved_native_app_smoke
         tests/gpu/native_app_smoke.cpp
+        src/gpu/native_executor.cpp
         src/gpu/present/native_app_session.cpp
         src/gpu/present/native_immediate_drawer.cpp
         src/gpu/present/native_presentation.cpp
         src/gpu/present/plume_host.cpp
+        src/gpu/present/vulkan_pipeline_cache.cpp
+        # native_app_session.cpp starts the Plume producer under native_executor=plume.
+        src/gpu/plume/native_pipeline_precache.cpp
+        src/gpu/plume/native_plume_executor.cpp
+        src/gpu/plume/native_plume_frame_resources.cpp
+        src/gpu/plume/native_plume_helpers.cpp
+        src/gpu/plume/native_plume_objects.cpp
+        src/gpu/plume/native_plume_producer.cpp
+        src/gpu/plume/native_plume_recorder.cpp
+        src/gpu/plume/native_plume_resolve.cpp
+        src/gpu/plume/native_plume_timeline.cpp
         tools/presentation_fixture.cpp
     )
     if(REREVVED_DEVELOPER)
@@ -24,8 +36,9 @@ if(WIN32 AND NOT REREVVED_TESTS_ONLY)
         rerevved_native_fixture_core
         rex::runtime
         d3d12 dxgi dxguid d3dcompiler user32 plume
+        rerevved_spirv_shader_parts
     )
-    add_dependencies(rerevved_native_app_smoke rerevved_present_shaders)
+    add_dependencies(rerevved_native_app_smoke rerevved_present_shaders rerevved_plume_helper_shaders)
     rexglue_apply_target_settings(rerevved_native_app_smoke)
     add_custom_command(TARGET rerevved_native_app_smoke POST_BUILD
         COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:rerevved_native_app_smoke>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:rerevved_native_app_smoke>;$<TARGET_FILE_DIR:rerevved_native_app_smoke>>"

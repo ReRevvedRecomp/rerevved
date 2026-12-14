@@ -335,6 +335,11 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
 add_custom_target(rerevved_fast_tests)
 add_dependencies(rerevved_fast_tests rerevved_tests)
 
+add_test(NAME map_identity_script COMMAND ${CMAKE_COMMAND}
+    -DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/cmake/map_identity.cmake
+    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/map-identity-check
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/map_identity_check.cmake)
+
 # These unittest files are also discovered by scripts/verify.ps1, so a full
 # local gate can exclude this label when verify runs on the same worktree.
 add_test(NAME save_sidecar_contract COMMAND ${Python3_EXECUTABLE} -B
@@ -369,10 +374,12 @@ add_test(NAME resync_record_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_resync_record_contract.py)
 add_test(NAME network_admission_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_network_admission_contract.py)
+add_test(NAME leaf_setter_bodies COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_leaf_setter_bodies.py)
 foreach(_python_contract IN ITEMS
     save_sidecar_contract resource_settings_contract raging_barbarians_contract capital_grace_contract
     occ_contract gotw_contract city_founding_unit_contract naval_city_attack_contract
     crossbow_archer_unit_contract shore_ship_attack_contract unit_stealth_contract naval_air_rank_contract naval_air_upgrade_contract
-    building_veteran_contract resync_record_contract network_admission_contract)
+    building_veteran_contract resync_record_contract network_admission_contract leaf_setter_bodies)
     set_property(TEST ${_python_contract} APPEND PROPERTY LABELS python-contract)
 endforeach()

@@ -6,15 +6,15 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace rerevved::gpu::guest_d3d
 {
 
-// Position (k_32_32_32_FLOAT) and UV (k_32_32_FLOAT) byte offsets of the
-// 20-byte movie vertex.
 inline constexpr std::array<std::uint32_t, 2> kMovieAttributeOffsets{ 0, 12 };
 
 // Movie contract native_menu_draw.cpp:43 plus GFx state: screen-space, clipping
@@ -53,8 +53,6 @@ inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 30> kMovieF
     { 0x2308, 0xFF100 },
 } };
 
-// One decoded-texture cache per plane slot. A held frame (the same fetch and
-// bytes) reuses its immutable texture versions; a new frame misses.
 struct MovieTextureCache
 {
     std::array<LabelTextureCache, 3> planes;
@@ -68,17 +66,25 @@ struct MovieDrawRecipe
     std::array<NativeDrawReplaySampler, 3> samplers;
 };
 
-// Movie catalog entry pins guest digests, screen specialization, and input
-// interface; refusals name catalog, digest, interface, or layout.
 bool LoadMovieDrawShader(const std::filesystem::path& directory, NativeGameplayShaderInterface& shader, std::string& error);
-// Host sampler for one movie plane: the GFx sampler, with its refusal codes
-// renamed movie_texture_mipmapped and movie_sampler_*.
 bool DecodeMovieSampler(const std::array<std::uint32_t, 6>& fetch, NativeDrawReplaySampler& sampler, std::string& error);
-// False with an empty error means the inputs are not a movie candidate.
 bool BuildMovieDrawRecipe(const MovieDrawInputs& inputs, const NativeGameplayShaderInterface& shader, MovieDrawRecipe& recipe, std::string& error, MovieTextureCache* cache = nullptr);
 bool BuildMovieDraw(const MovieDrawInputs& inputs, const NativeGameplayShaderInterface& shader, NativeDrawReplayRecipe& draw, std::string& detail, MovieTextureCache* cache = nullptr);
 
-// The intro movie quad, a native_draw_movie_shaders family.
+inline constexpr std::string_view kMovieFamilyContract = "movie.corpus.v1";
+
+// The movie catalog draw with its VS and PS resolved by MakeNativeCorpusDraw: the layout is the quad's
+// (position float3, UV float2, stride 20) and the VS wrapper is the screen-space one the live clipping
+// selects. The pixel stage must export RT0. `identitySource` reads the VS after the fold and fetch patch.
+bool BuildMovieCorpusDraw(const MovieDrawInputs& inputs, const NativeCorpusIdentitySource& identitySource, const NativeCorpusPack& pack, const NativeCorpusFamily& family, NativeDrawReplayRecipe& draw, std::string& error, MovieTextureCache& cache);
+
+// Admission of the movie family for the movie PS `pixelDigest`: the form (2D textures 0..2, two
+// fetches), an RT0 export and a screen-space VS variant for each matching pair.
+bool AdmitMovieCorpusFamily(const NativeCorpusPack& pack, std::string_view pixelDigest, std::string& summary, std::string& error);
+
+// Served from a corpus pack that holds a "movie" family manifest stating kMovieFamilyContract.
+NativeDrawFamily MakeMovieCorpusDrawFamily(ReadMemory read, std::shared_ptr<const NativeCorpusPack> pack, std::string_view pixelDigest = kMoviePixelWordDigest);
+
 NativeDrawFamily             MakeMovieDrawFamily(ReadMemory read, NativeDrawFamilyShader shader);
 NativeDrawFamilyRegistration MovieDrawFamily();
 

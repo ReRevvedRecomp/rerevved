@@ -51,3 +51,9 @@ registers = ["r1", "r3", "r4", "r5"]
 address = 0x82CDFAEC
 name = "EndCustomAchievementCombatResult"
 registers = ["r1", "r3"]
+
+# Hand the nuclear launcher to the unit kill hook. Precedes bl 0x82D02390.
+[[midasm_hook]]
+address = 0x82CF7D14
+name = "CaptureBypassKillLauncher"
+registers = ["r16"]

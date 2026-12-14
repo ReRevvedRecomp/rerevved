@@ -7,6 +7,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -15,47 +16,47 @@
 namespace rerevved::gpu
 {
 
-// Idle default-heap textures kept for reuse. The census-0013 world window
-// created 109 textures per swap, 48.2 MB of uploads (peak window 59.6 MB);
-// this holds about two swaps of that churn, as both frame contexts share it.
-inline constexpr std::uint64_t kTexturePoolIdleCapBytes = 128ULL * 1024ULL * 1024ULL;
-// census-0020: 160 MiB pool held 164.6/167.8 MB idle but evicted 4.8
-// targets/swap, 6 steady. If 1280x720x4-byte targets are 3.74 MB, about 22 MB
-// more retains them with 11 MB spare.
-inline constexpr std::uint64_t kAttachmentPoolIdleCapBytes = 192ULL * 1024ULL * 1024ULL;
-// World frame: up to 19 targets use 52.9 MiB (median 37.4 MiB), with 64 KiB
-// alignment.
-inline constexpr std::uint64_t kResolvePoolIdleCapBytes = 64ULL * 1024ULL * 1024ULL;
+// An idle resource nobody took for this many frames is released: ten seconds at 60 frames per second.
+inline constexpr std::uint64_t kPoolIdleFrames = 600;
+
+// The most idle resources one pool destroys at a frame tick; an older backlog goes on at the next ticks, oldest first,
+// so a tick stays well under a millisecond.
+inline constexpr std::size_t kPoolEvictionsPerFrame = 16;
 
 struct ResourcePoolStats
 {
-    std::uint64_t hits          = 0; // takes served by an idle resource
-    std::uint64_t misses        = 0; // takes that found none
-    std::uint64_t returns       = 0; // resources handed back, kept or not
-    std::uint64_t evictions     = 0; // idle resources released over the cap
-    std::uint64_t idleBytes     = 0;
-    std::uint64_t pendingBytes  = 0;
-    std::uint64_t peakHeldBytes = 0; // idle plus pending
-    std::uint64_t evictedBytes  = 0; // bytes of those evictions
-    std::uint64_t pendingMisses = 0; // misses while the key waited only on fences
+    std::uint64_t hits             = 0;
+    std::uint64_t misses           = 0;
+    std::uint64_t returns          = 0;
+    std::uint64_t evictions        = 0;
+    std::uint64_t idleBytes        = 0;
+    std::uint64_t pendingBytes     = 0;
+    std::uint64_t peakHeldBytes    = 0;
+    std::uint64_t evictedBytes     = 0;
+    std::uint64_t pendingMisses    = 0;
+    std::uint64_t ageEvictions     = 0;
+    std::uint64_t releaseEvictions = 0;
 };
 
-// A pool's diagnostic report is due after this many misses since the last,
-// at most kPoolReportLimit times per pool.
 inline constexpr std::uint64_t kPoolReportMisses = 128;
 inline constexpr std::uint64_t kPoolReportLimit  = 64;
 
-// One-thread fence-retired pool of exact-key move-only resources. A resource
-// is a move-only handle whose destruction releases it; the owner creates and
-// returns them, while other threads may read each atomic stat individually.
 template <class Key, class Resource>
 class FencedResourcePool
 {
+    using ByKey = std::multimap<Key, std::uint64_t>;
+
     struct Entry
     {
         Key           key{};
         Resource      resource{};
         std::uint64_t bytes = 0;
+        // The frame the resource was last used in: set when it is returned, kept through the
+        // fence wait, so a late reclaim does not restart its age.
+        std::uint64_t frame = 0;
+        // Its element in byKey_, set when it goes idle. A multimap iterator stays valid until its
+        // element is erased, and that happens only with this entry's idle_ node.
+        typename ByKey::iterator keyAt{};
     };
 
 public:
@@ -70,17 +71,14 @@ public:
         }
     };
 
-    explicit FencedResourcePool(std::uint64_t idleCapBytes)
-    : idleCapBytes_(idleCapBytes)
+    explicit FencedResourcePool(std::uint64_t idleFrames = kPoolIdleFrames)
+    : idleFrames_(idleFrames)
     {
     }
 
     FencedResourcePool(const FencedResourcePool&)            = delete;
     FencedResourcePool& operator=(const FencedResourcePool&) = delete;
 
-    // Reclaims retirements through completedFence, then hands out the newest
-    // idle resource of key, or an empty one. A miss is pending when the key
-    // has retirements whose fences have not completed, else absent.
     Taken Take(const Key& key, std::uint64_t completedFence) noexcept
     {
         Reclaim(completedFence);
@@ -105,6 +103,8 @@ public:
         const auto newest = std::prev(last);
         auto       idle   = idle_.find(newest->second);
         Taken      taken{ std::move(idle->second.resource), idle->second.bytes };
+        idle->second.keyAt = {};
+        ageOrder_.erase({ idle->second.frame, idle->first });
         idle_.erase(idle);
         byKey_.erase(newest);
         sub(stats_.idleBytes, taken.bytes);
@@ -114,7 +114,7 @@ public:
 
     // Hold through fenceValue(0=no GPU use); caller promises no later
     // recorded/submitted use. Idle returns always succeed, releasing
-    // over-cap/OOM storage. Failed pending return keeps caller resource, false.
+    // OOM storage. Failed pending return keeps caller resource, false.
     bool Return(const Key& key, Resource&& resource, std::uint64_t bytes, std::uint64_t fenceValue) noexcept
     {
         if (!resource)
@@ -123,17 +123,13 @@ public:
         {
             add(stats_.returns, 1);
             countReturn(key);
-            Entry entry{ key, std::move(resource), bytes };
-            if (bytes <= idleCapBytes_)
-                keep(std::move(entry));
+            keep(Entry{ key, std::move(resource), bytes, frame_ });
             return true;
         }
-        if (bytes > idleCapBytes_)
-            return false;
         try
         {
             // The node exists before the resource moves into it.
-            const auto node       = pending_.emplace(fenceValue, Entry{ key, Resource{}, bytes });
+            const auto node       = pending_.emplace(fenceValue, Entry{ key, Resource{}, bytes, frame_ });
             node->second.resource = std::move(resource);
         }
         catch (...)
@@ -147,8 +143,6 @@ public:
         return true;
     }
 
-    // Moves retirements through completedFence to the idle set, then releases
-    // the oldest idle resources over the cap.
     void Reclaim(std::uint64_t completedFence) noexcept
     {
         while (!pending_.empty() && pending_.begin()->first <= completedFence)
@@ -160,15 +154,24 @@ public:
         }
     }
 
-    // Releases every idle resource, for storage pressure or shutdown.
+    bool NextFrame() noexcept
+    {
+        ++frame_;
+        for (std::size_t destroyed = 0; !ageOrder_.empty() && frame_ - ageOrder_.begin()->first > idleFrames_; ++destroyed)
+        {
+            if (destroyed == kPoolEvictionsPerFrame)
+                return true;
+            evictOldest(stats_.ageEvictions);
+        }
+        return false;
+    }
+
     void ReleaseIdle() noexcept
     {
         while (!idle_.empty())
-            evictOldest(true);
+            evictOldest(stats_.releaseEvictions);
     }
 
-    // Releases every held resource, idle and pending, for a shutdown after
-    // the queue drained.
     void ReleaseAll() noexcept
     {
         ReleaseIdle();
@@ -176,9 +179,6 @@ public:
         stats_.pendingBytes.store(0, std::memory_order_relaxed);
     }
 
-    // Visits every held resource, idle then pending, then forgets them
-    // without releasing, for a device loss that must not free queue-visible
-    // storage. visit must not throw.
     template <class Visit>
     void DetachAll(Visit&& visit) noexcept
     {
@@ -188,13 +188,13 @@ public:
         for (auto& [fence, entry] : pending_)
             visit(entry.resource);
         idle_.clear();
+        ageOrder_.clear();
         byKey_.clear();
         pending_.clear();
         stats_.idleBytes.store(0, std::memory_order_relaxed);
         stats_.pendingBytes.store(0, std::memory_order_relaxed);
     }
 
-    // Visits every held resource and its size, idle then pending.
     template <class Visit>
     void ForEachHeld(Visit&& visit) const
     {
@@ -204,19 +204,16 @@ public:
             visit(entry.resource, entry.bytes);
     }
 
-    // Idle and pending resources.
     std::size_t HeldCount() const noexcept
     {
         return idle_.size() + pending_.size();
     }
 
-    // Host bytes of the bookkeeping tree nodes, each charged its value and
-    // four pointers.
     std::uint64_t BookkeepingBytes() const noexcept
     {
         constexpr std::uint64_t node = 4 * sizeof(void*);
         return idle_.size() * (sizeof(typename decltype(idle_)::value_type) + node) + byKey_.size() * (sizeof(typename decltype(byKey_)::value_type) + node) +
-               pending_.size() * (sizeof(typename decltype(pending_)::value_type) + node);
+               pending_.size() * (sizeof(typename decltype(pending_)::value_type) + node) + ageOrder_.size() * (sizeof(typename decltype(ageOrder_)::value_type) + node);
     }
 
     ResourcePoolStats Stats() const noexcept
@@ -225,16 +222,14 @@ public:
         {
             return value.load(std::memory_order_relaxed);
         };
-        return { load(stats_.hits), load(stats_.misses), load(stats_.returns), load(stats_.evictions), load(stats_.idleBytes), load(stats_.pendingBytes), load(stats_.peakHeldBytes), load(stats_.evictedBytes), load(stats_.pendingMisses) };
+        return { load(stats_.hits), load(stats_.misses), load(stats_.returns), load(stats_.evictions), load(stats_.idleBytes), load(stats_.pendingBytes), load(stats_.peakHeldBytes), load(stats_.evictedBytes), load(stats_.pendingMisses), load(stats_.ageEvictions), load(stats_.releaseEvictions) };
     }
 
-    std::uint64_t IdleCapBytes() const noexcept
+    std::uint64_t TakeIdlePeakBytes() noexcept
     {
-        return idleCapBytes_;
+        return idlePeakBytes_.exchange(0, std::memory_order_relaxed);
     }
 
-    // True once per kPoolReportMisses misses, at most kPoolReportLimit times;
-    // the owner then logs Report().
     bool ReportDue() noexcept
     {
         if (missesSinceReport_ < kPoolReportMisses || reports_ >= kPoolReportLimit)
@@ -244,8 +239,6 @@ public:
         return true;
     }
 
-    // Reports list totals and tracked keys by misses, evictions, and idle
-    // resources; allocation failure returns empty.
     std::string Report(std::size_t maxKeys = 12) const noexcept
     {
         try
@@ -270,7 +263,7 @@ public:
                 const auto tenths = (bytes * 10 + 524288) / 1048576;
                 return std::to_string(tenths / 10) + '.' + std::to_string(tenths % 10);
             };
-            std::string                    line = "cap_mib=" + std::to_string(idleCapBytes_ >> 20) + " hits=" + std::to_string(stats.hits) + " misses=" + std::to_string(stats.misses) +
+            std::string                    line = "cap_mib=0 idle_frames=" + std::to_string(idleFrames_) + " hits=" + std::to_string(stats.hits) + " misses=" + std::to_string(stats.misses) +
                                                   " pending_misses=" + std::to_string(stats.pendingMisses) + " absent_misses=" + std::to_string(stats.misses - stats.pendingMisses) +
                                                   " returns=" + std::to_string(stats.returns) + " evictions=" + std::to_string(stats.evictions) + " idle_mb=" + mb(stats.idleBytes) +
                                                   " pending_mb=" + mb(stats.pendingBytes) + " keys=" + std::to_string(trackedKeys_) + " untracked_events=" + std::to_string(untrackedEvents_);
@@ -303,11 +296,9 @@ private:
     {
         std::atomic<std::uint64_t> hits{ 0 }, misses{ 0 }, returns{ 0 }, evictions{ 0 };
         std::atomic<std::uint64_t> idleBytes{ 0 }, pendingBytes{ 0 }, peakHeldBytes{ 0 }, evictedBytes{ 0 };
-        std::atomic<std::uint64_t> pendingMisses{ 0 };
+        std::atomic<std::uint64_t> pendingMisses{ 0 }, ageEvictions{ 0 }, releaseEvictions{ 0 };
     };
 
-    // Diagnostic counts of one key, in a fixed table so recording never
-    // allocates.
     struct KeyRecord
     {
         Key           key{};
@@ -336,8 +327,6 @@ private:
             ++record->returns;
     }
 
-    // Texture keys encode dimensions, samples, format, flags, castability,
-    // layout, quality, mip, and array count.
     static void appendKeyText(std::string& line, const Key& key, std::size_t slot)
     {
         if constexpr (requires { key.width; key.height; key.samples; key.format; key.flags; })
@@ -399,19 +388,33 @@ private:
         {
             const auto serial = serial_ + 1;
             const auto index  = byKey_.emplace(entry.key, serial);
+            const auto frame  = entry.frame;
             try
             {
-                idle_.emplace(serial, std::move(entry));
+                idle_.emplace(serial, std::move(entry)).first->second.keyAt = index;
             }
             catch (...)
             {
                 byKey_.erase(index);
                 throw;
             }
+            try
+            {
+                ageOrder_.emplace(frame, serial);
+            }
+            catch (...)
+            {
+                idle_.erase(serial);
+                byKey_.erase(index);
+                throw;
+            }
             serial_ = serial;
             add(stats_.idleBytes, bytes);
-            while (stats_.idleBytes.load(std::memory_order_relaxed) > idleCapBytes_)
-                evictOldest(true);
+            // Compare-exchange keeps a concurrent reset from being overwritten.
+            const auto idle = stats_.idleBytes.load(std::memory_order_relaxed);
+            for (auto peak = idlePeakBytes_.load(std::memory_order_relaxed); idle > peak && !idlePeakBytes_.compare_exchange_weak(peak, idle, std::memory_order_relaxed);)
+            {
+            }
             notePeak();
         }
         catch (...)
@@ -419,39 +422,34 @@ private:
         }
     }
 
-    void evictOldest(bool counted) noexcept
+    void evictOldest(std::atomic<std::uint64_t>& cause) noexcept
     {
-        const auto oldest = idle_.begin();
+        const auto oldest = idle_.find(ageOrder_.begin()->second);
         const auto bytes  = oldest->second.bytes;
-        if (counted)
-            if (auto* record = recordOf(oldest->second.key))
-                ++record->evictions;
-        for (auto [first, last] = byKey_.equal_range(oldest->second.key); first != last; ++first)
-            if (first->second == oldest->first)
-            {
-                byKey_.erase(first);
-                break;
-            }
+        ageOrder_.erase(ageOrder_.begin());
+        if (auto* record = recordOf(oldest->second.key))
+            ++record->evictions;
+        byKey_.erase(oldest->second.keyAt);
         idle_.erase(oldest);
         sub(stats_.idleBytes, bytes);
-        if (counted)
-        {
-            add(stats_.evictions, 1);
-            add(stats_.evictedBytes, bytes);
-        }
+        add(cause, 1);
+        add(stats_.evictions, 1);
+        add(stats_.evictedBytes, bytes);
     }
 
-    std::uint64_t idleCapBytes_ = 0;
-    std::uint64_t serial_       = 0;
-    // Idle resources by return order, oldest first, and their keys.
-    std::map<std::uint64_t, Entry>    idle_;
-    std::multimap<Key, std::uint64_t> byKey_;
-    // Retired resources by the fence value that releases them.
-    std::multimap<std::uint64_t, Entry> pending_;
-    Counters                            stats_;
-    std::array<KeyRecord, kTrackedKeys> records_{};
-    std::size_t                         trackedKeys_     = 0;
-    std::uint64_t                       untrackedEvents_ = 0, missesSinceReport_ = 0, reports_ = 0;
+    std::uint64_t idleFrames_ = kPoolIdleFrames;
+    std::uint64_t frame_      = 0;
+    std::uint64_t serial_     = 0;
+    // Idle resources by return order, and their keys; ageOrder_ lists them by last use, oldest first.
+    std::map<std::uint64_t, Entry>                    idle_;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> ageOrder_;
+    ByKey                                             byKey_;
+    std::multimap<std::uint64_t, Entry>               pending_;
+    Counters                                          stats_;
+    std::atomic<std::uint64_t>                        idlePeakBytes_{ 0 };
+    std::array<KeyRecord, kTrackedKeys>               records_{};
+    std::size_t                                       trackedKeys_     = 0;
+    std::uint64_t                                     untrackedEvents_ = 0, missesSinceReport_ = 0, reports_ = 0;
 };
 
 // Cross-thread releases are posted to the pool owner, which drains them under a
@@ -496,7 +494,7 @@ public:
 
     // Owner thread. Returns each queued resource that admit accepts to pool
     // at fenceValue and releases the rest, outside the lock. Returns how many
-    // the pool accepted; an idle one over its cap is still released there.
+    // the pool accepted.
     template <class Admit>
     std::size_t Drain(FencedResourcePool<Key, Resource>& pool, std::uint64_t fenceValue, Admit&& admit) noexcept
     {
@@ -514,8 +512,6 @@ public:
         return pooled;
     }
 
-    // Refuses later posts and releases queued resources, for a shutdown
-    // after the GPU went idle.
     void Close() noexcept
     {
         std::vector<Entry> released;
@@ -563,7 +559,6 @@ public:
         return bytes_;
     }
 
-    // Host bytes of the queue's storage.
     std::uint64_t BookkeepingBytes() const noexcept
     {
         std::lock_guard lock(mutex_);
@@ -577,14 +572,9 @@ private:
     bool               closed_ = false;
 };
 
-// Upper bounds of the gap buckets a PoolMissLog counts misses in; past them
-// come 64 and more, then keys the pool never took back.
 inline constexpr std::array<std::uint64_t, 7> kPoolMissGapBounds  = { 0, 1, 3, 7, 15, 31, 63 };
 inline constexpr std::size_t                  kPoolMissGapBuckets = kPoolMissGapBounds.size() + 2;
 
-// A diagnostic of a keyed pool's misses: per key, the misses by the epochs
-// since the pool last took that key back. A fixed table keeps recording free
-// of allocation; misses of keys past it count as untracked.
 template <class Key, std::size_t Capacity = 256>
 class PoolMissLog
 {
@@ -632,8 +622,6 @@ public:
         ++entry->gaps[bucket];
     }
 
-    // The keys with the most misses, most first, and the untracked misses;
-    // unused slots of `top` hold no misses.
     template <std::size_t N>
     void Top(std::array<Entry, N>& top, std::uint64_t& untracked) const noexcept
     {

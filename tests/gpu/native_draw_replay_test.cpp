@@ -1,6 +1,8 @@
 #include "gpu/d3d12/native_draw_replay.h"
 #include "gpu/d3d12/native_sample_coverage.h"
+#include "gpu/guest_d3d/scene_draw_adapter.h"
 
+#include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <memory>
@@ -597,4 +599,102 @@ TEST_CASE("native_draw_replay_recipe", "[ctest][native-draw-replay]")
     recipe.sampleMask           = 15;
     UNSCOPED_INFO("schema one sample mask remains restricted");
     REQUIRE(!ValidateNativeDrawReplayRecipe(recipe, error));
+}
+
+TEST_CASE("native_draw_replay_constant_pool_never_leaks_stale_bytes", "[ctest][native-draw-replay]")
+{
+    std::vector<std::uint8_t> state(0x3500);
+    for (std::size_t i = 0; i < state.size(); ++i)
+        state[i] = static_cast<std::uint8_t>(i * 7 + 1);
+    auto fresh = makeRecipe();
+    fresh.pixelConstants.assign(kNativeConstantFileBytes, 0);
+    rerevved::gpu::guest_d3d::RefreshNativeRecipeConstants(state, fresh);
+    {
+        auto dirty = makeRecipe();
+        dirty.vertexConstants.assign(kNativeConstantFileBytes, 0xAB);
+        dirty.pixelConstants.assign(kNativeConstantFileBytes, 0xCD);
+        std::shared_ptr<const NativeDrawReplayAdmission> admission;
+        std::string                                      error;
+        REQUIRE(AdmitNativeDrawReplayRecipe(std::move(dirty), admission, error));
+    }
+    NativeDrawReplayRecipe pooled = makeRecipe();
+    pooled.vertexConstants.clear();
+    pooled.pixelConstants.clear();
+    rerevved::gpu::guest_d3d::RefreshNativeRecipeConstants(state, pooled);
+    UNSCOPED_INFO("a recycled constant file matches a freshly built one");
+    REQUIRE((pooled.vertexConstants == fresh.vertexConstants && pooled.pixelConstants == fresh.pixelConstants));
+}
+
+TEST_CASE("native_draw_replay_admission_forecast", "[ctest][native-draw-replay]")
+{
+    // The per-draw counts, recomputed here slot by slot as the frame forecast
+    // reads them from the recipe.
+    const auto expected = [](const NativeDrawReplayRecipe& draw)
+    {
+        NativeDrawReplayForecast forecast;
+        forecast.occurrences = 7 + (draw.sharedIndices ? 1 : 0) + 3 * draw.textures.size();
+        forecast.textures    = draw.textures.size();
+        forecast.owners      = 1;
+        for (const void* owner : { static_cast<const void*>(draw.shaderVersion.get()), static_cast<const void*>(draw.sharedVertexData.get()), static_cast<const void*>(draw.sharedVertexShaderDxil.get()), static_cast<const void*>(draw.sharedPixelShaderDxil.get()), static_cast<const void*>(draw.sharedIndices.get()) })
+            forecast.owners += owner ? 1 : 0;
+        if (!draw.shaderVersion)
+            forecast.legacyKeyCapacity = NativeDrawReplayLegacyKeyCapacity(draw);
+        for (std::size_t slot = 0; slot < draw.textures.size(); ++slot)
+        {
+            const auto& texture = draw.textures[slot];
+            forecast.owners += (texture.textureVersion ? 1 : 0) + (texture.sharedBytes ? 1 : 0);
+            if (!texture.frameTextureId && (texture.width || slot < static_cast<std::size_t>(std::popcount(draw.textureMask))))
+            {
+                ++forecast.cpuKeys;
+                forecast.subresources += texture.mipLevels * (texture.dimension == NativeDrawReplayTextureDimension::TextureCube ? 6U : 1U);
+            }
+        }
+        return forecast;
+    };
+    std::vector<NativeDrawReplayRecipe> recipes;
+    recipes.push_back(makeRecipe());
+    auto none        = makeRecipe();
+    none.textureMask = 0;
+    none.textures    = {};
+    recipes.push_back(none);
+    auto frameTexture                       = makeRecipe();
+    frameTexture.textureMask                = 3;
+    frameTexture.textures[0]                = {};
+    frameTexture.textures[0].frameTextureId = 5;
+    frameTexture.textures[0].width = frameTexture.textures[0].height = 4;
+    frameTexture.textures[1].width = frameTexture.textures[1].height = 4;
+    frameTexture.textures[1].sharedBytes                             = std::make_shared<const std::vector<std::uint8_t>>(64);
+    frameTexture.sharedVertexData                                    = std::make_shared<const std::vector<std::uint8_t>>(std::move(frameTexture.vertexData));
+    recipes.push_back(frameTexture);
+    auto declared        = makeRecipe();
+    declared.textureMask = 7;
+    declared.textures[1] = declared.textures[2] = declared.textures[0];
+    recipes.push_back(declared);
+    auto mips                  = makeRecipe();
+    mips.textures[0].mipLevels = 3;
+    mips.textures[0].bytes.resize(64 + 16 + 4);
+    recipes.push_back(mips);
+    auto cube                  = makeRecipe();
+    cube.textures[0].mipLevels = 2;
+    cube.textures[0].dimension = NativeDrawReplayTextureDimension::TextureCube;
+    cube.textures[0].bytes.resize((64 + 16) * 6);
+    cube.sharedIndices = std::make_shared<const NativeDrawReplayIndices>(std::vector<std::uint32_t>{ 0, 1, 2 });
+    cube.indices.clear();
+    recipes.push_back(cube);
+    for (auto& recipe : recipes)
+    {
+        std::string error;
+        for (auto& texture : recipe.textures)
+            if (!texture.bytes.empty() && !texture.frameTextureId)
+                REQUIRE(CopyNativeDrawReplayTextureVersion(texture, error));
+        std::shared_ptr<const NativeDrawReplayAdmission> admission;
+        const bool                                       admitted = AdmitNativeDrawReplayRecipe(recipe, admission, error);
+        UNSCOPED_INFO(error);
+        REQUIRE(admitted);
+        const auto want = expected(admission->Recipe());
+        const auto got  = admission->Forecast();
+        UNSCOPED_INFO("an admitted draw's forecast counts equal the recipe walk");
+        REQUIRE((got.occurrences == want.occurrences && got.owners == want.owners && got.cpuKeys == want.cpuKeys && got.subresources == want.subresources &&
+                 got.textures == want.textures && got.legacyKeyCapacity == want.legacyKeyCapacity));
+    }
 }

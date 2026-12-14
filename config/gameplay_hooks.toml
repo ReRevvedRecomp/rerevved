@@ -522,3 +522,10 @@ registers = ["r27"]
 address = 0x82D27ED0
 name = "DropRepeatedMapAPress"
 registers = ["r30"]
+
+# Hand the growth threshold's composed baseline to the bonus lookup hook.
+# Precedes bl 0x82CF0CB0.
+[[midasm_hook]]
+address = 0x82CF10F8
+name = "CaptureGrowthThresholdBaseline"
+registers = ["r31"]

@@ -3,9 +3,11 @@
 #include "native_draw_replay.h"
 #include "native_gameplay_preparation.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,9 +16,6 @@
 namespace rerevved::gpu
 {
 
-// A fetch span is the guest byte range addressed by one Xenos vertex fetch
-// constant. Attribute offsets and strides are supplied by the translated
-// shader interface below, rather than reconstructed from a shader filename.
 struct NativeGameplayVertexFetchSpan
 {
     std::uint32_t                 fetchConstant = 0;
@@ -41,8 +40,6 @@ struct NativeGameplayTextureBinding
     const NativeDrawReplaySampler* sampler          = nullptr;
 };
 
-// Shader digests cover caller-supplied guest words or translated DXIL/SPIR-V;
-// ordered attributes and texture slots define the interface.
 struct NativeGameplayShaderInterface
 {
     std::uint64_t vertexShaderHash = 0;
@@ -54,7 +51,6 @@ struct NativeGameplayShaderInterface
     std::string               pixelGuestWordDigest;
     std::string               vertexDxilDigest;
     std::string               pixelDxilDigest;
-    // Filled instead of the DXIL fields when a catalog is loaded for SPIR-V.
     std::vector<std::uint8_t> vertexShaderSpirv;
     std::vector<std::uint8_t> pixelShaderSpirv;
     std::string               vertexSpirvDigest;
@@ -67,14 +63,11 @@ struct NativeGameplayShaderInterface
     // The translator must specialize alpha testing and depth export from this
     // explicit state. A false value is meaningful and rejects an enabled guest
     // alpha test rather than silently dropping it.
-    bool          alphaTestEnabled = false;
-    std::uint32_t alphaTestCompare = 0;
-    bool          rasterizedDepth  = false;
-    // The runtime binds a distinct captured sampler for each packed texture slot.
-    bool independentSamplers = false;
-    // Confirms that SQ_PROGRAM_CNTL.param_gen replaces the selected input
-    // register with rasterizer pixel coordinates, including the face sign.
-    bool generatedPixelParameters = false;
+    bool          alphaTestEnabled         = false;
+    std::uint32_t alphaTestCompare         = 0;
+    bool          rasterizedDepth          = false;
+    bool          independentSamplers      = false;
+    bool          generatedPixelParameters = false;
     // The translated VS maps pretransformed pixel positions to NDC itself.
     // Admits only guest clipping off with the viewport transform disabled
     // (PA_CL_CLIP_CNTL 0x90000, PA_CL_VTE_CNTL 0x400), and requires that state.
@@ -95,20 +88,211 @@ struct NativeGameplayShaderInterface
     std::uint32_t colorTargetCount = 1;
     std::uint32_t color1Format     = 0;
 
-    // Guest shader program identity is part of the pinned interface catalog.
     std::uint32_t shaderProgram       = 0;
     std::uint32_t shaderContext       = 0;
     std::uint32_t shaderInterpolators = 0;
 
-    // A vertex-only entry for draws in RB_MODECONTROL depth-only mode, which
-    // run no pixel shader: the pixel hash, digests and DXIL are empty, the
-    // draw supplies no pixel microcode and writes no color.
     bool depthOnly = false;
 };
 
-// A draw's triangle-list indices and the decoded vertices, as an earlier
-// build decoded them from the same index bytes, index controls, vertex
-// attributes and fetch bytes. The recipe shares both.
+inline constexpr std::uint32_t kNativeCorpusControlAbi = 1;
+
+// SharedConstants (cbuffer b2, space4) of a corpus pair: the c0..c56 registers
+// of control ABI 1, whatever the stage's own constants use.
+inline constexpr std::size_t kNativeCorpusSharedConstantBytes = 912;
+inline constexpr std::size_t kNativeCorpusPixelControlOffset  = 496;
+inline constexpr std::size_t kNativeCorpusOutputControlOffset = 512;
+inline constexpr std::size_t kNativeCorpusFetchControlOffset  = 528;
+inline constexpr std::size_t kNativeCorpusExportControlOffset = 784;
+inline constexpr std::size_t kNativeCorpusMaxFetchSites       = 16;
+inline constexpr std::size_t kNativeCorpusMaxExportSites      = 32;
+
+struct NativeCorpusTexture
+{
+    std::uint32_t                    slot                                         = 0;
+    NativeDrawReplayTextureDimension dimension                                    = NativeDrawReplayTextureDimension::Texture2D;
+    bool                             operator==(const NativeCorpusTexture&) const = default;
+};
+
+// One slot of a pair's descriptor table: the rank of the slot among the sorted
+// union of both stages' slots names its texture and sampler descriptor.
+struct NativeCorpusTextureBinding
+{
+    std::uint32_t                    slot                                                = 0;
+    std::uint32_t                    descriptorIndex                                     = 0;
+    NativeDrawReplayTextureDimension dimension                                           = NativeDrawReplayTextureDimension::Texture2D;
+    bool                             operator==(const NativeCorpusTextureBinding&) const = default;
+};
+
+struct NativeCorpusFetchSite
+{
+    std::uint32_t slot                = 0;
+    std::uint32_t destinationRegister = 0;
+    bool          miniFetch           = false;
+    bool          predicated          = false;
+    bool          predicateCondition  = false;
+};
+
+struct NativeCorpusExportSite
+{
+    std::uint32_t slot                = 0;
+    std::uint32_t originalDestination = 0;
+};
+
+struct NativeCorpusRequirements
+{
+    bool                             usesLoops = false;
+    std::vector<NativeCorpusTexture> textures;
+    // Slots sampled as 3D textures, which the replay has no descriptor for: the
+    // stage stays in the pack and a draw that uses it refuses.
+    std::vector<std::uint32_t>          volumeTextureSlots;
+    std::vector<std::uint32_t>          zeroDescriptorBiasSlots;
+    std::optional<std::uint32_t>        effectivePsC0xBits;
+    std::vector<std::uint32_t>          inputs;
+    std::vector<std::uint32_t>          colorTargets;
+    bool                                depthExport         = false;
+    bool                                alphaTestApplicable = false;
+    std::vector<std::uint32_t>          supportedAlphaFunctions;
+    bool                                vertexTextureFetch = false;
+    std::vector<NativeCorpusFetchSite>  fetchSites;
+    std::vector<std::uint32_t>          fetchDestinationRegisters;
+    std::vector<NativeCorpusExportSite> exportSites;
+};
+
+struct NativeCorpusVariant
+{
+    std::vector<std::uint32_t>                       centroidInputs;
+    bool                                             screenSpacePosition = false;
+    bool                                             userClipPlane       = false;
+    std::vector<NativeCorpusTextureBinding>          textureBindings;
+    std::shared_ptr<const std::vector<std::uint8_t>> dxil;
+    std::shared_ptr<const std::vector<std::uint8_t>> spirv;
+    std::string                                      dxilDigest;
+    std::string                                      spirvDigest;
+};
+
+inline constexpr std::size_t kNativeCorpusNoPrepared = static_cast<std::size_t>(-1);
+
+struct NativeCorpusStage
+{
+    std::string                      id;
+    bool                             pixel = false;
+    std::string                      wordDigest;
+    std::string                      containerDigest;
+    std::string                      translationDigest;
+    NativeCorpusRequirements         requirements;
+    std::vector<NativeCorpusVariant> variants;
+    std::size_t                      preparedIndex = kNativeCorpusNoPrepared;
+};
+
+// Whether the pixel stage exports each of color targets 0..bound-1. Exports
+// past the bound are allowed; a bound target the stage never writes is not.
+inline bool NativeCorpusExportsBoundTargets(const NativeCorpusStage& pixel, std::uint32_t bound)
+{
+    const auto& exported = pixel.requirements.colorTargets;
+    for (std::uint32_t index = 0; index < bound; ++index)
+        if (std::ranges::find(exported, index) == exported.end())
+            return false;
+    return bound != 0;
+}
+
+// The guest's fetch controls of one executed vertex fetch of the effective
+// code, as the resolver reports them (guest_d3d::NativeVertexFetchControl):
+// the swizzle components are 0..3 for x..w, 4 zero, 5 one and 7 keep.
+struct NativeCorpusFetchControl
+{
+    std::uint32_t               slot                = 0;
+    std::uint32_t               destinationRegister = 0;
+    std::uint32_t               attribute           = 0;
+    std::array<std::uint8_t, 4> swizzle{};
+    bool                        predicated         = false;
+    bool                        predicateCondition = false;
+    bool                        mini               = false;
+};
+
+// What a corpus draw adds to a NativeGameplayDrawView, made only by guest_d3d::MakeNativeCorpusDraw (native_draw_families.h)
+// from a loaded pack and the draw's patch inputs. `view.vertexMicrocode` must hold the effective words, `view.pixelMicrocode`
+// the live pixel words and `view.registers` the effective constants with the guest-ordered literal overlay applied.
+class NativeCorpusDraw
+{
+public:
+    const NativeCorpusStage* vertex() const noexcept
+    {
+        return vertex_;
+    }
+
+    const NativeCorpusStage* pixel() const noexcept
+    {
+        return pixel_;
+    }
+
+    const std::string& effectiveDigest() const noexcept
+    {
+        return effectiveDigest_;
+    }
+
+    std::span<const std::uint8_t> effectiveCode() const noexcept
+    {
+        return effectiveCode_;
+    }
+
+    std::span<const NativeCorpusFetchControl> fetches() const noexcept
+    {
+        return fetches_;
+    }
+
+    std::span<const NativeGameplayVertexAttribute> attributes() const noexcept
+    {
+        return attributes_;
+    }
+
+    // SQ_PROGRAM_CNTL, SQ_CONTEXT_MISC and SQ_INTERPOLATOR_CNTL as the stages'
+    // metadata fold to (0x2180..0x2182); the live registers must equal them.
+    std::uint32_t program() const noexcept
+    {
+        return program_;
+    }
+
+    std::uint32_t context() const noexcept
+    {
+        return context_;
+    }
+
+    std::uint32_t interpolators() const noexcept
+    {
+        return interpolators_;
+    }
+
+private:
+    friend struct NativeCorpusDrawFactory;
+
+    const NativeCorpusStage*                   vertex_ = nullptr;
+    const NativeCorpusStage*                   pixel_  = nullptr;
+    std::string                                effectiveDigest_;
+    std::vector<std::uint8_t>                  effectiveCode_;
+    std::vector<NativeCorpusFetchControl>      fetches_;
+    std::vector<NativeGameplayVertexAttribute> attributes_;
+    std::uint32_t                              program_ = 0, context_ = 0, interpolators_ = 0;
+};
+
+struct NativeCorpusSelection
+{
+    const NativeCorpusVariant*              vertexVariant = nullptr;
+    const NativeCorpusVariant*              pixelVariant  = nullptr;
+    std::vector<NativeCorpusTextureBinding> textures;
+    std::vector<std::uint32_t>              centroidInputs;
+    bool                                    screenSpacePosition = false;
+    bool                                    userClipPlane       = false;
+    bool                                    alphaTestEnabled    = false;
+    std::uint32_t                           alphaFunction       = 0;
+    // 0 none, else the interpolator register that receives the pixel address
+    // and face sign, plus one.
+    std::uint32_t generatedPixelParameter = 0;
+    float         colorOutputScale        = 1.0F;
+};
+
+std::uint64_t NativeCorpusStageHash(const NativeCorpusStage& stage) noexcept;
+
 struct NativeGameplayDecodedGeometry
 {
     std::shared_ptr<const NativeDrawReplayIndices>   indices;
@@ -135,13 +319,9 @@ struct NativeGameplayDrawView
     const NativeGameplayDecodedGeometry* decodedGeometry = nullptr;
 };
 
-// One owned shader pair, bounded by the existing 4 MiB per-payload checks.
-// Snapshot conversion keeps this cache only for the duration of one frame.
 class NativeGameplayShaderValidationCache
 {
 public:
-    // Digest hits trust immutable interfaces whose DXIL and guest-word bytes
-    // match their digests.
     enum class Hit
     {
         Bytes,
@@ -175,7 +355,6 @@ public:
     }
 
     std::size_t ManagedBytes() const noexcept;
-    std::size_t ForecastChanges(std::size_t vertexWords, std::size_t pixelWords, const NativeGameplayShaderInterface& shader) const noexcept;
 
 private:
     std::vector<std::uint32_t>                           vertexMicrocode_, pixelMicrocode_;
@@ -195,44 +374,39 @@ struct NativeGameplayDrawTarget
     NativeDrawReplayTargetFormat format      = NativeDrawReplayTargetFormat::Rgba8;
     NativeDrawReplayViewport     viewport    = { 0, 0, 1280, 720, 0, 1 };
     NativeDrawReplayScissor      scissor     = { 0, 0, 640, 720 };
+    // Color targets the draw binds (1 or 2), a corpus draw's own form. The
+    // pixel stage may export more, and Xenos discards those writes.
+    std::uint32_t colorTargetCount = 1;
     // Guest D3D snapshots describe the full logical menu viewport before the
     // command emitter splits it into EDRAM tiles.
     bool fullViewportTarget = false;
 };
 
-// Index reuse follows index-shape and register validation; vertex reuse
-// follows fetch/attribute validation. Owned source bytes decide both hits.
 class NativeGameplayGeometryCache
 {
 public:
-    explicit NativeGameplayGeometryCache(std::size_t budget)
-    : budget_(budget)
-    {
-    }
-
+    // Bytes are counted, never limited: entries leave when a frame goes unused or the entry count is full.
     void        BeginFrame();
-    void        SetBudget(std::size_t budget);
     std::size_t ManagedBytes() const noexcept;
 
-    std::size_t Supplements() const noexcept
+    void SeamOwnedBytes(std::size_t bytes) noexcept
     {
-        return supplements_;
+        ownedBytes_ += bytes;
     }
 
-    preparation::Forecast ForecastRemember(std::size_t attributes, std::size_t fetches, std::size_t decoded, std::size_t sourceBytes, std::size_t indexCount) const noexcept;
-    bool                  LookupIndices(const NativeGameplayDrawView& view, std::vector<std::uint32_t>& indices, std::uint32_t& maximum);
-    bool                  Lookup(std::span<const NativeGameplayVertexAttribute>    attributes,
-                                 std::span<const NativeGameplayVertexFetchSpan>    fetches,
-                                 std::uint64_t                                     vertexCount,
-                                 std::shared_ptr<const std::vector<std::uint8_t>>& decoded,
-                                 const NativeGameplayDrawView&                     view,
-                                 std::span<const std::uint32_t>                    indices);
-    void                  Remember(std::span<const NativeGameplayVertexAttribute> attributes,
-                                   std::span<const NativeGameplayVertexFetchSpan> fetches,
-                                   std::uint64_t                                  vertexCount,
-                                   const std::vector<std::uint8_t>&               decoded,
-                                   const NativeGameplayDrawView&                  view,
-                                   std::span<const std::uint32_t>                 indices);
+    bool LookupIndices(const NativeGameplayDrawView& view, std::vector<std::uint32_t>& indices, std::uint32_t& maximum);
+    bool Lookup(std::span<const NativeGameplayVertexAttribute>    attributes,
+                std::span<const NativeGameplayVertexFetchSpan>    fetches,
+                std::uint64_t                                     vertexCount,
+                std::shared_ptr<const std::vector<std::uint8_t>>& decoded,
+                const NativeGameplayDrawView&                     view,
+                std::span<const std::uint32_t>                    indices);
+    void Remember(std::span<const NativeGameplayVertexAttribute> attributes,
+                  std::span<const NativeGameplayVertexFetchSpan> fetches,
+                  std::uint64_t                                  vertexCount,
+                  const std::vector<std::uint8_t>&               decoded,
+                  const NativeGameplayDrawView&                  view,
+                  std::span<const std::uint32_t>                 indices);
 
 private:
     struct Source
@@ -259,7 +433,7 @@ private:
     static std::size_t                   EntryBytes(const Entry& entry);
     static std::size_t                   EntrySupplements(const Entry& entry) noexcept;
     std::vector<Entry>                   entries_;
-    std::size_t                          budget_ = 0, ownedBytes_ = 0, supplements_ = 0;
+    std::size_t                          ownedBytes_ = 0, supplements_ = 0;
 };
 
 std::size_t NativeGameplayVertexFormatBytes(std::uint32_t format) noexcept;
@@ -308,5 +482,44 @@ bool BuildNativeGameplayDrawAdmission(const NativeGameplayDrawView&             
                                       std::string&                                      error,
                                       NativeGameplayShaderValidationCache*              shaderValidation = nullptr,
                                       NativeGameplayGeometryCache*                      geometryCache    = nullptr);
+
+// Corpus draws. SelectNativeCorpusVariants runs every runtime guard the translator's static requirements moved to the draw,
+// before anything is built or submitted; each refusal is named. A draw whose live guest fetch constant is 1D is refused
+// earlier, by the guest draw reader (indexed_buffer_texture_range) or by a family's sampler decode.
+bool SelectNativeCorpusVariants(const NativeGameplayDrawView&   view,
+                                const NativeCorpusDraw&         draw,
+                                const NativeGameplayDrawTarget& target,
+                                NativeCorpusSelection&          selection,
+                                std::string&                    error);
+
+bool BuildNativeCorpusDrawRecipe(const NativeGameplayDrawView&   view,
+                                 const NativeCorpusDraw&         draw,
+                                 const NativeGameplayDrawTarget& target,
+                                 NativeDrawReplayRecipe&         recipe,
+                                 std::string&                    error,
+                                 NativeGameplayGeometryCache*    geometryCache = nullptr);
+
+struct NativeGameplayGeometryInputs
+{
+    std::uint32_t primitive = 0, indexCount = 0, indexFormat = 0, indexEndian = 1;
+    // Registers 0x2100 to 0x2103 and 0x2205 as the build read them.
+    std::uint32_t                                  maximumIndex = 0, minimumIndex = 0, indexOffset = 0, restartIndex = 0, modeControl = 0;
+    std::span<const NativeGameplayVertexAttribute> attributes;
+    std::span<const std::uint8_t>                  indexBytes;
+    NativeGameplayVertexFetchSpan                  fetch;
+    std::array<std::uint32_t, 2>                   fetchWords{};
+};
+
+bool DecodeNativeGameplayGeometry(const NativeGameplayGeometryInputs& inputs, NativeDrawReplayRecipe& recipe, std::string& error);
+
+// What recipe builds on this thread spent converting indices and vertices while a sink is set:
+// nanoseconds, the indices and vertices converted, and the vertex bytes written. A build that
+// reuses cached geometry adds nothing.
+struct NativeGameplayDecodeTiming
+{
+    std::uint64_t indexNanoseconds = 0, vertexNanoseconds = 0, indices = 0, vertices = 0, vertexBytes = 0;
+};
+
+void SetNativeGameplayDecodeTiming(NativeGameplayDecodeTiming* sink) noexcept;
 
 } // namespace rerevved::gpu

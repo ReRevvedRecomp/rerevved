@@ -1,8 +1,15 @@
-// Matches the SDK immediate drawer: UNORM vertex color times a level-zero
-// RGBA sample, with straight-alpha RGB blending and additive alpha.
+// Matches the SDK immediate drawer: UNORM vertex color times a level-zero RGBA sample.
 Texture2D<float4> overlayTexture : register(t0);
 SamplerState overlaySampler : register(s1);
+#if defined(__spirv__)
+// Plume's Vulkan layout passes these 8 bytes as a vertex-stage push constant.
+struct Coordinates { float2 inverseSize; };
+[[vk::push_constant]] Coordinates coordinates;
+#define INVERSE_SIZE coordinates.inverseSize
+#else
 cbuffer Coordinates : register(b0) { float2 inverseSize; };
+#define INVERSE_SIZE inverseSize
+#endif
 
 struct VertexInput
 {
@@ -19,7 +26,7 @@ struct VertexOutput
 VertexOutput VSMain(VertexInput input)
 {
     VertexOutput output;
-    output.position = float4(input.position * inverseSize * float2(2, -2) + float2(-1, 1), 0, 1);
+    output.position = float4(input.position * INVERSE_SIZE * float2(2, -2) + float2(-1, 1), 0, 1);
     output.uv = input.uv;
     output.color = input.color;
     return output;

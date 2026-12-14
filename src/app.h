@@ -17,6 +17,8 @@
 #include "gpu/d3d12/native_renderer_d3d12.h"
 #include "gpu/guest_d3d/native_draw_dispatch.h"
 #include "gpu/guest_d3d/native_frame_assembler.h"
+#include "gpu/guest_d3d/native_scene_lane.h"
+#include "gpu/native_executor.h"
 #include "gpu/present/native_app_drain.h"
 #include "gpu/present/native_app_route.h"
 #include "gpu/present/native_presentation.h"
@@ -29,12 +31,13 @@ namespace rerevved::gpu
 {
 
 class GuestVideoServices;
+class INativeCloseHost;
 class NativeAppSession;
+class NativeCloseSequence;
 class NativeOverlayMailbox;
 
 } // namespace rerevved::gpu
 
-// Defined by the generated module init (generated/default/rerevved_init.cpp).
 extern const rex::PPCImageInfo PPCImageConfig;
 
 namespace rerevved
@@ -83,6 +86,8 @@ protected:
     void OnGuestThreadExit(rex::system::XThread* thread) override;
 
     void OnShutdown() override;
+    void OnBeforeGuestStop(std::chrono::steady_clock::time_point deadline) override;
+    void OnAfterGuestStop(const rex::system::GuestStopResult& result, std::chrono::steady_clock::time_point deadline) override;
     void OnBeforeHardExit() override;
     void OnWindowMinimized() override;
     void OnWindowRestored() override;
@@ -114,23 +119,34 @@ private:
 
     [[noreturn]] void hardExitAfterMissedVblankJoin();
 
+    class CloseHost;
+    void enableBoundedClose();
+    // True only for a clean bounded close.
+    bool                                  reportNativeExitProof();
+    gpu::NativeCloseSequence&             closeSequence();
+    bool                                  mayClosePresentation();
+    void                                  recordPresentationDrain(bool drained);
+    std::optional<gpu::OperationDeadline> sharedCloseDeadline() const;
+
     std::uint64_t openOptionsPage();
     void          resetOptionsPage();
     void          releaseOptionsPage();
 
 #if REREVVED_DEVELOPER
     struct NativeFrameTiming;
-    void reportNativeFrameTiming(std::chrono::steady_clock::duration assembly);
+    void reportNativeFrameTiming(std::chrono::steady_clock::duration assembly, std::uint64_t sequence, std::chrono::steady_clock::time_point entry);
+    void writeNativePcSamples();
+    void writeMainThreadPcSamples();
 #endif
 
     std::shared_ptr<gpu::NativeAppSession>                nativePresentation;
     std::shared_ptr<gpu::GuestVideoServices>              guestVideo;
     std::unique_ptr<gpu::guest_d3d::NativeDrawDispatcher> nativeDraws;
-    // The dispatcher's hooks and the ledger reach both; they are destroyed
-    // only after the dispatcher was withdrawn and the producers stopped.
+    std::unique_ptr<gpu::guest_d3d::SceneLaneParts>       nativeSceneLane;
+    // Destroyed only after the dispatcher was withdrawn and the producers stopped.
     std::shared_ptr<gpu::D3D12CompletionSource>           nativeCompletion;
     std::shared_ptr<gpu::guest_d3d::NativeFrameAssembler> nativeFrames;
-    std::shared_ptr<void>                                 nativeWriteWatch; // the write notice reaching nativeFrames; reset unregisters it
+    std::shared_ptr<void>                                 nativeWriteWatch;
     std::atomic<std::uint64_t>                            nativeSwapSequence{ 0 };
     bool                                                  nativeCompletionFailed = false; // UI thread
     bool                                                  nativeFixture          = false;
@@ -138,8 +154,12 @@ private:
     std::shared_ptr<std::mutex>                           nativeDispatchMutex = std::make_shared<std::mutex>();
     std::shared_ptr<rex::ui::FrameRateMeter>              nativeFrameRate     = std::make_shared<rex::ui::FrameRateMeter>(); // presentation worker records, overlay reads
 #if REREVVED_DEVELOPER
-    std::shared_ptr<NativeFrameTiming> nativeFrameTiming; // set by native_frame_timing
+    std::shared_ptr<NativeFrameTiming> nativeFrameTiming;
 #endif
+    bool                                           boundedClose      = false;
+    bool                                           exitProofReported = false;
+    std::shared_ptr<gpu::INativeCloseHost>         nativeExitHost;
+    std::shared_ptr<gpu::NativeCloseSequence>      nativeExit;
     gpu::NativeAppClose                            nativeClose;
     std::optional<gpu::NativeAppDrain::Completion> nativeDrain;
     bool                                           nativeClosing = false;
@@ -159,8 +179,7 @@ private:
                                                             return optionsPage && optionsPage->CapturingBind();
                                                         } };
     std::uint64_t optionsPageGeneration = 0;
-    // UI thread. A held screenshot key saves one image.
-    bool keyDownRepeat = false;
+    bool          keyDownRepeat         = false;
     // The guest's modal gate retains this page id until its dialog is destroyed.
     std::uint64_t                                      optionsPageId = 0;
     std::shared_ptr<rerevved::options_modal::PageGate> optionsGate   = std::make_shared<rerevved::options_modal::PageGate>();

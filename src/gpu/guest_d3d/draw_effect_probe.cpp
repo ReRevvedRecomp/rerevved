@@ -1,5 +1,7 @@
 #include "draw_effect_probe.h"
 
+#include "indexed_buffer_consume.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -24,8 +26,6 @@ void (*drawEffectHook)(DrawEffectHookPoint point, std::uint64_t value) = nullptr
 namespace
 {
 
-// The sampled copies of G on this thread, allocated on its first sampled root
-// so a thread that never samples pays nothing for them.
 struct ThreadSample
 {
     DrawEffectProbe*                                owner    = nullptr;
@@ -35,8 +35,6 @@ struct ThreadSample
     bool                                            tiled      = false;
     std::array<std::uint8_t, kDrawEffectGlobalSize> before, after;
 
-    // A thread that exits holding a sample (its draw scope never ended) still
-    // accounts for it.
     ~ThreadSample()
     {
         if (owner)
@@ -44,8 +42,7 @@ struct ThreadSample
     }
 };
 
-// Probes that exist, so a thread exiting after its probe was destroyed does
-// not touch it. Leaked on purpose: thread teardown may outlive static destruction.
+// Leaked on purpose: thread teardown may outlive static destruction.
 struct LiveProbes
 {
     std::mutex                          mutex;
@@ -68,7 +65,6 @@ thread_local std::unique_ptr<ThreadSample> threadSample;
 
 std::uint64_t mix(std::uint64_t value) noexcept
 {
-    // splitmix64 finalizer
     value += 0x9E3779B97F4A7C15ULL;
     value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ULL;
     value = (value ^ (value >> 27)) * 0x94D049BB133111EBULL;
@@ -167,15 +163,9 @@ DrawEffectClass ClassifyTiledDrawEffectOffset(std::uint32_t offset) noexcept
     // limit of the header at G+0x33C0, G+0x33C4, G+0x33C8 and G+0x33CC.
     if (within(offset, 0x33C0, 0x33CF))
         return DrawEffectClass::ExpectedList;
-    // Allocator write map for growth of 4224 dwords:
-    // 0x8269B818 (g93:12757-12880) | Adds to G+0x3A54 (g93:12835).
-    // 0x8269B618 ring path        | G+0x3A44 at g185:12984; G+0x3A4C at
-    //   g185:13032,13114; wrap count G+0x3A48 at g185:13108.
-    // Wrap cache                 | Its G+0x2ABE bit belongs to the cache set.
-    // 0x8269C270 segment switch   | Writes the same words, so it is
-    //   indistinguishable; G+0x34..0x3B and G+0x3A50..0x3A53 stay unexpected.
-    // Other 0x8269B818 writes     | G+0x34/G+0x38 require G+0x33B0 == 0;
-    //   failure bit G+0x2ABD |= 0x20 is a tripwire. Both stay unexpected.
+    // Growth of 4224 dwords: 0x8269B818 adds to G+0x3A54; 0x8269B618 writes G+0x3A44, G+0x3A4C and the wrap
+    // count G+0x3A48. 0x8269C270 writes the same words, so G+0x34..0x3B and G+0x3A50..0x3A53 stay
+    // unexpected, as does the failure bit G+0x2ABD |= 0x20 (a tripwire).
     if (within(offset, 0x3A44, 0x3A4F) || within(offset, 0x3A54, 0x3A57))
         return DrawEffectClass::ExpectedAllocator;
     return DrawEffectClass::Unexpected;
@@ -244,7 +234,6 @@ bool DrawEffectProbe::reserve(std::uint64_t& sequence) noexcept
             budgetSkipped_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        // A copy that fails after this keeps its slot; it is counted as unreadable.
         reserved_.fetch_add(1, std::memory_order_relaxed);
         if (config_.perSwap && ++swapUsed_ == config_.perSwap)
             budgetSwaps_.fetch_add(1, std::memory_order_relaxed);
@@ -294,6 +283,14 @@ bool DrawEffectProbe::BeginRoot(const DrawEffectReaders& readers, const std::uin
     {
         case IndexedBufferGate::Admit:
             break;
+        case IndexedBufferGate::TiledPrepassRecord:
+            // With its consume option off a 0x61 root is any other set tiling byte.
+            if (!IndexedBufferTiledPrepassRequested())
+            {
+                gateSkipped_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            [[fallthrough]];
         case IndexedBufferGate::TiledRecord:
             tiledSelected_.fetch_add(1, std::memory_order_relaxed);
             tiled = true;
@@ -313,16 +310,14 @@ bool DrawEffectProbe::BeginRoot(const DrawEffectReaders& readers, const std::uin
         snapshotUnreadable_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    // A sample left armed by a root that never reached its end cannot be paired.
     if (sample->owner)
         sample->owner->AbandonRoot();
     std::uint64_t sequence = 0;
     if (!reserve(sequence))
         return false;
     hook(DrawEffectHookPoint::Reserved, sequence);
-    // The root-start count first, then the in-flight count, then the copy. A root
-    // that starts after the marker moves the count; one that started before it is
-    // either still in flight at the second read or finished before the copy.
+    // Root-start count first, then in-flight count, then the copy: a root starting after the marker moves
+    // the count; one before is in flight at the second read or finished before the copy.
     const auto marker = rootStarts_.load(std::memory_order_seq_cst);
     hook(DrawEffectHookPoint::BeginAfterMarker);
     const bool busy = inFlight.load(std::memory_order_seq_cst) > 1;
@@ -351,8 +346,6 @@ void DrawEffectProbe::EndRoot(const DrawEffectReaders& readers, const std::uint8
         snapshotUnreadable_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    // After the copy: the in-flight count, then the root-start count. A root that
-    // overlapped the sample either is still in flight or has already counted its start.
     const bool busy = inFlight.load(std::memory_order_seq_cst) > 1;
     hook(DrawEffectHookPoint::EndAfterInFlight);
     const bool started    = rootStarts_.load(std::memory_order_seq_cst) != sample->marker;
@@ -361,7 +354,6 @@ void DrawEffectProbe::EndRoot(const DrawEffectReaders& readers, const std::uint8
     hook(DrawEffectHookPoint::EndBeforeCommit);
     try
     {
-        // One commit: counters and rows land together, or not at all after Seal.
         std::lock_guard lock(mutex_);
         if (closed_)
             return;
@@ -434,7 +426,6 @@ DrawEffectSnapshot DrawEffectProbe::Snapshot() const
     counts.swapsSeen          = swapsSeen_.load(std::memory_order_relaxed);
     counts.limitHitSwap       = limitHitSwap_.load(std::memory_order_relaxed);
     {
-        // The sample counters and the rows are read under the lock that commits them.
         std::lock_guard lock(mutex_);
         counts.sampledIsolated        = sampledIsolated_;
         counts.sampledConcurrent      = sampledConcurrent_;
@@ -528,7 +519,6 @@ void DrawEffectProbe::Write(std::ostream& out) const
     out << "isolated_offsets = " << counts.isolatedOffsets << '\n';
     out << "unexpected_offsets = " << counts.unexpectedOffsets << '\n';
     out << "unexpected_offsets_concurrent = " << counts.unexpectedConcurrent << '\n';
-    // Roots whose tiling byte is the tiled-record one, apart from the untiled keys above.
     out << "tiled_selected = " << counts.tiledSelected << '\n';
     out << "tiled_sampled = " << counts.tiledSampled << '\n';
     out << "tiled_sampled_isolated = " << counts.tiledSampledIsolated << '\n';
@@ -615,7 +605,6 @@ bool CloseDrawEffectProbe(std::string& error)
         return true;
     drawEffectProbe.store(nullptr, std::memory_order_release);
     processProbe->written = true;
-    // A sample whose commit is under way finishes first; later ones are dropped.
     processProbe->probe.Seal();
     std::ofstream out(processProbe->path, std::ios::trunc);
     if (out)

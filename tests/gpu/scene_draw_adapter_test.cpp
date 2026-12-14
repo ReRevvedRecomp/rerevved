@@ -1,37 +1,58 @@
 #include "gpu/cached_sha256.h"
+#include "gpu/completion/completion_ledger.h"
 #include "gpu/d3d12/native_renderer_d3d12.h"
+#include "gpu/d3d12/native_sample_coverage.h"
 #include "gpu/d3d12/native_texture_upload.h"
+#include "gpu/guest_d3d/native_draw_dispatch.h"
 #include "gpu/guest_d3d/native_draw_families.h"
 #include "gpu/guest_d3d/native_draw_shader_words.h"
+#if REREVVED_DEVELOPER
+#include "gpu/guest_d3d/frame_capture.h"
+#include "gpu/guest_d3d/frame_replay.h"
+#endif
 #include "gpu/guest_d3d/native_frame_assembler.h"
+#include "gpu/guest_d3d/native_scene_lane.h"
+#include "gpu/guest_d3d/ring_stubs.h"
 #include "gpu/guest_d3d/scene_draw_adapter.h"
 #include "gpu/guest_d3d/scene_draw_coverage.h"
+#include "gpu/guest_d3d/shadow_race_probe.h"
+#include "gpu/guest_d3d/shadow_reads.h"
 #if REREVVED_DEVELOPER
 #include "gpu/guest_d3d/vs_code_probe.h"
 #include "gpu/guest_d3d/vs_code_watch.h"
 #endif
+#include "guest_import_doubles.hpp"
+#include "leader_rebind_probe.hpp"
 #include "logging_scope.hpp"
 #include "manual_cases.hpp"
+#include "native_corpus_fixture.h"
+#include "pipeline_cost.h"
 #include "resource_mirror_fixture.h"
 #include "stream_queue_fixture.h"
 
 #include <rex/crypto/sha256.h>
 #include <rex/cvar.h>
 #include <rex/graphics/xenos.h>
+#include <rex/hook.h>
 #include <rex/logging.h>
+#include <rex/ppc/context.h>
 
 #include <Windows.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -39,6 +60,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -52,6 +74,11 @@
 #if REREVVED_DEVELOPER
 REXCVAR_DECLARE(bool, native_vs_code_watch);
 #endif
+REXCVAR_DECLARE(bool, native_consume_indexed_buffer);
+REXCVAR_DECLARE(bool, native_consume_indexed_buffer_tiled);
+REXCVAR_DECLARE(bool, native_consume_indexed_buffer_dirty);
+REX_EXTERN(sub_826A39F8);
+REX_EXTERN(sub_826A3048);
 
 using namespace rerevved::gpu;
 using namespace rerevved::gpu::guest_d3d;
@@ -60,6 +87,18 @@ namespace
 {
 
 namespace xenos = rex::graphics::xenos;
+
+// A mutation or a bracket with nothing between its two moves: a change already made, for a test.
+void BumpSceneInputEpoch(SceneInputSource source) noexcept
+{
+    const SceneInputMutation moved(source);
+}
+
+void BumpSceneInputRange(std::uint64_t first, std::uint64_t last) noexcept
+{
+    SceneInputBracket bracket;
+    bracket.Begin(first, last);
+}
 
 // The detail is read after the condition, so it names the call's own error.
 // A refusal by name: the assembler appends the operation's form after " (".
@@ -106,6 +145,35 @@ std::string environment(const char* name)
     char       buffer[4096]{};
     const auto size = GetEnvironmentVariableA(name, buffer, sizeof(buffer));
     return size && size < sizeof(buffer) ? std::string(buffer) : std::string();
+}
+
+// Shadow words a scene colour draw does not read: the device command header, the planes
+// after plane 0, the render-target copy registers, the ring, fence and completion words the
+// device moves between draws, the stream-0 address mirror and the tile list header. A draw's
+// read set holds none of them.
+struct ShadowRange
+{
+    std::size_t begin, end;
+};
+
+constexpr std::array<ShadowRange, 12> kExpectedUnreadWords{ { { 0x0000, 0x0040 },
+                                                              { 0x2830, 0x2880 },
+                                                              { 0x2A18, 0x2A48 },
+                                                              { 0x2A9C, 0x2AA0 },
+                                                              { 0x2AE4, 0x2AE8 },
+                                                              { 0x2B0C, 0x2B10 },
+                                                              { 0x2BA4, 0x2BA8 },
+                                                              { 0x2C34, 0x2C38 },
+                                                              { 0x2D14, 0x2D2C },
+                                                              { 0x30AC, 0x30B0 },
+                                                              { 0x33B8, 0x33BC },
+                                                              { 0x33C0, 0x33D0 } } };
+
+// The read set `inputs` is built with, kept for the run: inputs copy its pointer.
+ShadowReadSet* keepReads(const ShadowReadSet& reads)
+{
+    static std::deque<ShadowReadSet> kept;
+    return &kept.emplace_back(reads);
 }
 
 std::string sha256(std::span<const std::uint8_t> bytes)
@@ -210,6 +278,28 @@ std::vector<std::uint8_t> recipeBytes(const NativeDrawReplayRecipe& draw)
     return out;
 }
 
+// recipeBytes with the fields it leaves out.
+std::vector<std::uint8_t> fullRecipeBytes(const NativeDrawReplayRecipe& draw)
+{
+    auto       out     = recipeBytes(draw);
+    const auto payload = [&](std::span<const std::uint8_t> bytes)
+    {
+        const auto size = std::uint64_t(bytes.size());
+        out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(&size), reinterpret_cast<const std::uint8_t*>(&size) + sizeof(size));
+        out.insert(out.end(), bytes.begin(), bytes.end());
+    };
+    out.push_back(draw.maskUnboundTargets);
+    out.push_back(draw.userClipPlane);
+    out.push_back(bool(draw.shaderVersion));
+    if (draw.shaderVersion)
+        for (const auto& bytecode : { draw.shaderVersion->VertexBytecode(), draw.shaderVersion->PixelBytecode() })
+            payload(bytecode ? std::span<const std::uint8_t>(*bytecode) : std::span<const std::uint8_t>());
+    const auto sourcePath = draw.sourcePath.generic_string(), outputPath = draw.outputPath.generic_string();
+    payload({ reinterpret_cast<const std::uint8_t*>(sourcePath.data()), sourcePath.size() });
+    payload({ reinterpret_cast<const std::uint8_t*>(outputPath.data()), outputPath.size() });
+    return out;
+}
+
 // Mapped regions return bytes; pending resolve regions shadow memory and block
 // overlapping views.
 struct FakeMemory
@@ -228,6 +318,8 @@ struct FakeMemory
 
     std::vector<Region> regions, pending;
     unsigned            reads = 0;
+    // Addresses whose reads throw, as guest memory that is not committed.
+    std::vector<std::uint64_t> uncommitted;
 
     void Add(std::uint64_t address, bool physical, std::vector<std::uint8_t> bytes)
     {
@@ -237,6 +329,8 @@ struct FakeMemory
     std::vector<std::uint8_t> Read(std::uint64_t address, std::uint64_t size, bool physical)
     {
         ++reads;
+        if (std::ranges::find(uncommitted, address) != uncommitted.end())
+            throw std::runtime_error("guest_memory_uncommitted");
         for (const auto& region : regions)
             if (region.physical == physical && address >= region.address && address - region.address + size <= region.bytes.size())
             {
@@ -281,12 +375,17 @@ ReadMemory readerFor(FakeMemory& memory)
                                        });
 }
 
+// Whether the memory's views throw, as a guest reader that fails would.
+bool fakeViewsThrow = false;
+
 // readerFor with `cache` over the memory's views.
 ReadMemory cachedReaderFor(FakeMemory& memory, const std::shared_ptr<GuestShaderReadCache>& cache)
 {
     auto read = readerFor(memory);
     read.view = [&memory](std::uint64_t address, std::uint64_t size, bool physical)
     {
+        if (fakeViewsThrow)
+            throw std::runtime_error("view failed");
         return memory.View(address, size, physical);
     };
     read.shaderCache = cache;
@@ -375,7 +474,7 @@ std::string dxilDigest(const std::vector<std::uint8_t>& bytes)
 const NativeDrawFamilyRegistration& sceneRegistration()
 {
     const auto registry = NativeDrawFamilyRegistry();
-    const auto at       = std::ranges::find(registry, std::string_view("native_draw_scene_shaders"), &NativeDrawFamilyRegistration::option);
+    const auto at       = std::ranges::find(registry, std::string_view("scene"), &NativeDrawFamilyRegistration::directory);
     UNSCOPED_INFO("the scene family is registered");
     REQUIRE(at != registry.end());
     return *at;
@@ -403,7 +502,11 @@ struct Element
 // A VS layout and the PS words it pairs with; both layouts share the PS.
 struct Pair
 {
-    std::uint32_t        psWord = 0x5678, program = 0x20510C12, context = 4, interpolators = 0x3F003F, stride = 0;
+    std::uint32_t psWord = 0x5678, psSlot = 0, program = 0x20510C12, context = 4, interpolators = 0x3F003F, stride = 0;
+    // The PS fetches a texture; without it the draw samples nothing.
+    bool textured = true;
+    // Interpolator inputs of both stages, the same count so no linkage runs.
+    std::uint32_t        psInputs = 0;
     std::vector<Element> elements;
 };
 
@@ -452,8 +555,10 @@ std::vector<std::uint8_t> execCode(std::uint32_t fetches, std::uint32_t last = 0
 // The PS: one 2D texture fetch from constant 0.
 std::vector<std::uint8_t> psCode(const Pair& pair)
 {
+    if (!pair.textured)
+        return execCode(0, pair.psWord);
     auto code = execCode(1, pair.psWord);
-    put(code, 12, 1);
+    put(code, 12, 1 | pair.psSlot << 20);
     put(code, 20, 1U << 14);
     return code;
 }
@@ -488,6 +593,14 @@ FakeMemory memoryFor(const Draw& draw = {})
         put(vsCode, std::uint32_t(pair.elements.size() + 1) * 12, 1U | 16U << 20);
         put(vsCode, std::uint32_t(pair.elements.size() + 1) * 12 + 8, 1U << 14);
     }
+    if (pair.psInputs)
+    {
+        // One more ALU instruction in the clause: the export the linkage lists name.
+        const auto fetches = std::uint32_t(pair.elements.size());
+        vsCode.resize((fetches + 2) * 12);
+        put(vsCode, 0, word(vsCode, 0) + (1U << 12));
+        put(vsCode, (fetches + 1) * 12, 1U << 15);
+    }
     memory.Add(kVsResource, true, vsCode);
     memory.Add(kPsResource, true, ps);
 
@@ -496,21 +609,29 @@ FakeMemory memoryFor(const Draw& draw = {})
     put(vsHeader, 32, kVsResource);
     put(vsHeader, 896, 0x100);
     memory.Add(kVs, false, vsHeader);
-    std::vector<std::uint8_t> vsMetadata(36 + pair.elements.size() * 4);
+    std::vector<std::uint8_t> vsMetadata(36 + pair.elements.size() * 4 + (pair.psInputs ? pair.psInputs * 4 + 4 : 0));
     put(vsMetadata, 4, static_cast<std::uint32_t>(vsCode.size()));
     put(vsMetadata, 8, pair.program);
     put(vsMetadata, 12, pair.context);
     put(vsMetadata, 28, static_cast<std::uint32_t>(pair.elements.size()));
+    put(vsMetadata, 20, pair.psInputs << 5);
+    for (std::uint32_t i = 0; i < pair.psInputs; ++i)
+        put(vsMetadata, 36 + pair.elements.size() * 4 + i * 4, 0x101 * (i + 1));
+    if (pair.psInputs)
+        put(vsMetadata, 36 + pair.elements.size() * 4 + pair.psInputs * 4, 0x1000 | std::uint32_t(pair.elements.size() + 1));
     for (std::uint32_t i = 0; i < pair.elements.size(); ++i)
         put(vsMetadata, 36 + i * 4, (pair.elements[i].index << 16) | (pair.elements[i].usage << 12) | (i + 1));
     memory.Add(kVs + 0x100 + 872, false, vsMetadata);
 
     // PS object: header to 68, metadata at +0x100 + 40, no literal table.
-    std::vector<std::uint8_t> psHeader(68), psMetadata(32);
+    std::vector<std::uint8_t> psHeader(68), psMetadata(32 + pair.psInputs * 4);
     put(psHeader, 24, kPsResource);
     put(psHeader, 64, 0x100);
     put(psMetadata, 4, static_cast<std::uint32_t>(ps.size()));
     put(psMetadata, 24, pair.interpolators);
+    put(psMetadata, 20, pair.psInputs << 5);
+    for (std::uint32_t i = 0; i < pair.psInputs; ++i)
+        put(psMetadata, 32 + i * 4, 0x11110000 + i * 0x101);
     memory.Add(kPs, false, psHeader);
     memory.Add(kPs + 0x100 + 40, false, psMetadata);
 
@@ -544,7 +665,7 @@ FakeMemory memoryFor(const Draw& draw = {})
                 store(vertices, at, 0xFF000000U | v);
             else
                 for (std::uint32_t i = 0; i < (element.format == 57 ? 3U : 2U); ++i)
-                    store(vertices, at + i * 4, std::bit_cast<std::uint32_t>(float(v + i) * 0.25F));
+                    store(vertices, at + i * 4, std::bit_cast<std::uint32_t>(float(v + i) * 0.25F + float(element.usage * 16 + element.index * 4)));
         }
     memory.Add(kVertices, true, vertices);
 
@@ -575,7 +696,7 @@ FakeMemory memoryFor(const Draw& draw = {})
     put(state, 0x778, kVertices | 3);
     put(state, 0x77C, (std::uint32_t(vertices.size()) / 4) << 2 | 2);
     for (std::size_t i = 0; i < 6; ++i)
-        put(state, 0x480 + i * 4, kTexture[i]);
+        put(state, 0x480 + pair.psSlot * 24 + i * 4, kTexture[i]);
     for (const auto [reg, value] : kSceneFixedState)
         put(state, shadowOf(reg), value);
     const auto& form = draw.form;
@@ -817,7 +938,7 @@ void family()
     }
     const auto& registration = sceneRegistration();
     UNSCOPED_INFO("the scene family is registered last");
-    REQUIRE((NativeDrawFamilyRegistry().back().option == registration.option && registration.name == "scene catalog"));
+    REQUIRE((NativeDrawFamilyRegistry().back().directory == registration.directory && registration.name == "scene catalog"));
     std::cout << "Scene family: built, foreign, no-PS, no-VS and unknown-PS draws\n";
 }
 
@@ -1093,6 +1214,14 @@ void builder()
             store(in.state, shadowOf(reg), value);
         };
     };
+    {
+        auto alwaysTest = base;
+        at(0x2200, 0x24F00772)(alwaysTest);
+        SceneDrawRecipe recipe;
+        std::string     reason;
+        UNSCOPED_INFO("an Always depth test without writes builds: " + reason);
+        REQUIRE(BuildSceneDrawRecipe(alwaysTest, *catalog, recipe, reason));
+    }
     refused("a depth control outside the table", at(0x2200, 0x24F00716), "scene_depth_control: 0x24f00716");
     refused("a blend outside the table", at(0x2201, 0x07010701), "scene_blend_control: 0x7010701");
     refused("front-face culling", at(0x2205, 0x18001), "scene_raster_control: 0x18001");
@@ -1187,8 +1316,8 @@ void builder()
                 in.state[0x2ABE] |= 0x40;
             },
             "scene_conditional_or_recorded_shader");
-    // Inside the Z prepass bracket a depth-tested, depth-writing draw without
-    // blending or stencil builds as its color pass; anything else names why.
+    // Inside the Z prepass bracket a depth-tested draw without blending or
+    // stencil builds as its color pass; anything else names why.
     const auto zpass = [](std::uint32_t depth, std::uint32_t blend, std::uint8_t variant = 0)
     {
         return [=](IndexedBufferDrawInputs& in)
@@ -1199,7 +1328,7 @@ void builder()
             store(in.state, shadowOf(0x2201), blend);
         };
     };
-    for (const auto depth : { 0x24F00736U, 0x24F00776U })
+    for (const auto depth : { 0x24F00736U, 0x24F00776U, 0x24F00732U })
     {
         auto bracketed = base;
         zpass(depth, 0x00010001)(bracketed);
@@ -1208,8 +1337,16 @@ void builder()
         UNSCOPED_INFO(std::format("a Z prepass draw with depth {:#x} builds: ", depth) + reason);
         REQUIRE(BuildSceneDrawRecipe(bracketed, *catalog, recipe, reason));
     }
+    {
+        auto bracketed = base;
+        zpass(0x24F00732, 0x01060106)(bracketed);
+        SceneDrawRecipe recipe;
+        std::string     reason;
+        UNSCOPED_INFO("a blended Z prepass draw without depth writes builds: " + reason);
+        REQUIRE(BuildSceneDrawRecipe(bracketed, *catalog, recipe, reason));
+    }
     refused("a Z prepass LESS compare", zpass(0x24F00716, 0x00010001), "scene_conditional_or_recorded_shader: zpass depth 0x24f00716");
-    refused("a Z prepass draw without depth writes", zpass(0x24F00732, 0x00010001), "scene_conditional_or_recorded_shader: zpass depth 0x24f00732");
+    refused("a Z prepass draw without a depth test", zpass(0x24F00734, 0x00010001), "scene_conditional_or_recorded_shader: zpass depth 0x24f00734");
     refused("a Z prepass draw with stencil", zpass(0x24F00737, 0x00010001), "scene_conditional_or_recorded_shader: zpass depth 0x24f00737");
     refused("a blended Z prepass draw", zpass(0x24F00736, 0x00010706), "scene_conditional_or_recorded_shader: zpass blend 0x10706");
     refused("a Z prepass GEQUAL compare", zpass(0x24F00766, 0x00010001), "scene_conditional_or_recorded_shader: zpass depth 0x24f00766");
@@ -1891,8 +2028,8 @@ void depthOnly()
         store(stale.state, shadowOf(0x2208), 4);
         store(stale.state, shadowOf(0x2180), 0x10110201);
         store(stale.state, shadowOf(0x2181), 8);
-        // The common captured dirty word of a depth-only draw.
-        store(stale.state, 20, 0x001A0000);
+        // The dirty bits (0x180000) the depth-only commit acts on.
+        store(stale.state, 20, 0x00180000);
         if (clearFormat)
         {
             store(stale.state, shadowOf(0x2001), 0x20000);
@@ -3631,13 +3768,13 @@ void buildCache()
     REQUIRE(swept(false));
     UNSCOPED_INFO("geometry unused between two sweeps is decoded again");
     REQUIRE(!swept(true));
-    SceneBuildCache unbudgeted{ catalog, 0 };
-    for (int pass = 0; pass < 2; ++pass)
-    {
-        UNSCOPED_INFO("a draw without a geometry budget decodes its geometry each time");
-        REQUIRE(!alike(inputs, unbudgeted, "a draw without a geometry budget").second.sharedVertexData);
-    }
-    std::cout << "Scene build cache: changed streams, indices and shaders, refreshed buffers and catalogs the cache does not hold build alike; only an unchanged stream buffer reuses geometry; swept and unbudgeted geometry decodes again\n";
+    // Counted bytes past the former 256 MiB keep the geometry: only the sweep drops it.
+    SceneBuildCache heavy{ catalog };
+    heavy.SeamGeometryBytes(std::size_t(256) << 20);
+    const auto heavyFirst = alike(inputs, heavy, "a draw beside 256 MiB of counted geometry").second.sharedVertexData;
+    UNSCOPED_INFO("geometry is kept beside 256 MiB of counted bytes");
+    REQUIRE((heavyFirst && heavy.GeometryBytes() > (std::size_t(256) << 20) && alike(inputs, heavy, "a repeated draw beside 256 MiB").second.sharedVertexData == heavyFirst));
+    std::cout << "Scene build cache: changed streams, indices and shaders, refreshed buffers and catalogs the cache does not hold build alike; only an unchanged stream buffer reuses geometry; swept geometry decodes again\n";
 }
 
 // Reused scratch builds must match fresh-thread builds, with or without cache.
@@ -3800,10 +3937,11015 @@ void shaderHits()
     std::cout << "Scene shader hits: digest hits compare no bytes, other digests validate again, byte hits validate changed DXIL again\n";
 }
 
+// Scene draws served from a corpus pack: stages the synthetic memory's own
+// words resolve to, with no catalog entry for any layout.
+
+// The same VS as the particle batch's layout, with 48-byte vertices that move
+// every attribute but the position.
+Pair wideLayout()
+{
+    Pair pair;
+    pair.stride   = 48;
+    pair.elements = { { 0, kFloat3, 0, 0, 57 }, { 12, kFloat2, 5, 0, 37 }, { 28, kBytes, 1, 0, 6 }, { 32, kFloat3, 5, 1, 57 } };
+    return pair;
+}
+
+// The synthetic VS writes r0 from every fetch, and the corpus draw refuses a
+// full fetch once r0.x (the vertex index) may have changed: its fetch templates,
+// in the code and in the shader object, write r1..rN instead.
+constexpr std::uint32_t kXyzw = 0x688;
+
+void applyTemplates(FakeMemory& memory)
+{
+    auto&       code     = memory.At(kVsResource, true).bytes;
+    auto&       header   = memory.At(kVs, false).bytes;
+    const auto& metadata = memory.At(kVs + 0x100 + 872, false).bytes;
+    for (std::uint32_t i = 0; i < word(metadata, 28); ++i)
+    {
+        const auto slot = word(metadata, 36 + i * 4) & 0xFFF;
+        for (const auto& [at, value] : { std::pair<std::size_t, std::uint32_t>{ 0, (1U << 19) | ((i + 1) << 12) }, { 4, kXyzw }, { 8, 0 } })
+        {
+            put(code, slot * 12 + at, value);
+            put(header, 68 + i * 12 + at, value);
+        }
+    }
+}
+
+// One VS literal record, c0 from four words in physical memory (header word 892).
+void addVertexTable(FakeMemory& memory)
+{
+    constexpr std::uint32_t kLiteral = kPsResource + 0x80000;
+    put(memory.At(kVs, false).bytes, 892, 0x200);
+    std::vector<std::uint8_t> table(36), literals(16);
+    put(table, 16, 16);
+    put(table, 20, 4);
+    put(table, 24, kLiteral - kVsResource);
+    memory.Add(kVs + 0x200 + 872, false, table);
+    for (std::uint32_t i = 0; i < 4; ++i)
+        put(literals, i * 4, 0x3F800000U + i);
+    memory.Add(kLiteral, true, literals);
+}
+
+// The second control-flow slot of the VS's first pair becomes a memory ALLOC.
+void addMemoryExport(FakeMemory& memory)
+{
+    put(memory.At(kVsResource, true).bytes, 8, 0xC6000000U);
+}
+
+FakeMemory corpusMemory(const Draw& draw)
+{
+    auto memory = memoryFor(draw);
+    applyTemplates(memory);
+    return memory;
+}
+
+struct ScenePackOptions
+{
+    // Extra [requirements] lines of the pixel stage.
+    std::string pixelRequirements;
+    std::string contract = std::string(kSceneFamilyContract);
+    // The pixel stage's texture slot, its zero-bias slots, and the vertex
+    // stage's texture list (a slot-16 entry without vertex_texture_fetch).
+    std::uint32_t pixelSlot      = 0;
+    std::string   zeroBiasSlots  = "[]";
+    std::string   vertexTextures = "[]";
+    // The VS holds a literal table (one float4) or a memory ALLOC.
+    bool table        = false;
+    bool memoryExport = false;
+    // The pixel stage's exported color targets.
+    std::string colorTargets = "[0]";
+    // The dimension the pixel stage declares for its texture slot.
+    std::string pixelDimension = "2d";
+    // The VS variants clip by user plane 0.
+    bool userClip = false;
+    // The pixel stage binds no texture.
+    bool textureless = false;
+};
+
+// Pack directories the test made, removed when the test ends.
+struct PackRoots
+{
+    std::vector<std::filesystem::path> roots;
+
+    ~PackRoots()
+    {
+        for (const auto& root : roots)
+        {
+            std::error_code ignored;
+            std::filesystem::remove_all(root, ignored);
+        }
+    }
+};
+
+PackRoots* gRoots = nullptr;
+
+// A pack of the synthetic pair's stages, from the words and metadata the
+// synthetic memory holds for `draw`: the VS resolves for every layout of its
+// elements.
+std::filesystem::path writeScenePack(const Draw& draw, const ScenePackOptions& options = {})
+{
+    auto memory = corpusMemory(draw);
+    if (options.table)
+        addVertexTable(memory);
+    if (options.memoryExport)
+        addMemoryExport(memory);
+    const auto vsCode   = memory.At(kVsResource, true).bytes;
+    const auto psCode   = memory.At(kPsResource, true).bytes;
+    const auto metadata = memory.At(kVs + 0x100 + 872, false).bytes;
+    const auto root     = corpus_fixture::freshRoot("scene-corpus");
+    if (gRoots)
+        gRoots->roots.push_back(root);
+
+    std::vector<std::uint32_t> header, records;
+    for (std::size_t i = 0; i < 9; ++i)
+        header.push_back(word(metadata, i * 4));
+    for (std::size_t i = 0; i < header[7]; ++i)
+        records.push_back(word(metadata, 36 + i * 4));
+    // The interpolator words of the VS, their one list, and the PS input registers.
+    std::vector<std::uint32_t> interpolators, inputRegisters;
+    std::string                lists;
+    for (std::uint32_t i = 0; i < draw.pair.psInputs; ++i)
+    {
+        interpolators.push_back(word(metadata, 36 + records.size() * 4 + i * 4));
+        lists += std::string(i ? ", " : "") + "[" + std::to_string(word(metadata, 36 + (records.size() + draw.pair.psInputs) * 4)) + "]";
+        inputRegisters.push_back((word(memory.At(kPs + 0x100 + 40, false).bytes, 32 + i * 4) >> 8) & 15);
+    }
+    std::string sites;
+    for (std::size_t i = 0; i < records.size(); ++i)
+        sites += std::string(i ? ", " : "") + "{ slot = " + std::to_string(records[i] & 0xFFF) + ", destination_register = " + std::to_string(i + 1) + ", mini_fetch = false, predicated = false, predicate_condition = false }";
+    const std::string reconstruction = "[reconstruction]\nheader = " + corpus_fixture::list(header) + "\nfield_words = []\nfetch_records = " + corpus_fixture::list(records) +
+                                       "\ninterpolators = " + corpus_fixture::list(interpolators) + "\nlinkage_lists = [" + lists + "]\n[reconstruction.definitions]\n" +
+                                       (options.table ? std::string("present = true\nheader = [0, 0, 0, 0]\ntrailing_words = []\nfloats = [{ register = 0, values = [1065353216, 1065353217, 1065353218, 1065353219] }]\nint4 = []\n")
+                                                      : std::string("present = false\nheader = [0, 0, 0, 0]\ntrailing_words = []\nfloats = []\nint4 = []\n"));
+
+    const auto        vsCodeDigest = corpus_fixture::putObject(root, vsCode, ".ucode.be.bin");
+    const auto        psCodeDigest = corpus_fixture::putObject(root, psCode, ".ucode.be.bin");
+    const std::string clip         = options.userClip ? "user_clip_plane = true\n" : "";
+    const auto        vsBody       = corpus_fixture::putObject(root, corpus_fixture::textBytes("SVS0"), ".dxil");
+    const auto        psBody       = corpus_fixture::putObject(root, corpus_fixture::textBytes("SPS0"), ".dxil");
+    const std::string identity     = "schema_version = 1\ncontainer_sha256 = \"" + std::string(64, '1') + "\"\ntranslation_sha256 = \"" + std::string(64, '2') + "\"\n";
+    const std::string bindings     = options.textureless ? std::string("texture_bindings = []\n") : "texture_bindings = [{ slot = " + std::to_string(options.pixelSlot) + ", descriptor_index = 0, dimension = \"" + options.pixelDimension + "\" }]\n";
+    corpus_fixture::writeText(root / "stages" / "vs-main" / "stage.toml",
+                              identity + "id = \"vs-main\"\nstage = \"vs\"\nword_sha256 = \"" + IndexedBufferMicrocodeWordDigest(vsCode) + "\"\ncode_sha256 = \"" + vsCodeDigest +
+                                  "\"\n[[variants]]\ndxil = \"" + vsBody + "\"\n" + clip + (options.vertexTextures == "[]" ? bindings + (options.textureless ? std::string() : "[[variants]]\ndxil = \"" + vsBody + "\"\n" + clip + "texture_bindings = []\n") : std::string("texture_bindings = [{ slot = 16, descriptor_index = 0, dimension = \"2d\" }]\n")) +
+                                  "[requirements]\nuses_loops = false\ntextures = " + options.vertexTextures + "\nzero_descriptor_bias_slots = []\nvertex_texture_fetch = false\nfetch_destination_registers = [1, 2, 3, 4]\n"
+                                                                                                               "fetch_sites = [" +
+                                  sites + "]\nexport_sites = []\n" + reconstruction);
+    corpus_fixture::writeText(root / "stages" / "ps-tex" / "stage.toml",
+                              identity + "id = \"ps-tex\"\nstage = \"ps\"\nword_sha256 = \"" + IndexedBufferMicrocodeWordDigest(psCode) + "\"\ncode_sha256 = \"" + psCodeDigest +
+                                  "\"\n[[variants]]\ndxil = \"" + psBody + "\"\ncentroid_inputs = []\n" + bindings +
+                                  "[requirements]\nuses_loops = false\ntextures = " + (options.textureless ? std::string("[]") : "[{ slot = " + std::to_string(options.pixelSlot) + ", dimension = \"" + options.pixelDimension + "\" }]") + "\nzero_descriptor_bias_slots = " + options.zeroBiasSlots + "\n" + options.pixelRequirements +
+                                  "inputs = " + corpus_fixture::list(inputRegisters) + "\ncolor_targets = " + options.colorTargets + "\ndepth = false\nalpha_test_applicable = true\nsupported_alpha_functions = [4, 6]\n");
+    corpus_fixture::writeText(root / "scene" / "family.toml", "schema_version = 1\nfamily = \"scene\"\ncontract = \"" + options.contract + "\"\nstages = [\"vs-main\", \"ps-tex\"]\n");
+    corpus_fixture::writeText(root / "pack.toml", corpus_fixture::packToml("[\"vs-main\", \"ps-tex\"]", "[\"scene\"]"));
+    return root;
+}
+
+std::shared_ptr<NativeCorpusPack> loadScenePack(const std::filesystem::path& root)
+{
+    auto                    pack = std::make_shared<NativeCorpusPack>();
+    NativeCorpusPackOptions options;
+    options.prepareVertex = &PrepareCorpusVertexStage;
+    std::string error;
+    const bool  loaded = LoadNativeCorpusPack(root, *pack, error, options);
+    UNSCOPED_INFO(std::string("the scene pack loads: ") + error);
+    REQUIRE(loaded);
+    return pack;
+}
+
+NativeDrawFamily admitScene(std::shared_ptr<const NativeCorpusPack> pack, FakeMemory& memory)
+{
+    NativeDrawFamily family;
+    std::string      summary, error;
+    UNSCOPED_INFO(std::string("the scene family admits from the pack: ") + error);
+    REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(std::move(pack), readerFor(memory), family, summary, error)));
+    return family;
+}
+
+// A pack's draws through the scene build cache build as without it, with the
+// same refusals; only an unchanged stream buffer of equal attributes, index
+// controls and index bytes shares decoded geometry, and no literal record,
+// refusal or other pack's draw leaks into the next build.
+void packBuildCache()
+{
+    Draw wideDraw, particleDraw;
+    wideDraw.pair       = wideLayout();
+    particleDraw.pair   = particlePair();
+    const auto  pack    = loadScenePack(writeScenePack(particleDraw));
+    const auto& family  = *pack->FindFamily("scene");
+    const auto  shaders = SceneCorpusPixelShaders(*pack, family);
+    const auto  shared  = [](const GuestBytes& bytes)
+    {
+        return GuestBytes::Shared(std::make_shared<const std::vector<std::uint8_t>>(std::vector<std::uint8_t>(bytes)));
+    };
+    const auto read = [&](FakeMemory& memory, std::span<const IndexedBufferPixelShader> of)
+    {
+        auto                 inputs = readScene(memory, of);
+        CorpusVertexIdentity identity;
+        std::string          error;
+        UNSCOPED_INFO("the identity reads: " + error);
+        REQUIRE(ReadCorpusVertexIdentity(kG, readerFor(memory), identity, error));
+        inputs.streamBytes[0] = shared(inputs.streamBytes[0]);
+        return std::pair{ std::move(inputs), std::move(identity) };
+    };
+    const auto alikeIn = [&](const std::shared_ptr<const NativeCorpusPack>& from, const IndexedBufferDrawInputs& inputs, const CorpusVertexIdentity& identity, SceneBuildCache& cache, const std::string& what)
+    {
+        const auto&            of = *from->FindFamily("scene");
+        NativeDrawReplayRecipe reference, cached;
+        std::string            referenceDetail, cachedDetail;
+        const bool             ok       = BuildSceneCorpusDraw(inputs, identity, *from, of, reference, referenceDetail);
+        const bool             cachedOk = BuildSceneCorpusDraw(inputs, identity, *from, of, cached, cachedDetail, nullptr, &cache);
+        UNSCOPED_INFO(what + " builds alike through the build cache: " + referenceDetail + " | " + cachedDetail);
+        REQUIRE((ok == cachedOk && referenceDetail == cachedDetail && (!ok || recipeBytes(reference) == recipeBytes(cached))));
+        UNSCOPED_INFO(what + " owns its payloads without the cache");
+        REQUIRE((!ok || (!reference.sharedVertexData && !reference.sharedIndices)));
+        return std::pair{ ok, std::move(cached) };
+    };
+    const auto alike = [&](const IndexedBufferDrawInputs& inputs, const CorpusVertexIdentity& identity, SceneBuildCache& cache, const std::string& what)
+    {
+        return alikeIn(pack, inputs, identity, cache, what);
+    };
+
+    auto wideMemory         = corpusMemory(wideDraw);
+    auto [inputs, identity] = read(wideMemory, shaders);
+    SceneBuildCache cache{ std::shared_ptr<const SceneDrawCatalog>{} };
+    const auto [firstOk, first] = alike(inputs, identity, cache, "a new pack draw");
+    UNSCOPED_INFO("a new draw keeps its decoded geometry");
+    REQUIRE((firstOk && first.vertexData.empty() && first.sharedVertexData && first.indices.empty() && first.sharedIndices));
+    const auto [againOk, again] = alike(inputs, identity, cache, "a repeated pack draw");
+    UNSCOPED_INFO("a repeated draw shares the decoded geometry");
+    REQUIRE((againOk && again.sharedVertexData == first.sharedVertexData && again.sharedIndices == first.sharedIndices));
+
+    // The same bytes in a new buffer, other bytes, and a stream that is not retained.
+    auto renewed                        = inputs;
+    renewed.streamBytes[0]              = shared(inputs.streamBytes[0]);
+    const auto [renewedOk, renewedDraw] = alike(renewed, identity, cache, "the same stream bytes in a new buffer");
+    UNSCOPED_INFO("the same bytes in a new buffer decode again, then share their own decode");
+    REQUIRE((renewedOk && renewedDraw.sharedVertexData && renewedDraw.sharedVertexData != first.sharedVertexData &&
+             alike(renewed, identity, cache, "the new buffer again").second.sharedVertexData == renewedDraw.sharedVertexData));
+    auto stale = inputs;
+    {
+        std::vector<std::uint8_t> bytes = inputs.streamBytes[0];
+        bytes[3] ^= 1;
+        stale.streamBytes[0] = GuestBytes::Shared(std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes)));
+    }
+    const auto [staleOk, staleDraw] = alike(stale, identity, cache, "a changed stream");
+    UNSCOPED_INFO("a changed stream decodes its own geometry");
+    REQUIRE((staleOk && staleDraw.sharedVertexData != first.sharedVertexData && !std::ranges::equal(staleDraw.vertexBytes(), first.vertexBytes())));
+    auto owned                      = inputs;
+    owned.streamBytes[0]            = GuestBytes(std::vector<std::uint8_t>(inputs.streamBytes[0].begin(), inputs.streamBytes[0].end()));
+    const auto [ownedOk, ownedDraw] = alike(owned, identity, cache, "a stream that is not retained");
+    UNSCOPED_INFO("a stream that is not retained builds with its own geometry");
+    REQUIRE((ownedOk && !ownedDraw.sharedVertexData));
+
+    // Index bytes, and each index control.
+    auto  rewound      = inputs;
+    auto* rewoundBytes = rewound.indexBytes.MutableData();
+    std::swap(rewoundBytes[0], rewoundBytes[2]);
+    std::swap(rewoundBytes[1], rewoundBytes[3]);
+    const auto [rewoundOk, rewoundDraw] = alike(rewound, identity, cache, "changed indices");
+    UNSCOPED_INFO("changed indices decode their own triangles");
+    REQUIRE((rewoundOk && rewoundDraw.sharedIndices != first.sharedIndices && !std::ranges::equal(rewoundDraw.indexSpan(), first.indexSpan())));
+    // A control the scene refuses changed is refused alike; one it builds never shares.
+    std::size_t controlsBuilt = 0;
+    for (const auto& [name, edit] : { std::pair<const char*, std::function<void(IndexedBufferDrawInputs&)>>{ "index count", [](IndexedBufferDrawInputs& in)
+                                                                                                             {
+                                                                                                                 in.indexCount -= 3;
+                                                                                                             } },
+                                      { "index endian", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            in.indexEndian ^= 1;
+                                        } },
+                                      { "index format", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            in.indexFormat ^= 1;
+                                        } },
+                                      { "primitive", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            in.primitive = in.primitive == 4 ? 5 : 4;
+                                        } },
+                                      { "register 0x2100", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x28CC, word(in.state, 0x28CC) ^ 1);
+                                        } },
+                                      { "register 0x2101", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x28CC + 4, word(in.state, 0x28CC + 4) ^ 1);
+                                        } },
+                                      { "register 0x2102", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x28CC + 8, word(in.state, 0x28CC + 8) ^ 1);
+                                        } },
+                                      { "register 0x2103", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x28CC + 12, word(in.state, 0x28CC + 12) ^ 1);
+                                        } },
+                                      { "register 0x2205", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x2934 + 20, word(in.state, 0x2934 + 20) ^ 1);
+                                        } } })
+    {
+        auto changed = inputs;
+        edit(changed);
+        const auto [changedOk, changedDraw] = alike(changed, identity, cache, name);
+        UNSCOPED_INFO(std::string("a changed ") + name + " never reuses the first draw's geometry");
+        REQUIRE((!changedOk || changedDraw.sharedIndices != first.sharedIndices));
+        controlsBuilt += changedOk;
+    }
+    UNSCOPED_INFO("a control the scene accepts changed was built");
+    REQUIRE(controlsBuilt > 0);
+
+    // The stream's address and the attributes.
+    auto moved                      = inputs;
+    moved.streamFetches[0][0]       = inputs.streamFetches[0][0] + 0x100;
+    const auto [movedOk, movedDraw] = alike(moved, identity, cache, "a stream at another address");
+    UNSCOPED_INFO("a stream at another address decodes again");
+    REQUIRE((!movedOk || movedDraw.sharedVertexData != first.sharedVertexData));
+    auto particleMemory                     = corpusMemory(particleDraw);
+    auto [particleInputs, particleIdentity] = read(particleMemory, shaders);
+    particleInputs.streamBytes[0]           = inputs.streamBytes[0];
+    particleInputs.streamFetches[0]         = inputs.streamFetches[0];
+    const auto [layoutOk, layoutDraw]       = alike(particleInputs, particleIdentity, cache, "another layout of the same stream buffer");
+    UNSCOPED_INFO("another layout of the same buffer decodes its own attributes");
+    REQUIRE((layoutOk && layoutDraw.sharedVertexData != first.sharedVertexData && !std::ranges::equal(layoutDraw.vertexBytes(), first.vertexBytes())));
+    UNSCOPED_INFO("the first draw after the others still shares its geometry");
+    REQUIRE(alike(inputs, identity, cache, "the first draw after others").second.sharedVertexData == first.sharedVertexData);
+
+    // Refusals before and inside the cached build, then the first draw again.
+    auto staleIdentity = identity;
+    staleIdentity.vertexMetadata[0] ^= 1;
+    UNSCOPED_INFO("a stale identity is refused alike");
+    REQUIRE(!alike(inputs, staleIdentity, cache, "a stale identity").first);
+    auto badTexture = inputs;
+    badTexture.textureFetches[0][0] ^= 1;
+    UNSCOPED_INFO("a texture fetch that disagrees with the shadow is refused alike");
+    REQUIRE(!alike(badTexture, identity, cache, "a mismatched texture fetch").first);
+    UNSCOPED_INFO("a draw after refusals shares its geometry");
+    REQUIRE(alike(inputs, identity, cache, "the first draw after refusals").second.sharedVertexData == first.sharedVertexData);
+
+    // The literal records of one build do not reach the next: the guard reads c0.x.
+    {
+        const auto guarded                    = loadScenePack(writeScenePack(wideDraw, { "effective_ps_c0_x_bits = 1069547520\n" }));
+        auto       memory                     = corpusMemory(wideDraw);
+        auto [guardedInputs, guardedIdentity] = read(memory, SceneCorpusPixelShaders(*guarded, *guarded->FindFamily("scene")));
+        SceneBuildCache literals{ std::shared_ptr<const SceneDrawCatalog>{} };
+        for (const auto& [name, records, built] : { std::tuple<const char*, std::vector<std::pair<std::uint32_t, std::uint32_t>>, bool>{ "no literal", {}, false },
+                                                    { "the guarded literal", { { 0x4400, 0x3FC00000 } }, true },
+                                                    // 0x4780..0x47FF is outside the guest fill (0x4000..0x477F) but inside the literal range.
+                                                    { "a literal at the top of the range", { { 0x4400, 0x3FC00000 }, { 0x47F0, 0x12345678 } }, true },
+                                                    { "the guarded literal after the top one", { { 0x4400, 0x3FC00000 } }, true },
+                                                    { "no literal again", {}, false },
+                                                    { "another literal", { { 0x4400, 0x3F800000 } }, false },
+                                                    { "the guarded literal again", { { 0x4400, 0x3FC00000 } }, true } })
+        {
+            guardedInputs.pixelLiteralRegisters = records;
+            UNSCOPED_INFO(std::string(name) + " is built or refused as without the cache");
+            REQUIRE(alikeIn(guarded, guardedInputs, guardedIdentity, literals, name).first == built);
+        }
+    }
+    // Another cache serves another pack: nothing is shared.
+    {
+        SceneBuildCache other{ std::shared_ptr<const SceneDrawCatalog>{} };
+        UNSCOPED_INFO("another cache decodes its own geometry");
+        REQUIRE(alike(inputs, identity, other, "a draw in another cache").second.sharedVertexData != first.sharedVertexData);
+    }
+
+    // Geometry no build used between two sweeps is decoded again.
+    const auto swept = [&](bool sweep)
+    {
+        SceneBuildCache sweeping{ std::shared_ptr<const SceneDrawCatalog>{} };
+        const auto      before = alike(inputs, identity, sweeping, "a draw before the sweeps").second.sharedVertexData;
+        for (std::size_t i = 0; i < (sweep ? 2 * SceneBuildCache::kSweepBuilds : SceneBuildCache::kSweepBuilds / 2); ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("another draw builds: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(stale, identity, *pack, family, recipe, detail, nullptr, &sweeping));
+        }
+        const auto after = alike(inputs, identity, sweeping, "a draw after other draws").second.sharedVertexData;
+        return before && after && before == after;
+    };
+    UNSCOPED_INFO("geometry used before a sweep is kept");
+    REQUIRE(swept(false));
+    UNSCOPED_INFO("geometry unused between two sweeps is decoded again");
+    REQUIRE(!swept(true));
+    // A template that is served again in every sweep period keeps its geometry through any number of sweeps.
+    {
+        SceneBuildCache hitting{ std::shared_ptr<const SceneDrawCatalog>{} };
+        const auto      before = alike(inputs, identity, hitting, "a draw before the sweeps").second.sharedVertexData;
+        for (std::size_t i = 0; i < 3 * SceneBuildCache::kSweepBuilds; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("the same draw builds again: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(inputs, identity, *pack, family, recipe, detail, nullptr, &hitting));
+        }
+        const auto after = alike(inputs, identity, hitting, "a draw after the same draw's hits").second.sharedVertexData;
+        UNSCOPED_INFO("geometry the template's hits mark used survives every sweep");
+        REQUIRE((before && before == after));
+    }
+    // New geometry decoded between a template's hits leaves the template's own geometry in use through the sweeps.
+    {
+        SceneBuildCache mixed{ std::shared_ptr<const SceneDrawCatalog>{} };
+        const auto      before = alike(inputs, identity, mixed, "a draw before the sweeps").second.sharedVertexData;
+        for (std::size_t i = 0; i < 3 * SceneBuildCache::kSweepBuilds; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            auto                   draw = inputs;
+            if (i % 64 == 1)
+                draw.streamBytes[0] = shared(inputs.streamBytes[0]);
+            UNSCOPED_INFO("a draw builds between the template's hits: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(draw, identity, *pack, family, recipe, detail, nullptr, &mixed));
+            if (i % 64 == 1)
+            {
+                UNSCOPED_INFO("a new buffer decodes new geometry");
+                REQUIRE((recipe.sharedVertexData && recipe.sharedVertexData != before));
+            }
+        }
+        const auto after = alike(inputs, identity, mixed, "a draw after the mixed builds").second.sharedVertexData;
+        UNSCOPED_INFO("geometry the template's hits mark used survives the sweeps while other geometry is added");
+        REQUIRE((before && before == after));
+    }
+    // Counted bytes past the former 256 MiB keep the geometry too.
+    SceneBuildCache heavy{ std::shared_ptr<const SceneDrawCatalog>{} };
+    heavy.SeamGeometryBytes(std::size_t(256) << 20);
+    const auto heavyFirst = alike(inputs, identity, heavy, "a draw beside 256 MiB of counted geometry").second.sharedVertexData;
+    UNSCOPED_INFO("geometry is kept beside 256 MiB of counted bytes");
+    REQUIRE((heavyFirst && heavy.GeometryBytes() > (std::size_t(256) << 20) && alike(inputs, identity, heavy, "a repeated draw beside 256 MiB").second.sharedVertexData == heavyFirst));
+    std::cout << "Scene pack build cache: pack draws build alike through the cache; only an unchanged stream buffer, layout, controls and indices reuse geometry; literals and refusals do not leak\n";
+}
+
+// A pack's color draw that differs from an earlier one only in its float shader
+// constants is answered from that draw's template, equal to a fresh build; any
+// other changed input builds fresh, and a refused draw is never kept.
+void packDrawMemo()
+{
+    Draw wideDraw, particleDraw;
+    wideDraw.pair      = wideLayout();
+    particleDraw.pair  = particlePair();
+    const auto  pack   = loadScenePack(writeScenePack(particleDraw));
+    const auto& family = *pack->FindFamily("scene");
+    const auto  shared = [](const GuestBytes& bytes)
+    {
+        return GuestBytes::Shared(std::make_shared<const std::vector<std::uint8_t>>(std::vector<std::uint8_t>(bytes)));
+    };
+    const auto read = [&](const std::shared_ptr<NativeCorpusPack>& from, const Draw& draw)
+    {
+        auto            memory = corpusMemory(draw);
+        ShadowReadScope scope;
+        auto            inputs = readScene(memory, SceneCorpusPixelShaders(*from, *from->FindFamily("scene")));
+        inputs.shadowReads     = keepReads(scope.Reads());
+        CorpusVertexIdentity identity;
+        std::string          error;
+        UNSCOPED_INFO("the identity reads: " + error);
+        REQUIRE(ReadCorpusVertexIdentity(kG, readerFor(memory), identity, error));
+        inputs.streamBytes[0] = shared(inputs.streamBytes[0]);
+        for (std::size_t slot = 0; slot < inputs.textureFetches.size(); ++slot)
+        {
+            inputs.textureBaseBytes[slot] = shared(inputs.textureBaseBytes[slot]);
+            if (!inputs.textureMipBytes[slot].empty())
+                inputs.textureMipBytes[slot] = shared(inputs.textureMipBytes[slot]);
+        }
+        if (!inputs.indexBytes.empty())
+            inputs.indexBytes = shared(inputs.indexBytes);
+        return std::pair{ std::move(inputs), std::move(identity) };
+    };
+
+    struct Outcome
+    {
+        bool                   ok   = false;
+        std::uint64_t          hits = 0, misses = 0, stores = 0, disqualified = 0, firstSightings = 0;
+        NativeDrawReplayRecipe recipe;
+    };
+
+    // The memo's answer, which must be the fresh build's, and what it counted.
+    const auto build = [&](const std::shared_ptr<NativeCorpusPack>& from, SceneBuildCache& cache, const IndexedBufferDrawInputs& inputs, const CorpusVertexIdentity& identity, const std::string& what)
+    {
+        const auto&            of = *from->FindFamily("scene");
+        NativeDrawReplayRecipe reference;
+        std::string            referenceDetail, detail;
+        const bool             referenceOk = BuildSceneCorpusDraw(inputs, identity, *from, of, reference, referenceDetail);
+        const auto             before      = cache.DrawMemoCounters();
+        Outcome                outcome;
+        outcome.ok             = BuildSceneCorpusDraw(inputs, identity, *from, of, outcome.recipe, detail, nullptr, &cache);
+        const auto after       = cache.DrawMemoCounters();
+        outcome.hits           = after.hits - before.hits;
+        outcome.misses         = after.misses - before.misses;
+        outcome.stores         = after.stores - before.stores;
+        outcome.disqualified   = after.disqualified - before.disqualified;
+        outcome.firstSightings = after.firstSightings - before.firstSightings;
+        UNSCOPED_INFO(what + " builds as without the memo: " + referenceDetail + " | " + detail);
+        REQUIRE((outcome.ok == referenceOk && detail == referenceDetail && (!outcome.ok || fullRecipeBytes(outcome.recipe) == fullRecipeBytes(reference))));
+        UNSCOPED_INFO(what + " is counted once");
+        REQUIRE(outcome.hits + outcome.misses <= 1);
+        return outcome;
+    };
+    const auto built = [&](SceneBuildCache& cache, const IndexedBufferDrawInputs& inputs, const CorpusVertexIdentity& identity, const std::string& what)
+    {
+        return build(pack, cache, inputs, identity, what);
+    };
+
+    auto [inputs, identity] = read(pack, wideDraw);
+    SceneBuildCache cache{ std::shared_ptr<const SceneDrawCatalog>{} };
+    cache.SetDrawMemoAdmission(false);
+    UNSCOPED_INFO("the memo is on by default and starts empty");
+    REQUIRE((cache.DrawMemoBytes() == 0 && cache.DrawMemoCounters().stores == 0));
+    const auto first = built(cache, inputs, identity, "a new draw");
+    UNSCOPED_INFO("a new draw misses and is kept");
+    REQUIRE((first.ok && first.hits == 0 && first.misses == 1 && first.stores == 1 && cache.DrawMemoBytes() > 0));
+    const auto again = built(cache, inputs, identity, "a repeated draw");
+    UNSCOPED_INFO("a repeated draw hits and shares the first draw's payloads");
+    REQUIRE((again.ok && again.hits == 1 && again.misses == 0 && again.stores == 0 && again.recipe.sharedVertexData == first.recipe.sharedVertexData && again.recipe.sharedIndices == first.recipe.sharedIndices));
+
+    // The float constants are the shadow's vertex c0..c255 and pixel c0..c223 alone.
+    {
+        auto changed = inputs;
+        for (const std::size_t offset : { std::size_t(0x780), std::size_t(0x784), std::size_t(0x1780 - 4), std::size_t(0x1780), std::size_t(0x1784), std::size_t(0x2580 - 4) })
+            put(changed.state, offset, word(changed.state, offset) ^ 0x3F800001U);
+        const auto hit = built(cache, changed, identity, "a draw with other constants");
+        UNSCOPED_INFO("a draw that differs in its constants alone hits and carries them");
+        REQUIRE((hit.ok && hit.hits == 1 && hit.stores == 0 && hit.recipe.vertexConstants != first.recipe.vertexConstants && hit.recipe.pixelConstants != first.recipe.pixelConstants &&
+                 std::ranges::equal(hit.recipe.vertexBytes(), first.recipe.vertexBytes())));
+        // A word beside the constants is keyed when the build read it: stream 0's fetch
+        // constant just below them is, the word just above them is not.
+        UNSCOPED_INFO("the words beside the constants are as the build read them");
+        REQUIRE((inputs.shadowReads->Has(0x77C) && !inputs.shadowReads->Has(0x2580)));
+        {
+            auto edge = inputs;
+            put(edge.state, 0x77C, word(edge.state, 0x77C) ^ 1U);
+            const auto beside = built(cache, edge, identity, "a draw with the word below the constants changed");
+            UNSCOPED_INFO("a word the build read beside the constants is keyed");
+            REQUIRE((beside.hits == 0 && beside.stores == std::uint64_t(beside.ok)));
+            UNSCOPED_INFO("a word below the constants changed was built");
+            REQUIRE(beside.ok);
+            auto above = inputs;
+            put(above.state, 0x2580, word(above.state, 0x2580) ^ 1U);
+            const auto unread = built(cache, above, identity, "a draw with the word above the constants changed");
+            UNSCOPED_INFO("a word no build read beside the constants is not keyed");
+            REQUIRE((unread.ok && unread.hits == 1 && unread.stores == 0 && fullRecipeBytes(unread.recipe) == fullRecipeBytes(first.recipe)));
+        }
+    }
+
+    // The words no build reads are not keyed: the first, a middle and the last of each range.
+    std::vector<std::size_t> unread;
+    for (const auto& range : kExpectedUnreadWords)
+        for (const std::size_t offset : { range.begin, (range.begin + range.end) / 8 * 4, range.end - 4 })
+            unread.push_back(offset);
+    REQUIRE(!unread.empty());
+    for (const std::size_t offset : unread)
+    {
+        UNSCOPED_INFO(std::format("the build does not read {:#x}", offset));
+        REQUIRE(!inputs.shadowReads->Has(offset));
+        auto changed = inputs;
+        put(changed.state, offset, word(changed.state, offset) ^ 0x5A5A5A5AU);
+        const auto hit = built(cache, changed, identity, "a draw with another volatile word");
+        UNSCOPED_INFO("a draw that differs in a volatile word alone hits");
+        REQUIRE((hit.ok && hit.hits == 1 && hit.stores == 0 && fullRecipeBytes(hit.recipe) == fullRecipeBytes(first.recipe)));
+    }
+
+    // Inputs whose reads nothing tracked are keyed on every word but the refreshed ones.
+    {
+        SceneBuildCache untrackedCache{ std::shared_ptr<const SceneDrawCatalog>{} };
+        untrackedCache.SetDrawMemoAdmission(false);
+        auto untracked        = inputs;
+        untracked.shadowReads = nullptr;
+        REQUIRE(built(untrackedCache, untracked, identity, "an untracked draw").stores == 1);
+        for (const std::size_t offset : { std::size_t(0x0), std::size_t(0x2A9C), std::size_t(0x2830) })
+        {
+            auto changed = untracked;
+            put(changed.state, offset, word(changed.state, offset) ^ 0x5A5A5A5AU);
+            const auto miss = built(untrackedCache, changed, identity, "an untracked draw with another word");
+            UNSCOPED_INFO("a draw whose reads were not tracked is keyed on every word");
+            REQUIRE((miss.ok && miss.hits == 0 && miss.stores == 1));
+        }
+        auto constants = untracked;
+        put(constants.state, 0x784, word(constants.state, 0x784) ^ 0x3F800001U);
+        UNSCOPED_INFO("an untracked draw still takes its constants from the draw");
+        REQUIRE(built(untrackedCache, constants, identity, "an untracked draw with other constants").hits == 1);
+    }
+
+    // A resolved texture's frame id is patched into a hit; its layout and swizzle are keyed.
+    {
+        REQUIRE(!first.recipe.textures.empty());
+        const auto&           texture = first.recipe.textures[0];
+        NativeResolvedTexture resolved;
+        resolved.layout         = { texture.width, texture.height, texture.format, 1, texture.dimension };
+        resolved.frameTextureId = 41;
+        auto resolvedInputs     = inputs;
+        resolvedInputs.textureResolved.resize(resolvedInputs.textureFetches.size());
+        resolvedInputs.textureResolved[0] = resolved;
+        const auto stored                 = built(cache, resolvedInputs, identity, "a draw with a resolved texture");
+        UNSCOPED_INFO("a draw with a resolved texture misses and is kept with its frame id");
+        REQUIRE((stored.ok && stored.hits == 0 && stored.stores == 1 && stored.recipe.textures[0].frameTextureId == 41));
+        resolvedInputs.textureResolved[0]->frameTextureId = 42;
+        const auto patched                                = built(cache, resolvedInputs, identity, "a draw with another frame id");
+        UNSCOPED_INFO("a draw with another frame id hits and carries its own");
+        REQUIRE((patched.ok && patched.hits == 1 && patched.recipe.textures[0].frameTextureId == 42));
+        resolvedInputs.textureResolved[0]->layout.width ^= 1;
+        const auto layout = built(cache, resolvedInputs, identity, "a draw with another resolved layout");
+        UNSCOPED_INFO("a draw with another resolved layout misses");
+        REQUIRE((layout.hits == 0 && layout.stores == std::uint64_t(layout.ok)));
+        resolvedInputs.textureResolved[0]->layout.width ^= 1;
+        resolvedInputs.textureResolved[0]->swizzle = { 2, 1, 0, 3 };
+        const auto swizzle                         = built(cache, resolvedInputs, identity, "a draw with another resolved swizzle");
+        UNSCOPED_INFO("a draw with another resolved swizzle misses");
+        REQUIRE((swizzle.hits == 0 && swizzle.stores == std::uint64_t(swizzle.ok)));
+    }
+
+    // A stage's literal records are keyed, and a hit overlays them on its own constants.
+    {
+        auto records                  = inputs;
+        records.pixelLiteralRegisters = { { 0x4410, 0x12345678 }, { 0x47F0, 0x9ABCDEF0 } };
+        const auto miss               = built(cache, records, identity, "a draw with literal records");
+        UNSCOPED_INFO("a draw with literal records misses");
+        REQUIRE((miss.ok && miss.hits == 0 && miss.stores == 1));
+        auto changed = records;
+        put(changed.state, 0x1780 + 8, 0x40490FDBU);
+        put(changed.state, 0x1780 + 64, 0x11111111U);
+        const auto    hit = built(cache, changed, identity, "a draw with literal records and other constants");
+        std::uint32_t low = 0, high = 0;
+        std::memcpy(&low, hit.recipe.pixelConstants.data() + 64, 4);
+        std::memcpy(&high, hit.recipe.pixelConstants.data() + 4032, 4);
+        UNSCOPED_INFO("a hit overlays the literal records on the constants");
+        REQUIRE((hit.ok && hit.hits == 1 && low == 0x12345678U && high == 0x9ABCDEF0U));
+    }
+
+    // Every other input the build reads is keyed.
+    const auto keyed = [&](const std::string& what, const std::function<void(IndexedBufferDrawInputs&, CorpusVertexIdentity&)>& edit, bool expectBuilt)
+    {
+        auto changed         = inputs;
+        auto changedIdentity = identity;
+        edit(changed, changedIdentity);
+        const auto miss = built(cache, changed, changedIdentity, what);
+        UNSCOPED_INFO(what + " misses");
+        REQUIRE((miss.hits == 0 && miss.misses == 1 && miss.stores == std::uint64_t(miss.ok)));
+        UNSCOPED_INFO(what + (expectBuilt ? " builds" : " is refused"));
+        REQUIRE(miss.ok == expectBuilt);
+    };
+    std::size_t controlsBuilt = 0;
+    for (const auto& [name, edit] : { std::pair<const char*, std::function<void(IndexedBufferDrawInputs&)>>{ "index count", [](IndexedBufferDrawInputs& in)
+                                                                                                             {
+                                                                                                                 in.indexCount -= 3;
+                                                                                                             } },
+                                      { "register 0x2100", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x28CC, word(in.state, 0x28CC) ^ 1);
+                                        } },
+                                      { "register 0x2103", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x28CC + 12, word(in.state, 0x28CC + 12) ^ 1);
+                                        } },
+                                      { "register 0x2205", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x2934 + 20, word(in.state, 0x2934 + 20) ^ 1);
+                                        } },
+                                      { "depth control", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            put(in.state, 0x2934, word(in.state, 0x2934) ^ 0x10);
+                                        } },
+                                      { "vertex fetch 95", [](IndexedBufferDrawInputs& in)
+                                        {
+                                            in.streamFetches[0][1] ^= 0x400;
+                                        } } })
+    {
+        auto changed = inputs;
+        edit(changed);
+        const auto miss = built(cache, changed, identity, name);
+        UNSCOPED_INFO(std::string("a changed ") + name + " misses");
+        REQUIRE((miss.hits == 0 && miss.stores == std::uint64_t(miss.ok)));
+        controlsBuilt += miss.ok;
+    }
+    UNSCOPED_INFO("a changed state word that the scene accepts was built");
+    REQUIRE(controlsBuilt > 0);
+    for (const std::uint32_t bit : { 1U << 1, 1U << 9, 1U << 20 })
+    {
+        auto changed = inputs;
+        changed.textureFetches[0][3] ^= bit;
+        put(changed.state, 0x480 + 12, word(changed.state, 0x480 + 12) ^ bit);
+        const auto miss = built(cache, changed, identity, "a changed texture fetch word");
+        UNSCOPED_INFO("a changed texture fetch word misses");
+        REQUIRE((miss.hits == 0 && miss.stores == std::uint64_t(miss.ok)));
+    }
+    keyed("a changed pixel shader", [](IndexedBufferDrawInputs& in, CorpusVertexIdentity&)
+          {
+              in.pixelCode[0] ^= 1;
+          },
+          false);
+    keyed("a changed vertex shader", [](IndexedBufferDrawInputs& in, CorpusVertexIdentity& id)
+          {
+              in.vertexCode[0] ^= 1;
+              id.vertexCode[0] ^= 1;
+          },
+          false);
+    keyed("a new buffer of the same stream bytes", [&](IndexedBufferDrawInputs& in, CorpusVertexIdentity&)
+          {
+              in.streamBytes[0] = shared(in.streamBytes[0]);
+          },
+          true);
+    keyed("other stream bytes", [&](IndexedBufferDrawInputs& in, CorpusVertexIdentity&)
+          {
+              std::vector<std::uint8_t> bytes = in.streamBytes[0];
+              bytes[3] ^= 1;
+              in.streamBytes[0] = GuestBytes::Shared(std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes)));
+          },
+          true);
+    keyed("other index bytes", [&](IndexedBufferDrawInputs& in, CorpusVertexIdentity&)
+          {
+              std::vector<std::uint8_t> bytes(indexBytes(in).begin(), indexBytes(in).end());
+              std::swap(bytes[0], bytes[2]);
+              std::swap(bytes[1], bytes[3]);
+              in.indices    = bytes;
+              in.indexBytes = GuestBytes::Shared(std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes)));
+          },
+          true);
+    keyed("a new buffer of the same texture bytes", [&](IndexedBufferDrawInputs& in, CorpusVertexIdentity&)
+          {
+              in.textureBaseBytes[0] = shared(in.textureBaseBytes[0]);
+          },
+          true);
+
+    // A draw the build refuses is never kept, and one that cannot be named builds alone.
+    {
+        auto bad = inputs;
+        bad.textureFetches[0][0] ^= 1;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const auto refused = built(cache, bad, identity, "a texture fetch that disagrees with the shadow");
+            UNSCOPED_INFO("a refused draw is a miss and is not kept");
+            REQUIRE((!refused.ok && refused.hits == 0 && refused.misses == 1 && refused.stores == 0));
+        }
+        auto stale = identity;
+        stale.vertexMetadata[0] ^= 1;
+        const auto mismatched = built(cache, inputs, stale, "a stale identity metadata");
+        UNSCOPED_INFO("a stale identity is a refused miss and is not kept");
+        REQUIRE((!mismatched.ok && mismatched.hits == 0 && mismatched.misses == 1 && mismatched.stores == 0));
+        stale = identity;
+        stale.vertexCode[0] ^= 1;
+        const auto uncounted = built(cache, inputs, stale, "a stale identity code");
+        UNSCOPED_INFO("an identity of other code is refused before the memo and counted as nothing");
+        REQUIRE((!uncounted.ok && uncounted.hits == 0 && uncounted.misses == 0 && uncounted.stores == 0 && uncounted.disqualified == 0));
+        auto owned           = inputs;
+        owned.streamBytes[0] = GuestBytes(std::vector<std::uint8_t>(inputs.streamBytes[0].begin(), inputs.streamBytes[0].end()));
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const auto alone = built(cache, owned, identity, "a stream that is not retained");
+            UNSCOPED_INFO("a stream that is not retained is built and not kept");
+            REQUIRE((alone.ok && alone.hits == 0 && alone.misses == 0 && alone.stores == 0 && alone.disqualified == 1));
+        }
+        auto ownedTexture                = inputs;
+        ownedTexture.textureBaseBytes[0] = GuestBytes(std::vector<std::uint8_t>(inputs.textureBaseBytes[0].begin(), inputs.textureBaseBytes[0].end()));
+        const auto alone                 = built(cache, ownedTexture, identity, "a texture that is not retained");
+        UNSCOPED_INFO("a texture that is not retained is built and not kept");
+        REQUIRE((alone.ok && alone.stores == 0 && alone.disqualified == 1));
+    }
+
+    // The pixel c0.x a stage requires is checked on every hit.
+    {
+        const auto guarded                    = loadScenePack(writeScenePack(wideDraw, { "effective_ps_c0_x_bits = 1069547520\n" }));
+        auto [guardedInputs, guardedIdentity] = read(guarded, wideDraw);
+        SceneBuildCache guards{ std::shared_ptr<const SceneDrawCatalog>{} };
+        guards.SetDrawMemoAdmission(false);
+        put(guardedInputs.state, 0x1780, 0x3FC00000U);
+        UNSCOPED_INFO("a draw that meets the c0.x guard builds and is kept");
+        REQUIRE(build(guarded, guards, guardedInputs, guardedIdentity, "a guarded draw").stores == 1);
+        auto other = guardedInputs;
+        put(other.state, 0x1780, 0x3F800000U);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const auto refused = build(guarded, guards, other, guardedIdentity, "a draw that misses the c0.x guard");
+            UNSCOPED_INFO("a draw that misses the c0.x guard is built fresh and refused, never served from the template");
+            REQUIRE((!refused.ok && refused.hits == 0 && refused.misses == 1 && refused.stores == 0));
+        }
+        auto changed = guardedInputs;
+        put(changed.state, 0x780 + 4, 0x40000000U);
+        UNSCOPED_INFO("a draw that meets the guard and differs in other constants hits");
+        REQUIRE(build(guarded, guards, changed, guardedIdentity, "a guarded draw with other constants").hits == 1);
+    }
+
+    // Verify mode builds every Nth hit fresh as well and finds no difference.
+    {
+        const auto baseline = cache.DrawMemoCounters();
+        cache.SetDrawMemoVerifyInterval(1);
+        auto changed = inputs;
+        put(changed.state, 0x780 + 40, 0x42280000U);
+        UNSCOPED_INFO("verify mode builds each hit fresh as well");
+        REQUIRE((built(cache, inputs, identity, "a verified repeat").hits == 1 && built(cache, changed, identity, "a verified change").hits == 1));
+        auto counters = cache.DrawMemoCounters();
+        REQUIRE((counters.hits - baseline.hits == 2 && counters.verified - baseline.verified == 2 && counters.mismatches == baseline.mismatches));
+        cache.SetDrawMemoVerifyInterval(2);
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(built(cache, inputs, identity, "an interval repeat").hits == 1);
+        counters = cache.DrawMemoCounters();
+        UNSCOPED_INFO("every second hit is verified");
+        REQUIRE((counters.hits - baseline.hits == 6 && counters.verified - baseline.verified == 4 && counters.mismatches == baseline.mismatches));
+        cache.SetDrawMemoVerifyInterval(0);
+        REQUIRE(built(cache, inputs, identity, "an unverified repeat").hits == 1);
+        UNSCOPED_INFO("a hit is not verified with the interval off");
+        REQUIRE(cache.DrawMemoCounters().verified - baseline.verified == 4);
+    }
+
+    // The off switch, and a budget that keeps nothing.
+    {
+        SceneBuildCache off{ std::shared_ptr<const SceneDrawCatalog>{} };
+        off.SetDrawMemoAdmission(false);
+        REQUIRE(built(off, inputs, identity, "a draw before the switch").stores == 1);
+        off.SetDrawMemo(false);
+        UNSCOPED_INFO("turning the memo off drops its templates");
+        REQUIRE(off.DrawMemoBytes() == 0);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const auto plain = built(off, inputs, identity, "a draw with the memo off");
+            UNSCOPED_INFO("a draw with the memo off is neither counted nor kept");
+            REQUIRE((plain.ok && plain.hits == 0 && plain.misses == 0 && plain.stores == 0 && off.DrawMemoBytes() == 0));
+        }
+        off.SetDrawMemo(true);
+        UNSCOPED_INFO("turning the memo on again keeps draws");
+        REQUIRE(built(off, inputs, identity, "a draw with the memo on again").stores == 1);
+
+        // No byte limit: with the memo counting 512 MiB already (a seam, not real stores), a draw is kept and hits.
+        constexpr std::size_t kHeld = std::size_t(512) << 20;
+        SceneBuildCache       full{ std::shared_ptr<const SceneDrawCatalog>{} };
+        full.SetDrawMemoAdmission(false);
+        full.SeamDrawMemoBytes(kHeld, 0);
+        const auto kept = built(full, inputs, identity, "a draw past 512 MiB of kept templates");
+        UNSCOPED_INFO("a template past 512 MiB is kept and counted");
+        REQUIRE((kept.ok && kept.stores == 1 && full.DrawMemoBytes() > kHeld && full.DrawMemoCounters().disqualified == 0));
+        UNSCOPED_INFO("and serves the next draw");
+        REQUIRE(built(full, inputs, identity, "the draw again").hits == 1);
+    }
+
+    // A hit keeps its geometry in use; a template no draw hit for three sweeps is dropped.
+    {
+        SceneBuildCache sweeping{ std::shared_ptr<const SceneDrawCatalog>{} };
+        sweeping.SetDrawMemoAdmission(false);
+        REQUIRE(built(sweeping, inputs, identity, "a draw before the sweeps").stores == 1);
+        for (std::size_t i = 0; i < 2 * SceneBuildCache::kSweepBuilds + 8; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("a repeated draw builds: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(inputs, identity, *pack, family, recipe, detail, nullptr, &sweeping));
+        }
+        UNSCOPED_INFO("a hit keeps the geometry its template was built from");
+        REQUIRE(sweeping.GeometryBytes() > 0);
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        REQUIRE(built(sweeping, other, identity, "another draw").stores == 1);
+        const auto both = sweeping.DrawMemoBytes();
+        for (std::size_t i = 0; i < SceneBuildCache::kDrawMemoIdleSweeps * SceneBuildCache::kSweepBuilds + 8; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("another draw repeats: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(other, identity, *pack, family, recipe, detail, nullptr, &sweeping));
+        }
+        UNSCOPED_INFO("the template no draw hit is evicted and the other kept");
+        REQUIRE((sweeping.DrawMemoCounters().evictions == 1 && sweeping.DrawMemoBytes() > 0 && sweeping.DrawMemoBytes() < both));
+        const auto rebuilt = built(sweeping, inputs, identity, "a draw after its template was evicted");
+        UNSCOPED_INFO("an evicted draw builds fresh and is kept again");
+        REQUIRE((rebuilt.ok && rebuilt.hits == 0 && rebuilt.misses == 1 && rebuilt.stores == 1));
+    }
+    // A longer idle life keeps a template past the default sweeps and drops it at its own count.
+    {
+        SceneBuildCache patient{ std::shared_ptr<const SceneDrawCatalog>{} };
+        patient.SetDrawMemoAdmission(false);
+        patient.SetDrawMemoIdleSweeps(SceneBuildCache::kDrawMemoIdleSweeps + 2);
+        REQUIRE(built(patient, inputs, identity, "a draw before the longer sweeps").stores == 1);
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        REQUIRE(built(patient, other, identity, "another draw").stores == 1);
+        const auto repeat = [&](std::size_t count)
+        {
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                NativeDrawReplayRecipe recipe;
+                std::string            detail;
+                UNSCOPED_INFO("another draw repeats: " + detail);
+                REQUIRE(BuildSceneCorpusDraw(other, identity, *pack, family, recipe, detail, nullptr, &patient));
+            }
+        };
+        repeat(SceneBuildCache::kDrawMemoIdleSweeps * SceneBuildCache::kSweepBuilds + 8);
+        UNSCOPED_INFO("the default idle count does not drop it");
+        REQUIRE(patient.DrawMemoCounters().evictions == 0);
+        const auto kept = built(patient, inputs, identity, "a draw unseen for the default sweeps");
+        UNSCOPED_INFO("the unseen draw is still served from its template");
+        REQUIRE((kept.ok && kept.hits == 1 && kept.stores == 0));
+        repeat((SceneBuildCache::kDrawMemoIdleSweeps + 2) * SceneBuildCache::kSweepBuilds + 8);
+        UNSCOPED_INFO("its own idle count drops it");
+        REQUIRE(patient.DrawMemoCounters().evictions == 1);
+        patient.SetDrawMemoIdleSweeps(0);
+        const auto again = built(patient, inputs, identity, "a draw after the default returns");
+        REQUIRE((again.ok && again.stores == 1));
+        repeat(SceneBuildCache::kDrawMemoIdleSweeps * SceneBuildCache::kSweepBuilds + 8);
+        UNSCOPED_INFO("zero restores the default idle count");
+        REQUIRE(patient.DrawMemoCounters().evictions == 2);
+    }
+    // A template a draw was served from lives the proven idle sweeps; one never served goes at the idle sweeps.
+    {
+        SceneBuildCache proving{ std::shared_ptr<const SceneDrawCatalog>{} };
+        proving.SetDrawMemoAdmission(false);
+        proving.SetDrawMemoProvenIdleSweeps(SceneBuildCache::kDrawMemoIdleSweeps + 1);
+        REQUIRE(built(proving, inputs, identity, "a draw to be served").stores == 1);
+        REQUIRE(built(proving, inputs, identity, "the draw served once").hits == 1);
+        auto unhit           = inputs;
+        unhit.streamBytes[0] = shared(inputs.streamBytes[0]);
+        REQUIRE(built(proving, unhit, identity, "a draw never served").stores == 1);
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        REQUIRE(built(proving, other, identity, "another draw").stores == 1);
+        const auto repeat = [&](std::size_t count)
+        {
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                NativeDrawReplayRecipe recipe;
+                std::string            detail;
+                UNSCOPED_INFO("another draw repeats: " + detail);
+                REQUIRE(BuildSceneCorpusDraw(other, identity, *pack, family, recipe, detail, nullptr, &proving));
+            }
+        };
+        repeat(SceneBuildCache::kDrawMemoIdleSweeps * SceneBuildCache::kSweepBuilds);
+        UNSCOPED_INFO("the template never served goes at the idle sweeps, the served one outlives them");
+        REQUIRE(proving.DrawMemoCounters().evictions == 1);
+        const auto again = built(proving, unhit, identity, "the unserved draw after its sweep");
+        REQUIRE((again.ok && again.hits == 0 && again.stores == 1));
+        const auto kept = built(proving, inputs, identity, "the served draw unseen for the idle sweeps");
+        UNSCOPED_INFO("the served draw is still served from its template");
+        REQUIRE((kept.ok && kept.hits == 1 && kept.stores == 0));
+        repeat(SceneBuildCache::kDrawMemoIdleSweeps * SceneBuildCache::kSweepBuilds);
+        const auto evicted = proving.DrawMemoCounters().evictions;
+        UNSCOPED_INFO("one sweep short of the proven idle sweeps it is kept");
+        REQUIRE(evicted == 2);
+        repeat(SceneBuildCache::kSweepBuilds);
+        UNSCOPED_INFO("the proven idle sweeps drop it");
+        REQUIRE(proving.DrawMemoCounters().evictions == 3);
+        const auto rebuilt = built(proving, inputs, identity, "the served draw after its proven sweeps");
+        REQUIRE((rebuilt.ok && rebuilt.hits == 0 && rebuilt.stores == 1));
+        proving.SetDrawMemoProvenIdleSweeps(0);
+        REQUIRE(built(proving, inputs, identity, "the draw served again").hits == 1);
+        repeat(SceneBuildCache::kDrawMemoIdleSweeps * SceneBuildCache::kSweepBuilds);
+        UNSCOPED_INFO("zero gives a served template the idle sweeps");
+        REQUIRE(proving.DrawMemoCounters().evictions == 4);
+    }
+    // By default a template is kept at the second miss of its key, so a draw seen once costs no copy.
+    {
+        SceneBuildCache admitting{ std::shared_ptr<const SceneDrawCatalog>{} };
+        const auto      once = built(admitting, inputs, identity, "a draw seen once");
+        UNSCOPED_INFO("a draw seen once misses and is counted but not kept");
+        REQUIRE((once.ok && once.hits == 0 && once.misses == 1 && once.stores == 0 && once.firstSightings == 1 && admitting.DrawMemoBytes() == 0));
+        const auto twice = built(admitting, inputs, identity, "a draw seen twice");
+        UNSCOPED_INFO("a draw seen twice is kept");
+        REQUIRE((twice.ok && twice.hits == 0 && twice.misses == 1 && twice.stores == 1 && twice.firstSightings == 0 && admitting.DrawMemoBytes() > 0));
+        const auto thrice = built(admitting, inputs, identity, "a draw seen three times");
+        UNSCOPED_INFO("a draw seen three times hits");
+        REQUIRE((thrice.hits == 1 && thrice.stores == 0));
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        const auto another   = built(admitting, other, identity, "another draw seen once");
+        UNSCOPED_INFO("another draw seen once is not kept");
+        REQUIRE((another.ok && another.stores == 0 && another.firstSightings == 1));
+        auto refused = inputs;
+        refused.textureFetches[0][0] ^= 1;
+        for (int pass = 0; pass < 3; ++pass)
+            REQUIRE((!built(admitting, refused, identity, "a refused draw").ok));
+        UNSCOPED_INFO("a refused draw is never kept");
+        REQUIRE(admitting.DrawMemoCounters().stores == 1);
+        UNSCOPED_INFO("without the sightings option the table sizes are not read");
+        REQUIRE((admitting.DrawMemoBytes() > 0 && admitting.DrawMemoCounters().templates == 0 && admitting.DrawMemoCounters().memoBytes == 0));
+        UNSCOPED_INFO("without the sightings option no miss is split and no clear counted");
+        admitting.SetDrawMemo(false);
+        const auto plain = admitting.DrawMemoCounters();
+        REQUIRE((plain.missFirst == 0 && plain.missSecond == 0 && plain.missEvictedIdle == 0 && plain.missEvictedClear == 0 && plain.missUnserved == 0 && plain.missRefused == 0 && plain.clearedTemplates == 0));
+    }
+    // With the sightings option each miss is counted once by what the memo knew of its key.
+    {
+        SceneBuildCache sighted{ std::shared_ptr<const SceneDrawCatalog>{} };
+        sighted.SetDrawMemoSightings(true);
+        const auto counted = [&]
+        {
+            return sighted.DrawMemoCounters();
+        };
+        REQUIRE(built(sighted, inputs, identity, "a sighted draw seen once").stores == 0);
+        REQUIRE(built(sighted, inputs, identity, "a sighted draw seen twice").stores == 1);
+        auto c = counted();
+        UNSCOPED_INFO("the first miss is a first sighting, the second a second sighting");
+        REQUIRE((c.missFirst == 1 && c.missSecond == 1 && c.missEvictedIdle == 0 && c.missEvictedClear == 0 && c.missUnserved == 0 && c.missRefused == 0));
+        auto refused = inputs;
+        refused.textureFetches[0][0] ^= 1;
+        for (int pass = 0; pass < 3; ++pass)
+            REQUIRE((!built(sighted, refused, identity, "a sighted refused draw").ok));
+        c = counted();
+        UNSCOPED_INFO("repeated refused builds count as refused misses, not first sightings");
+        REQUIRE((c.missRefused == 3 && c.missFirst == 1 && c.misses == 5));
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        REQUIRE(built(sighted, other, identity, "another sighted draw seen once").stores == 0);
+        REQUIRE(built(sighted, other, identity, "another sighted draw seen twice").stores == 1);
+        for (std::size_t i = 0; i < SceneBuildCache::kDrawMemoIdleSweeps * SceneBuildCache::kSweepBuilds + 8; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("another sighted draw repeats: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(other, identity, *pack, family, recipe, detail, nullptr, &sighted));
+        }
+        REQUIRE(counted().evictions == 1);
+        const auto back = built(sighted, inputs, identity, "a sighted draw after its sweep");
+        c               = counted();
+        UNSCOPED_INFO("a draw whose template a sweep dropped misses as evicted and is kept again");
+        REQUIRE((back.misses == 1 && back.stores == 1 && c.missEvictedIdle == 1 && c.missFirst == 2 && c.missSecond == 2));
+        UNSCOPED_INFO("it returned within 8 sweeps of the drop");
+        REQUIRE((c.missEvictedIdleAge8 == 1 && c.missEvictedIdleAge32 == 0 && c.missEvictedIdleAge64 == 0 && c.missEvictedIdleAge128 == 0 && c.missEvictedIdleAgeMore == 0));
+        UNSCOPED_INFO("the sizes are the templates kept and the bytes they count");
+        REQUIRE((c.templates == 2 && c.memoBytes == sighted.DrawMemoBytes() && c.memoBytes > 0 && c.fastEntries == 0));
+        sighted.SetDrawMemo(false);
+        UNSCOPED_INFO("a clear counts the templates it drops");
+        REQUIRE(counted().clearedTemplates == 2);
+        sighted.SetDrawMemo(true);
+        REQUIRE(built(sighted, inputs, identity, "a sighted draw after the clear").stores == 1);
+        c = counted();
+        UNSCOPED_INFO("a draw whose template a clear dropped misses as cleared");
+        REQUIRE(c.missEvictedClear == 1);
+        UNSCOPED_INFO("every keyed miss falls in exactly one sighting");
+        REQUIRE(c.missFirst + c.missSecond + c.missEvictedIdle + c.missEvictedClear + c.missUnserved + c.missRefused == c.misses);
+        const auto fields = FormatDrawMemoSightings(c, SceneDrawMemoCounters{});
+        UNSCOPED_INFO(fields);
+        REQUIRE(fields == std::format(" hits={} misses={} stores={} miss_first=2 miss_second=2 miss_evicted_idle=1 miss_evicted_clear=1 miss_unserved=0 miss_refused=3 evictions_idle=1 evictions_clear=2 over_budget=0"
+                                      " miss_evicted_idle_age_8=1 miss_evicted_idle_age_32=0 miss_evicted_idle_age_64=0 miss_evicted_idle_age_128=0 miss_evicted_idle_age_more=0 templates=1 memo_mb={:.1f} fast_entries=0",
+                                      c.hits,
+                                      c.misses,
+                                      c.stores,
+                                      double(c.memoBytes) / double(1 << 20)));
+        UNSCOPED_INFO("the sizes are the later reading's, not a difference");
+        SceneDrawMemoCounters sizes{};
+        sizes.missEvictedIdleAge64 = 2, sizes.missEvictedIdleAge128 = 3, sizes.missEvictedIdleAgeMore = 4, sizes.templates = 5, sizes.memoBytes = std::uint64_t(3) << 20, sizes.fastEntries = 6;
+        REQUIRE(FormatDrawMemoSightings(sizes, sizes).ends_with(" miss_evicted_idle_age_8=0 miss_evicted_idle_age_32=0 miss_evicted_idle_age_64=0 miss_evicted_idle_age_128=0 miss_evicted_idle_age_more=0 templates=5 memo_mb=3.0 fast_entries=6"));
+        UNSCOPED_INFO("a reading below the earlier one, a newer family's, counts from zero");
+        REQUIRE(FormatDrawMemoSightings(SceneDrawMemoCounters{}, c).starts_with(" hits=0 misses=0 stores=0 miss_first=0 "));
+        UNSCOPED_INFO("a newer family past the older one's totals with one counter lower counts that counter from zero");
+        SceneDrawMemoCounters older{}, newer{};
+        older.misses = 10, older.missRefused = 7, older.missFirst = 3;
+        newer.misses = 12, newer.missRefused = 2, newer.missFirst = 10;
+        REQUIRE(FormatDrawMemoSightings(newer, older).starts_with(" hits=0 misses=2 stores=0 miss_first=7 miss_second=0 miss_evicted_idle=0 miss_evicted_clear=0 miss_unserved=0 miss_refused=2 "));
+        sighted.SetDrawMemoSightings(false);
+        REQUIRE(built(sighted, other, identity, "a draw with the sightings option off again").misses == 1);
+        UNSCOPED_INFO("turning the option off stops the split");
+        REQUIRE(counted().missFirst + counted().missSecond == c.missFirst + c.missSecond);
+    }
+    // A return's age is the sweeps from its template's drop to its miss, before the miss's build sweeps; each bin
+    // takes the ages up to its bound.
+    using AgeBin = std::pair<std::uint64_t, std::size_t>;
+    for (const auto [age, bin] : { AgeBin{ 8, 0 }, AgeBin{ 32, 1 }, AgeBin{ 64, 2 }, AgeBin{ 128, 3 } })
+    {
+        SceneBuildCache aged{ std::shared_ptr<const SceneDrawCatalog>{} };
+        aged.SetDrawMemoSightings(true);
+        aged.SetDrawMemoAdmission(false);
+        // Two idle sweeps: the draws kept and not seen again go at the second sweep; the repeated one stays.
+        aged.SetDrawMemoIdleSweeps(2);
+        std::uint64_t builds = 0;
+        const auto    keep   = [&](const IndexedBufferDrawInputs& in, const std::string& what)
+        {
+            ++builds;
+            return built(aged, in, identity, what);
+        };
+        std::array<IndexedBufferDrawInputs, 3> returning{ inputs, inputs, inputs };
+        for (auto& in : returning)
+        {
+            in.streamBytes[0] = shared(inputs.streamBytes[0]);
+            REQUIRE(keep(in, "a draw to be dropped").stores == 1);
+        }
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        REQUIRE(keep(other, "the repeated draw").stores == 1);
+        // Every build counts toward the sweeps, so sweep n lands on build n * kSweepBuilds.
+        const auto buildTo = [&](std::uint64_t count)
+        {
+            for (; builds < count; ++builds)
+            {
+                NativeDrawReplayRecipe recipe;
+                std::string            detail;
+                UNSCOPED_INFO("the repeated draw repeats: " + detail);
+                REQUIRE(BuildSceneCorpusDraw(other, identity, *pack, family, recipe, detail, nullptr, &aged));
+            }
+        };
+        buildTo(2 * SceneBuildCache::kSweepBuilds);
+        UNSCOPED_INFO("the draws went at the second sweep");
+        REQUIRE(aged.DrawMemoCounters().evictions == 3);
+        // A draw kept now goes at sweep age + 3, which the second return's build runs.
+        auto marker           = inputs;
+        marker.streamBytes[0] = shared(inputs.streamBytes[0]);
+        buildTo((age + 1) * SceneBuildCache::kSweepBuilds);
+        REQUIRE(keep(marker, "a draw that marks a sweep").stores == 1);
+        // Builds before each return and the sweeps past `age` it counts: the second return's own build sweeps.
+        using Return = std::pair<std::uint64_t, std::size_t>;
+        const std::array<Return, 3> returns{ Return{ (age + 2) * SceneBuildCache::kSweepBuilds, 0 }, Return{ (age + 3) * SceneBuildCache::kSweepBuilds - 1, 0 }, Return{ (age + 3) * SceneBuildCache::kSweepBuilds, 1 } };
+        for (std::size_t k = 0; k < returns.size(); ++k)
+        {
+            const auto [count, later] = returns[k];
+            buildTo(count);
+            const auto before = aged.DrawMemoCounters();
+            REQUIRE(keep(returning[k], "a dropped draw back").stores == 1);
+            const auto after = aged.DrawMemoCounters();
+            UNSCOPED_INFO(std::format("return {} sweeps in its build alone when it is the second", k));
+            REQUIRE(after.evictions == before.evictions + (k == 1 ? 1 : 0));
+            const std::array<std::uint64_t, 5> bins{ after.missEvictedIdleAge8 - before.missEvictedIdleAge8, after.missEvictedIdleAge32 - before.missEvictedIdleAge32, after.missEvictedIdleAge64 - before.missEvictedIdleAge64, after.missEvictedIdleAge128 - before.missEvictedIdleAge128, after.missEvictedIdleAgeMore - before.missEvictedIdleAgeMore };
+            std::array<std::uint64_t, 5>       expected{};
+            expected[bin + later] = 1;
+            UNSCOPED_INFO(std::format("a draw back {} sweeps after its drop counts in bin {} alone", age + later, bin + later));
+            REQUIRE((after.missEvictedIdle == before.missEvictedIdle + 1 && bins == expected));
+        }
+    }
+    // An owned index buffer is keyed by all its bytes and hashed by its first 64: a draw whose buffer differs only
+    // past them has a dropped draw's hash and another key, and is no return of it.
+    {
+        SceneBuildCache owned{ std::shared_ptr<const SceneDrawCatalog>{} };
+        owned.SetDrawMemoSightings(true);
+        owned.SetDrawMemoAdmission(false);
+        owned.SetDrawMemoIdleSweeps(2);
+        // The draw's triangles four times over, so that its index buffer runs past 64 bytes.
+        constexpr std::uint32_t kRepeats = 4;
+        const auto              ownIndex = [&](std::vector<std::uint8_t> bytes)
+        {
+            auto in       = inputs;
+            in.indexCount = inputs.indexCount * kRepeats;
+            in.indices    = bytes;
+            in.indexBytes = GuestBytes(std::move(bytes));
+            return in;
+        };
+        std::vector<std::uint8_t> bytes;
+        for (std::uint32_t i = 0; i < kRepeats; ++i)
+            bytes.insert(bytes.end(), indexBytes(inputs).begin(), indexBytes(inputs).end());
+        const auto a = ownIndex(bytes);
+        UNSCOPED_INFO("the draw's index buffer runs past 64 bytes by two indices");
+        REQUIRE(bytes.size() >= 68);
+        std::swap(bytes[bytes.size() - 4], bytes[bytes.size() - 2]);
+        std::swap(bytes[bytes.size() - 3], bytes[bytes.size() - 1]);
+        const auto b = ownIndex(bytes);
+        UNSCOPED_INFO("the other draw's last two indices differ");
+        REQUIRE(!std::ranges::equal(indexBytes(a), indexBytes(b)));
+        REQUIRE(built(owned, a, identity, "a draw of an owned index buffer").stores == 1);
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        for (std::size_t i = 0; i + 1 < 2 * SceneBuildCache::kSweepBuilds; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("another draw repeats: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(other, identity, *pack, family, recipe, detail, nullptr, &owned));
+        }
+        auto c = owned.DrawMemoCounters();
+        UNSCOPED_INFO("the owned draw went at the second sweep");
+        REQUIRE(c.evictions == 1);
+        const auto other64 = built(owned, b, identity, "a draw whose index buffer differs past 64 bytes");
+        auto       d       = owned.DrawMemoCounters();
+        UNSCOPED_INFO("it builds, is kept, and counts as a first sighting rather than a return");
+        REQUIRE((other64.ok && other64.stores == 1 && d.missEvictedIdle == c.missEvictedIdle && d.missFirst == c.missFirst + 1));
+        REQUIRE(built(owned, a, identity, "the dropped draw back").stores == 1);
+        c = owned.DrawMemoCounters();
+        UNSCOPED_INFO("the dropped draw is its return");
+        REQUIRE(c.missEvictedIdle == d.missEvictedIdle + 1);
+    }
+    // A retained buffer is keyed by its address, which a later buffer may take once it is freed: a draw whose buffer
+    // has a dropped draw's address and other bytes has the dropped draw's hash and is no return of it.
+    {
+        SceneBuildCache reused{ std::shared_ptr<const SceneDrawCatalog>{} };
+        reused.SetDrawMemoSightings(true);
+        reused.SetDrawMemoAdmission(false);
+        reused.SetDrawMemoIdleSweeps(2);
+        // Rewritten in place, it stands for a new buffer at the freed one's address.
+        const auto stream = std::make_shared<std::vector<std::uint8_t>>(inputs.streamBytes[0].begin(), inputs.streamBytes[0].end());
+        auto       a      = inputs;
+        a.streamBytes[0]  = GuestBytes::Shared(stream);
+        REQUIRE(built(reused, a, identity, "a draw of a retained buffer").stores == 1);
+        auto other           = inputs;
+        other.streamBytes[0] = shared(inputs.streamBytes[0]);
+        for (std::size_t i = 0; i + 1 < 2 * SceneBuildCache::kSweepBuilds; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("another draw repeats: " + detail);
+            REQUIRE(BuildSceneCorpusDraw(other, identity, *pack, family, recipe, detail, nullptr, &reused));
+        }
+        const auto c = reused.DrawMemoCounters();
+        UNSCOPED_INFO("the retained draw went at the second sweep");
+        REQUIRE(c.evictions == 1);
+        (*stream)[3] ^= 0x01;
+        const auto moved = built(reused, a, identity, "a draw whose buffer has the dropped buffer's address and other bytes");
+        const auto d     = reused.DrawMemoCounters();
+        UNSCOPED_INFO("it builds, is kept, and counts as a first sighting rather than a return");
+        REQUIRE((moved.ok && moved.stores == 1 && d.missEvictedIdle == c.missEvictedIdle && d.missFirst == c.missFirst + 1));
+    }
+    // A verified hit counts twice toward the sweeps, served and then built fresh; a sweep at either keeps the
+    // template it was served from. With an idle limit of 1, or a proven idle limit of 1 for a template a draw was
+    // served from, a sweep drops every other template.
+    for (const auto [idle, proven] : { std::pair{ 1U, 0U }, std::pair{ 2U, 1U } })
+    {
+        for (const std::uint64_t at : { 1, 2 })
+        {
+            SceneBuildCache verified{ std::shared_ptr<const SceneDrawCatalog>{} };
+            verified.SetDrawMemoAdmission(false);
+            verified.SetDrawMemoIdleSweeps(idle);
+            verified.SetDrawMemoProvenIdleSweeps(proven);
+            std::uint64_t builds = 0;
+            const auto    tally  = [&](const IndexedBufferDrawInputs& in, const std::string& what)
+            {
+                ++builds;
+                return built(verified, in, identity, what);
+            };
+            auto served           = inputs;
+            served.streamBytes[0] = shared(inputs.streamBytes[0]);
+            auto other            = inputs;
+            other.streamBytes[0]  = shared(inputs.streamBytes[0]);
+            REQUIRE(tally(served, "a draw to be verified").stores == 1);
+            REQUIRE(tally(other, "another draw").stores == 1);
+            while (builds + at < SceneBuildCache::kSweepBuilds)
+                REQUIRE(tally(other, "another draw repeats").hits == 1);
+            verified.SetDrawMemoVerifyInterval(1);
+            const auto before = verified.DrawMemoCounters();
+            const auto hit    = built(verified, served, identity, "a verified hit on a sweep");
+            const auto after  = verified.DrawMemoCounters();
+            verified.SetDrawMemoVerifyInterval(0);
+            UNSCOPED_INFO(std::format("idle {}, proven {}: a verified hit whose count {} is a sweep keeps its template and drops the other", idle, proven, at));
+            REQUIRE((hit.hits == 1 && after.verified == before.verified + 1 && after.mismatches == before.mismatches && after.evictions == before.evictions + 1));
+            UNSCOPED_INFO("the kept template serves the next draw");
+            REQUIRE(built(verified, served, identity, "the draw after the sweep").hits == 1);
+        }
+    }
+    std::cout << "Scene pack draw memo: a repeat and a constants-only change hit and equal a fresh build; every other input misses; refusals are never kept; verify, switch, budget and eviction hold\n";
+}
+
+// The registry and the resolve answer the mirrored readers of a fast-path test
+// share: the test announces writes to the registry and changes what a resolve says.
+struct FastWiring
+{
+    GuestResourceMirrors mirrors{ { .watch = [](std::uint32_t, std::uint32_t)
+                                    {
+                                        return true;
+                                    } } };
+    std::map<std::tuple<GuestResourceKind, std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> headers;
+    std::uint32_t                                                                                       nextHeader = 1;
+    std::optional<NativeResolvedTexture>                                                                resolved;
+    // Runs inside each resolve query, as a flush or a guest write that the query causes.
+    std::function<void()> onResolve;
+    // What the query tells a lane that remembers its answers, as the assembler's does: it did more than look
+    // up (a reservation, a flush), or its answer set the draft's depth view flag.
+    bool impureResolve = false, depthResolve = false;
+    // Replaces the answer: the draw's own query, as the app wires it to the assembler.
+    std::function<std::optional<NativeResolvedTexture>(const std::array<std::uint32_t, 6>&, std::uint64_t, NativeResolvedTextureMiss&)> through;
+    unsigned                                                                                                                            resolves = 0;
+    // The queries that came in through the query's plain function, as the scene lane's do, of `resolves`.
+    unsigned direct = 0;
+};
+
+// What the wiring's resolve query answers, whichever way it is called.
+std::optional<NativeResolvedTexture> askFastWiring(FastWiring& wiring, const std::array<std::uint32_t, 6>& fetch, std::uint64_t mark, NativeResolvedTextureMiss& miss)
+{
+    ++wiring.resolves;
+    if (const auto run = wiring.onResolve)
+        run();
+    if (wiring.through)
+        return wiring.through(fetch, mark, miss);
+    if (auto& notes = CurrentSceneQueryNotes(); notes.armed)
+    {
+        ++notes.asked;
+        notes.impure |= wiring.impureResolve;
+        notes.counts.depthViews += wiring.depthResolve;
+    }
+    return wiring.resolved;
+}
+
+std::optional<NativeResolvedTexture> askFastWiringDirect(const void* context, const std::array<std::uint32_t, 6>& fetch, std::uint64_t mark, NativeResolvedTextureMiss& miss)
+{
+    auto& wiring = *const_cast<FastWiring*>(static_cast<const FastWiring*>(context));
+    ++wiring.direct;
+    return askFastWiring(wiring, fetch, mark, miss);
+}
+
+// cachedReaderFor with bound resource reads over `wiring`'s registry; `view` and
+// `mirrored` turn those off to make a draw the fast table cannot hold.
+ReadMemory fastReaderFor(FakeMemory& memory, const std::shared_ptr<FastWiring>& wiring, bool view = true, bool mirrored = true)
+{
+    auto read             = cachedReaderFor(memory, std::make_shared<GuestShaderReadCache>());
+    read.mirroredResource = nullptr;
+    if (!view)
+        read.view = nullptr;
+    read.resolvedTexture = [wiring](const std::array<std::uint32_t, 6>& fetch, std::uint64_t mark, NativeResolvedTextureMiss& miss) -> std::optional<NativeResolvedTexture>
+    {
+        return askFastWiring(*wiring, fetch, mark, miss);
+    };
+    // As the app installs its own: the scene lane calls the plain function, the chain the function object.
+    read.resolvedTexture.SetDirect(&askFastWiringDirect, wiring.get());
+    if (!mirrored)
+        return read;
+    const auto base       = static_cast<GuestMemoryRead>(read);
+    read.mirroredResource = [wiring, base](const GuestResourceRead& request) -> std::optional<GuestBytes>
+    {
+        const auto fixture = base(request.address, request.size, true);
+        if (fixture.size() != request.size)
+            return std::nullopt;
+        const auto range = [&](std::uint32_t address, std::uint32_t size)
+        {
+            return base(address, size, true);
+        };
+        auto bound = wiring->mirrors.Bind(request, range);
+        if (!bound)
+        {
+            GuestResourceRegistration registration;
+            registration.kind = request.kind;
+            if (request.kind == GuestResourceKind::IndexBuffer && request.header)
+                registration.header = request.header;
+            else
+            {
+                auto& header = wiring->headers[{ request.kind, request.address, request.size, request.words[1] }];
+                if (!header)
+                    header = wiring->nextHeader++;
+                registration.header = header;
+            }
+            registration.words     = request.words;
+            registration.ranges[0] = { request.address, request.size };
+            wiring->mirrors.Register(registration);
+            bound = wiring->mirrors.Bind(request, range);
+        }
+        return bound;
+    };
+    return read;
+}
+
+// What one draw came to: the family's answer, its detail and the recipe's bytes.
+struct FastServed
+{
+    bool                      built = false;
+    std::string               detail;
+    std::vector<std::uint8_t> bytes;
+    NativeDrawReplayRecipe    recipe;
+
+    bool operator==(const FastServed& other) const
+    {
+        return built == other.built && detail == other.detail && bytes == other.bytes;
+    }
+};
+
+// The fast table serves a repeated colour draw as the families build it: every
+// input it does not name in its key is one a counter or a stamp checks, and
+// each change of one is a miss that builds as a fresh family does.
+void packFastPath()
+{
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+
+    using Change     = std::function<void(FakeMemory&, FastWiring&)>;
+    const auto admit = [&](FakeMemory& memory, const std::shared_ptr<FastWiring>& wiring, bool view = true, bool mirrored = true)
+    {
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring, view, mirrored), family, summary, error)));
+        // Composed alone, no family precedes the scene family.
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        return family;
+    };
+    // What a family with no table entry builds for the draw after `change`.
+    const auto reference = [&](const Change& change)
+    {
+        auto memory = corpusMemory(wideDraw);
+        auto wiring = std::make_shared<FastWiring>();
+        change(memory, *wiring);
+        const auto  family     = admit(memory, wiring);
+        const auto  submission = submissionFor(kSceneMeshDrawCaller);
+        FastServed  served;
+        std::string detail;
+        served.built  = family(submission, served.recipe, detail) == NativeDrawFamilyResult::Built;
+        served.detail = detail;
+        if (served.built)
+            served.bytes = fullRecipeBytes(served.recipe);
+        return served;
+    };
+    const auto none = [](FakeMemory&, FastWiring&)
+    {
+    };
+    const auto flip = [](std::uint64_t address, bool physical, std::size_t offset) -> Change
+    {
+        return [=](FakeMemory& memory, FastWiring&)
+        {
+            memory.At(address, physical).bytes[offset] ^= 0x10;
+        };
+    };
+    // A flip the registry is told of, as a guest write the hooks observe.
+    const auto write = [](std::uint64_t address, std::size_t offset) -> Change
+    {
+        return [=](FakeMemory& memory, FastWiring& wiring)
+        {
+            auto& region = memory.At(address, true);
+            region.bytes[offset] ^= 0x10;
+            wiring.mirrors.Written(address, address + region.bytes.size());
+        };
+    };
+    NativeTextureMemoryRanges textureRanges;
+    {
+        std::string error;
+        REQUIRE(GetNativeTextureMemoryRanges(kTexture, textureRanges, error));
+    }
+
+    auto              memory = corpusMemory(wideDraw);
+    auto              wiring = std::make_shared<FastWiring>();
+    auto              family = admit(memory, wiring);
+    const auto* const scene  = family.target<SceneCorpusFamily>();
+    REQUIRE(scene != nullptr);
+    const auto composed   = ComposeNativeDrawFamilies({ family });
+    auto       submission = submissionFor(kSceneMeshDrawCaller);
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    scene->Counters(true);
+    const auto serve = [&]
+    {
+        FastServed  served;
+        std::string detail;
+        served.built  = composed(submission, served.recipe, detail);
+        served.detail = detail;
+        if (served.built)
+            served.bytes = fullRecipeBytes(served.recipe);
+        return served;
+    };
+    const auto expectHit = [&](const std::string& what, const FastServed& expected)
+    {
+        const auto before = scene->Counters();
+        const auto served = serve();
+        const auto after  = scene->Counters();
+        UNSCOPED_INFO(what + " hits the table");
+        REQUIRE((after.hits == before.hits + 1 && after.lookups == before.lookups + 1));
+        UNSCOPED_INFO(what + " is the recipe a fresh family builds");
+        REQUIRE((served == expected));
+    };
+    const auto expectMiss = [&](const std::string& what, std::uint64_t SceneDrawFastCounters::* cause, const FastServed& expected)
+    {
+        const auto before = scene->Counters();
+        const auto served = serve();
+        const auto after  = scene->Counters();
+        UNSCOPED_INFO(what + " is not served from the table");
+        REQUIRE(after.hits == before.hits);
+        UNSCOPED_INFO(what + " misses for its own cause");
+        REQUIRE(after.*cause == before.*cause + 1);
+        UNSCOPED_INFO(what + " is built as a fresh family builds it");
+        REQUIRE((served == expected));
+    };
+    // A record whose shader bytes are all as it read them is proved again in place.
+    const auto expectRevalidated = [&](const std::string& what, const FastServed& expected)
+    {
+        const auto before = scene->Counters().revalidated;
+        expectHit(what, expected);
+        UNSCOPED_INFO(what + " renews its record in place");
+        REQUIRE(scene->Counters().revalidated == before + 1);
+    };
+    // The families build the draw again until the table holds it.
+    const auto settle = [&](const std::string& what, const FastServed& expected)
+    {
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto before = scene->Counters().hits;
+            const auto served = serve();
+            UNSCOPED_INFO(what + " settles on the draw's recipe");
+            REQUIRE((served == expected));
+            if (scene->Counters().hits > before)
+                return;
+        }
+        UNSCOPED_INFO(what + " is held again");
+        FAIL();
+    };
+
+    // The first draw is built and filed, the repeat served from the table.
+    const auto first = serve();
+    UNSCOPED_INFO("the first draw builds");
+    REQUIRE(first.built);
+    {
+        const auto counters = scene->Counters();
+        UNSCOPED_INFO("the first draw finds no entry and leaves one");
+        REQUIRE((counters.lookups == 1 && counters.noEntry == 1 && counters.hits == 0 && counters.entries == 1));
+    }
+    expectHit("a repeated draw", first);
+    {
+        SceneDrawFastStages stages;
+        scene->TimeFastStages(&stages);
+        expectHit("a timed repeat", first);
+        scene->TimeFastStages(nullptr);
+        expectHit("an untimed repeat", first);
+        UNSCOPED_INFO("the stage laps count the timed hit alone");
+        REQUIRE((stages.hits == 1 && stages.key + stages.checks + stages.slots + stages.serve + stages.finish > 0));
+    }
+    {
+        const auto fresh = reference(none);
+        UNSCOPED_INFO("the first draw is the fresh family's");
+        REQUIRE((first == fresh));
+    }
+
+    // Words no build reads and the float constants are not keyed; a hit carries the draw's own.
+    std::vector<std::size_t> unread{ 0x784, 0x1784, 0x2578 };
+    for (const auto& range : kExpectedUnreadWords)
+        for (const std::size_t offset : { range.begin + 1, (range.begin + range.end) / 8 * 4 + 2, range.end - 3 })
+            unread.push_back(offset);
+    for (const std::size_t offset : unread)
+    {
+        const auto change = flip(kG, false, offset);
+        change(memory, *wiring);
+        expectHit(std::format("a draw with state byte {:#x} changed", offset), reference(change));
+        change(memory, *wiring);
+        expectHit("the same draw as first", first);
+    }
+
+    // The index object's reference count, fence and identifier words are read by no builder: a draw whose
+    // object changed only there is the draw served, while the words the reader takes (flags, address, size) key it.
+    for (const std::size_t offset : { std::size_t(4), std::size_t(7), std::size_t(8), std::size_t(11), std::size_t(16), std::size_t(20), std::size_t(23) })
+    {
+        const auto change = flip(kIndexBuffer, false, offset);
+        change(memory, *wiring);
+        expectHit(std::format("a draw whose index object byte {} changed", offset), reference(change));
+        change(memory, *wiring);
+        expectHit("the same draw as first", first);
+    }
+    for (const std::size_t offset : { std::size_t(0), std::size_t(24), std::size_t(27), std::size_t(31) })
+    {
+        const auto change = flip(kIndexBuffer, false, offset);
+        change(memory, *wiring);
+        const auto before = scene->Counters();
+        const auto served = serve();
+        const auto after  = scene->Counters();
+        UNSCOPED_INFO(std::format("a draw whose index object byte {} changed is not served from the table", offset));
+        REQUIRE(after.hits == before.hits);
+        UNSCOPED_INFO("and is built as a fresh family builds it");
+        REQUIRE((served == reference(change)));
+        change(memory, *wiring);
+        settle("the draw restored", first);
+    }
+
+    // A state word the draw read, a lookup word and the index object header are compared.
+    for (const auto& [what, change, cause] : { std::tuple{ "a draw with a state word it read changed", flip(kG, false, 0x2934), &SceneDrawFastCounters::keyBytes },
+                                               std::tuple{ "a draw with a lookup word (a vertex fetch word) changed", flip(kG, false, 0x77C), &SceneDrawFastCounters::noEntry },
+                                               std::tuple{ "a draw with an index object word changed", flip(kIndexBuffer, false, 3), &SceneDrawFastCounters::noEntry },
+                                               std::tuple{ "a draw with a read word outside the hash changed", flip(kG, false, 0x2ABC), &SceneDrawFastCounters::keyBytes } })
+    {
+        change(memory, *wiring);
+        expectMiss(what, cause, reference(change));
+        change(memory, *wiring);
+        settle(what, first);
+    }
+
+    // With the classify option a near match names the words in which it differs.
+    {
+        SetSceneCorpusDrawMemo(true, 0, true, true, 0, true);
+        scene->Counters(true);
+        // A byte no earlier draw changed, in the word the unhashed loop changed.
+        const auto change = flip(kG, false, 0x2ABD);
+        change(memory, *wiring);
+        expectMiss("a near match", &SceneDrawFastCounters::keyBytes, reference(change));
+        UNSCOPED_INFO("a near match is named by its differing word");
+        const auto words = scene->Counters().keyWords;
+        REQUIRE(words.substr(0, words.find('\n')) == "0x2abc:1");
+        change(memory, *wiring);
+        settle("a near match restored", first);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        scene->Counters(true);
+        const auto other = flip(kG, false, 0x2ABE);
+        other(memory, *wiring);
+        expectMiss("a near match without the classifier", &SceneDrawFastCounters::keyBytes, reference(other));
+        UNSCOPED_INFO("the histogram is off without the classify option");
+        REQUIRE(scene->Counters().keyWords.empty());
+        other(memory, *wiring);
+        settle("a near match restored again", first);
+    }
+
+    // Draws that differ in a word they read alone have an entry each under one hash; a hash keeps
+    // its most recently used few, and a hit protects its entry from the next eviction.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        const auto original = memory.At(kG, false).bytes[0x2ABD];
+        const auto variant  = [&](std::size_t k)
+        {
+            return Change([=](FakeMemory& changed, FastWiring&)
+                          {
+                              changed.At(kG, false).bytes[0x2ABD] = static_cast<std::uint8_t>(0x21 + k);
+                          });
+        };
+        scene->Counters(true);
+        const auto limit = kSceneFastBucketLimit;
+        for (std::size_t k = 0; k < limit + 2; ++k)
+        {
+            variant(k)(memory, *wiring);
+            const auto before = scene->Counters();
+            UNSCOPED_INFO(std::format("variant {} of the read word", k));
+            REQUIRE((serve() == first && scene->Counters().hits == before.hits));
+        }
+        UNSCOPED_INFO("a hash that is over its limit counts each eviction");
+        REQUIRE(scene->Counters().bucketOverflows >= 3);
+        // The newest `limit` are held, the oldest are gone.
+        expectHit("the newest variant", first);
+        variant(2)(memory, *wiring);
+        expectHit("the oldest variant still held", first);
+        variant(1)(memory, *wiring);
+        expectMiss("a variant the bucket pushed out", &SceneDrawFastCounters::keyBytes, first);
+        // Serving it filed it, pushing out the least recently used, which is not variant 2.
+        variant(2)(memory, *wiring);
+        expectHit("a variant a hit protected", first);
+        memory.At(kG, false).bytes[0x2ABD] = original;
+        settle("a draw whose read word is as it was", first);
+    }
+
+    // Two draws that differ only in a word no build reads share one entry.
+    {
+        scene->Counters(true);
+        const auto entries = scene->Counters().entries;
+        const auto change  = flip(kG, false, 0x2AE5);
+        change(memory, *wiring);
+        expectHit("a draw with an unread word changed", reference(change));
+        UNSCOPED_INFO("the draw is served from the entry of the unchanged one");
+        REQUIRE(scene->Counters().entries == entries);
+        change(memory, *wiring);
+    }
+
+    // A family called outside its composition has not seen the earlier families' reads: it files nothing.
+    {
+        auto              direct      = corpusMemory(wideDraw);
+        const auto        directWired = std::make_shared<FastWiring>();
+        auto              alone       = admit(direct, directWired);
+        const auto* const kept        = alone.target<SceneCorpusFamily>();
+        REQUIRE(kept != nullptr);
+        kept->Counters(true);
+        for (int i = 0; i < 3; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("the family builds: " + detail);
+            REQUIRE(alone(submission, recipe, detail) == NativeDrawFamilyResult::Built);
+        }
+        const auto counters = kept->Counters();
+        UNSCOPED_INFO("a draw whose reads were not all tracked is never filed");
+        REQUIRE((counters.entries == 0 && counters.ineligible == 3 && counters.hits == 0));
+    }
+
+    // A mirrored buffer the guest wrote, and a shader the guest created or released, are
+    // seen through the stamps and the shader epoch.
+    const auto streamBytes = memory.At(kVertices, true).bytes.size();
+    REQUIRE(streamBytes != 0);
+    for (const auto& [what, change] : { std::pair{ "a draw whose vertex stream was written", write(kVertices, 3) },
+                                        std::pair{ "a draw whose index buffer was written", write(kIndices, 1) },
+                                        std::pair{ "a draw whose texture was written", write(textureRanges.base.address, 5) } })
+    {
+        change(memory, *wiring);
+        expectMiss(what, &SceneDrawFastCounters::stamp, reference(change));
+        change(memory, *wiring);
+        settle(what, first);
+    }
+    {
+        AdvanceGuestShaderEpoch();
+        expectRevalidated("a draw after a shader object was created", first);
+        expectHit("the next draw", first);
+        ++submission.frame;
+        expectRevalidated("a draw of the next frame", first);
+        expectHit("the next draw of the frame", first);
+        const Change change = [](FakeMemory& changed, FastWiring&)
+        {
+            changed.At(kVsResource, true).bytes[0] ^= 1;
+        };
+        change(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        expectMiss("a draw whose vertex shader words changed", &SceneDrawFastCounters::shaderEpoch, reference(change));
+        change(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        settle("a draw whose vertex shader words changed back", first);
+    }
+
+    // A shader record renews only while every byte the shader caches compare is as
+    // they were, headers included: after a header byte no derived piece names
+    // changes, a second entry of the same shader triple is proved again too.
+    {
+        // The same draw from another scene caller is a second entry of the triple.
+        const auto otherCaller = [&](auto&& run)
+        {
+            submission.caller = kFogDrawCaller;
+            run();
+            submission.caller = kSceneMeshDrawCaller;
+        };
+        otherCaller([&]
+                    {
+                        settle("a second entry of the shader triple", first);
+                    });
+        expectHit("the first entry", first);
+        // Inside the bytes the shader readers consume (+32 and +872..+911 of the vertex object).
+        const auto header = flip(kVs, false, 876);
+        header(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        expectMiss("the first entry after a vertex shader header byte changed", &SceneDrawFastCounters::shaderEpoch, reference(header));
+        expectHit("the first entry again", reference(header));
+        otherCaller([&]
+                    {
+                        expectMiss("the second entry of its triple", &SceneDrawFastCounters::shaderEpoch, reference(header));
+                    });
+        header(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        settle("a draw whose vertex shader header changed back", first);
+        otherCaller([&]
+                    {
+                        settle("the second entry after its header changed back", first);
+                    });
+    }
+
+    // The resource header words a shader object's readers do not consume (the reference count and
+    // fences the guest rewrites as it uses the object) leave its record proved in place; those they
+    // consume do not.
+    for (const auto& [object, offset] : { std::pair{ kVs, std::size_t(0) }, std::pair{ kVs, std::size_t(8) }, std::pair{ kVs, std::size_t(11) }, std::pair{ kVs, std::size_t(36) }, std::pair{ kVs, std::size_t(871) }, std::pair{ kPs, std::size_t(0) }, std::pair{ kPs, std::size_t(8) }, std::pair{ kPs, std::size_t(11) }, std::pair{ kPs, std::size_t(23) }, std::pair{ kPs, std::size_t(28) }, std::pair{ kPs, std::size_t(39) } })
+    {
+        const auto change = flip(object, false, offset);
+        change(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        expectRevalidated(std::format("a draw whose shader object {:#x} byte {} changed", object, offset), reference(change));
+        change(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        expectRevalidated("the same draw as first, its shader object restored", first);
+    }
+    for (const auto& [object, offset] : { std::pair{ kVs, std::size_t(32) }, std::pair{ kVs, std::size_t(872) }, std::pair{ kVs, std::size_t(911) }, std::pair{ kPs, std::size_t(24) }, std::pair{ kPs, std::size_t(40) }, std::pair{ kPs, std::size_t(67) } })
+    {
+        const auto change = flip(object, false, offset);
+        change(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        const auto before = scene->Counters();
+        const auto served = serve();
+        UNSCOPED_INFO(std::format("a draw whose shader object {:#x} byte {} changed is not served from the table", object, offset));
+        REQUIRE(scene->Counters().hits == before.hits);
+        UNSCOPED_INFO("and is built as a fresh family builds it");
+        REQUIRE((served == reference(change)));
+        change(memory, *wiring);
+        AdvanceGuestShaderEpoch();
+        settle("the draw restored", first);
+    }
+
+    // A scene family answers from its table only in the composition it was vouched
+    // for: an earlier family that declines at one operation mark and refuses at
+    // another still decides.
+    for (const bool vouched : { false, true })
+    {
+        const NativeDrawFamily gate = [](const NativeDrawSubmission& draw, NativeDrawReplayRecipe&, std::string& detail)
+        {
+            if (draw.operationMark == 1)
+                return NativeDrawFamilyResult::NotMine;
+            detail = "earlier_refusal";
+            return NativeDrawFamilyResult::Refused;
+        };
+        auto             plain       = corpusMemory(wideDraw);
+        const auto       plainWiring = std::make_shared<FastWiring>();
+        NativeDrawFamily scene;
+        std::string      summary, error;
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(plain, plainWiring), scene, summary, error)));
+        const auto* const kept = scene.target<SceneCorpusFamily>();
+        UNSCOPED_INFO("a new family has no vouched composition");
+        REQUIRE(!kept->Vouched().has_value());
+        // The vouched count names no family before it, but one precedes it.
+        if (vouched)
+            kept->Vouch(0);
+        const auto gated     = ComposeNativeDrawFamilies({ gate, scene });
+        auto       marked    = submission;
+        marked.operationMark = 1;
+        for (int i = 0; i < 3; ++i)
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            REQUIRE(gated(marked, recipe, detail));
+        }
+        marked.operationMark = 2;
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        UNSCOPED_INFO(std::string(vouched ? "a family vouched for another composition" : "an unvouched family") + " leaves a later refusal to the earlier family");
+        REQUIRE((!gated(marked, recipe, detail) && detail == "earlier_refusal"));
+        const auto counters = kept->Counters();
+        UNSCOPED_INFO("the table is not consulted in a composition it was not vouched for");
+        REQUIRE((counters.hits == 0 && counters.lookups == 0));
+        // The read set keys an entry on the words every family of the composition
+        // read; a draw built where the vouched families are not those before the
+        // scene family has not seen their reads, so it is never filed.
+        UNSCOPED_INFO(std::string(vouched ? "a draw built under another composition" : "an unvouched draw") + " is not filed");
+        REQUIRE(counters.entries == 0U);
+    }
+
+    // The fast table off serves nothing and builds the same.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, false, 0, true);
+        const auto before = scene->Counters();
+        for (int i = 0; i < 3; ++i)
+            REQUIRE((serve() == first));
+        UNSCOPED_INFO("a table that is off sees no draw");
+        REQUIRE(scene->Counters().lookups == before.lookups);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        settle("a draw after the table was turned on", first);
+    }
+
+    // A resolved texture's frame id is patched; its presence, layout and swizzle are checked.
+    {
+        REQUIRE(!first.recipe.textures.empty());
+        const auto&           texture = first.recipe.textures[0];
+        NativeResolvedTexture resolved;
+        resolved.layout         = { texture.width, texture.height, texture.format, 1, texture.dimension };
+        resolved.frameTextureId = 5;
+        const auto resolve      = [](std::optional<NativeResolvedTexture> answer) -> Change
+        {
+            return [answer](FakeMemory&, FastWiring& changed)
+            {
+                changed.resolved = answer;
+            };
+        };
+        const auto answer = [&](const Change& change)
+        {
+            change(memory, *wiring);
+            return reference(change);
+        };
+        auto       other = resolved;
+        const auto five  = answer(resolve(resolved));
+        UNSCOPED_INFO("a resolved texture changes the recipe");
+        REQUIRE((five.built && five != first && five.recipe.textures[0].frameTextureId == 5));
+        // The settle's recipe is the first draw's with the resolved texture.
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto before = scene->Counters();
+            const auto served = serve();
+            REQUIRE((served == five));
+            const auto after = scene->Counters();
+            if (!attempt)
+                REQUIRE(after.slotPattern == before.slotPattern + 1);
+            if (after.hits > before.hits)
+                break;
+            REQUIRE(attempt < 2);
+        }
+        other.frameTextureId = 6;
+        const auto six       = answer(resolve(other));
+        UNSCOPED_INFO("another frame id changes the recipe alone");
+        REQUIRE((six.built && six != five && six.recipe.textures[0].frameTextureId == 6));
+        expectHit("a draw whose resolved texture has another frame id", six);
+
+        // A change the resolve query itself causes. The reader snapshots the
+        // shadow, asks the query, then reads the buffers: a mirrored write
+        // reported during the query is read by the families, a shadow write is
+        // not in the draw.
+        {
+            const Change written = [&](FakeMemory& changed, FastWiring& wired)
+            {
+                wired.resolved = other;
+                write(kVertices, 3)(changed, wired);
+            };
+            wiring->onResolve = [&]
+            {
+                wiring->onResolve = nullptr;
+                write(kVertices, 3)(memory, *wiring);
+            };
+            const auto before = scene->Counters();
+            const auto served = serve();
+            const auto after  = scene->Counters();
+            UNSCOPED_INFO("a buffer written during the resolve query is not served from the table");
+            REQUIRE((after.hits == before.hits && after.stamp == before.stamp + 1));
+            UNSCOPED_INFO("the draw is built with the buffer as the query left it");
+            REQUIRE((served == reference(written) && served != six));
+            write(kVertices, 3)(memory, *wiring);
+            settle("a draw after the written buffer was restored", six);
+
+            wiring->onResolve = [&]
+            {
+                wiring->onResolve = nullptr;
+                flip(kG, false, 0x784)(memory, *wiring);
+            };
+            const auto changed = reference([&](FakeMemory& moved, FastWiring& wired)
+                                           {
+                                               wired.resolved = other;
+                                               flip(kG, false, 0x784)(moved, wired);
+                                           });
+            UNSCOPED_INFO("the shadow change alters the draw's constants");
+            REQUIRE((changed.built && changed != six));
+            const auto shadowBefore = scene->Counters();
+            const auto shadowServed = serve();
+            UNSCOPED_INFO("a hit takes its constants from the shadow before the query");
+            REQUIRE((scene->Counters().hits == shadowBefore.hits + 1 && shadowServed == six));
+            flip(kG, false, 0x784)(memory, *wiring);
+            expectHit("a draw after the shadow was restored", six);
+        }
+
+        // The index object header a draw is keyed on is the one its reader consumed.
+        {
+            auto       headerMemory = corpusMemory(wideDraw);
+            const auto headerWiring = std::make_shared<FastWiring>();
+            headerWiring->resolved  = other;
+            const auto headerFamily = admit(headerMemory, headerWiring);
+            const auto headerServe  = ComposeNativeDrawFamilies({ headerFamily });
+            const auto flipEndian   = [](FakeMemory& changed, FastWiring&)
+            {
+                changed.At(kIndexBuffer, false).bytes[0] ^= 0x20;
+            };
+            const auto run = [&]
+            {
+                FastServed  result;
+                std::string detail;
+                result.built  = headerServe(submission, result.recipe, detail);
+                result.detail = detail;
+                if (result.built)
+                    result.bytes = fullRecipeBytes(result.recipe);
+                return result;
+            };
+            // The query runs after the header is read: the guest then changes the endian.
+            headerWiring->onResolve = [&]
+            {
+                headerWiring->onResolve = nullptr;
+                flipEndian(headerMemory, *headerWiring);
+            };
+            UNSCOPED_INFO("the draw builds from the header its reader consumed");
+            REQUIRE((run() == six));
+            const auto refused = reference([&](FakeMemory& changed, FastWiring& wired)
+                                           {
+                                               wired.resolved = other;
+                                               flipEndian(changed, wired);
+                                           });
+            UNSCOPED_INFO("a draw with the changed header is refused as a fresh family refuses it");
+            REQUIRE((!refused.built && refused.detail.find("scene_draw_tuple") != std::string::npos));
+            for (int i = 0; i < 2; ++i)
+                REQUIRE((run() == refused));
+        }
+        other.layout.width ^= 1;
+        expectMiss("a draw whose resolved layout changed", &SceneDrawFastCounters::slotPattern, answer(resolve(other)));
+        other.layout.width ^= 1;
+        other.swizzle = { 2, 1, 0, 3 };
+        expectMiss("a draw whose resolved swizzle changed", &SceneDrawFastCounters::slotPattern, answer(resolve(other)));
+        expectMiss("a draw whose texture is no longer resolved", &SceneDrawFastCounters::slotPattern, answer(resolve(std::nullopt)));
+        settle("a draw whose texture is no longer resolved", first);
+        // A resolve without a frame id cannot be patched: the draw is built and not held.
+        other.frameTextureId = 0;
+        other.swizzle        = resolved.swizzle;
+        const auto zero      = answer(resolve(other));
+        const auto before    = scene->Counters();
+        for (int i = 0; i < 2; ++i)
+            REQUIRE((serve() == zero));
+        const auto after = scene->Counters();
+        UNSCOPED_INFO("a resolve with no frame id is never served from the table");
+        REQUIRE((after.hits == before.hits && after.slotPattern == before.slotPattern + 2));
+        answer(resolve(std::nullopt));
+        settle("a draw whose texture is no longer resolved again", first);
+    }
+
+    // The verify interval builds each hit through the families as well and finds no difference;
+    // a table that went stale is caught.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 1, true);
+        const auto before = scene->Counters();
+        for (int i = 0; i < 4; ++i)
+            REQUIRE((serve() == first));
+        const auto after = scene->Counters();
+        UNSCOPED_INFO("every hit is verified and none differs");
+        REQUIRE((after.hits == before.hits + 4 && after.verified == before.verified + 4 && after.mismatches == 0 && after.causes.empty()));
+        // A shader the guest rewrote without a hook is what the epoch cannot see.
+        memory.At(kVsResource, true).bytes[0] ^= 1;
+        const auto stale = serve();
+        const auto last  = scene->Counters();
+        UNSCOPED_INFO("a stale hit is counted as a mismatch and the families' answer wins");
+        REQUIRE((last.mismatches == 1 && last.causes.size() == 1 && stale == reference([](FakeMemory& changed, FastWiring&)
+                                                                                       {
+                                                                                           changed.At(kVsResource, true).bytes[0] ^= 1;
+                                                                                       })));
+        memory.At(kVsResource, true).bytes[0] ^= 1;
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+
+    // The copy registers (G+0x2A18..0x2A44) and the words the metadata fold overwrites (G+0x2920..0x2928)
+    // are no input: a repeat that differs in one alone is a verified hit that equals a fresh build,
+    // while a word that selects the target or the depth state still misses.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 1, true);
+        const auto mismatches = scene->Counters().mismatches;
+        for (const std::size_t offset : { std::size_t(0x2A18), std::size_t(0x2A1C), std::size_t(0x2A44), std::size_t(0x2920), std::size_t(0x2924), std::size_t(0x2928) })
+        {
+            const auto change = flip(kG, false, offset);
+            const auto before = scene->Counters();
+            change(memory, *wiring);
+            expectHit(std::format("a draw with state byte {:#x} changed", offset), reference(change));
+            change(memory, *wiring);
+            const auto after = scene->Counters();
+            UNSCOPED_INFO(std::format("the hit with state byte {:#x} changed is verified and equals the families' build", offset));
+            REQUIRE((after.verified == before.verified + 1 && after.mismatches == mismatches));
+            settle("the draw restored", first);
+        }
+        for (const std::size_t offset : { std::size_t(0x28C4), std::size_t(0x2914) })
+        {
+            const auto change = flip(kG, false, offset);
+            change(memory, *wiring);
+            expectMiss(std::format("a draw with state byte {:#x} changed", offset), &SceneDrawFastCounters::keyBytes, reference(change));
+            change(memory, *wiring);
+            settle("the draw restored", first);
+        }
+        UNSCOPED_INFO("no verified hit differed");
+        REQUIRE(scene->Counters().mismatches == mismatches);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+
+    // A draw the table cannot check is built every time and never filed.
+    for (const auto& [what, view, mirrored] : { std::tuple{ "without a view", false, true }, std::tuple{ "over unmirrored buffers", true, false } })
+    {
+        auto       plain       = corpusMemory(wideDraw);
+        const auto plainWiring = std::make_shared<FastWiring>();
+        auto       held        = admit(plain, plainWiring, view, mirrored);
+        const auto cannot      = ComposeNativeDrawFamilies({ held });
+        const auto kept        = held.target<SceneCorpusFamily>();
+        REQUIRE(kept != nullptr);
+        kept->Counters(true);
+        const auto expected = reference(none);
+        for (int i = 0; i < 3; ++i)
+        {
+            FastServed  served;
+            std::string detail;
+            served.built  = cannot(submission, served.recipe, detail);
+            served.detail = detail;
+            if (served.built)
+                served.bytes = fullRecipeBytes(served.recipe);
+            UNSCOPED_INFO(std::string("a draw ") + what + " builds as a fresh family builds it");
+            REQUIRE((served == expected));
+        }
+        const auto counters = kept->Counters();
+        UNSCOPED_INFO(std::string("a draw ") + what + " is never filed or served");
+        REQUIRE((counters.hits == 0 && counters.entries == 0 && counters.lookups == 3));
+    }
+    // By default a draw is filed on its second miss: a draw seen once leaves no entry.
+    {
+        SetSceneCorpusDrawMemo(true, 0);
+        auto       fresh       = corpusMemory(wideDraw);
+        const auto freshWiring = std::make_shared<FastWiring>();
+        // The sightings option, read as the family is made, gives the counters the table sizes.
+        SetSceneCorpusDrawMemoSightings(true);
+        auto freshFamily = admit(fresh, freshWiring);
+        SetSceneCorpusDrawMemoSightings(false);
+        const auto freshScene   = freshFamily.target<SceneCorpusFamily>();
+        const auto freshCompose = ComposeNativeDrawFamilies({ freshFamily });
+        const auto run          = [&]
+        {
+            FastServed  served;
+            std::string detail;
+            served.built  = freshCompose(submission, served.recipe, detail);
+            served.detail = detail;
+            if (served.built)
+                served.bytes = fullRecipeBytes(served.recipe);
+            return served;
+        };
+        const auto firstSightings = SceneCorpusDrawMemoCounters().firstSightings;
+        REQUIRE((run() == first));
+        UNSCOPED_INFO("a draw seen once leaves no entry");
+        REQUIRE((freshScene->Counters().entries == 0 && SceneCorpusDrawMemoCounters().firstSightings == firstSightings + 1));
+        REQUIRE((run() == first));
+        UNSCOPED_INFO("a draw seen twice is filed, and the sizes count its entry");
+        REQUIRE((freshScene->Counters().entries == 1 && freshScene->Counters().hits == 0 && SceneCorpusDrawMemoCounters().fastEntries == 1));
+        REQUIRE((run() == first));
+        UNSCOPED_INFO("a draw seen three times hits the table");
+        REQUIRE(freshScene->Counters().hits == 1);
+    }
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene pack fast table: a repeat hits and equals a fresh build; keyed words, written buffers, shader epochs and resolve changes miss for their own cause; verify catches a stale entry\n";
+}
+
+// A deferred draw looks up, hits and files from its snapshot alone; the guest
+// may have rewritten the live shadow before the worker builds.
+// A draw another family claims at the leader's call site is filed under what the build read and
+// served as that family's: a repeat is the fresh build, and each input a table checks misses.
+void packLeaderFast()
+{
+    Draw wideDraw, particleDraw;
+    wideDraw.pair        = wideLayout();
+    particleDraw.pair    = particlePair();
+    const auto pack      = loadScenePack(writeScenePack(particleDraw));
+    const auto scenePart = *pack->FindFamily("scene");
+    const auto shaders   = std::make_shared<const std::vector<IndexedBufferPixelShader>>(SceneCorpusPixelShaders(*pack, scenePart));
+    // The geometry the last filed offer handed back, and the draws the claimer built.
+    const auto offered      = std::make_shared<NativeGameplayDecodedGeometry>();
+    const auto claimedCount = std::make_shared<std::uint64_t>(0);
+    auto&      claimed      = *claimedCount;
+    // Runs once between a claimer's offer and the keeping of the companion it made.
+    const auto beforeAttach = std::make_shared<std::function<void()>>();
+    // Stands in for the leader family: it reads, builds with the scene's builder and offers the draw, and keeps
+    // what the offer filed in the content store as the leader family does.
+    const auto claimer = [&](const ReadMemory& read) -> NativeDrawFamily
+    {
+        return [=](const NativeDrawSubmission& submission, NativeDrawReplayRecipe& draw, std::string& detail)
+        {
+            IndexedBufferDrawInputs inputs;
+            std::string             error;
+            if (!ReadIndexedBufferDrawInputs(submission, read, *shaders, inputs, error, IndexedBufferForm::Scene))
+                return NativeDrawFamilyResult::NotMine;
+            CorpusVertexIdentity identity;
+            if (!ReadDrawCorpusIdentity(read, inputs, identity, error) || !BuildSceneCorpusDraw(inputs, identity, *pack, scenePart, draw, detail))
+                return NativeDrawFamilyResult::Refused;
+            ClaimedDrawFacts                       facts;
+            std::shared_ptr<const LeaderCompanion> kept;
+            NativeGameplayVertexAttribute          attribute;
+            attribute.strideBytes = inputs.arguments.stride;
+            const LeaderGeometryQuery query{ {}, std::span<const NativeGameplayVertexAttribute>(&attribute, 1), FloatRoundingMode(), std::span<const std::uint8_t>(inputs.indexBytes), std::span<const std::uint8_t>(inputs.streamBytes[0]), inputs.indexBytes.Buffer(), inputs.streamBytes[0].Buffer() };
+            facts.geometry = offered.get();
+            facts.kept     = &kept;
+            facts.query    = &query;
+            OfferClaimedDraw(inputs, identity, draw, std::move(facts));
+            ++*claimedCount;
+            if (kept)
+            {
+                if (*beforeAttach)
+                    std::exchange(*beforeAttach, nullptr)();
+                // The leader family keeps the payloads of the build in the store, and the entry's companion beside them.
+                LeaderContentStore().Insert(query, *offered);
+                AttachLeaderCompanion(std::move(kept));
+            }
+            return NativeDrawFamilyResult::Built;
+        };
+    };
+    NativeTextureMemoryRanges textureRanges;
+    {
+        std::string error;
+        REQUIRE(GetNativeTextureMemoryRanges(kTexture, textureRanges, error));
+    }
+    using Change          = std::function<void(FakeMemory&, FastWiring&)>;
+    const auto submission = submissionFor(kLeaderDrawCaller);
+    // The claimer alone on a draw after `change`: the recipe every served draw must equal.
+    const auto reference = [&](const Change& change)
+    {
+        auto memory = corpusMemory(wideDraw);
+        auto wiring = std::make_shared<FastWiring>();
+        change(memory, *wiring);
+        FastServed  served;
+        std::string detail;
+        served.built  = claimer(fastReaderFor(memory, wiring))(submission, served.recipe, detail) == NativeDrawFamilyResult::Built;
+        served.detail = detail;
+        if (served.built)
+            served.bytes = fullRecipeBytes(served.recipe);
+        return served;
+    };
+    const auto none = [](FakeMemory&, FastWiring&)
+    {
+    };
+    const auto flip = [](std::uint64_t address, bool physical, std::size_t offset) -> Change
+    {
+        return [=](FakeMemory& memory, FastWiring&)
+        {
+            memory.At(address, physical).bytes[offset] ^= 0x10;
+        };
+    };
+    const auto write = [](std::uint64_t address, std::size_t offset) -> Change
+    {
+        return [=](FakeMemory& memory, FastWiring& wiring)
+        {
+            auto& region = memory.At(address, true);
+            region.bytes[offset] ^= 0x10;
+            wiring.mirrors.Written(address, address + region.bytes.size());
+        };
+    };
+
+    auto             memory = corpusMemory(wideDraw);
+    auto             wiring = std::make_shared<FastWiring>();
+    NativeDrawFamily scene;
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring), scene, summary, error)));
+    }
+    // The claimer precedes the scene family in this composition.
+    const auto* const table = scene.target<SceneCorpusFamily>();
+    REQUIRE(table != nullptr);
+    table->Vouch(1);
+    const auto composed = ComposeNativeDrawFamilies({ claimer(fastReaderFor(memory, wiring)), scene });
+    const auto leader   = [&]
+    {
+        return table->Counters().leader;
+    };
+    const auto serve = [&]
+    {
+        FastServed  served;
+        std::string detail;
+        served.built  = composed(submission, served.recipe, detail);
+        served.detail = detail;
+        if (served.built)
+            served.bytes = fullRecipeBytes(served.recipe);
+        return served;
+    };
+    const auto expectHit = [&](const std::string& what, const FastServed& expected)
+    {
+        const auto before = leader();
+        UNSCOPED_INFO(what + " is the recipe a fresh build gives");
+        REQUIRE((serve() == expected));
+        UNSCOPED_INFO(what + " is served from the table");
+        REQUIRE((leader().hits == before.hits + 1 && leader().lookups == before.lookups + 1));
+    };
+    const auto expectMiss = [&](const std::string& what, const Change& change, std::uint64_t LeaderFastCounters::* cause)
+    {
+        const auto before = leader();
+        UNSCOPED_INFO(what + " is the recipe a fresh build gives");
+        REQUIRE((serve() == reference(change)));
+        UNSCOPED_INFO(what + " is not served from the table, for its own cause");
+        REQUIRE((leader().hits == before.hits && leader().*cause == before.*cause + 1));
+    };
+
+    // With the option off a leader draw files nothing and costs the table nothing.
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    SetSceneCorpusLeaderFast(false);
+    table->Counters(true);
+    const auto first = serve();
+    REQUIRE(first.built);
+    REQUIRE((first == reference(none)));
+    REQUIRE(serve() == first);
+    UNSCOPED_INFO("a leader draw is not counted or filed with the leader route off");
+    REQUIRE((leader().lookups == 0 && leader().filed == 0 && table->Counters().hits == 0));
+
+    SetSceneCorpusLeaderFast(true);
+    table->Counters(true);
+    REQUIRE(serve() == first);
+    UNSCOPED_INFO("the first leader draw finds no entry and files one");
+    REQUIRE((leader().lookups == 1 && leader().noEntry == 1 && leader().filed == 1 && leader().entries == 1));
+    expectHit("a repeated leader draw", first);
+    // The entry holds its geometry as shared payloads that every hit's recipe points at; the draw built
+    // for the guest keeps its own copy.
+    {
+        const auto hit = serve();
+        UNSCOPED_INFO("a repeated leader draw is the fresh build's bytes");
+        REQUIRE(hit == first);
+        UNSCOPED_INFO("a hit's recipe shares the entry's geometry");
+        REQUIRE((hit.recipe.sharedVertexData && hit.recipe.sharedIndices && hit.recipe.vertexData.empty() && hit.recipe.indices.empty()));
+        UNSCOPED_INFO("the draw that was built keeps its own geometry");
+        REQUIRE((!first.recipe.sharedVertexData && !first.recipe.sharedIndices && !first.recipe.vertexData.empty() && !first.recipe.indices.empty()));
+        UNSCOPED_INFO("every hit of one entry points at the same payloads");
+        const auto again = serve();
+        REQUIRE((again.recipe.sharedVertexData == hit.recipe.sharedVertexData && again.recipe.sharedIndices == hit.recipe.sharedIndices));
+        UNSCOPED_INFO("the offer handed those payloads back to the family that built the draw");
+        REQUIRE((offered->vertices == hit.recipe.sharedVertexData && offered->indices == hit.recipe.sharedIndices));
+    }
+
+    // A word no build reads, and the float constants, are carried by the entry.
+    for (const std::size_t offset : { std::size_t(0x784), std::size_t(0x1784), std::size_t(0x2578) })
+    {
+        const auto change = flip(kG, false, offset);
+        change(memory, *wiring);
+        expectHit(std::format("a leader draw with state byte {:#x} changed", offset), reference(change));
+        change(memory, *wiring);
+    }
+    // A state word a build read keys the draw; a mirrored buffer or texture the guest wrote is a stamp miss.
+    {
+        const auto change = flip(kG, false, 0x2934);
+        change(memory, *wiring);
+        expectMiss("a leader draw with a state word it read changed", change, &LeaderFastCounters::keyBytes);
+        change(memory, *wiring);
+        expectHit("the draw restored", first);
+    }
+    for (const auto& [what, change] : { std::pair{ "a leader draw whose vertex stream was written", write(kVertices, 3) },
+                                        std::pair{ "a leader draw whose index buffer was written", write(kIndices, 1) },
+                                        std::pair{ "a leader draw whose texture was written", write(textureRanges.base.address, 5) } })
+    {
+        change(memory, *wiring);
+        expectMiss(what, change, &LeaderFastCounters::stamp);
+        change(memory, *wiring);
+        UNSCOPED_INFO(std::string(what) + " is filed again and then served");
+        REQUIRE(serve() == first);
+        expectHit(what, first);
+    }
+    // A changed vertex stream files a new entry with its own payloads, and its hits are the fresh build.
+    {
+        const auto before = serve().recipe.sharedVertexData;
+        const auto change = write(kVertices, 3);
+        change(memory, *wiring);
+        expectMiss("a leader draw whose vertex stream was written again", change, &LeaderFastCounters::stamp);
+        const auto changed = serve();
+        UNSCOPED_INFO("a hit on the refiled entry is the changed draw");
+        REQUIRE(changed == reference(change));
+        UNSCOPED_INFO("the refiled entry owns new payloads");
+        REQUIRE((changed.recipe.sharedVertexData && before && changed.recipe.sharedVertexData != before));
+        change(memory, *wiring);
+        UNSCOPED_INFO("the restored stream is filed again and then served");
+        REQUIRE(serve() == first);
+        expectHit("the restored leader draw", first);
+    }
+    // A shader created or released since the entry was proved is checked again before it serves.
+    AdvanceGuestShaderEpoch();
+    expectHit("a leader draw after a shader object was created", first);
+    // A shader rewritten in place, with no epoch advance in this frame, is seen on the next hit.
+    {
+        const Change change = [](FakeMemory& changed, FastWiring&)
+        {
+            changed.At(kVsResource, true).bytes[0] ^= 1;
+        };
+        change(memory, *wiring);
+        expectMiss("a leader draw whose vertex shader changed in place", change, &LeaderFastCounters::otherMisses);
+        change(memory, *wiring);
+        UNSCOPED_INFO("the restored draw is filed again and then served");
+        REQUIRE(serve() == first);
+        expectHit("the restored leader draw", first);
+    }
+    // A shader written after the reader took it is not the bytes the build used: the table will not pair them.
+    {
+        auto       changing = corpusMemory(wideDraw);
+        auto       inputs   = readScene(changing, *shaders);
+        const auto identity = [&]
+        {
+            CorpusVertexIdentity found;
+            std::string          error;
+            UNSCOPED_INFO("the identity reads: " + error);
+            REQUIRE(ReadCorpusVertexIdentity(kG, readerFor(changing), found, error));
+            return found;
+        }();
+        UNSCOPED_INFO("the shader objects as the build read them are the reread");
+        REQUIRE(SceneShaderReadsMatch(readerFor(changing), inputs, identity));
+        changing.At(kVsResource, true).bytes[0] ^= 1;
+        UNSCOPED_INFO("a shader object changed after the reader is not the reread");
+        REQUIRE(!SceneShaderReadsMatch(readerFor(changing), inputs, identity));
+    }
+
+    // Every draw the verify interval names is built through the families and compared.
+    SetSceneCorpusDrawMemo(true, 0, false, true, 1, true);
+    table->Counters(true);
+    REQUIRE(serve() == first);
+    REQUIRE(serve() == first);
+    {
+        const auto causes = table->Counters().causes;
+        UNSCOPED_INFO("verified leader hits match the build: " + (causes.empty() ? std::string() : causes.front()));
+        REQUIRE((leader().verified >= 1 && leader().mismatches == 0));
+    }
+    // The copy registers and the folded program words are no input: a leader repeat that differs in one
+    // alone is a verified hit equal to the fresh build; a word that selects the target still misses.
+    for (const std::size_t offset : { std::size_t(0x2A18), std::size_t(0x2A1C), std::size_t(0x2A44), std::size_t(0x2920), std::size_t(0x2924), std::size_t(0x2928) })
+    {
+        const auto change   = flip(kG, false, offset);
+        const auto verified = leader().verified;
+        change(memory, *wiring);
+        expectHit(std::format("a leader draw with state byte {:#x} changed", offset), reference(change));
+        change(memory, *wiring);
+        UNSCOPED_INFO("the hit is verified against the families' build");
+        REQUIRE((leader().verified == verified + 1 && leader().mismatches == 0));
+    }
+    {
+        const auto change = flip(kG, false, 0x28C4);
+        change(memory, *wiring);
+        expectMiss("a leader draw with the target state changed", change, &LeaderFastCounters::keyBytes);
+        change(memory, *wiring);
+        expectHit("the draw restored", first);
+    }
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+
+    // Past the limit on claimed entries the one hit least recently goes, one at a time, and the payloads a
+    // served recipe holds outlive its entry.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        const auto at = [&](std::uint32_t n)
+        {
+            return kIndexBuffer + 0x100 * n;
+        };
+        const auto indexObjectAt = [&](std::uint32_t address)
+        {
+            put(memory.At(kG, false).bytes, 0x3094, address);
+        };
+        constexpr std::uint32_t kLimit = 64, kDraws = kLimit + 12;
+        // Each draw's index object and index buffer are the guest's recreated copies at new addresses.
+        for (std::uint32_t n = 1; n <= kDraws; ++n)
+        {
+            auto object = memory.At(kIndexBuffer, false).bytes;
+            put(object, 24, kIndices + 0x100 * n);
+            memory.Add(at(n), false, std::move(object));
+            memory.Add(kIndices + 0x100 * n, true, memory.At(kIndices, true).bytes);
+        }
+        // Changing the options emptied the table: the draw at the original address is filed and then served.
+        REQUIRE(serve() == first);
+        expectHit("the draw at the original address", first);
+        // A hit decoded under another rounding mode is a miss that rebuilds, and the entry refiled under the
+        // new mode serves there.
+        {
+            struct Mode
+            {
+                explicit Mode(int mode) noexcept
+                : saved(std::fegetround())
+                {
+                    std::fesetround(mode);
+                }
+
+                ~Mode()
+                {
+                    std::fesetround(saved);
+                }
+
+                Mode(const Mode&)            = delete;
+                Mode& operator=(const Mode&) = delete;
+
+                int saved;
+            };
+
+            // The shadow's viewport words were computed under the first mode, so a build under another mode
+            // may refuse the draw; the table must not serve it from the entry either way.
+            const auto before = leader();
+            {
+                const Mode downward(FE_DOWNWARD);
+                UNSCOPED_INFO("a leader draw under another rounding mode is not served from an entry filed under the first");
+                (void)serve();
+                REQUIRE(leader().hits == before.hits);
+            }
+            REQUIRE(serve() == first);
+            expectHit("the draw under the first mode again", first);
+        }
+        // The draw at the first new address is filed and then served, so a recipe holds its payloads.
+        indexObjectAt(at(1));
+        REQUIRE(serve() == first);
+        const auto held = serve();
+        UNSCOPED_INFO("the draw at the first new address is served from its own entry");
+        REQUIRE((held == first && held.recipe.sharedVertexData));
+        const auto heldPayload = held.recipe.sharedVertexData;
+        const auto heldBytes   = fullRecipeBytes(held.recipe);
+        indexObjectAt(kIndexBuffer);
+        const auto entriesBefore = leader().entries, evictedBefore = leader().evicted, filedBefore = leader().filed;
+        for (std::uint32_t n = 2; n <= kDraws; ++n)
+        {
+            // The draw at the original address keeps being hit, so it is never the least recent.
+            const auto hitsBefore = leader().hits, filedWas = leader().filed;
+            const auto was = leader();
+            REQUIRE(serve() == first);
+            UNSCOPED_INFO(std::format("draw {}: noEntry +{} key +{} stamp +{} other +{} sceneHits +{} lookups +{} verified +{} mism +{}", n, leader().noEntry - was.noEntry, leader().keyBytes - was.keyBytes, leader().stamp - was.stamp, leader().otherMisses - was.otherMisses, leader().sceneHits - was.sceneHits, leader().lookups - was.lookups, leader().verified - was.verified, leader().mismatches - was.mismatches));
+            REQUIRE((leader().hits == hitsBefore + 1 && leader().filed == filedWas));
+            indexObjectAt(at(n));
+            REQUIRE(serve() == first);
+            indexObjectAt(kIndexBuffer);
+            UNSCOPED_INFO("the entries never pass the limit");
+            REQUIRE(leader().entries <= kLimit);
+        }
+        UNSCOPED_INFO("each entry filed past the limit removed one entry and the others stayed");
+        REQUIRE((leader().filed - filedBefore == kDraws - 1 && leader().entries == kLimit && leader().evicted - evictedBefore == entriesBefore + kDraws - 1 - kLimit));
+        expectHit("the draw whose entry was hit throughout", first);
+        {
+            const auto before = leader();
+            indexObjectAt(at(1));
+            UNSCOPED_INFO("the entry hit least recently was removed, so its draw files again");
+            REQUIRE(serve() == first);
+            REQUIRE((leader().hits == before.hits && leader().noEntry == before.noEntry + 1));
+            indexObjectAt(kIndexBuffer);
+        }
+        UNSCOPED_INFO("the recipe served from the removed entry still holds its payloads, unchanged");
+        REQUIRE((held.recipe.sharedVertexData == heldPayload && fullRecipeBytes(held.recipe) == heldBytes));
+        UNSCOPED_INFO("the entry filed again owns its own payloads");
+        indexObjectAt(at(1));
+        const auto again = serve();
+        REQUIRE((again == first && again.recipe.sharedVertexData && again.recipe.sharedVertexData != heldPayload));
+        indexObjectAt(kIndexBuffer);
+    }
+
+    // Turning the route off drops the entries it filed.
+    SetSceneCorpusLeaderFast(false);
+    REQUIRE(serve() == first);
+    UNSCOPED_INFO("no entry survives the route being turned off");
+    REQUIRE(table->Counters().entries == 0);
+    SetSceneCorpusDrawMemo(true, 0);
+
+    // A leader draw of buffers the guest recreated with bytes the content store holds is filed an entry made from
+    // the companion kept with them, and served as a hit: it is the recipe a fresh build gives. A draw whose bytes
+    // differ anywhere the build reads, a state word, a texture, a buffer written since, a rounding mode, a store
+    // that lost the entry and a failed bind fall back to the families.
+    {
+        using Alter = std::function<void(std::vector<std::uint8_t>&, std::vector<std::uint8_t>&)>;
+        // The index and stream buffers of the draw at the addresses `number` names, past those the blocks above
+        // used, holding the bytes of the original with a tail past the vertices the indices reach, as `alter`
+        // leaves them.
+        const auto recreate = [](std::uint32_t number, Alter alter) -> Change
+        {
+            return [=](FakeMemory& changed, FastWiring&)
+            {
+                const std::uint32_t n      = number + 1000;
+                auto                index  = changed.At(kIndices, true).bytes;
+                auto                stream = changed.At(kVertices, true).bytes;
+                stream.insert(stream.end(), 64, 0xA5);
+                alter(index, stream);
+                const auto size   = stream.size();
+                auto       object = changed.At(kIndexBuffer, false).bytes;
+                put(object, 24, kIndices + 0x100 * n);
+                changed.Add(kIndexBuffer + 0x100 * n, false, std::move(object));
+                changed.Add(kIndices + 0x100 * n, true, std::move(index));
+                changed.Add(kVertices + 0x10000 * n, true, std::move(stream));
+                put(changed.At(kG, false).bytes, 0x3094, kIndexBuffer + 0x100 * n);
+                put(changed.At(kG, false).bytes, 0x778, (kVertices + 0x10000 * n) | 3);
+                put(changed.At(kG, false).bytes, 0x77C, (std::uint32_t(size) / 4) << 2 | 2);
+            };
+        };
+        const Alter none = [](std::vector<std::uint8_t>&, std::vector<std::uint8_t>&)
+        {
+        };
+        // The draw after `alter`, served: the fresh build's recipe, by the cause the counters name.
+        const auto run = [&](const std::string& what, std::uint32_t n, const Alter& alter, std::uint64_t LeaderFastCounters::* cause, std::optional<RebindFault> fault = std::nullopt)
+        {
+            const auto change   = recreate(n, alter);
+            const auto expected = reference(change);
+            change(memory, *wiring);
+            const auto before = leader();
+            UNSCOPED_INFO(what + " is the recipe a fresh build gives");
+            auto served = serve();
+            REQUIRE((served == expected));
+            if (cause == &LeaderFastCounters::rebound)
+            {
+                UNSCOPED_INFO(what + " is served by an entry made from the store's companion, as a hit");
+                REQUIRE((leader().rebound == before.rebound + 1 && leader().hits == before.hits + 1 && leader().noEntry == before.noEntry && leader().keyBytes == before.keyBytes && leader().filed == before.filed));
+            }
+            else
+            {
+                UNSCOPED_INFO(what + " is not served by a rebound entry, for its own cause");
+                REQUIRE((leader().rebound == before.rebound && leader().hits == before.hits && leader().*cause == before.*cause + 1));
+            }
+            if (fault)
+            {
+                UNSCOPED_INFO(what + " says why: " + FormatRebindFaults(leader(), before));
+                REQUIRE((leader().rebindFaults[std::size_t(*fault)] == before.rebindFaults[std::size_t(*fault)] + 1 && FormatRebindFaults(leader(), before).find(kRebindFaultNames[std::size_t(*fault)]) != std::string::npos));
+            }
+            return served;
+        };
+
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        SetSceneCorpusLeaderFast(false);
+        SetSceneCorpusLeaderFast(true);
+        SetLeaderContentReuse(true);
+        SetSceneCorpusLeaderRebind(true);
+        table->Counters(true);
+        const auto base   = recreate(50, none);
+        const auto first2 = reference(base);
+        base(memory, *wiring);
+        UNSCOPED_INFO("the first draw of the buffers is filed, and a companion is kept for its site in the store");
+        REQUIRE(serve() == first2);
+        UNSCOPED_INFO("the lookup that found no companion says the key was never kept");
+        REQUIRE((leader().rebindKept == 1 && LeaderContentStore().Take().companions == 1 && leader().rebindFaults[std::size_t(RebindFault::NoneNever)] == 1));
+        expectHit("a repeated draw of them", first2);
+        const auto keptPayload = serve().recipe.sharedVertexData;
+        REQUIRE(keptPayload);
+        {
+            const auto same = run("buffers recreated at new addresses with equal bytes", 51, none, &LeaderFastCounters::rebound);
+            UNSCOPED_INFO("the rebound entry serves the kept entry's payloads");
+            REQUIRE((same == first2 && same.recipe.sharedVertexData == keptPayload));
+            UNSCOPED_INFO("the lookup hashed and compared the new bytes, once");
+            REQUIRE((leader().rebindHashed > 0 && leader().rebindCompared > 0 && leader().entries == 2 && leader().rebindAttempts == 1 && leader().rebindNanoseconds > 0));
+            expectHit("the draw of the recreated buffers again", first2);
+        }
+        const auto tail = run("a byte changed past the vertices the indices reach", 52, [](std::vector<std::uint8_t>&, std::vector<std::uint8_t>& stream)
+                              {
+                                  stream.back() ^= 0x10;
+                              },
+                              &LeaderFastCounters::rebound);
+        REQUIRE(tail == first2);
+        const std::size_t reach = std::size_t(wideDraw.pair.stride) * kVertexCount;
+        std::uint32_t     n     = 53;
+        for (const std::size_t offset : { std::size_t(0), reach / 2, reach - 1 })
+        {
+            const auto reached = run(std::format("a byte {} of the reached stream changed", offset), n++, [=](std::vector<std::uint8_t>&, std::vector<std::uint8_t>& stream)
+                                     {
+                                         stream[offset] ^= 0x10;
+                                     },
+                                     &LeaderFastCounters::rebindContent,
+                                     RebindFault::ContentNewStream);
+            if (offset == 0)
+                REQUIRE(!(reached == first2));
+        }
+        for (const std::size_t offset : { std::size_t(1), std::size_t(23) })
+        {
+            const auto changed = run(std::format("a byte {} of the index bytes changed", offset), n++, [=](std::vector<std::uint8_t>& index, std::vector<std::uint8_t>&)
+                                     {
+                                         index[offset] ^= 0x01;
+                                     },
+                                     &LeaderFastCounters::rebindContent,
+                                     RebindFault::ContentNewIndex);
+            REQUIRE(!(changed == first2));
+        }
+        // A state word the build read, a texture written and another rounding mode: the content is held, and the
+        // kept entries' state is not the draw's.
+        {
+            struct Mode
+            {
+                explicit Mode(int mode) noexcept
+                : saved(std::fegetround())
+                {
+                    std::fesetround(mode);
+                }
+
+                ~Mode()
+                {
+                    std::fesetround(saved);
+                }
+
+                Mode(const Mode&)            = delete;
+                Mode& operator=(const Mode&) = delete;
+
+                int saved;
+            };
+
+            recreate(70, none)(memory, *wiring);
+            const auto before = leader();
+            {
+                const Mode downward(FE_DOWNWARD);
+                (void)serve();
+            }
+            UNSCOPED_INFO("recreated buffers under another rounding mode are served by no rebound entry");
+            REQUIRE((leader().rebound == before.rebound && leader().hits == before.hits && leader().rebindWords == before.rebindWords + 1));
+            UNSCOPED_INFO("and the rounding mode is named as the cause: " + FormatRebindFaults(leader(), before));
+            REQUIRE(leader().rebindFaults[std::size_t(RebindFault::CheckRounding)] == before.rebindFaults[std::size_t(RebindFault::CheckRounding)] + 1);
+            // The build under that mode is refused (the shadow's viewport words were computed under the first), so
+            // the companion of the first mode is the one the site keeps, and the draw is served by it again.
+            const auto again = run("recreated buffers under the first rounding mode again", 69, none, &LeaderFastCounters::rebound);
+            REQUIRE(again == first2);
+        }
+        // The state words the build read and the textures it sampled are compared with the kept entry's.
+        {
+            std::uint32_t number = 72;
+            for (const auto& [what, change] : { std::pair<const char*, Change>{ "a state word the build read changed", flip(kG, false, 0x2934) }, std::pair<const char*, Change>{ "a texture written", write(textureRanges.base.address, 5) } })
+            {
+                const bool textureCase = number == 73;
+                const auto changed     = recreate(number++, none);
+                const auto expected    = reference([&](FakeMemory& m, FastWiring& w)
+                                                   {
+                                                    changed(m, w);
+                                                    change(m, w);
+                                                   });
+                changed(memory, *wiring);
+                change(memory, *wiring);
+                const auto was = leader();
+                (void)LeaderContentStore().Take();
+                UNSCOPED_INFO(std::string("the draw with ") + what + " is the recipe a fresh build gives");
+                REQUIRE(serve() == expected);
+                {
+                    const auto stored = LeaderContentStore().Take();
+                    UNSCOPED_INFO(std::string("the build with ") + what + " keeps a companion, which replaces the equal state the first buffers built, whatever the buffers' addresses, and leaves another state in place");
+                    REQUIRE((textureCase ? stored.attached == 1 && stored.dropped == 1 : stored.dropped == 0));
+                }
+                UNSCOPED_INFO(std::string("and with ") + what + " no kept entry serves it");
+                REQUIRE((leader().rebound == was.rebound && leader().hits == was.hits && leader().rebindWords == was.rebindWords + 1));
+                const auto fault = textureCase ? RebindFault::CheckStamp : RebindFault::CheckWord;
+                UNSCOPED_INFO(std::string("and the first thing the nearest companion differs in is named: ") + FormatRebindFaults(leader(), was));
+                REQUIRE(leader().rebindFaults[std::size_t(fault)] == was.rebindFaults[std::size_t(fault)] + 1);
+                change(memory, *wiring);
+                // The site keeps the companion of the changed state beside the first's, which is the newer; a draw
+                // in the first state finds the newer first, rejects it and is served by the older.
+                if (!textureCase)
+                    REQUIRE(run("recreated buffers served by the older companion when the newer is of another state", 68, none, &LeaderFastCounters::rebound) == first2);
+            }
+            // Writing the texture again moved its stamp past every kept entry's: the next draw is built, and
+            // keeps an entry that is current.
+            run("the content once the texture is written back", number, none, &LeaderFastCounters::rebindWords);
+        }
+        // A buffer the guest writes after the rebind is a stamp miss, and the draw is the changed one.
+        {
+            const auto flipped = [](std::vector<std::uint8_t>&, std::vector<std::uint8_t>& stream)
+            {
+                stream[3] ^= 0x10;
+            };
+            const auto expected = reference(recreate(71, flipped));
+            run("buffers recreated again", 71, none, &LeaderFastCounters::rebound);
+            const std::uint32_t address = kVertices + 0x10000 * (71 + 1000);
+            auto&               region  = memory.At(address, true);
+            region.bytes[3] ^= 0x10;
+            wiring->mirrors.Written(address, address + region.bytes.size());
+            const auto before = leader();
+            UNSCOPED_INFO("a stream written after the rebind is the changed draw");
+            REQUIRE(serve() == expected);
+            UNSCOPED_INFO("and the rebound entry does not serve it");
+            REQUIRE((leader().stamp == before.stamp + 1 && leader().hits == before.hits && leader().rebound == before.rebound));
+        }
+        // A shader object the guest rewrites while the buffers are bound fails the entry's record at selection: the
+        // draw is built by the families, counted with the words, and no entry is filed to find it out on the hit.
+        {
+            const auto change   = recreate(660, none);
+            const auto rewrite  = flip(kVsResource, true, 0);
+            const auto expected = reference([&](FakeMemory& m, FastWiring& w)
+                                            {
+                                                change(m, w);
+                                                rewrite(m, w);
+                                            });
+            change(memory, *wiring);
+            const auto before = leader();
+            FastServed served;
+            {
+                rerevved::tests::RebindProbe probe([&](int at)
+                                                   {
+                                                       if (at == 1)
+                                                           rewrite(memory, *wiring);
+                                                   });
+                served = serve();
+            }
+            UNSCOPED_INFO("the draw is the fresh build under the rewritten shader");
+            REQUIRE(served == expected);
+            UNSCOPED_INFO("the companions' records fail at selection, so no entry is made for the hit to reject");
+            REQUIRE((leader().rebindWords == before.rebindWords + 1 && leader().rebindFiled == before.rebindFiled && leader().rebound == before.rebound));
+            rewrite(memory, *wiring);
+            // The shader is back: the next draw is the fresh build, and a companion that serves follows it.
+            recreate(661, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            run("the next draw once the shader is back", 662, none, &LeaderFastCounters::rebound);
+        }
+        // The stretch pattern: the guest recreates the buffers of 20 models every frame, each model's content
+        // cycling through more poses than the table holds entries. After the first cycle every draw is served from
+        // the store with no family build, and each equals the draw the first cycle built.
+        {
+            constexpr std::uint32_t kModels = 20, kPoses = 9, kCycles = 4;
+            static_assert(kModels * kPoses > 64);
+            const auto pose = [](std::uint32_t m, std::uint32_t p) -> Alter
+            {
+                return [=](std::vector<std::uint8_t>&, std::vector<std::uint8_t>& stream)
+                {
+                    stream[5] ^= static_cast<std::uint8_t>(m + 1);
+                    stream[6] ^= static_cast<std::uint8_t>(p + 1);
+                };
+            };
+            std::vector<FastServed> firstCycle(kModels * kPoses);
+            std::uint32_t           number = 1000, references = 0;
+            for (std::uint32_t cycle = 0; cycle < kCycles; ++cycle)
+            {
+                const auto before = leader();
+                const auto built  = claimed;
+                for (std::uint32_t p = 0; p < kPoses; ++p)
+                    for (std::uint32_t m = 0; m < kModels; ++m)
+                    {
+                        const auto change = recreate(number++, pose(m, p));
+                        change(memory, *wiring);
+                        const auto served = serve();
+                        UNSCOPED_INFO(std::format("model {} in pose {} of cycle {}", m, p, cycle));
+                        REQUIRE(served.built);
+                        if (!cycle)
+                        {
+                            firstCycle[m * kPoses + p] = served;
+                            if ((m * kPoses + p) % 11 == 0)
+                            {
+                                REQUIRE(served == reference(change));
+                                ++references;
+                            }
+                        }
+                        else
+                            REQUIRE(served == firstCycle[m * kPoses + p]);
+                    }
+                UNSCOPED_INFO(std::format("cycle {}: {} family builds, {} served by rebinding, {} filed by builds, {} entries", cycle, claimed - built, leader().rebound - before.rebound, leader().filed - before.filed, leader().entries));
+                REQUIRE(leader().entries <= 64);
+                if (!cycle)
+                    REQUIRE(claimed - built == kModels * kPoses + references);
+                else
+                {
+                    UNSCOPED_INFO("every draw after the first cycle is served from the store: no family builds, no filing of a build");
+                    REQUIRE((claimed == built && leader().rebound == before.rebound + kModels * kPoses && leader().hits == before.hits + kModels * kPoses && leader().filed == before.filed && leader().noEntry == before.noEntry));
+                }
+            }
+            const auto stats = LeaderContentStore().Take();
+            UNSCOPED_INFO(std::format("the store holds {} entries and {} companions of {} bytes", stats.entries, stats.companions, stats.companionBytes));
+            UNSCOPED_INFO("every draw of the site has one state, so one companion stands for all the contents, which the store's entries hold");
+            REQUIRE((stats.entries >= kModels * kPoses && stats.companions == 1 && stats.companionBytes > 0));
+            std::cout << std::format("Leader companions: {} entries, {} companions, {} companion bytes\n", stats.entries, stats.companions, stats.companionBytes);
+        }
+        // The store lost the entry while the buffers were bound and its companions were found: what proved the
+        // draw's bytes equal was the companion's entry as the lookup compared it, and the draw is served.
+        {
+            const auto change   = recreate(2100, none);
+            const auto expected = reference(change);
+            change(memory, *wiring);
+            const auto before = leader();
+            {
+                rerevved::tests::RebindProbe probe([&](int at)
+                                                   {
+                                                       if (at == 1)
+                                                           SetLeaderContentReuse(false);
+                                                       if (at == 2)
+                                                           SetLeaderContentReuse(true);
+                                                   });
+                UNSCOPED_INFO("a store emptied after the lookup found its companion still gives the draw as built");
+                REQUIRE(serve() == expected);
+            }
+            REQUIRE((leader().rebound == before.rebound + 1 && leader().hits == before.hits + 1));
+            UNSCOPED_INFO("the store lost what it held, so the next recreated buffers find nothing there and are built");
+            run("the same content after the store was emptied", 2101, none, &LeaderFastCounters::rebindNoCandidate);
+            run("and again, with the build's companion", 2102, none, &LeaderFastCounters::rebound);
+        }
+        // Every draw the verify interval names is built through the families and compared.
+        {
+            SetSceneCorpusDrawMemo(true, 0, false, true, 1, true);
+            recreate(299, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            const auto change   = recreate(300, none);
+            const auto expected = reference(change);
+            change(memory, *wiring);
+            const auto before = leader();
+            UNSCOPED_INFO("recreated buffers under the verify interval are the recipe a fresh build gives");
+            REQUIRE(serve() == expected);
+            UNSCOPED_INFO("the rebound hit is verified against the families' build, which it equals");
+            REQUIRE((leader().rebound == before.rebound + 1 && leader().hits == before.hits + 1 && leader().noEntry == before.noEntry && leader().verified == before.verified + 1 && leader().mismatches == 0));
+            SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        }
+        // A bind that throws is no draw's failure: the lookup counts it and the families build the draw.
+        {
+            const auto fail       = std::make_shared<bool>(false);
+            auto       read       = fastReaderFor(memory, wiring);
+            const auto inner      = read.mirroredResource;
+            read.mirroredResource = [fail, inner](const GuestResourceRead& request) -> std::optional<GuestBytes>
+            {
+                if (*fail)
+                    throw std::bad_alloc();
+                return inner(request);
+            };
+            NativeDrawFamily failing;
+            {
+                std::string summary, error;
+                UNSCOPED_INFO("the family admits: " + error);
+                REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, read, failing, summary, error)));
+            }
+            const auto* const failingTable = failing.target<SceneCorpusFamily>();
+            REQUIRE(failingTable != nullptr);
+            failingTable->Vouch(1);
+            const auto composedFailing = ComposeNativeDrawFamilies({ claimer(fastReaderFor(memory, wiring)), failing });
+            const auto serveFailing    = [&]
+            {
+                FastServed  served;
+                std::string detail;
+                served.built  = composedFailing(submission, served.recipe, detail);
+                served.detail = detail;
+                if (served.built)
+                    served.bytes = fullRecipeBytes(served.recipe);
+                return served;
+            };
+            recreate(400, none)(memory, *wiring);
+            REQUIRE(serveFailing() == first2);
+            recreate(401, none)(memory, *wiring);
+            *fail = true;
+            UNSCOPED_INFO("a draw whose bind throws is built by the families");
+            REQUIRE(serveFailing() == first2);
+            *fail               = false;
+            const auto counters = failingTable->Counters().leader;
+            REQUIRE((counters.rebindFailed == 1 && counters.rebound == 0 && counters.hits == 0 && counters.filed == 2));
+            UNSCOPED_INFO("the entry the families filed serves the next draw");
+            REQUIRE(serveFailing() == first2);
+            REQUIRE(failingTable->Counters().leader.hits == 1);
+        }
+        // More kept contents than any small cap: the model whose entry is among many of the same shape is found.
+        {
+            const auto model = [](std::uint32_t m) -> Alter
+            {
+                return [=](std::vector<std::uint8_t>&, std::vector<std::uint8_t>& stream)
+                {
+                    stream[3] ^= static_cast<std::uint8_t>(m);
+                };
+            };
+            constexpr std::uint32_t kMany = 12;
+            for (std::uint32_t m = 0; m < kMany; ++m)
+            {
+                recreate(800 + m, model(41 + m))(memory, *wiring);
+                REQUIRE(serve().built);
+            }
+            const auto before = leader();
+            run("the first of many kept models in other buffers", 830, model(41), &LeaderFastCounters::rebound);
+            UNSCOPED_INFO("it is found as a rebind by content, and not counted as a content miss");
+            REQUIRE(leader().rebindContent == before.rebindContent);
+            run("the last of many kept models in other buffers", 831, model(41 + kMany - 1), &LeaderFastCounters::rebound);
+        }
+        // The guest writes while the buffers are bound with the table's lock off. A word the draw read changed
+        // after the lookup copied the draw's words: the entry is not made of two states.
+        {
+            recreate(600, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            const auto word = flip(kG, false, 0x2934);
+            for (const int phase : { 0, 1 })
+            {
+                const std::uint32_t n        = 601 + phase;
+                const Change        combined = [=](FakeMemory& changed, FastWiring& wired)
+                {
+                    recreate(n, none)(changed, wired);
+                    word(changed, wired);
+                };
+                const auto expected = reference(combined);
+                recreate(n, none)(memory, *wiring);
+                const auto before = leader();
+                {
+                    rerevved::tests::RebindProbe probe([&](int at)
+                                                       {
+                                                           if (at == phase)
+                                                               word(memory, *wiring);
+                                                       });
+                    UNSCOPED_INFO(std::format("a state word written at phase {} is the changed draw", phase));
+                    REQUIRE(serve() == expected);
+                }
+                UNSCOPED_INFO("and the entry is not made: the attempt is counted as a race, and its hashing is counted");
+                REQUIRE((leader().rebindRaced == before.rebindRaced + 1 && leader().rebound == before.rebound && leader().rebindFiled == before.rebindFiled && leader().hits == before.hits));
+                REQUIRE(leader().rebindHashed > before.rebindHashed);
+                word(memory, *wiring);
+            }
+        }
+        // A stream written after it was bound: the entry carries the stamp of the bytes it holds, so the hit
+        // rejects it and the changed draw is built.
+        {
+            recreate(606, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            const auto flipped = [](std::vector<std::uint8_t>&, std::vector<std::uint8_t>& stream)
+            {
+                stream[3] ^= 0x10;
+            };
+            const auto          expected = reference(recreate(607, flipped));
+            const std::uint32_t address  = kVertices + 0x10000 * (607 + 1000);
+            recreate(607, none)(memory, *wiring);
+            const auto before = leader();
+            {
+                rerevved::tests::RebindProbe probe([&](int at)
+                                                   {
+                                                       if (at != 1)
+                                                           return;
+                                                       auto& region = memory.At(address, true);
+                                                       region.bytes[3] ^= 0x10;
+                                                       wiring->mirrors.Written(address, address + region.bytes.size());
+                                                   });
+                UNSCOPED_INFO("a stream written while the lookup binds it is the changed draw");
+                REQUIRE(serve() == expected);
+            }
+            UNSCOPED_INFO("the entry of the earlier bytes was filed and its stamp rejects it");
+            REQUIRE((leader().rebindFiled == before.rebindFiled + 1 && leader().stamp == before.stamp + 1 && leader().rebound == before.rebound && leader().hits == before.hits));
+        }
+        // The table changes on another thread while the buffers are bound: the lookup does not use an entry or a
+        // bucket it found before, and the families build the draw.
+        {
+            recreate(604, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            recreate(605, none)(memory, *wiring);
+            const auto before = leader();
+            FastServed other;
+            {
+                rerevved::tests::RebindProbe probe([&](int at)
+                                                   {
+                                                       if (at != 0)
+                                                           return;
+                                                       SetSceneCorpusLeaderFast(false);
+                                                       std::thread([&]
+                                                                   {
+                                                                       other = serve();
+                                                                   })
+                                                           .join();
+                                                   });
+                UNSCOPED_INFO("a draw whose table was emptied while it was bound is built by the families");
+                REQUIRE(serve() == first2);
+            }
+            UNSCOPED_INFO("the other thread's lookup built the same draw, and the first counted a race and filed no entry");
+            REQUIRE(other == first2);
+            REQUIRE((leader().rebindRaced == before.rebindRaced + 1 && leader().rebound == before.rebound && leader().rebindFiled == before.rebindFiled && leader().hits == before.hits));
+            SetSceneCorpusLeaderFast(true);
+        }
+        // An allocation failure while the entry is made or filed is no draw's failure: it is counted, the table
+        // that may be half made is emptied when filing failed, and the families build the draw.
+        for (const int phase : { 2, 3 })
+        {
+            recreate(610 + phase, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            recreate(620 + phase, none)(memory, *wiring);
+            const auto before = leader();
+            {
+                rerevved::tests::RebindProbe probe([&](int at)
+                                                   {
+                                                       if (at == phase)
+                                                           throw std::bad_alloc();
+                                                   });
+                UNSCOPED_INFO(std::format("an allocation failure at phase {} is built by the families", phase));
+                REQUIRE(serve() == first2);
+            }
+            REQUIRE((leader().rebindFailed == before.rebindFailed + 1 && leader().rebound == before.rebound && leader().rebindFiled == before.rebindFiled && leader().hits == before.hits));
+            REQUIRE((phase == 2 ? leader().entries >= before.entries : leader().entries == 1));
+            UNSCOPED_INFO("the entry the families filed serves the next draw");
+            expectHit("the draw after the failure", first2);
+        }
+        // A draw served by rebinding was not built, so the offer makes no companion of it.
+        {
+            recreate(640, none)(memory, *wiring);
+            const auto before = leader();
+            const auto kept   = LeaderContentStore().Take().companions;
+            REQUIRE(serve() == first2);
+            REQUIRE((leader().rebound == before.rebound + 1));
+            UNSCOPED_INFO("a draw served by rebinding keeps no second companion");
+            REQUIRE(LeaderContentStore().Take().companions == kept);
+        }
+        // The guest frees the index object while the buffers are bound: the views the lookup borrowed are gone, and
+        // the lookup takes them again, finds none and counts a race.
+        {
+            recreate(4210, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            recreate(4211, none)(memory, *wiring);
+            const std::uint32_t object = kIndexBuffer + 0x100 * (4211 + 1000);
+            const auto          before = leader();
+            auto                saved  = memory.At(object, false).bytes;
+            {
+                rerevved::tests::RebindProbe probe([&](int at)
+                                                   {
+                                                       if (at != 0)
+                                                           return;
+                                                       std::erase_if(memory.regions, [&](const auto& region)
+                                                                     {
+                                                                         return !region.physical && region.address == object;
+                                                                     });
+                                                   });
+                // What the families make of a draw whose object is gone is theirs; the lookup must not touch the view.
+                (void)serve();
+            }
+            UNSCOPED_INFO("it is a race, and nothing was served");
+            REQUIRE((leader().rebindRaced == before.rebindRaced + 1 && leader().hits == before.hits && leader().rebound == before.rebound));
+            memory.Add(object, false, std::move(saved));
+        }
+        // The same object is freed after the lookup took its views again and copied them (phase 2, with the lock
+        // held): nothing borrowed is held past the copy, and the served entry's views are taken again, which finds
+        // none. The draw is a miss of the table.
+        {
+            recreate(4212, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            recreate(4213, none)(memory, *wiring);
+            const std::uint32_t object = kIndexBuffer + 0x100 * (4213 + 1000);
+            const auto          before = leader();
+            auto                saved  = memory.At(object, false).bytes;
+            {
+                rerevved::tests::RebindProbe probe([&](int at)
+                                                   {
+                                                       if (at != 2)
+                                                           return;
+                                                       std::erase_if(memory.regions, [&](const auto& region)
+                                                                     {
+                                                                         return !region.physical && region.address == object;
+                                                                     });
+                                                   });
+                (void)serve();
+            }
+            UNSCOPED_INFO("the entry is filed and not served, for the views the draw takes again are gone");
+            REQUIRE((leader().rebindFiled == before.rebindFiled + 1 && leader().hits == before.hits && leader().rebound == before.rebound));
+            memory.Add(object, false, std::move(saved));
+        }
+        // A build in flight when the option goes off keeps no companion, and the store is as without the option.
+        {
+            const auto change   = recreate(3050, [](std::vector<std::uint8_t>&, std::vector<std::uint8_t>& stream)
+                                           {
+                                             stream[7] ^= 0x44;
+                                           });
+            const auto expected = reference(change);
+            change(memory, *wiring);
+            (void)LeaderContentStore().Take();
+            *beforeAttach = []
+            {
+                SetSceneCorpusLeaderRebind(false);
+            };
+            UNSCOPED_INFO("the draw is built");
+            REQUIRE(serve() == expected);
+            const auto stats = LeaderContentStore().Take();
+            UNSCOPED_INFO("the companion made before the option went off is not kept");
+            REQUIRE((stats.attached == 0 && stats.companions == 0 && stats.companionBytes == 0 && !SceneCorpusLeaderRebind()));
+            SetSceneCorpusLeaderRebind(true);
+            run("the first draw after the option is on again", 3051, none, &LeaderFastCounters::rebindNoCandidate);
+            run("and the next", 3052, none, &LeaderFastCounters::rebound);
+        }
+        // Turning the option off drops the companions, and no draw is rebound afterwards.
+        {
+            REQUIRE(LeaderContentStore().Take().companions > 0);
+            SetSceneCorpusLeaderRebind(false);
+            UNSCOPED_INFO("the store keeps no companion once the option is off");
+            REQUIRE((LeaderContentStore().Take().companions == 0 && LeaderContentStore().Take().companionBytes == 0));
+            const auto before = leader();
+            recreate(3100, none)(memory, *wiring);
+            REQUIRE(serve() == first2);
+            REQUIRE((leader().rebound == before.rebound && leader().hits == before.hits && leader().rebindKept == before.rebindKept));
+        }
+        SetSceneCorpusLeaderRebind(false);
+        SetLeaderContentReuse(false);
+        SetSceneCorpusLeaderFast(false);
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+    std::cout << "Leader draw fast path: a claimed draw is filed, a repeat equals the fresh build, and each changed input misses\n";
+}
+
+void packDeferredFastPath()
+{
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+
+    const auto admit = [&](FakeMemory& memory, const std::shared_ptr<FastWiring>& wiring)
+    {
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(memory, wiring)), family, summary, error)));
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        return family;
+    };
+    const auto serve = [](const auto& composed, const NativeDrawSubmission& submission)
+    {
+        FastServed  served;
+        std::string detail;
+        served.built  = composed(submission, served.recipe, detail);
+        served.detail = detail;
+        if (served.built)
+            served.bytes = fullRecipeBytes(served.recipe);
+        return served;
+    };
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    auto                  memory = corpusMemory(wideDraw);
+    const GuestMemoryView view   = [&memory](std::uint64_t address, std::uint64_t size, bool physical)
+    {
+        return memory.View(address, size, physical);
+    };
+    auto              wiring   = std::make_shared<FastWiring>();
+    auto              family   = admit(memory, wiring);
+    const auto* const scene    = family.target<SceneCorpusFamily>();
+    const auto        composed = ComposeNativeDrawFamilies({ family });
+    scene->Counters(true);
+    const auto submission = submissionFor(kSceneMeshDrawCaller);
+    auto       deferred   = submission;
+    deferred.deferral     = std::make_shared<int>(0);
+
+    // An inline draw files the entry and teaches the identity's reads; the next hits it.
+    GuestReadSet reads;
+    FastServed   first;
+    {
+        GuestReadSnapshotScope scope(nullptr, &reads);
+        first = serve(composed, submission);
+    }
+    REQUIRE((first.built && scene->Counters().entries == 1));
+    GuestReadTemplates templates;
+    templates.Learn(submission, reads);
+    GuestReadSnapshot snapshot;
+    UNSCOPED_INFO("the capture holds the shadow and the index header");
+    REQUIRE((templates.Capture(submission, view, snapshot) && snapshot.Find(kG, 0x3500).size() == 0x3500 && snapshot.Find(kIndexBuffer, 32).size() == 32));
+    const auto inlineHit = serve(composed, submission);
+    UNSCOPED_INFO("an inline repeat hits the entry");
+    REQUIRE((inlineHit == first && scene->Counters().hits == 1 && scene->Counters().deferredLookups == 0));
+
+    // A deferred draw hits that entry from its snapshot and gets the inline hit's recipe.
+    const auto deferredHit = [&](const std::string& what, const NativeDrawSubmission& draw, const FastServed& expected)
+    {
+        const auto             before = scene->Counters();
+        GuestReadSnapshotScope scope(&snapshot, nullptr);
+        const auto             served = serve(composed, draw);
+        const auto             after  = scene->Counters();
+        UNSCOPED_INFO(what + " hits the table from its snapshot");
+        REQUIRE((after.hits == before.hits + 1 && after.deferredLookups == before.deferredLookups + 1 && after.deferredHits == before.deferredHits + 1));
+        UNSCOPED_INFO(what + " reads nothing outside its snapshot");
+        REQUIRE(scope.Late() == 0);
+        UNSCOPED_INFO(what + " is the recipe the inline hit serves");
+        REQUIRE((served == expected));
+    };
+    deferredHit("a deferred repeat", deferred, inlineHit);
+    {
+        auto nextFrame = deferred;
+        ++nextFrame.frame;
+        const auto before = scene->Counters().revalidated;
+        deferredHit("a deferred draw of the next frame", nextFrame, inlineHit);
+        UNSCOPED_INFO("its record renews from the snapshot's shader objects");
+        REQUIRE(scene->Counters().revalidated == before + 1);
+    }
+
+    // The guest rewrites the live shadow and index header after the capture.
+    {
+        const auto constants = memory.At(kG, false).bytes[0x784];
+        const auto keyed     = memory.At(kG, false).bytes[0x2ABC];
+        const auto flags     = memory.At(kIndexBuffer, false).bytes[0];
+        memory.At(kG, false).bytes[0x784] ^= 0x10;
+        const auto live = serve(composed, submission);
+        UNSCOPED_INFO("a live draw after the write carries the written constant");
+        REQUIRE((live.built && live.bytes != first.bytes));
+        deferredHit("a deferred draw after a live constant write", deferred, inlineHit);
+        memory.At(kG, false).bytes[0x2ABC] ^= 0x10;
+        memory.At(kIndexBuffer, false).bytes[0] ^= 0x10;
+        const auto before = scene->Counters();
+        static_cast<void>(serve(composed, submission));
+        UNSCOPED_INFO("a live draw after the write of keyed words does not hit");
+        REQUIRE(scene->Counters().hits == before.hits);
+        deferredHit("a deferred draw after live writes of keyed words", deferred, inlineHit);
+        memory.At(kG, false).bytes[0x784]       = constants;
+        memory.At(kG, false).bytes[0x2ABC]      = keyed;
+        memory.At(kIndexBuffer, false).bytes[0] = flags;
+    }
+
+    // A snapshot without the shadow or the header leaves the lookup a miss, and a late read is not counted.
+    {
+        const auto without = [&](std::uint32_t address)
+        {
+            GuestReadSnapshot lacking;
+            for (const auto& range : snapshot.ranges)
+                if (address < range.address || address - range.address >= range.bytes.size())
+                    lacking.ranges.push_back(range);
+            return lacking;
+        };
+        const auto noShadow = without(kG), noHeader = without(kIndexBuffer);
+        REQUIRE((noShadow.Find(kG, 4).empty() && noHeader.Find(kIndexBuffer, 4).empty() && !noHeader.Find(kG, 0x3500).empty()));
+        const GuestReadSnapshot nothing;
+        for (const auto* lacking : { &noShadow, &noHeader, &nothing, static_cast<const GuestReadSnapshot*>(nullptr) })
+        {
+            std::optional<GuestReadSnapshotScope> scope;
+            if (lacking)
+                scope.emplace(lacking, nullptr);
+            const auto             before = scene->Counters();
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("a lookup whose snapshot lacks its bytes is a miss");
+            std::size_t claimant = 0;
+            REQUIRE(scene->ServeRepeat(deferred, recipe, detail, claimant) == SceneCorpusFamily::Repeat::Miss);
+            const auto after = scene->Counters();
+            REQUIRE((after.hits == before.hits && after.ineligible == before.ineligible + 1 && after.deferredLookups == before.deferredLookups + 1));
+            UNSCOPED_INFO("and counts no late read");
+            REQUIRE((!scope || scope->Late() == 0));
+        }
+    }
+
+    // A deferred draw whose snapshot served every read files the entry an inline draw would, and an
+    // inline repeat hits it.
+    {
+        auto              other        = corpusMemory(wideDraw);
+        const auto        otherWire    = std::make_shared<FastWiring>();
+        auto              filing       = admit(other, otherWire);
+        const auto* const filed        = filing.target<SceneCorpusFamily>();
+        const auto        filedCompose = ComposeNativeDrawFamilies({ filing });
+        filed->Counters(true);
+        {
+            GuestReadSnapshotScope scope(&snapshot, nullptr);
+            UNSCOPED_INFO("a deferred build from its snapshot is the inline build");
+            REQUIRE((serve(filedCompose, deferred) == first && scope.Late() == 0));
+        }
+        auto counters = filed->Counters();
+        UNSCOPED_INFO("the deferred build left an entry");
+        REQUIRE((counters.entries == 1 && counters.hits == 0 && counters.deferredLookups == 1));
+        UNSCOPED_INFO("an inline repeat hits it with the inline recipe");
+        REQUIRE(serve(filedCompose, submission) == first);
+        counters = filed->Counters();
+        REQUIRE((counters.hits == 1 && counters.deferredHits == 0));
+    }
+
+    // A deferred build that read outside its snapshot files nothing.
+    {
+        auto              other        = corpusMemory(wideDraw);
+        const auto        otherWire    = std::make_shared<FastWiring>();
+        auto              filing       = admit(other, otherWire);
+        const auto* const filed        = filing.target<SceneCorpusFamily>();
+        const auto        filedCompose = ComposeNativeDrawFamilies({ filing });
+        filed->Counters(true);
+        const GuestReadSnapshot nothing;
+        GuestReadSnapshotScope  scope(&nothing, nullptr);
+        UNSCOPED_INFO("a build that read late is built from live memory and filed nowhere");
+        REQUIRE((serve(filedCompose, deferred) == first && scope.Late() > 0 && filed->Counters().entries == 0));
+    }
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene pack deferred fast path: a deferred draw hits and files from its snapshot alone, equal to the inline recipe, whatever the live shadow holds; a lacking snapshot is a miss without a late read\n";
+}
+
+FakeMemory* dispatchedMemory = nullptr;
+
+// A real ServeRepeat on the draw's thread and a real IdentifyRepeat on the dispatcher's worker, compared through the dispatcher.
+void packRepeatThroughDispatcher()
+{
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    auto             memory = corpusMemory(wideDraw);
+    auto             wiring = std::make_shared<FastWiring>();
+    NativeDrawFamily family;
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(memory, wiring)), family, summary, error)));
+    }
+    const auto* const scene = family.target<SceneCorpusFamily>();
+    REQUIRE(scene != nullptr);
+    scene->Vouch(0);
+    const auto composed   = ComposeNativeDrawFamilies({ family });
+    const auto submission = submissionFor(kSceneMeshDrawCaller);
+
+    // The first header byte changes after the dispatcher captured the header and before the family reads it.
+    bool                     flip = false;
+    NativeDrawDispatchConfig config;
+    config.mode   = NativeDrawMode::Skip;
+    config.failed = [](const NativeDrawFailure&)
+    {
+    };
+    dispatchedMemory = &memory;
+    config.read      = [](const std::uint8_t*, std::uint32_t address, std::uint32_t& value)
+    {
+        const auto bytes = dispatchedMemory->Read(address, 4, false);
+        if (bytes.size() != 4)
+            return false;
+        value = std::uint32_t(bytes[0]) << 24 | std::uint32_t(bytes[1]) << 16 | std::uint32_t(bytes[2]) << 8 | bytes[3];
+        return true;
+    };
+    config.sequenced          = true;
+    config.shadowRecord       = true;
+    config.shadowRecordVerify = 1;
+    config.shadowWorker       = true;
+    config.shadowIdentify     = SceneCorpusIdentifyRepeat;
+    config.began              = [&](const NativeDrawSubmission& begun)
+    {
+        auto& header = memory.At(kIndexBuffer, false).bytes;
+        if (flip)
+            header[0] ^= 0x10;
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        static_cast<void>(composed(begun, recipe, detail));
+        if (flip)
+            header[0] ^= 0x10;
+    };
+    NativeDrawDispatcher dispatcher(std::move(config));
+    REQUIRE(InstallNativeDrawDispatcher(dispatcher));
+
+    // A failed check leaves nothing installed behind it.
+    struct Withdraw
+    {
+        ~Withdraw()
+        {
+            static_cast<void>(RemoveNativeDrawDispatcher(std::chrono::seconds(10)));
+        }
+    } withdraw;
+
+    PPCContext ctx{};
+    ctx.r1.u64      = submission.stack;
+    ctx.lr          = kSceneMeshDrawCaller;
+    ctx.r3.u64      = submission.arguments[0];
+    ctx.r4.u64      = submission.arguments[1];
+    ctx.r5.u64      = submission.arguments[2];
+    ctx.r6.u64      = submission.arguments[3];
+    ctx.r7.u64      = submission.arguments[4];
+    ctx.r8.u64      = submission.arguments[5];
+    ctx.r9.u64      = submission.arguments[6];
+    ctx.r10.u64     = submission.arguments[7];
+    const auto root = [&]
+    {
+        NativeDrawScope scope(NativeDrawHook::IndexedBuffer, ctx, nullptr);
+        REQUIRE(scope.Root());
+    };
+    const auto before = SnapshotNativeDrawShadowWorkerCounts();
+    // A first draw misses and files its entry; the worker, looking afterwards, finds it filed later.
+    root();
+    dispatcher.Drain();
+    // A repeat hits the entry the worker finds.
+    root();
+    dispatcher.Drain();
+    // A header that differs where the dispatcher read it makes another key on the worker.
+    flip = true;
+    root();
+    dispatcher.Drain();
+    flip = false;
+    root();
+    dispatcher.Drain();
+    const auto now = SnapshotNativeDrawShadowWorkerCounts();
+    REQUIRE(RemoveNativeDrawDispatcher(std::chrono::seconds(5)));
+
+    UNSCOPED_INFO("every root's record reached the worker and its copy matched the shadow");
+    REQUIRE((now.posted - before.posted == 4 && now.dropped == before.dropped && now.verified - before.verified == 3 && now.mismatchRecords == before.mismatchRecords && now.identifySkipped == before.identifySkipped));
+    UNSCOPED_INFO("each root was identified, the differing header once as another key");
+    REQUIRE((now.identified - before.identified == 4 && now.keySame - before.keySame == 3 && now.keyDiff - before.keyDiff == 1));
+    UNSCOPED_INFO("the first root's entry was filed after its lookup, and the repeats found the same one");
+    REQUIRE((now.entryMoved - before.entryMoved == 1 && now.entrySame - before.entrySame == 2 && now.entryDiff == before.entryDiff));
+    UNSCOPED_INFO("no lookup was refused, unavailable or without a header");
+    REQUIRE((now.busy == before.busy && now.unavailable == before.unavailable && now.noHeader == before.noHeader));
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene pack repeat through the dispatcher: the guest thread's lookup and the worker's repeat agree on a hit, see a later filing as moved, and a differing header as another key\n";
+}
+
+// native_particle_plan: a particle batch's build is kept without its geometry and a later batch of the same
+// state is served from the fast table at its commit with its own indices and vertices. Every batch's result and
+// recipe equal the plan-off build's, and the compare option serves that build and counts no difference.
+void packParticlePlan()
+{
+    PackRoots roots;
+    gRoots = &roots;
+
+    struct Reset
+    {
+        ~Reset()
+        {
+            gRoots = nullptr;
+            SetSceneCorpusParticlePlan(false, false);
+        }
+    } reset;
+
+    Draw particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+
+    struct Batch
+    {
+        std::uint32_t vertices = 0, indices = 0;
+        float         shift = 0;
+    };
+
+    // The full batch; its vertices moved; its first quad alone; moved again; then three vertices for indices
+    // that name a fourth, which every path refuses.
+    const std::vector<Batch> batches{ { kVertexCount, kIndexCount, 0 }, { kVertexCount, kIndexCount, 1.5F }, { 4, 6, 0 }, { kVertexCount, kIndexCount, -2 }, { 3, 6, 0 } };
+
+    struct Ran
+    {
+        std::vector<bool>                   built;
+        std::vector<NativeDrawReplayRecipe> recipes;
+        SceneParticlePlanCounters           counters;
+    };
+
+    const auto run = [&](bool plan, bool compare)
+    {
+        // Templates are kept at a key's second miss, as in the game; a particle batch's at its first.
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+        SetSceneCorpusParticlePlan(plan, compare);
+        auto particle = particleFor(particleDraw);
+        applyTemplates(particle.memory);
+        const auto       wiring = std::make_shared<FastWiring>();
+        NativeDrawFamily family;
+        {
+            std::string summary, error;
+            UNSCOPED_INFO("the family admits: " + error);
+            REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(particle.memory, wiring)), family, summary, error)));
+        }
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        const auto composed = ComposeNativeDrawFamilies({ family });
+        const auto original = particle.memory.At(kParticleVertices, false).bytes;
+        Ran        ran;
+        for (std::size_t i = 0; i < batches.size(); ++i)
+        {
+            const auto& batch = batches[i];
+            auto        bytes = original;
+            for (std::uint32_t v = 0; v < kVertexCount; ++v)
+                put(bytes, v * particleDraw.pair.stride, std::bit_cast<std::uint32_t>(std::bit_cast<float>(word(bytes, v * particleDraw.pair.stride)) + batch.shift));
+            particle.memory.At(kParticleVertices, false).bytes = bytes;
+            auto submission                                    = particle.submission;
+            submission.frame                                   = i;
+            submission.arguments[3]                            = batch.vertices;
+            submission.arguments[4]                            = batch.indices;
+            submission.commit->vertexDwords                    = batch.vertices * particleDraw.pair.stride / 4;
+            submission.commit->indexDwords                     = (batch.indices + 1) / 2;
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            ran.built.push_back(composed(submission, recipe, detail));
+            ran.recipes.push_back(std::move(recipe));
+        }
+        ran.counters = SceneCorpusParticlePlanCounters();
+        return ran;
+    };
+    const auto off = run(false, false), on = run(true, false), compared = run(true, true);
+    UNSCOPED_INFO("the batches build as the plan expects them to: every one but the last");
+    REQUIRE((off.built == std::vector<bool>{ true, true, true, true, false }));
+    UNSCOPED_INFO("the batches differ in their geometry");
+    REQUIRE((off.recipes[1].vertexData != off.recipes[0].vertexData && off.recipes[2].indexCount == 6 && off.recipes[0].indexCount == kIndexCount));
+    UNSCOPED_INFO("with the plan off nothing is counted");
+    REQUIRE((off.counters.lookups == 0 && off.counters.hits == 0 && off.counters.memoHits == 0));
+    for (const auto* ran : { &on, &compared })
+    {
+        UNSCOPED_INFO("with the plan on every batch builds or refuses as with it off");
+        REQUIRE(ran->built == off.built);
+        for (std::size_t i = 0; i < batches.size(); ++i)
+        {
+            const char* difference = off.built[i] ? NativeRecipeDifference(ran->recipes[i], off.recipes[i]) : nullptr;
+            UNSCOPED_INFO("batch " + std::to_string(i) + " equals the plan-off recipe: " + (difference ? difference : "same"));
+            REQUIRE(difference == nullptr);
+        }
+    }
+    UNSCOPED_INFO("the fast table served the three batches after the first, and refused the last one's geometry");
+    REQUIRE((on.counters.lookups == batches.size() && on.counters.hits == 3 && on.counters.refreshFailed >= 1 && on.counters.compared == 0));
+    UNSCOPED_INFO("the compare option checked each served batch and found no difference");
+    REQUIRE((compared.counters.hits == 3 && compared.counters.compared >= 3 && compared.counters.mismatches == 0 && compared.counters.causes.empty()));
+}
+
+// native_particle_plan within one frame: a VS literal rewritten in place between two batches, with no shader
+// created or released, a changed texture fetch word, a pixel shader byte rewritten in place and a changed blend
+// control each miss the fast table and give what the plan-off build gives.
+void packParticlePlanSameFrame()
+{
+    PackRoots roots;
+    gRoots = &roots;
+
+    struct Reset
+    {
+        ~Reset()
+        {
+            gRoots = nullptr;
+            SetSceneCorpusParticlePlan(false, false);
+        }
+    } reset;
+
+    Draw particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+
+    enum class Step
+    {
+        Same,
+        Literal,
+        Fetch,
+        Shader,
+        State,
+    };
+    // Kept, served, then each change followed by the unchanged state again: all in frame 0.
+    const std::vector<Step> steps{ Step::Same, Step::Same, Step::Literal, Step::Same, Step::Fetch, Step::Same, Step::Shader, Step::Same, Step::State, Step::Same };
+
+    struct Ran
+    {
+        std::vector<bool>                   built, hit;
+        std::vector<std::uint64_t>          judged;
+        std::vector<NativeDrawReplayRecipe> recipes;
+        SceneParticlePlanCounters           counters;
+    };
+
+    const auto run = [&](bool plan, bool compare)
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+        SetSceneCorpusParticlePlan(plan, compare);
+        auto particle = particleFor(particleDraw);
+        applyTemplates(particle.memory);
+        addVertexTable(particle.memory);
+        const auto       wiring = std::make_shared<FastWiring>();
+        NativeDrawFamily family;
+        {
+            std::string summary, error;
+            UNSCOPED_INFO("the family admits: " + error);
+            REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(particle.memory, wiring)), family, summary, error)));
+        }
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        const auto composed = ComposeNativeDrawFamilies({ family });
+        auto&      literal  = particle.memory.At(kPsResource + 0x80000, true).bytes;
+        auto&      shader   = particle.memory.At(kPsResource, true).bytes;
+        const auto kept = literal, keptShader = shader;
+        Ran        ran;
+        for (const auto step : steps)
+        {
+            literal         = kept;
+            shader          = keptShader;
+            auto submission = particle.submission;
+            if (step == Step::Literal)
+                put(literal, 0, 0x40000000U);
+            if (step == Step::Shader)
+                shader[0] ^= 0xFF;
+            if (step == Step::Fetch || step == Step::State)
+            {
+                auto state = *submission.entryState;
+                if (step == Step::Fetch)
+                    put(state, 0x480 + 12, word(state, 0x480 + 12) ^ (1U << 9));
+                else
+                    put(state, shadowOf(0x2201), 0x00010001);
+                submission.entryState = std::make_shared<const std::vector<std::uint8_t>>(std::move(state));
+            }
+            const auto             before = SceneCorpusParticlePlanCounters();
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            ran.built.push_back(composed(submission, recipe, detail));
+            ran.recipes.push_back(std::move(recipe));
+            const auto after = SceneCorpusParticlePlanCounters();
+            ran.hit.push_back(plan && after.hits != before.hits);
+            ran.judged.push_back(plan ? after.compared - before.compared : 0);
+        }
+        literal      = kept;
+        shader       = keptShader;
+        ran.counters = SceneCorpusParticlePlanCounters();
+        return ran;
+    };
+    const auto off = run(false, false), on = run(true, false), compared = run(true, true);
+    const auto differs = [&](std::size_t i)
+    {
+        return off.built[i] != off.built[0] || (off.built[i] && NativeRecipeDifference(off.recipes[i], off.recipes[0]));
+    };
+    std::string pattern;
+    for (const bool built : off.built)
+        pattern += built ? '1' : '0';
+    UNSCOPED_INFO("with the plan off the unchanged batches build and every changed one gives another result: " + pattern);
+    REQUIRE((off.built[0] && off.built[1] && off.built[3] && off.built[5] && off.built[7] && off.built[9] && differs(2) && differs(4) && differs(6) && differs(8)));
+    for (const auto* ran : { &on, &compared })
+    {
+        UNSCOPED_INFO("with the plan on every batch builds or refuses as with it off");
+        REQUIRE(ran->built == off.built);
+        for (std::size_t i = 0; i < steps.size(); ++i)
+        {
+            const char* difference = off.built[i] ? NativeRecipeDifference(ran->recipes[i], off.recipes[i]) : nullptr;
+            UNSCOPED_INFO("batch " + std::to_string(i) + " equals the plan-off recipe: " + (difference ? difference : "same"));
+            REQUIRE(difference == nullptr);
+        }
+    }
+    for (std::size_t i = 0; i < steps.size(); ++i)
+    {
+        UNSCOPED_INFO("batch " + std::to_string(i) + ": the fast table serves an unchanged batch after the first and no changed one");
+        REQUIRE(on.hit[i] == (i > 0 && steps[i] == Step::Same));
+        UNSCOPED_INFO("batch " + std::to_string(i) + ": compare judges a batch at most once");
+        REQUIRE(compared.judged[i] <= 1);
+    }
+    UNSCOPED_INFO("every lookup was counted, and compare found no difference");
+    REQUIRE((on.counters.lookups == steps.size() && on.counters.hits == 5));
+    REQUIRE((compared.counters.hits == 5 && compared.counters.mismatches == 0 && compared.counters.causes.empty()));
+}
+
+// The function the journal seam runs once, then drops.
+std::function<void()> particleJournalWrite;
+
+void runParticleJournalWrite(int stage)
+{
+    if (stage == 0)
+        if (const auto write = std::exchange(particleJournalWrite, nullptr))
+            write();
+}
+
+// native_particle_plan: a VS literal, and separately a pixel shader byte, written between a batch's build and the
+// journal of its shader reads (SetSceneParticleHook) refuses the batch's filing, and the next batch, which
+// meets the written bytes, is built in full and gives what the plan-off build gives.
+void packParticleJournal()
+{
+    PackRoots roots;
+    gRoots = &roots;
+
+    struct Reset
+    {
+        ~Reset()
+        {
+            gRoots = nullptr;
+            SetSceneCorpusParticlePlan(false, false);
+            SetSceneParticleHook(nullptr);
+            particleJournalWrite = nullptr;
+        }
+    } reset;
+
+    Draw particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+    SetSceneParticleHook(&runParticleJournalWrite);
+
+    for (const bool literalWrite : { true, false })
+    {
+        const std::string what = literalWrite ? "a literal" : "a shader byte";
+
+        struct Ran
+        {
+            std::vector<bool>                   built;
+            std::vector<NativeDrawReplayRecipe> recipes;
+            SceneParticlePlanCounters           counters;
+            std::uint64_t                       entries = 0;
+            bool                                wrote   = false;
+        };
+
+        const auto run = [&](bool plan)
+        {
+            SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+            SetSceneCorpusParticlePlan(plan, false);
+            auto particle = particleFor(particleDraw);
+            applyTemplates(particle.memory);
+            addVertexTable(particle.memory);
+            const auto       wiring = std::make_shared<FastWiring>();
+            NativeDrawFamily family;
+            {
+                std::string summary, error;
+                UNSCOPED_INFO("the family admits: " + error);
+                REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(particle.memory, wiring)), family, summary, error)));
+            }
+            const auto* const scene = family.target<SceneCorpusFamily>();
+            scene->Vouch(0);
+            const auto composed = ComposeNativeDrawFamilies({ family });
+            Ran        ran;
+            const auto write = [&]
+            {
+                if (literalWrite)
+                    put(particle.memory.At(kPsResource + 0x80000, true).bytes, 0, 0x40000000U);
+                else
+                    particle.memory.At(kPsResource, true).bytes[0] ^= 0xFF;
+                ran.wrote = true;
+            };
+            // With the plan on the bytes change while the first batch is filed; with it off, after its build.
+            if (plan)
+                particleJournalWrite = write;
+            for (int batch = 0; batch < 2; ++batch)
+            {
+                NativeDrawReplayRecipe recipe;
+                std::string            detail;
+                ran.built.push_back(composed(particle.submission, recipe, detail));
+                ran.recipes.push_back(std::move(recipe));
+                if (batch == 0)
+                {
+                    ran.entries = scene->Counters().entries;
+                    if (!plan)
+                        write();
+                }
+            }
+            particleJournalWrite = nullptr;
+            ran.counters         = SceneCorpusParticlePlanCounters();
+            return ran;
+        };
+        const auto off = run(false), on = run(true);
+        UNSCOPED_INFO("the seam wrote " + what + " during the first batch's filing");
+        REQUIRE((off.wrote && on.wrote));
+        UNSCOPED_INFO("the first batch builds; the written bytes give another result: " + what);
+        REQUIRE((off.built[0] && (off.built[1] != off.built[0] || (off.built[1] && NativeRecipeDifference(off.recipes[1], off.recipes[0])))));
+        UNSCOPED_INFO("with the plan on the filing that met " + what + " was refused");
+        REQUIRE(on.entries == 0);
+        UNSCOPED_INFO("the next batch was built in full, from neither table");
+        REQUIRE((on.counters.lookups == 2 && on.counters.hits == 0 && on.counters.memoHits == 0));
+        UNSCOPED_INFO("with the plan on both batches build or refuse as with it off");
+        REQUIRE(on.built == off.built);
+        for (std::size_t i = 0; i < on.built.size(); ++i)
+        {
+            const char* difference = off.built[i] ? NativeRecipeDifference(on.recipes[i], off.recipes[i]) : nullptr;
+            UNSCOPED_INFO("batch " + std::to_string(i) + " equals the plan-off recipe: " + (difference ? difference : "same"));
+            REQUIRE(difference == nullptr);
+        }
+    }
+}
+
+// native_particle_plan: the guest rewrites a served batch's vertices while its resolved-texture query runs. The
+// families' reader copies the geometry before its queries, so the plan must serve the vertices as they were before
+// the query, as the plan-off build and the compare option do.
+void packParticleQuery()
+{
+    PackRoots roots;
+    gRoots = &roots;
+
+    struct Reset
+    {
+        ~Reset()
+        {
+            gRoots = nullptr;
+            SetSceneCorpusParticlePlan(false, false);
+        }
+    } reset;
+
+    Draw particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+
+    struct Ran
+    {
+        std::vector<bool>                   built;
+        std::vector<NativeDrawReplayRecipe> recipes;
+        SceneParticlePlanCounters           counters;
+        bool                                rewrote = false;
+    };
+
+    const auto run = [&](bool plan, bool compare)
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+        SetSceneCorpusParticlePlan(plan, compare);
+        auto particle = particleFor(particleDraw);
+        applyTemplates(particle.memory);
+        const auto       wiring = std::make_shared<FastWiring>();
+        NativeDrawFamily family;
+        {
+            std::string summary, error;
+            UNSCOPED_INFO("the family admits: " + error);
+            REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(particle.memory, wiring)), family, summary, error)));
+        }
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        const auto composed = ComposeNativeDrawFamilies({ family });
+        auto&      vertices = particle.memory.At(kParticleVertices, false).bytes;
+        const auto original = vertices;
+        Ran        ran;
+        for (int batch = 0; batch < 2; ++batch)
+        {
+            vertices = original;
+            if (batch == 1)
+                wiring->onResolve = [&]
+                {
+                    wiring->onResolve = nullptr;
+                    for (std::uint32_t v = 0; v < kVertexCount; ++v)
+                        put(vertices, v * particleDraw.pair.stride, std::bit_cast<std::uint32_t>(std::bit_cast<float>(word(vertices, v * particleDraw.pair.stride)) + 4.0F));
+                    ran.rewrote = true;
+                };
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            ran.built.push_back(composed(particle.submission, recipe, detail));
+            ran.recipes.push_back(std::move(recipe));
+            wiring->onResolve = nullptr;
+        }
+        ran.counters = SceneCorpusParticlePlanCounters();
+        return ran;
+    };
+    const auto off = run(false, false), on = run(true, false), compared = run(true, true);
+    UNSCOPED_INFO("the second batch's query rewrote its vertices in every run");
+    REQUIRE((off.rewrote && on.rewrote && compared.rewrote));
+    UNSCOPED_INFO("with the plan off both batches build from the bytes before the query: the same recipe");
+    REQUIRE((off.built == std::vector<bool>{ true, true } && !NativeRecipeDifference(off.recipes[1], off.recipes[0])));
+    UNSCOPED_INFO("the fast table served the second batch");
+    REQUIRE((on.counters.hits == 1 && compared.counters.hits == 1));
+    for (const auto* ran : { &on, &compared })
+    {
+        REQUIRE(ran->built == off.built);
+        for (std::size_t i = 0; i < ran->built.size(); ++i)
+        {
+            const char* difference = NativeRecipeDifference(ran->recipes[i], off.recipes[i]);
+            UNSCOPED_INFO("batch " + std::to_string(i) + " equals the build from the bytes before the query: " + (difference ? difference : "same"));
+            REQUIRE(difference == nullptr);
+        }
+    }
+    UNSCOPED_INFO("compare judged the served batch once, against the same bytes, and found no difference");
+    REQUIRE((compared.counters.compared == 1 && compared.counters.mismatches == 0));
+}
+
+// What one family made each particle batch into, and the plan's counters after them.
+struct ParticleBatches
+{
+    std::vector<bool>                   built;
+    std::vector<NativeDrawReplayRecipe> recipes;
+    SceneParticlePlanCounters           counters;
+};
+
+// Runs `batches` batches of `particleDraw` through one family with the plan off, on or in compare. `arm` runs before
+// each batch; `wrap`, when given, wraps the family's reader. An unvouched family is given no recording note.
+ParticleBatches runParticleBatches(const std::shared_ptr<NativeCorpusPack>& pack, const Draw& particleDraw, bool table, bool plan, bool compare, int batches, const std::function<void(int, Particle&, FastWiring&)>& arm, const std::function<ReadMemory(ReadMemory, Particle&)>& wrap = nullptr, bool vouch = true, bool deferred = false)
+{
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    SetSceneCorpusParticlePlan(plan, compare);
+    auto particle = particleFor(particleDraw);
+    applyTemplates(particle.memory);
+    if (table)
+        addVertexTable(particle.memory);
+    if (deferred)
+        particle.submission.deferral = std::make_shared<int>(0);
+    const auto       wiring = std::make_shared<FastWiring>();
+    auto             reader = fastReaderFor(particle.memory, wiring);
+    NativeDrawFamily family;
+    if (wrap)
+        reader = wrap(std::move(reader), particle);
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(reader), family, summary, error)));
+    }
+    if (vouch)
+        family.target<SceneCorpusFamily>()->Vouch(0);
+    const auto      composed = ComposeNativeDrawFamilies({ family });
+    ParticleBatches ran;
+    for (int batch = 0; batch < batches; ++batch)
+    {
+        if (arm)
+            arm(batch, particle, *wiring);
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        ran.built.push_back(composed(particle.submission, recipe, detail));
+        ran.recipes.push_back(std::move(recipe));
+        wiring->onResolve = nullptr;
+    }
+    ran.counters = SceneCorpusParticlePlanCounters();
+    return ran;
+}
+
+// Whether two runs built the same batches into the same recipes.
+std::string particleRunsDiffer(const ParticleBatches& ran, const ParticleBatches& off)
+{
+    if (ran.built != off.built)
+        return "built";
+    for (std::size_t i = 0; i < ran.built.size(); ++i)
+        if (ran.built[i])
+            if (const char* difference = NativeRecipeDifference(ran.recipes[i], off.recipes[i]))
+                return "batch " + std::to_string(i) + ": " + difference;
+    return {};
+}
+
+struct ParticlePackScope
+{
+    PackRoots roots;
+
+    ParticlePackScope()
+    {
+        gRoots = &roots;
+    }
+
+    ~ParticlePackScope()
+    {
+        gRoots = nullptr;
+        SetSceneCorpusParticlePlan(false, false);
+        SetSceneParticleHook(nullptr);
+    }
+};
+
+// native_particle_plan: a VS literal, or a pixel shader byte, written in place while a served batch's resolved-texture
+// query runs. The families' reader reads them after its queries, so the plan must recheck them after its own.
+void packParticleQueryShaderWrite()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table         = true;
+    const auto pack       = loadScenePack(writeScenePack(particleDraw, options));
+    bool       anyChanged = false;
+    for (const bool literal : { true, false })
+    {
+        const std::string what  = literal ? "a literal" : "a vertex shader byte";
+        int               wrote = 0;
+        const auto        arm   = [&](int batch, Particle& particle, FastWiring& wiring)
+        {
+            if (batch == 1)
+                wiring.onResolve = [w = &wiring, p = &particle, literal, &wrote]
+                {
+                    w->onResolve = nullptr;
+                    if (literal)
+                        put(p->memory.At(kPsResource + 0x80000, true).bytes, 0, 0x40000000U);
+                    else
+                        p->memory.At(kVsResource, true).bytes[0] ^= 0xFF;
+                    ++wrote;
+                };
+        };
+        const auto off = runParticleBatches(pack, particleDraw, true, false, false, 2, arm), on = runParticleBatches(pack, particleDraw, true, true, false, 2, arm),
+                   compared = runParticleBatches(pack, particleDraw, true, true, true, 2, arm);
+        UNSCOPED_INFO("the query wrote " + what + " in every run");
+        REQUIRE(wrote == 3);
+        const bool changed = off.built[1] != off.built[0] || (off.built[1] && NativeRecipeDifference(off.recipes[1], off.recipes[0]));
+        anyChanged |= changed;
+        std::cout << "Particle plan, " << what << " written during the query: the plan-off build " << (changed ? "changes" : "does not change") << "\n";
+        for (const auto* ran : { &on, &compared })
+        {
+            const auto difference = particleRunsDiffer(*ran, off);
+            UNSCOPED_INFO("with the plan on, " + what + " written during the query gives the plan-off result: " + (difference.empty() ? "same" : difference));
+            REQUIRE(difference.empty());
+        }
+        UNSCOPED_INFO("the plan served no batch whose " + what + " changed during its query, and compare found no difference");
+        REQUIRE((on.counters.hits == 0 && compared.counters.hits == 0 && compared.counters.mismatches == 0));
+    }
+    UNSCOPED_INFO("at least one write changes what the families build");
+    REQUIRE(anyChanged);
+}
+
+// native_particle_plan: the guest rewrites a batch's indices while the vertices are read. The families' reader has
+// copied the indices by then, so the plan must decode the copy, not a view it still borrows.
+void packParticleIndexRewrite()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    int        armed = -1, rewrote = 0;
+    const auto wrap = [&](ReadMemory base, Particle& particle) -> ReadMemory
+    {
+        const auto onRead = [&armed, &rewrote, p = &particle](std::uint64_t address)
+        {
+            if (address != kParticleVertices || armed < 0)
+                return;
+            armed       = -1;
+            auto& bytes = p->memory.At(kParticleIndices, false).bytes;
+            std::swap_ranges(bytes.begin(), bytes.begin() + 2, bytes.begin() + 2);
+            ++rewrote;
+        };
+        auto wrapped                           = base;
+        static_cast<GuestMemoryRead&>(wrapped) = [inner = static_cast<const GuestMemoryRead&>(base), onRead](std::uint64_t address, std::uint64_t size, bool physical)
+        {
+            if (!physical)
+                onRead(address);
+            return inner(address, size, physical);
+        };
+        if (base.view)
+            wrapped.view = [inner = base.view, onRead](std::uint64_t address, std::uint64_t size, bool physical)
+            {
+                if (!physical)
+                    onRead(address);
+                return inner(address, size, physical);
+            };
+        return wrapped;
+    };
+    std::vector<std::uint8_t> original;
+    const auto                arm = [&](int batch, Particle& particle, FastWiring&)
+    {
+        auto& bytes = particle.memory.At(kParticleIndices, false).bytes;
+        if (original.empty())
+            original = bytes;
+        bytes = original;
+        armed = batch == 1 ? 1 : -1;
+    };
+    const auto runs = [&](bool plan, bool compare)
+    {
+        original.clear();
+        return runParticleBatches(pack, particleDraw, false, plan, compare, 2, arm, wrap);
+    };
+    const auto off = runs(false, false), on = runs(true, false), compared = runs(true, true);
+    UNSCOPED_INFO("the vertex read rewrote the indices in every run");
+    REQUIRE(rewrote == 3);
+    UNSCOPED_INFO("with the plan off both batches build from the indices before the rewrite");
+    REQUIRE((off.built == std::vector<bool>{ true, true } && !NativeRecipeDifference(off.recipes[1], off.recipes[0])));
+    UNSCOPED_INFO("the fast table served the second batch");
+    REQUIRE((on.counters.hits == 1 && compared.counters.hits == 1));
+    for (const auto* ran : { &on, &compared })
+    {
+        const auto difference = particleRunsDiffer(*ran, off);
+        UNSCOPED_INFO("with the plan on the served batch decodes the indices as copied: " + (difference.empty() ? std::string("same") : difference));
+        REQUIRE(difference.empty());
+    }
+    REQUIRE(compared.counters.mismatches == 0);
+}
+
+// native_particle_plan_compare: the families' build of a served batch takes the plan's query answers in the order it
+// asked them, so two slots of equal fetch words keep their own frame ids.
+void particleFrozenAnswers()
+{
+    const auto                           fetch = kTexture, other = kVertexTexture;
+    std::optional<NativeResolvedTexture> first, second;
+    first.emplace().frameTextureId  = 5;
+    second.emplace().frameTextureId = 6;
+    const std::vector<std::pair<std::array<std::uint32_t, 6>, std::optional<NativeResolvedTexture>>> frozen{ { fetch, first }, { fetch, second } };
+    const std::vector<std::array<std::uint32_t, 6>>                                                  asked{ fetch, fetch, other };
+    const auto                                                                                       answers = SceneParticleFrozenAnswers(frozen, asked);
+    UNSCOPED_INFO("equal fetch words are answered in turn, and a query the plan did not make is not answered from its");
+    REQUIRE((answers.size() == 3 && answers[0] && answers[0]->frameTextureId == 5 && answers[1] && answers[1]->frameTextureId == 6 && !answers[2]));
+}
+
+// A write the plan's hook makes once at a stage (SceneParticleHook).
+std::array<std::function<void()>, 4> particleStageWrites;
+
+void runParticleStageWrite(int stage)
+{
+    if (stage >= 0 && stage < 4)
+        if (const auto write = std::exchange(particleStageWrites[stage], nullptr))
+            write();
+}
+
+struct ParticleStageScope
+{
+    ParticleStageScope()
+    {
+        SetSceneParticleHook(&runParticleStageWrite);
+    }
+
+    ~ParticleStageScope()
+    {
+        SetSceneParticleHook(nullptr);
+        particleStageWrites = {};
+    }
+};
+
+// Adds 4 to each particle vertex's x, as a guest rewrite of the batch.
+void shiftParticleVertices(Particle& particle, std::uint32_t stride)
+{
+    auto& vertices = particle.memory.At(kParticleVertices, false).bytes;
+    for (std::uint32_t v = 0; v < kVertexCount; ++v)
+        put(vertices, v * stride, std::bit_cast<std::uint32_t>(std::bit_cast<float>(word(vertices, v * stride)) + 4.0F));
+}
+
+// Wraps a family's reader so `*seam`, when set, runs before each read or view of guest memory with its address.
+std::function<ReadMemory(ReadMemory, Particle&)> particleSeam(const std::function<void(std::uint64_t)>* seam)
+{
+    return [seam](ReadMemory base, Particle&) -> ReadMemory
+    {
+        auto wrapped                           = base;
+        static_cast<GuestMemoryRead&>(wrapped) = [inner = static_cast<const GuestMemoryRead&>(base), seam](std::uint64_t address, std::uint64_t size, bool physical)
+        {
+            if (const auto run = *seam)
+                run(address);
+            return inner(address, size, physical);
+        };
+        if (base.view)
+            wrapped.view = [inner = base.view, seam](std::uint64_t address, std::uint64_t size, bool physical)
+            {
+                if (const auto run = *seam)
+                    run(address);
+                return inner(address, size, physical);
+            };
+        return wrapped;
+    };
+}
+
+// native_particle_plan_compare: a literal written as the families' build of a served batch starts. The build reads
+// the literal from the plan's samples, so nothing moved; the served recipe is the answer, never the build.
+void packParticleReferenceMoved()
+{
+    ParticlePackScope  scope;
+    ParticleStageScope stages;
+    Draw               particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table    = true;
+    const auto pack  = loadScenePack(writeScenePack(particleDraw, options));
+    int        wrote = 0;
+    const auto arm   = [&](int batch, Particle& particle, FastWiring&)
+    {
+        if (batch == 1)
+            particleStageWrites[1] = [p = &particle, &wrote]
+            {
+                put(p->memory.At(kPsResource + 0x80000, true).bytes, 0, 0x40000000U);
+                ++wrote;
+            };
+    };
+    const auto compared = runParticleBatches(pack, particleDraw, true, true, true, 2, arm);
+    const auto off      = runParticleBatches(pack, particleDraw, true, false, false, 2, nullptr);
+    UNSCOPED_INFO("the literal was written as the reference build started");
+    REQUIRE(wrote == 1);
+    UNSCOPED_INFO("the served batch was judged from the samples, and nothing differed: compared " + std::to_string(compared.counters.compared) + " moved " +
+                  std::to_string(compared.counters.inputsMoved) + " mismatches " + std::to_string(compared.counters.mismatches));
+    REQUIRE((compared.counters.hits == 1 && compared.counters.inputsMoved == 0 && compared.counters.compared == 1 && compared.counters.mismatches == 0));
+    const auto difference = particleRunsDiffer(compared, off);
+    UNSCOPED_INFO("compare returned the served recipe, built from the literal before the write: " + (difference.empty() ? std::string("same") : difference));
+    REQUIRE(difference.empty());
+}
+
+// native_particle_plan: the resolved-texture query of a served batch changes its own answer, the pixel shader and the
+// vertices. The plan gives up after the query and builds the batch from what it sampled before it: the shader bytes,
+// the geometry copies and the answer, as the families' reader builds it.
+void packParticleQueryFallback()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    const auto plain  = runParticleBatches(pack, particleDraw, false, false, false, 1, nullptr);
+    REQUIRE((plain.built[0] && !plain.recipes[0].textures.empty()));
+    const auto&           texture = plain.recipes[0].textures[0];
+    NativeResolvedTexture resolved;
+    resolved.layout         = { texture.width, texture.height, texture.format, 1, texture.dimension };
+    resolved.frameTextureId = 5;
+    int        changed      = 0;
+    const auto arm          = [&](int batch, Particle& particle, FastWiring& wiring)
+    {
+        if (batch == 1)
+            wiring.onResolve = [w = &wiring, p = &particle, &resolved, &changed, stride = particleDraw.pair.stride]
+            {
+                w->onResolve = nullptr;
+                w->resolved  = resolved;
+                p->memory.At(kPsResource, true).bytes[0] ^= 0xFF;
+                shiftParticleVertices(*p, stride);
+                ++changed;
+            };
+    };
+    const auto off = runParticleBatches(pack, particleDraw, false, false, false, 2, arm), on = runParticleBatches(pack, particleDraw, false, true, false, 2, arm),
+               compared = runParticleBatches(pack, particleDraw, false, true, true, 2, arm);
+    UNSCOPED_INFO("the query changed its answer, the shader and the vertices in every run");
+    REQUIRE(changed == 3);
+    UNSCOPED_INFO("with the plan off the second batch builds with the new answer");
+    REQUIRE((off.built == std::vector<bool>{ true, true } && std::ranges::any_of(off.recipes[1].textures, [](const NativeDrawReplayTexture& t)
+                                                                                 {
+                                                                                     return t.frameTextureId == 5;
+                                                                                 })));
+    for (const auto* ran : { &on, &compared })
+    {
+        const auto difference = particleRunsDiffer(*ran, off);
+        UNSCOPED_INFO("the batch built from the plan's samples is the plan-off build: " + (difference.empty() ? std::string("same") : difference));
+        REQUIRE(difference.empty());
+        UNSCOPED_INFO("it was built from the samples, not served: hits " + std::to_string(ran->counters.hits) + " fallbacks " + std::to_string(ran->counters.fallbacks));
+        REQUIRE((ran->counters.hits == 0 && ran->counters.fallbacks == 1));
+    }
+}
+
+// native_particle_plan: the guest rewrites a batch's vertices while the pixel shader is read. The families' reader
+// reads the shaders before it copies the geometry, so the plan must too.
+void packParticleShaderOrder()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair                       = particlePair();
+    const auto                         pack = loadScenePack(writeScenePack(particleDraw));
+    std::function<void(std::uint64_t)> seam;
+    int                                rewrote = 0;
+    const auto                         arm     = [&](int batch, Particle& particle, FastWiring&)
+    {
+        seam = nullptr;
+        if (batch == 1)
+            seam = [&seam, &rewrote, p = &particle, stride = particleDraw.pair.stride](std::uint64_t address)
+            {
+                if (address < kPsResource || address >= kPsResource + 0x10000)
+                    return;
+                seam = nullptr;
+                shiftParticleVertices(*p, stride);
+                ++rewrote;
+            };
+    };
+    const auto runs = [&](bool plan, bool compare)
+    {
+        return runParticleBatches(pack, particleDraw, false, plan, compare, 2, arm, particleSeam(&seam));
+    };
+    const auto off = runs(false, false), on = runs(true, false), compared = runs(true, true);
+    seam = nullptr;
+    UNSCOPED_INFO("the first pixel shader read of the second batch rewrote its vertices in every run");
+    REQUIRE(rewrote == 3);
+    UNSCOPED_INFO("with the plan off the second batch builds from the rewritten vertices");
+    REQUIRE((off.built == std::vector<bool>{ true, true } && NativeRecipeDifference(off.recipes[1], off.recipes[0])));
+    for (const auto* ran : { &on, &compared })
+    {
+        const auto difference = particleRunsDiffer(*ran, off);
+        UNSCOPED_INFO("the served batch copies its vertices after the shader reads: " + (difference.empty() ? std::string("same") : difference));
+        REQUIRE(difference.empty());
+        REQUIRE(ran->counters.hits == 1);
+    }
+    REQUIRE(compared.counters.mismatches == 0);
+}
+
+std::atomic<bool>            particleLockHeld{ false }, particleLockRelease{ false };
+std::atomic<std::thread::id> particleLockHolder;
+std::function<void()>        particleLockWrite;
+
+// On the holder's thread, holds the scene cache's lock from inside its batch's filing until released, for at most ten
+// seconds, then makes the pending write.
+void holdParticleLock(int stage)
+{
+    if (stage != 0 || std::this_thread::get_id() != particleLockHolder.load())
+        return;
+    particleLockHeld = true;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!particleLockRelease && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (const auto write = std::exchange(particleLockWrite, nullptr))
+        write();
+}
+
+// native_particle_plan: the order of the geometry copies against the scene cache's lock and the vertex identity. A
+// write as the plan takes the lock before its first sample is a write before the batch; one as it takes the lock after
+// its last, or while the identity is compared, is after the copies. And while another thread holds the lock, the plan
+// does not wait for it before copying: the full reader copies first and waits after, so a write made before the lock
+// is let go is not in the batch.
+void packParticleLockOrder()
+{
+    ParticlePackScope  scope;
+    ParticleStageScope stages;
+    Draw               particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    const auto stride = particleDraw.pair.stride;
+    const auto plain  = runParticleBatches(pack, particleDraw, false, false, false, 2, nullptr);
+    const auto before = runParticleBatches(pack, particleDraw, false, false, false, 2, [&](int batch, Particle& particle, FastWiring&)
+                                           {
+                                               if (batch == 1)
+                                                   shiftParticleVertices(particle, stride);
+                                           });
+    UNSCOPED_INFO("the rewrite changes the second batch");
+    REQUIRE(!particleRunsDiffer(before, plain).empty());
+    int wrote = 0;
+    for (const int stage : { 2, 3 })
+    {
+        const auto on         = runParticleBatches(pack, particleDraw, false, true, false, 2, [&](int batch, Particle& particle, FastWiring&)
+                                                   {
+                                               if (batch == 1)
+                                                   particleStageWrites[stage] = [&wrote, p = &particle, stride]
+                                                   {
+                                                       shiftParticleVertices(*p, stride);
+                                                       ++wrote;
+                                                   };
+                                                   });
+        const auto difference = particleRunsDiffer(on, stage == 2 ? before : plain);
+        UNSCOPED_INFO("a write as the plan takes the lock " + std::string(stage == 2 ? "before its first sample is in the batch: " : "after its last is not: ") +
+                      (difference.empty() ? std::string("same") : difference));
+        REQUIRE(difference.empty());
+        REQUIRE(on.counters.hits == 1);
+    }
+    REQUIRE(wrote == 2);
+    {
+        // The first read after the second batch's query: the identity, in both paths.
+        std::function<void(std::uint64_t)> seam;
+        const auto                         arm = [&](int batch, Particle& particle, FastWiring& wiring)
+        {
+            seam = nullptr;
+            if (batch == 1)
+                wiring.onResolve = [&seam, &wrote, w = &wiring, p = &particle, stride]
+                {
+                    w->onResolve = nullptr;
+                    seam         = [&seam, &wrote, p, stride](std::uint64_t)
+                    {
+                        seam = nullptr;
+                        shiftParticleVertices(*p, stride);
+                        ++wrote;
+                    };
+                };
+        };
+        const auto off = runParticleBatches(pack, particleDraw, false, false, false, 2, arm, particleSeam(&seam));
+        const auto on  = runParticleBatches(pack, particleDraw, false, true, false, 2, arm, particleSeam(&seam));
+        seam           = nullptr;
+        REQUIRE(wrote == 4);
+        const auto difference = particleRunsDiffer(on, off), unchanged = particleRunsDiffer(off, plain);
+        UNSCOPED_INFO("a write as the identity is read is after the copies in both paths: " + (difference.empty() ? std::string("same") : difference) + "; against no write: " +
+                      (unchanged.empty() ? std::string("same") : unchanged));
+        REQUIRE((difference.empty() && unchanged.empty() && on.counters.hits == 1));
+    }
+
+    // Another thread holds the lock in its first batch's filing; this thread's batch lets it go once it has read the
+    // vertices, and the holder rewrites them before it lets go of the lock.
+    SetSceneParticleHook(&holdParticleLock);
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    SetSceneCorpusParticlePlan(true, false);
+    auto particle = particleFor(particleDraw);
+    applyTemplates(particle.memory);
+    const auto        wiring = std::make_shared<FastWiring>();
+    const auto        reader = fastReaderFor(particle.memory, wiring);
+    std::atomic<bool> armed{ false };
+    const auto        release = [&armed](std::uint64_t address, bool physical)
+    {
+        if (armed && !physical && address == kParticleVertices && std::this_thread::get_id() != particleLockHolder.load())
+            particleLockRelease = true;
+    };
+    auto wrapped                           = reader;
+    static_cast<GuestMemoryRead&>(wrapped) = [inner = static_cast<const GuestMemoryRead&>(reader), release](std::uint64_t address, std::uint64_t size, bool physical)
+    {
+        auto bytes = inner(address, size, physical);
+        release(address, physical);
+        return bytes;
+    };
+    if (reader.view)
+        wrapped.view = [inner = reader.view, release](std::uint64_t address, std::uint64_t size, bool physical)
+        {
+            auto bytes = inner(address, size, physical);
+            release(address, physical);
+            return bytes;
+        };
+    NativeDrawFamily family;
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(wrapped), family, summary, error)));
+    }
+    family.target<SceneCorpusFamily>()->Vouch(0);
+    // One composition per thread over the one family and its cache.
+    const auto             holderBuild = ComposeNativeDrawFamilies({ family }), build = ComposeNativeDrawFamilies({ family });
+    NativeDrawReplayRecipe first, second;
+    bool                   firstBuilt = false, secondBuilt = false;
+    int                    rewrote = 0;
+    particleLockHeld               = false;
+    particleLockRelease            = false;
+    particleLockHolder             = std::thread::id{};
+    particleLockWrite              = [&rewrote, p = &particle, stride]
+    {
+        shiftParticleVertices(*p, stride);
+        ++rewrote;
+    };
+    {
+        struct Holder
+        {
+            std::thread thread;
+
+            ~Holder()
+            {
+                particleLockRelease = true;
+                if (thread.joinable())
+                    thread.join();
+            }
+        } held;
+
+        held.thread      = std::thread([&]
+                                       {
+                                      particleLockHolder = std::this_thread::get_id();
+                                      std::string detail;
+                                      firstBuilt = holderBuild(particle.submission, first, detail);
+                                       });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!particleLockHeld && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        UNSCOPED_INFO("the first batch is held in its filing, with the scene cache's lock");
+        REQUIRE(particleLockHeld);
+        armed = true;
+        std::string detail;
+        secondBuilt = build(particle.submission, second, detail);
+    }
+    SetSceneParticleHook(&runParticleStageWrite);
+    particleLockWrite = nullptr;
+    UNSCOPED_INFO("the holder rewrote the vertices before it let the lock go");
+    REQUIRE(rewrote == 1);
+    REQUIRE((firstBuilt && secondBuilt && plain.built[0] && plain.built[1]));
+    const char* firstDifference = NativeRecipeDifference(first, plain.recipes[0]);
+    const char* difference      = NativeRecipeDifference(second, plain.recipes[1]);
+    UNSCOPED_INFO(std::string("both batches build from the vertices before the rewrite: first ") + (firstDifference ? firstDifference : "same") + ", second " +
+                  (difference ? difference : "same"));
+    REQUIRE((!firstDifference && !difference));
+}
+
+std::atomic<bool> particleBusyHeld{ false }, particleBusySeen{ false };
+
+// On the holder's thread, holds the scene cache's lock from inside its batch's filing until the plan counts a busy
+// lookup, for at most ten seconds.
+void holdUntilParticleBusy(int stage)
+{
+    if (stage != 0 || std::this_thread::get_id() != particleLockHolder.load())
+        return;
+    particleBusyHeld = true;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!(particleBusySeen = SceneCorpusParticlePlanCounters().busy > 0) && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// native_particle_plan: while another thread holds the scene cache's lock, a batch's plan gives up at its first try
+// of it. The busy lookup is counted and the batch is the base build, which waits for the lock as it always does.
+void packParticleBusy()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    const auto plain  = runParticleBatches(pack, particleDraw, false, false, false, 2, nullptr);
+    REQUIRE((plain.built[0] && plain.built[1]));
+    {
+        SetSceneParticleHook(&holdUntilParticleBusy);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+        SetSceneCorpusParticlePlan(true, false);
+        auto particle = particleFor(particleDraw);
+        applyTemplates(particle.memory);
+        const auto       wiring = std::make_shared<FastWiring>();
+        NativeDrawFamily family;
+        {
+            std::string summary, error;
+            UNSCOPED_INFO("the family admits: " + error);
+            REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(particle.memory, wiring)), family, summary, error)));
+        }
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        const auto             holderBuild = ComposeNativeDrawFamilies({ family }), build = ComposeNativeDrawFamilies({ family });
+        NativeDrawReplayRecipe first, second;
+        bool                   firstBuilt = false, secondBuilt = false;
+        particleBusyHeld   = false;
+        particleBusySeen   = false;
+        particleLockHolder = std::thread::id{};
+        SceneParticlePlanCounters held;
+        {
+            struct Holder
+            {
+                std::thread thread;
+
+                ~Holder()
+                {
+                    if (thread.joinable())
+                        thread.join();
+                }
+            } holder;
+
+            holder.thread    = std::thread([&]
+                                           {
+                                            particleLockHolder = std::this_thread::get_id();
+                                            std::string detail;
+                                            firstBuilt = holderBuild(particle.submission, first, detail);
+                                           });
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!particleBusyHeld && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            UNSCOPED_INFO("the first batch is held in its filing, with the scene cache's lock");
+            REQUIRE(particleBusyHeld);
+            held = SceneCorpusParticlePlanCounters();
+            std::string detail;
+            secondBuilt = build(particle.submission, second, detail);
+        }
+        SetSceneParticleHook(nullptr);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+        const auto  counted    = SceneCorpusParticlePlanCounters();
+        const char* difference = secondBuilt ? NativeRecipeDifference(second, plain.recipes[1]) : "built";
+        UNSCOPED_INFO("the plan gave up at its own try while the lock was held, not after it was let go");
+        REQUIRE(particleBusySeen);
+        UNSCOPED_INFO("the busy lookup is counted, and the batch is the base build, not the plan's: busy " + std::to_string(counted.busy) + " lookups " +
+                      std::to_string(counted.lookups - held.lookups) + " template hits " + std::to_string(counted.memoHits) + " first sightings " + std::to_string(counted.firstSightings));
+        REQUIRE((counted.busy == 1 && counted.lookups - held.lookups == 1 && counted.memoHits == 0 && counted.firstSightings == 1 && counted.hits == 0));
+        UNSCOPED_INFO(std::string("both batches equal the plan-off builds: ") + (difference ? difference : "same"));
+        REQUIRE((firstBuilt && !NativeRecipeDifference(first, plain.recipes[0]) && !difference));
+    }
+}
+
+// native_particle_plan: an option the family has yet to apply, with no thread holding the scene cache's lock. The
+// plan gives the batch up, which the base build then applies, rather than serve it under the old options.
+void packParticlePending()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    const auto plain  = runParticleBatches(pack, particleDraw, false, false, false, 2, nullptr);
+    REQUIRE((plain.built[0] && plain.built[1]));
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    SetSceneCorpusParticlePlan(true, false);
+    auto particle = particleFor(particleDraw);
+    applyTemplates(particle.memory);
+    NativeDrawFamily family;
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(particle.memory, std::make_shared<FastWiring>())), family, summary, error)));
+    }
+    family.target<SceneCorpusFamily>()->Vouch(0);
+    const auto             composed = ComposeNativeDrawFamilies({ family });
+    NativeDrawReplayRecipe first, second;
+    std::string            detail;
+    const bool             firstBuilt = composed(particle.submission, first, detail);
+    const auto             held       = SceneCorpusParticlePlanCounters();
+    // An option changed since the family last applied its options.
+    SetSceneCorpusDrawMemo(true, 0, true, true, 0, false);
+    const bool secondBuilt = composed(particle.submission, second, detail);
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    const auto counted = SceneCorpusParticlePlanCounters();
+    UNSCOPED_INFO("the second batch, which the plan would serve, is a busy lookup and the base build: busy " + std::to_string(counted.busy) + " lookups " +
+                  std::to_string(counted.lookups - held.lookups) + " hits " + std::to_string(counted.hits));
+    REQUIRE((counted.busy == 1 && counted.lookups - held.lookups == 1 && counted.hits == 0));
+    const char* difference = secondBuilt ? NativeRecipeDifference(second, plain.recipes[1]) : "built";
+    UNSCOPED_INFO(std::string("both batches equal the plan-off builds: ") + (difference ? difference : "same"));
+    REQUIRE((firstBuilt && !NativeRecipeDifference(first, plain.recipes[0]) && !difference));
+}
+
+// runSharedRecord's family: a particle batch and a scene draw of the same shader objects over one memory. Not
+// movable: the reader holds the memory's address.
+struct ParticleSceneRun
+{
+    Particle                    particle;
+    std::shared_ptr<FastWiring> wiring = std::make_shared<FastWiring>();
+    NativeDrawFamily            family;
+    const SceneCorpusFamily*    scene = nullptr;
+    NativeFrameDrawBuilder      composed;
+    NativeDrawSubmission        sceneDraw = submissionFor(kSceneMeshDrawCaller);
+
+    ParticleSceneRun(const std::shared_ptr<NativeCorpusPack>& pack, const Draw& particleDraw)
+    : particle(particleFor(particleDraw))
+    {
+        applyTemplates(particle.memory);
+        addVertexTable(particle.memory);
+        // The scene draw reads the live shadow, which particleFor cleared: the state memoryFor gives these objects.
+        particle.memory.At(kG, false).bytes = memoryFor(particleDraw).At(kG, false).bytes;
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(particle.memory, wiring), family, summary, error)));
+        scene = family.target<SceneCorpusFamily>();
+        scene->Vouch(0);
+        composed = ComposeNativeDrawFamilies({ family });
+    }
+
+    ParticleSceneRun(const ParticleSceneRun&)            = delete;
+    ParticleSceneRun& operator=(const ParticleSceneRun&) = delete;
+
+    // The particle batch (`batch`) or the scene draw in `frame`: whether it was built, and its detail.
+    std::pair<bool, std::string> Run(bool batch, std::uint64_t frame)
+    {
+        auto& submission = batch ? particle.submission : sceneDraw;
+        submission.frame = frame;
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        const bool             built = composed(submission, recipe, detail);
+        return { built, detail };
+    }
+
+    // The scene draw's repeat as a dispatcher worker asks it, of the live shadow and index object.
+    NativeDrawRepeatAnswer Identify()
+    {
+        NativeDrawRepeatQuery repeat;
+        repeat.hook      = sceneDraw.hook;
+        repeat.caller    = sceneDraw.caller;
+        repeat.arguments = { sceneDraw.arguments[0], sceneDraw.arguments[1], sceneDraw.arguments[2], sceneDraw.arguments[3], sceneDraw.arguments[4] };
+        repeat.shadow    = std::span<const std::uint8_t>(particle.memory.At(kG, false).bytes).first(0x3500);
+        repeat.header    = std::span<const std::uint8_t>(particle.memory.At(kIndexBuffer, false).bytes).first(kNativeDrawRepeatHeaderBytes);
+        return scene->IdentifyRepeat(repeat);
+    }
+};
+
+// One frame of a scene hit, a particle hit, a vertex literal the game writes, and a scene hit, after a frame that
+// keeps and files both. Each draw's result and detail, and the memo's verified count after it.
+struct CadenceRun
+{
+    std::vector<bool>          built;
+    std::vector<std::string>   details;
+    std::vector<std::uint64_t> verified;
+    SceneParticlePlanCounters  counters;
+};
+
+CadenceRun runVerifyCadence(const std::shared_ptr<NativeCorpusPack>& pack, const Draw& particleDraw, bool plan, bool fast, bool write)
+{
+    // Every second hit is verified: the fast table's (native_draw_fast_verify) or, with it off, the memo's.
+    SetSceneCorpusDrawMemo(true, fast ? 0 : 2, false, fast, fast ? 2 : 0, true);
+    SetSceneCorpusParticlePlan(plan, false);
+    ParticleSceneRun run(pack, particleDraw);
+    CadenceRun       ran;
+    const auto       draw = [&](bool batch, std::uint64_t frame)
+    {
+        const auto [built, detail] = run.Run(batch, frame);
+        ran.built.push_back(built);
+        ran.details.push_back(detail);
+        ran.verified.push_back(SceneCorpusDrawMemoCounters().verified);
+    };
+    // The scene draw first: the family applies the options at its first build, which a particle batch's plan leaves
+    // to the base build.
+    draw(false, 1);
+    draw(true, 1);
+    draw(false, 2);
+    draw(true, 2);
+    if (write)
+        put(run.particle.memory.At(kPsResource + 0x80000, true).bytes, 0, 0x40000000U);
+    draw(false, 2);
+    ran.counters = SceneCorpusParticlePlanCounters();
+    return ran;
+}
+
+// native_particle_plan with native_draw_fast_verify=2: a particle hit between two scene hits of one frame must not
+// take a place in the scene's verify cadence. With the plan off the second scene hit is verified and rebuilt, which
+// sees the literal written before it; with the plan on it must be too.
+void packParticleVerifyCadence()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table    = true;
+    const auto  pack = loadScenePack(writeScenePack(particleDraw, options));
+    const auto  off  = runVerifyCadence(pack, particleDraw, false, true, true);
+    const auto  on   = runVerifyCadence(pack, particleDraw, true, true, true);
+    std::string offDetails, onDetails;
+    for (std::size_t i = 0; i < off.details.size(); ++i)
+    {
+        offDetails += " " + off.details[i];
+        onDetails += " " + on.details[i];
+    }
+    UNSCOPED_INFO("with the plan off the verified second scene hit is rebuilt from the literal and refused:" + offDetails);
+    REQUIRE((off.built == std::vector<bool>{ true, true, true, true, false } && off.details.back().find("no_corpus_candidate") != std::string::npos));
+    UNSCOPED_INFO("the particle batch of the second frame is a fast hit: hits " + std::to_string(on.counters.hits));
+    REQUIRE(on.counters.hits == 1);
+    UNSCOPED_INFO("with the plan on every draw is the plan-off one:" + onDetails);
+    REQUIRE((on.built == off.built && on.details == off.details));
+}
+
+// native_particle_plan with native_draw_memo_verify=2 and the fast table off: a particle template hit between two
+// scene template hits must not take a place in the memo's verify cadence, so the second scene hit is the verified one.
+void packParticleMemoCadence()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+    const auto off  = runVerifyCadence(pack, particleDraw, false, false, false);
+    const auto on   = runVerifyCadence(pack, particleDraw, true, false, false);
+    const auto list = [](const std::vector<std::uint64_t>& values)
+    {
+        std::string text;
+        for (const auto value : values)
+            text += " " + std::to_string(value);
+        return text;
+    };
+    UNSCOPED_INFO("the memo's verified count after each draw, plan off:" + list(off.verified) + ", plan on:" + list(on.verified));
+    REQUIRE((off.verified == std::vector<std::uint64_t>{ 0, 0, 0, 0, 1 } && on.verified == off.verified));
+    UNSCOPED_INFO("the particle batch of the second frame is a template hit: " + std::to_string(on.counters.memoHits));
+    REQUIRE((on.counters.memoHits == 1 && on.built == off.built));
+}
+
+// native_particle_plan: a particle filing and hit leave the scene's fast table as they found it: the version a scene
+// lookup retries on and the serial its next entry takes, which a dispatcher worker's answer carries.
+void packParticleFastIsolation()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    SetSceneCorpusParticlePlan(true, false);
+    ParticleSceneRun run(pack, particleDraw);
+    REQUIRE(run.Run(false, 1).first);
+    const auto filed = run.Identify();
+    UNSCOPED_INFO("the scene draw's repeat finds the entry its build filed");
+    REQUIRE(filed.outcome == NativeDrawRepeatOutcome::Matched);
+    for (std::uint64_t frame = 1; frame <= 2; ++frame)
+    {
+        REQUIRE(run.Run(true, frame).first);
+        const auto again = run.Identify();
+        UNSCOPED_INFO(std::format("after the particle batch of frame {}: version {} from {}, next serial {} from {}", frame, again.version, filed.version, again.nextSerial, filed.nextSerial));
+        REQUIRE((again.outcome == NativeDrawRepeatOutcome::Matched && again.serial == filed.serial && again.version == filed.version && again.nextSerial == filed.nextSerial));
+    }
+    UNSCOPED_INFO("the second batch was a fast hit: " + std::to_string(SceneCorpusParticlePlanCounters().hits));
+    REQUIRE(SceneCorpusParticlePlanCounters().hits == 1);
+}
+
+// native_particle_plan: no byte limit applies to the particle pool or the memo. With the families' memo counting
+// 512 MiB and the pool 64 MiB already (a seam, not real stores), the particle batch and the scene draw are both kept.
+void packParticleUnbounded()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+
+    struct Seam
+    {
+        ~Seam()
+        {
+            SetSceneCorpusDrawMemoBytesSeam(0);
+            SetSceneCorpusDrawMemoSightings(false);
+        }
+    } seamScope;
+
+    constexpr std::size_t kHeld = std::size_t(512) << 20, kPool = std::size_t(64) << 20;
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    SetSceneCorpusParticlePlan(true, false);
+    SetSceneCorpusDrawMemoBytesSeam(kHeld, kPool);
+    // The sightings option, read as the family is made, gives the counters the table sizes.
+    SetSceneCorpusDrawMemoSightings(true);
+    ParticleSceneRun family(pack, particleDraw);
+    SetSceneCorpusDrawMemoSightings(false);
+    SetSceneCorpusDrawMemoBytesSeam(0);
+    REQUIRE(family.Run(true, 1).first);
+    const auto batch = SceneCorpusDrawMemoCounters();
+    // The scene draw is kept at its second miss.
+    for (std::uint64_t frame = 1; frame <= 2; ++frame)
+        REQUIRE(family.Run(false, frame).first);
+    const auto after = SceneCorpusDrawMemoCounters();
+    UNSCOPED_INFO(std::format("past {} counted bytes: particle stores {}, then stores {} disqualified {}, {} bytes", kHeld + kPool, batch.stores, after.stores, after.disqualified, after.memoBytes));
+    REQUIRE((batch.stores == 1 && batch.memoBytes > kHeld + kPool && after.stores == 2 && after.disqualified == 0 && after.memoBytes > batch.memoBytes));
+}
+
+// native_particle_plan with the memo's sightings: a particle batch's miss counts as a first sighting, and the
+// template it keeps serves the next two batches.
+void packParticleMissSightings()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+
+    struct Sightings
+    {
+        ~Sightings()
+        {
+            SetSceneCorpusDrawMemoSightings(false);
+        }
+    } sightingsScope;
+
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    SetSceneCorpusParticlePlan(true, false);
+    SetSceneCorpusDrawMemoSightings(true);
+    ParticleSceneRun run(pack, particleDraw);
+    SetSceneCorpusDrawMemoSightings(false);
+    for (std::uint64_t frame = 1; frame <= 3; ++frame)
+        REQUIRE(run.Run(true, frame).first);
+    const auto c = SceneCorpusDrawMemoCounters();
+    UNSCOPED_INFO(std::format("misses {} first {} second {} stores {}, particle hits {}", c.misses, c.missFirst, c.missSecond, c.stores, SceneCorpusParticlePlanCounters().hits));
+    REQUIRE((c.misses == 1 && c.missFirst == 1 && c.missSecond == 0 && c.stores == 1 && SceneCorpusParticlePlanCounters().hits == 2));
+}
+
+// native_particle_plan: a later batch whose index, or vertex, destination is not committed. The plan's copy throws
+// after its hit's checks; the batch is built from the samples and refused with the full reader's reason.
+void packParticleUncommitted()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+    for (const std::uint64_t address : { std::uint64_t(kParticleIndices), std::uint64_t(kParticleVertices) })
+    {
+        const auto run = [&](bool plan)
+        {
+            SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+            SetSceneCorpusParticlePlan(plan, false);
+            ParticleSceneRun family(pack, particleDraw);
+            REQUIRE(family.Run(true, 1).first);
+            family.particle.memory.uncommitted = { address };
+            const auto second                  = family.Run(true, 2);
+            return std::pair{ second, SceneCorpusParticlePlanCounters() };
+        };
+        const auto [off, offCounters] = run(false);
+        const auto [on, counters]     = run(true);
+        UNSCOPED_INFO(std::format("{:#x} uncommitted: plan off {} '{}', plan on {} '{}', fallbacks {}", address, off.first, off.second, on.first, on.second, counters.fallbacks));
+        REQUIRE((!off.first && off.second.find("guest_memory_uncommitted") != std::string::npos));
+        REQUIRE((counters.fallbacks == 1 && on == off));
+    }
+}
+
+// native_particle_plan_compare with native_draw_fast_verify=1 and an idle limit of 1: a fast table hit that lands on a
+// sweep keeps the template it was served from, its plan and its entry, and drops the other, so the next batch is a
+// hit again.
+void packParticleServeBoundary()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    // A shadow word the build reads and the recipe does not: another value is another template of the batch.
+    constexpr std::size_t kVariantByte = 0x2ABD;
+    SetSceneCorpusDrawMemo(true, 0, false, true, 1, false);
+    SetSceneCorpusDrawMemoIdleSweeps(1);
+    SetSceneCorpusDrawMemoProvenIdleSweeps(0);
+    SetSceneCorpusParticlePlan(true, true);
+    SetSceneCorpusDrawMemoSightings(true);
+    auto particle = particleFor(particleDraw);
+    applyTemplates(particle.memory);
+    NativeDrawFamily family;
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(particle.memory, std::make_shared<FastWiring>()), family, summary, error)));
+    }
+    SetSceneCorpusDrawMemoSightings(false);
+    family.target<SceneCorpusFamily>()->Vouch(0);
+    const auto composed = ComposeNativeDrawFamilies({ family });
+    auto       variant  = *particle.submission.entryState;
+    variant[kVariantByte] ^= 0x11;
+    const auto hit = particle.submission.entryState, other = std::make_shared<const std::vector<std::uint8_t>>(std::move(variant));
+    const auto draw = [&](const std::shared_ptr<const std::vector<std::uint8_t>>& state)
+    {
+        auto submission       = particle.submission;
+        submission.entryState = state;
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        UNSCOPED_INFO("the batch builds: " + detail);
+        REQUIRE(composed(submission, recipe, detail));
+    };
+    // Each round draws the other batch and then the batch from one to three times, so the hits take every place
+    // against the sweeps.
+    bool boundary = false;
+    for (std::size_t round = 0; round < 3 * SceneBuildCache::kSweepBuilds && !boundary; ++round)
+    {
+        draw(other);
+        for (std::size_t i = 0; i <= round % 3 && !boundary; ++i)
+        {
+            const auto before = SceneCorpusDrawMemoCounters();
+            const auto hits   = SceneCorpusParticlePlanCounters().hits;
+            draw(hit);
+            const auto after = SceneCorpusDrawMemoCounters();
+            if (SceneCorpusParticlePlanCounters().hits != hits + 1 || after.evictions == before.evictions)
+                continue;
+            boundary = true;
+            UNSCOPED_INFO(std::format("a fast hit on the sweep keeps its template, plan and entry and drops the other: templates {} plans {} fast entries {}", after.templates, after.particlePlans, after.fastEntries));
+            REQUIRE((after.templates == 1 && after.particlePlans == 1 && after.fastEntries == 1));
+            draw(hit);
+            UNSCOPED_INFO("the next batch is a fast hit");
+            REQUIRE(SceneCorpusParticlePlanCounters().hits == hits + 2);
+        }
+    }
+    UNSCOPED_INFO("a fast hit landed on a sweep");
+    REQUIRE(boundary);
+    SetSceneCorpusDrawMemoIdleSweeps(0);
+    SetSceneCorpusDrawMemo(true, 0);
+}
+
+// native_particle_plan with an idle limit of 1: each particle batch counts the one sweep its plan-off build does,
+// so the scene template the first sweep drops goes after the same batch as with the plan off. A template hit's
+// compare reference, a memo-verified template hit, and a fast hit whose texture moved before its stamps were checked
+// build a second time without sweeping again.
+void packParticleSweepCount()
+{
+    ParticlePackScope  scope;
+    ParticleStageScope stages;
+    Draw               particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+    enum class Second
+    {
+        Compare,
+        Verify,
+        Fallback
+    };
+    for (const auto second : { Second::Compare, Second::Verify, Second::Fallback })
+    {
+        // The batches drawn until the first eviction, and the plan's counters.
+        const auto run = [&](bool plan)
+        {
+            const bool fast = second == Second::Fallback;
+            SetSceneCorpusDrawMemo(true, second == Second::Verify ? 1 : 0, false, fast, 0, true);
+            SetSceneCorpusDrawMemoIdleSweeps(1);
+            SetSceneCorpusDrawMemoProvenIdleSweeps(0);
+            SetSceneCorpusParticlePlan(plan, second == Second::Compare);
+            ParticleSceneRun family(pack, particleDraw);
+            // The scene draw applies the options and is kept; nothing else draws it again.
+            REQUIRE(family.Run(false, 1).first);
+            std::size_t batches = 0;
+            while (SceneCorpusDrawMemoCounters().evictions == 0 && batches < 4 * SceneBuildCache::kSweepBuilds)
+            {
+                // The sampled texture is written as the plan takes the lock to commit a hit, after its samples.
+                if (fast)
+                    particleStageWrites[3] = [&family]
+                    {
+                        auto& region = family.particle.memory.At(kFlat, true);
+                        region.bytes[3] ^= 0x10;
+                        family.wiring->mirrors.Written(kFlat, kFlat + region.bytes.size());
+                    };
+                REQUIRE(family.Run(true, 1).first);
+                ++batches;
+            }
+            particleStageWrites = {};
+            return std::pair{ batches, SceneCorpusParticlePlanCounters() };
+        };
+        const auto [off, offCounters] = run(false);
+        const auto [on, counters]     = run(true);
+        UNSCOPED_INFO(std::format("second build {}: batches to the first eviction, plan off {} on {}; template hits {} fallbacks {} compared {}", int(second), off, on, counters.memoHits, counters.fallbacks, counters.compared));
+        REQUIRE((off < 4 * SceneBuildCache::kSweepBuilds && on == off));
+        REQUIRE((second == Second::Fallback ? counters.fallbacks > 1 : counters.memoHits > 1));
+    }
+    SetSceneCorpusDrawMemoIdleSweeps(0);
+    SetSceneCorpusDrawMemo(true, 0);
+}
+
+// A particle batch and then a scene draw of the same shader objects in each of four frames, through one family, and
+// a vertex literal written after the last frame's batch. The scene draw's recipes, whether each was built, and its
+// fast hits by frame. The first batch files its entry before the scene draw files its own, at its second miss.
+struct SharedRecordRun
+{
+    std::vector<NativeDrawReplayRecipe> scene;
+    std::vector<bool>                   built;
+    std::vector<std::uint64_t>          sceneHits;
+    std::string                         details;
+    SceneParticlePlanCounters           counters;
+};
+
+SharedRecordRun runSharedRecord(const std::shared_ptr<NativeCorpusPack>& pack, const Draw& particleDraw, bool plan)
+{
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    SetSceneCorpusParticlePlan(plan, false);
+    auto particle = particleFor(particleDraw);
+    applyTemplates(particle.memory);
+    addVertexTable(particle.memory);
+    // The scene draw reads the live shadow, which particleFor cleared: the state memoryFor gives these objects.
+    particle.memory.At(kG, false).bytes = memoryFor(particleDraw).At(kG, false).bytes;
+    const auto       wiring             = std::make_shared<FastWiring>();
+    NativeDrawFamily family;
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(particle.memory, wiring), family, summary, error)));
+    }
+    const auto* const sceneFamily = family.target<SceneCorpusFamily>();
+    sceneFamily->Vouch(0);
+    const auto      composed = ComposeNativeDrawFamilies({ family });
+    auto            scene    = submissionFor(kSceneMeshDrawCaller);
+    SharedRecordRun ran;
+    for (std::uint64_t frame = 1; frame <= 4; ++frame)
+    {
+        particle.submission.frame = frame;
+        scene.frame               = frame;
+        NativeDrawReplayRecipe batch, recipe;
+        std::string            detail;
+        UNSCOPED_INFO("the particle batch builds: " + detail);
+        REQUIRE(composed(particle.submission, batch, detail));
+        if (frame == 4)
+            put(particle.memory.At(kPsResource + 0x80000, true).bytes, 0, 0x40000000U);
+        const auto hits = sceneFamily->Counters().hits;
+        ran.built.push_back(composed(scene, recipe, detail));
+        ran.details += " " + detail;
+        ran.scene.push_back(std::move(recipe));
+        ran.sceneHits.push_back(sceneFamily->Counters().hits - hits);
+    }
+    ran.counters = SceneCorpusParticlePlanCounters();
+    return ran;
+}
+
+// native_particle_plan: a particle batch and a scene draw of the same shader objects. A particle hit must not prove
+// the scene draw's record for the frame: with the plan off the scene draw's first use in a frame compares the
+// record's bytes, so a literal the game wrote after the batch reaches the scene draw.
+void packParticleSharedRecord()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    ScenePackOptions options;
+    options.table   = true;
+    const auto pack = loadScenePack(writeScenePack(particleDraw, options));
+    const auto off  = runSharedRecord(pack, particleDraw, false);
+    const auto on   = runSharedRecord(pack, particleDraw, true);
+    UNSCOPED_INFO("the literal written in the last frame changes the scene draw, whose stage no longer matches the pack:" + off.details);
+    REQUIRE((off.built == std::vector<bool>{ true, true, true, false } && off.details.find("no_corpus_candidate") != std::string::npos));
+    UNSCOPED_INFO("the third frame's draws are both served from the fast path: scene hits " + std::to_string(off.sceneHits[2]) + " and " + std::to_string(on.sceneHits[2]) + ", particle hits " +
+                  std::to_string(on.counters.hits));
+    REQUIRE((off.sceneHits[2] == 1 && on.sceneHits[2] == 1 && on.counters.hits == 3));
+    UNSCOPED_INFO("with the plan on the scene draw is the plan-off one in every frame:" + on.details);
+    REQUIRE((on.built == off.built && on.details == off.details));
+    for (std::size_t frame = 0; frame < 3; ++frame)
+        REQUIRE(!NativeRecipeDifference(on.scene[frame], off.scene[frame]));
+}
+
+// native_particle_plan with an idle limit of 1: a particle template hit that lands on a sweep keeps the template it
+// was served from, which its filing and, in compare, the families' build use after the sweep, and drops the other.
+void packParticleMemoBoundary()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    // A shadow word the build reads and the recipe does not: another value is another template of the batch.
+    constexpr std::size_t kVariantByte = 0x2ABD;
+    for (const bool compare : { false, true })
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+        SetSceneCorpusDrawMemoIdleSweeps(1);
+        SetSceneCorpusDrawMemoProvenIdleSweeps(0);
+        SetSceneCorpusParticlePlan(true, compare);
+        // The sightings option, read as the family is made, gives the counters the table sizes.
+        SetSceneCorpusDrawMemoSightings(true);
+        auto particle = particleFor(particleDraw);
+        applyTemplates(particle.memory);
+        NativeDrawFamily family;
+        {
+            std::string summary, error;
+            UNSCOPED_INFO("the family admits: " + error);
+            REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(particle.memory, std::make_shared<FastWiring>()), family, summary, error)));
+        }
+        SetSceneCorpusDrawMemoSightings(false);
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        const auto composed = ComposeNativeDrawFamilies({ family });
+        auto       variant  = *particle.submission.entryState;
+        variant[kVariantByte] ^= 0x11;
+        const auto hit = particle.submission.entryState, other = std::make_shared<const std::vector<std::uint8_t>>(std::move(variant));
+        const auto draw = [&](const std::shared_ptr<const std::vector<std::uint8_t>>& state)
+        {
+            auto submission       = particle.submission;
+            submission.entryState = state;
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("the batch builds: " + detail);
+            REQUIRE(composed(submission, recipe, detail));
+        };
+        // Each round turns the fast path off, so the plan misses and the table empties, draws the other batch, which
+        // a sweep then drops, and the batch up to twice; with the fast path on again the first batch is a busy lookup
+        // (an option pending) and the second a template hit. The rounds' lengths vary, so the hits take every place
+        // against the sweeps.
+        bool boundary = false;
+        for (std::size_t round = 0; round < 3 * SceneBuildCache::kSweepBuilds && !boundary; ++round)
+        {
+            SetSceneCorpusDrawMemo(true, 0, false, false, 0, false);
+            draw(other);
+            draw(other);
+            for (std::size_t i = 0; i < round % 3; ++i)
+                draw(hit);
+            SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+            for (int i = 0; i < 2 && !boundary; ++i)
+            {
+                const auto before         = SceneCorpusDrawMemoCounters();
+                const auto particleBefore = SceneCorpusParticlePlanCounters();
+                draw(hit);
+                const auto after = SceneCorpusDrawMemoCounters();
+                if (SceneCorpusParticlePlanCounters().memoHits != particleBefore.memoHits + 1 || after.evictions == before.evictions)
+                    continue;
+                boundary = true;
+                UNSCOPED_INFO(std::format("compare {}: a particle template hit on the sweep keeps its template and files it, and drops the other with its plan: templates {} plans {} "
+                                          "fast entries {}",
+                                          compare,
+                                          after.templates,
+                                          after.particlePlans,
+                                          after.fastEntries));
+                REQUIRE((after.templates == 1 && after.particlePlans == 1 && after.fastEntries == 1));
+            }
+        }
+        UNSCOPED_INFO(std::format("compare {}: a particle template hit landed on a sweep", compare));
+        REQUIRE(boundary);
+    }
+    SetSceneCorpusDrawMemoIdleSweeps(0);
+    SetSceneCorpusDrawMemo(true, 0);
+}
+
+// native_particle_plan_compare: a particle template hit returns the template's recipe, not the families' build it
+// is judged against, which the reference seam makes differ.
+void packParticleCompareTemplate()
+{
+    ParticlePackScope  scope;
+    ParticleStageScope stages;
+    Draw               particleDraw;
+    particleDraw.pair  = particlePair();
+    const auto pack    = loadScenePack(writeScenePack(particleDraw));
+    int        batches = 0;
+    const auto arm     = [&](int batch, Particle& particle, FastWiring& wiring)
+    {
+        // The second batch's texture is written as the plan takes the lock after its last sample: it is built from
+        // the samples and its entry dropped, so the third batch is a template hit.
+        if (batch == 1)
+            particleStageWrites[3] = [p = &particle, w = &wiring]
+            {
+                auto& region = p->memory.At(kFlat, true);
+                region.bytes[3] ^= 0x10;
+                w->mirrors.Written(kFlat, kFlat + region.bytes.size());
+            };
+        ++batches;
+    };
+    const auto on = runParticleBatches(pack, particleDraw, false, true, false, 3, arm);
+
+    struct Seam
+    {
+        Seam()
+        {
+            SetSceneParticleReferenceSeam([](NativeDrawReplayRecipe& reference)
+                                          {
+                                              ++reference.indexCount;
+                                          });
+        }
+
+        ~Seam()
+        {
+            SetSceneParticleReferenceSeam(nullptr);
+        }
+    };
+
+    const auto compared = [&]
+    {
+        Seam seam;
+        return runParticleBatches(pack, particleDraw, false, true, true, 3, arm);
+    }();
+    UNSCOPED_INFO("the third batch is a template hit in both runs: template hits " + std::to_string(on.counters.memoHits) + " and " + std::to_string(compared.counters.memoHits) +
+                  ", fallbacks " + std::to_string(on.counters.fallbacks) + ", batches " + std::to_string(batches));
+    REQUIRE((on.counters.memoHits == 1 && compared.counters.memoHits == 1 && on.counters.fallbacks == 1 && batches == 6));
+    UNSCOPED_INFO("the second batch is judged on its fast path and the third against the changed build: compared " + std::to_string(compared.counters.compared) + " mismatches " +
+                  std::to_string(compared.counters.mismatches));
+    REQUIRE((compared.counters.compared == 2 && compared.counters.mismatches == 1));
+    const auto difference = particleRunsDiffer(compared, on);
+    UNSCOPED_INFO("compare returned the template's recipe: " + (difference.empty() ? std::string("same") : difference));
+    REQUIRE(difference.empty());
+}
+
+// native_particle_plan: the sampled texture written between two batches of one state. The second batch's entry
+// samples the old texture's stamp, so it must not be served: the plan and the full reader build the same batch from
+// the written texture.
+void packParticleTextureWrittenBefore()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair    = particlePair();
+    const auto pack      = loadScenePack(writeScenePack(particleDraw));
+    const auto writeFlat = [](int batch, Particle& particle, FastWiring& wiring)
+    {
+        if (batch != 1)
+            return;
+        auto& region = particle.memory.At(kFlat, true);
+        region.bytes[3] ^= 0x10;
+        wiring.mirrors.Written(kFlat, kFlat + region.bytes.size());
+    };
+    const auto plain = runParticleBatches(pack, particleDraw, false, false, false, 2, nullptr);
+    const auto off   = runParticleBatches(pack, particleDraw, false, false, false, 2, writeFlat);
+    UNSCOPED_INFO("the texture write changes the second batch");
+    REQUIRE(!particleRunsDiffer(off, plain).empty());
+    const auto on         = runParticleBatches(pack, particleDraw, false, true, false, 2, writeFlat);
+    const auto difference = particleRunsDiffer(on, off);
+    UNSCOPED_INFO("the plan builds the second batch from the written texture, as the full reader does: " + (difference.empty() ? std::string("same") : difference) + "; hits " +
+                  std::to_string(on.counters.hits) + " lookups " + std::to_string(on.counters.lookups));
+    REQUIRE((difference.empty() && on.counters.lookups == 2 && on.counters.hits == 0));
+}
+
+// native_particle_plan_compare compares what admission checks of a recipe's shader version: equal bytecode bytes
+// under a version that does not own them differ.
+void particleVersionOwnership()
+{
+    auto        catalog = fullCatalog();
+    auto        memory  = memoryFor();
+    const auto  shaders = ScenePixelShaders(*catalog);
+    auto        inputs  = readScene(memory, shaders);
+    std::string detail;
+    // A build through the cache shares its validated shaders under a version.
+    inputs.streamBytes[0] = GuestBytes::Shared(std::make_shared<const std::vector<std::uint8_t>>(std::vector<std::uint8_t>(inputs.streamBytes[0])));
+    SceneBuildCache        cache(catalog);
+    NativeDrawReplayRecipe recipe;
+    REQUIRE(BuildSceneDraw(inputs, *catalog, recipe, detail, nullptr, &cache));
+    UNSCOPED_INFO("the build has a shader version owning its bytecode");
+    REQUIRE((recipe.shaderVersion && recipe.sharedVertexShaderDxil && recipe.sharedVertexShaderDxil == recipe.shaderVersion->VertexBytecode()));
+    auto copied                   = recipe;
+    copied.sharedVertexShaderDxil = std::make_shared<const std::vector<std::uint8_t>>(*recipe.sharedVertexShaderDxil);
+    const char* plain             = NativeRecipeDifference(recipe, copied);
+    const char* particle          = NativeParticleRecipeDifference(recipe, copied);
+    UNSCOPED_INFO(std::string("the content comparison sees no difference; the particle comparison names the version: ") + (particle ? particle : "none"));
+    REQUIRE((plain == nullptr && particle && std::string_view(particle) == "shaderVersion" && !NativeParticleRecipeDifference(recipe, recipe)));
+
+    // A texture version over equal bytes it does not own.
+    REQUIRE(!recipe.textures.empty());
+    auto  staged  = recipe;
+    auto& texture = staged.textures[0];
+    if (!texture.textureVersion)
+    {
+        std::string error;
+        const bool  versioned = CopyNativeDrawReplayTextureVersion(texture, error);
+        UNSCOPED_INFO("the texture takes a version: " + error);
+        REQUIRE(versioned);
+    }
+    auto unowned                    = staged;
+    unowned.textures[0].sharedBytes = std::make_shared<const std::vector<std::uint8_t>>(*staged.textures[0].sharedBytes);
+    const char* textureParticle     = NativeParticleRecipeDifference(staged, unowned);
+    UNSCOPED_INFO(std::string("the particle comparison names the texture version: ") + (textureParticle ? textureParticle : "none"));
+    REQUIRE((NativeRecipeDifference(staged, unowned) == nullptr && textureParticle && std::string_view(textureParticle) == "textureVersion" &&
+             !NativeParticleRecipeDifference(staged, staged)));
+}
+
+// native_particle_plan: a deferred batch is never kept or served by the plan, also through a family that has not
+// been vouched for and so files nothing.
+void packParticleDeferredUnvouched()
+{
+    ParticlePackScope scope;
+    Draw              particleDraw;
+    particleDraw.pair     = particlePair();
+    const auto pack       = loadScenePack(writeScenePack(particleDraw));
+    const auto off        = runParticleBatches(pack, particleDraw, false, false, false, 2, nullptr, nullptr, false, true);
+    const auto on         = runParticleBatches(pack, particleDraw, false, true, false, 2, nullptr, nullptr, false, true);
+    const auto difference = particleRunsDiffer(on, off);
+    UNSCOPED_INFO("the deferred batches build as with the plan off: " + (difference.empty() ? std::string("same") : difference));
+    REQUIRE(difference.empty());
+    UNSCOPED_INFO("the plan kept and served none of them: first sightings " + std::to_string(on.counters.firstSightings) + " template hits " + std::to_string(on.counters.memoHits));
+    REQUIRE((on.counters.firstSightings == 0 && on.counters.memoHits == 0 && on.counters.hits == 0));
+}
+
+// ReplayOptions::skipRepeatPrimes through the replay's event dispatch: a capture whose second frame primes an object
+// and makes `calls`, replayed with that frame repeated. Returns the repeat's skipped and applied Primes.
+std::pair<std::uint64_t, std::uint64_t> replayRepeatPrimes(const std::vector<std::shared_ptr<CapturedEvent>>& earlier, const std::vector<std::shared_ptr<CapturedEvent>>& calls)
+{
+    CaptureFiles files;
+    CapturedSet  set;
+    set.endReason = 0;
+    CapturedFrame first, second;
+    first.frame  = 1;
+    second.frame = 2;
+    for (const auto& event : earlier)
+        first.steps.push_back({ false, 0, event });
+    for (const auto& event : calls)
+        second.steps.push_back({ false, 0, event });
+    set.frames = { first, second };
+    files.sets.push_back(std::move(set));
+    ReplayOptions options;
+    options.name    = "repeat primes";
+    options.compose = [](const ReadMemory&, std::string&) -> NativeFrameDrawBuilder
+    {
+        return [](const NativeDrawSubmission&, NativeDrawReplayRecipe&, std::string&)
+        {
+            return false;
+        };
+    };
+    options.againFrom        = 1;
+    options.skipRepeatPrimes = true;
+    const auto result        = ReplayFrameCapture(files, options);
+    REQUIRE(result.sets.size() == 1);
+    return { result.sets[0].repeatPrimesSkipped, result.sets[0].repeatPrimesApplied };
+}
+
+// ReplayOptions::skipRepeatPrimes: a repeated Prime is skipped while nothing since could have changed, released or
+// displaced its object in a bind's selection, and applied again otherwise.
+void repeatPrimes()
+{
+    const auto registration = [](GuestResourceKind kind, std::uint32_t header, std::uint32_t address, std::uint32_t size)
+    {
+        GuestResourceRegistration made;
+        made.kind      = kind;
+        made.header    = header;
+        made.words     = { address | 3, size << 2 };
+        made.ranges[0] = { address, size };
+        return made;
+    };
+    const auto event = [](GuestMirrorEventType type)
+    {
+        auto made        = std::make_shared<CapturedEvent>();
+        made->event.type = type;
+        return made;
+    };
+    const auto prime = [&](const GuestResourceRegistration& registered)
+    {
+        auto made                = event(GuestMirrorEventType::Prime);
+        made->event.registration = registered;
+        return made;
+    };
+    const auto bind = [&](GuestResourceKind kind, std::uint32_t header, std::uint32_t address, std::uint32_t size)
+    {
+        auto made                   = event(GuestMirrorEventType::Bind);
+        made->event.request.kind    = kind;
+        made->event.request.header  = header;
+        made->event.request.address = address;
+        made->event.request.size    = size;
+        return made;
+    };
+    const auto written = [&](std::uint64_t begin, std::uint64_t end)
+    {
+        auto made         = event(GuestMirrorEventType::Written);
+        made->event.begin = begin;
+        made->event.end   = end;
+        return made;
+    };
+    const auto freed = [&](std::uint32_t physical, std::uint32_t size)
+    {
+        auto made            = event(GuestMirrorEventType::Freed);
+        made->event.physical = physical;
+        made->event.size     = size;
+        return made;
+    };
+    const auto released = [&](std::uint32_t header)
+    {
+        auto made          = event(GuestMirrorEventType::Released);
+        made->event.header = header;
+        return made;
+    };
+    const auto named = [&](GuestMirrorEventType type, std::uint32_t header)
+    {
+        auto made          = event(type);
+        made->event.kind   = GuestResourceKind::VertexBuffer;
+        made->event.header = header;
+        return made;
+    };
+    const auto notice = [&](std::uint64_t begin, std::uint64_t end)
+    {
+        auto made         = event(GuestMirrorEventType::Notice);
+        made->event.begin = begin;
+        made->event.end   = end;
+        return made;
+    };
+    const auto registered = [&](const GuestResourceRegistration& registration)
+    {
+        auto made                = event(GuestMirrorEventType::Register);
+        made->event.registration = registration;
+        return made;
+    };
+    using Kind     = GuestResourceKind;
+    const auto a   = prime(registration(Kind::VertexBuffer, 0x100, 0x10000, 0x2000));
+    const auto b   = prime(registration(Kind::VertexBuffer, 0x200, 0x11000, 0x2000));
+    const auto run = [&](const std::string& what, const std::vector<std::shared_ptr<CapturedEvent>>& calls, std::uint64_t skipped, std::uint64_t applied, const std::vector<std::shared_ptr<CapturedEvent>>& earlier = {})
+    {
+        const auto [wasSkipped, wasApplied] = replayRepeatPrimes(earlier, calls);
+        UNSCOPED_INFO(what + ": skipped " + std::to_string(wasSkipped) + " applied " + std::to_string(wasApplied));
+        CHECK((wasSkipped == skipped && wasApplied == applied));
+    };
+    run("nothing after the Prime: skipped", { a }, 1, 0);
+    run("a write elsewhere: skipped", { a, written(0x30000, 0x30100) }, 1, 0);
+    run("a write into it: applied", { a, written(0x11FFC, 0x12000) }, 0, 1);
+    run("an overlapping Prime: both applied", { a, b }, 0, 2);
+    run("a bind of its own range: skipped", { a, bind(Kind::VertexBuffer, 0, 0x10100, 0x100) }, 1, 0);
+    run("a bind reaching past it: applied", { a, bind(Kind::VertexBuffer, 0, 0x11F00, 0x200) }, 0, 1);
+    run("a bind of an unprimed index object inside it: applied", { a, bind(Kind::IndexBuffer, 0x300, 0x10100, 0x100) }, 0, 1);
+    run("an index bind with no header inside it: applied", { a, bind(Kind::IndexBuffer, 0, 0x10100, 0x100) }, 0, 1);
+    run("a sized free elsewhere: skipped", { a, freed(0x20000, 0x1000) }, 1, 0);
+    run("an unsized free of a page it reaches: applied", { a, freed(0x11000, 0) }, 0, 1);
+    run("its release: applied", { a, released(0x100) }, 0, 1);
+    run("a lock of it: applied", { a, named(GuestMirrorEventType::Locked, 0x100) }, 0, 1);
+    run("an unlock of it: applied", { a, named(GuestMirrorEventType::Unlocked, 0x100) }, 0, 1);
+    run("a write notice into it: applied", { a, notice(0x10100, 0x10200) }, 0, 1);
+    run("a registration over it: applied", { a, registered(registration(Kind::VertexBuffer, 0x600, 0x11000, 0x100)) }, 0, 1);
+    run("a release of every object: applied", { a, event(GuestMirrorEventType::ReleasedAll) }, 0, 1);
+    // An unsized free reaches past its page through a longer object the replay registered but did not prime, and
+    // releases the primed one there: its serial is gone, before the release is drained.
+    auto longer                = event(GuestMirrorEventType::Register);
+    longer->event.registration = registration(Kind::VertexBuffer, 0x400, 0x30000, 0x3000);
+    run("an unsized free through a longer object: applied", { prime(registration(Kind::VertexBuffer, 0x500, 0x32000, 0x800)), freed(0x30010, 0) }, 0, 1, { longer });
+}
+
+std::atomic<bool> particleReportHeld{ false }, particleReportRelease{ false };
+
+// Holds the scene cache's lock from inside a particle batch's filing until released, for at most ten seconds.
+void holdParticleFiling(int stage)
+{
+    if (stage != 0)
+        return;
+    particleReportHeld = true;
+    const auto until   = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!particleReportRelease && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// native_particle_plan: the close report reads the plan's counters while a draw on another thread holds the scene
+// cache's lock, and still reads them after the family and its cache are gone.
+void packParticleReport()
+{
+    PackRoots roots;
+    gRoots = &roots;
+
+    struct Reset
+    {
+        ~Reset()
+        {
+            gRoots = nullptr;
+            SetSceneCorpusParticlePlan(false, false);
+            SetSceneParticleHook(nullptr);
+        }
+    } reset;
+
+    Draw particleDraw;
+    particleDraw.pair = particlePair();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, false);
+    SetSceneCorpusParticlePlan(true, false);
+    auto             particle = particleFor(particleDraw);
+    const auto       wiring   = std::make_shared<FastWiring>();
+    NativeDrawFamily family;
+    applyTemplates(particle.memory);
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(particle.memory, wiring)), family, summary, error)));
+    }
+    family.target<SceneCorpusFamily>()->Vouch(0);
+    auto composed = ComposeNativeDrawFamilies({ family });
+
+    particleReportHeld    = false;
+    particleReportRelease = false;
+    SetSceneParticleHook(&holdParticleFiling);
+    bool                                   built = false;
+    std::future<SceneParticlePlanCounters> report;
+    {
+        // Lets the held draw go and joins it however the checks below end.
+        struct Holder
+        {
+            std::thread thread;
+
+            ~Holder()
+            {
+                particleReportRelease = true;
+                if (thread.joinable())
+                    thread.join();
+            }
+        } held;
+
+        held.thread      = std::thread([&]
+                                       {
+                                      NativeDrawReplayRecipe recipe;
+                                      std::string            detail;
+                                      built = composed(particle.submission, recipe, detail);
+                                       });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!particleReportHeld && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        UNSCOPED_INFO("the draw is held in its filing, with the scene cache's lock");
+        REQUIRE(particleReportHeld);
+        report = std::async(std::launch::async, []
+                            {
+                                return SceneCorpusParticlePlanCounters();
+                            });
+        UNSCOPED_INFO("the report returns while the draw holds the lock");
+        REQUIRE(report.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        const auto counted = report.get();
+        UNSCOPED_INFO("it reads the held draw's lookup");
+        REQUIRE((counted.lookups == 1 && counted.misses == 1));
+    }
+    SetSceneParticleHook(nullptr);
+    UNSCOPED_INFO("the held draw built once let go");
+    REQUIRE(built);
+    {
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        REQUIRE(composed(particle.submission, recipe, detail));
+    }
+    // The composition and the family were the cache's last owners.
+    composed         = {};
+    family           = {};
+    const auto after = SceneCorpusParticlePlanCounters();
+    UNSCOPED_INFO("the counters outlive the family: lookups " + std::to_string(after.lookups) + " hits " + std::to_string(after.hits));
+    REQUIRE((after.lookups == 2 && after.hits == 1 && after.firstSightings == 1));
+}
+
+// The lookup the shadow worker repeats finds what ServeRepeat found on the draw's thread, and moves nothing.
+void packIdentifyRepeat()
+{
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    auto             memory = corpusMemory(wideDraw);
+    auto             wiring = std::make_shared<FastWiring>();
+    NativeDrawFamily family;
+    {
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, SnapshotReads(fastReaderFor(memory, wiring)), family, summary, error)));
+    }
+    const auto* const scene = family.target<SceneCorpusFamily>();
+    REQUIRE(scene != nullptr);
+    scene->Vouch(0);
+    const auto composed = ComposeNativeDrawFamilies({ family });
+    scene->Counters(true);
+    const auto submission = submissionFor(kSceneMeshDrawCaller);
+
+    std::uint64_t cacheId = 0;
+    // The answer a root leaves for its end, as the dispatcher asks for it.
+    static int owner = 0;
+    const auto serve = [&](bool wanted)
+    {
+        nativeDrawRepeatSlot        = {};
+        nativeDrawRepeatSlot.wanted = wanted;
+        nativeDrawRepeatSlot.owner  = &owner;
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        static_cast<void>(composed(submission, recipe, detail));
+        const auto answer    = nativeDrawRepeatSlot.answer;
+        nativeDrawRepeatSlot = {};
+        return answer;
+    };
+    const auto query = [&]
+    {
+        NativeDrawRepeatQuery repeat;
+        repeat.hook      = submission.hook;
+        repeat.caller    = submission.caller;
+        repeat.arguments = { submission.arguments[0], submission.arguments[1], submission.arguments[2], submission.arguments[3], submission.arguments[4] };
+        repeat.shadow    = std::span<const std::uint8_t>(memory.At(kG, false).bytes).first(0x3500);
+        repeat.header    = std::span<const std::uint8_t>(memory.At(kIndexBuffer, false).bytes).first(kNativeDrawRepeatHeaderBytes);
+        repeat.cache     = cacheId;
+        return repeat;
+    };
+
+    // A first draw has no entry; its build files one.
+    const auto missed = serve(true);
+    UNSCOPED_INFO("the first lookup keyed the draw and found no bucket");
+    REQUIRE((missed.outcome == NativeDrawRepeatOutcome::NoBucket && missed.hash != 0 && missed.serial == 0 && scene->Counters().entries == 1));
+    UNSCOPED_INFO("the answer names the cache and the serial its next entry takes");
+    REQUIRE((missed.cache != 0 && missed.nextSerial >= 1));
+    cacheId = missed.cache;
+
+    const auto counted = scene->Counters();
+    const auto found   = scene->IdentifyRepeat(query());
+    const auto after   = scene->Counters();
+    UNSCOPED_INFO("the repeated lookup finds the entry the build filed under the same key");
+    REQUIRE((found.outcome == NativeDrawRepeatOutcome::Matched && found.hash == missed.hash && found.serial >= missed.nextSerial && found.lookup == missed.lookup && found.header == missed.header));
+    UNSCOPED_INFO("it moves no counter");
+    REQUIRE((after.lookups == counted.lookups && after.hits == counted.hits && after.noEntry == counted.noEntry && after.keyBytes == counted.keyBytes && after.ineligible == counted.ineligible &&
+             after.framesSeen == counted.framesSeen && after.entries == counted.entries && after.revalidated == counted.revalidated));
+
+    UNSCOPED_INFO("a lookup leaves nothing for a root that did not ask");
+    REQUIRE(serve(false).outcome == NativeDrawRepeatOutcome::None);
+    UNSCOPED_INFO("that lookup was a hit like the next one");
+    REQUIRE(scene->Counters().hits == counted.hits + 1);
+    const auto hit = serve(true);
+    UNSCOPED_INFO("the draw's own repeat notes the entry the worker's lookup found");
+    REQUIRE((hit.outcome == NativeDrawRepeatOutcome::Matched && hit.hash == found.hash && hit.serial == found.serial && hit.version == found.version && scene->Counters().hits == counted.hits + 2));
+    const auto again = scene->IdentifyRepeat(query());
+    UNSCOPED_INFO("a hit that touched the entry changes neither its identity nor the table's version");
+    REQUIRE((again.outcome == NativeDrawRepeatOutcome::Matched && again.serial == found.serial && again.version == found.version));
+    UNSCOPED_INFO("a query that names no serial asks nothing about entries");
+    REQUIRE(found.held == NativeDrawRepeatHeld::NotAsked);
+    {
+        auto repeat   = query();
+        repeat.serial = found.serial;
+        UNSCOPED_INFO("the entry the guest matched is found in the bucket of the worker's key, and matches it");
+        REQUIRE(scene->IdentifyRepeat(repeat).held == NativeDrawRepeatHeld::Matches);
+        repeat.serial = found.serial + 100;
+        UNSCOPED_INFO("an entry that is not in the bucket is absent, though another matches");
+        const auto absent = scene->IdentifyRepeat(repeat);
+        REQUIRE((absent.held == NativeDrawRepeatHeld::Absent && absent.outcome == NativeDrawRepeatOutcome::Matched));
+    }
+
+    // The header bytes no reader consumes are not keyed.
+    {
+        auto repeat = query();
+        auto header = std::vector<std::uint8_t>(repeat.header.begin(), repeat.header.end());
+        header[8] ^= 0x01;
+        repeat.header      = header;
+        const auto unkeyed = scene->IdentifyRepeat(repeat);
+        UNSCOPED_INFO("a change in the unread header bytes finds the same entry");
+        REQUIRE((unkeyed.outcome == NativeDrawRepeatOutcome::Matched && unkeyed.hash == found.hash && unkeyed.serial == found.serial));
+        header[0] ^= 0x10;
+        repeat.header      = header;
+        const auto changed = scene->IdentifyRepeat(repeat);
+        UNSCOPED_INFO("a different keyed header word is a different key, and it has no bucket");
+        REQUIRE((changed.outcome == NativeDrawRepeatOutcome::NoBucket && changed.hash != found.hash && changed.serial == 0 && changed.header != found.header));
+    }
+    // A keyed shadow word.
+    {
+        auto repeat = query();
+        auto shadow = std::vector<std::uint8_t>(repeat.shadow.begin(), repeat.shadow.end());
+        shadow[0x3198 + 3] ^= 0x10;
+        repeat.shadow      = shadow;
+        const auto changed = scene->IdentifyRepeat(repeat);
+        UNSCOPED_INFO("a different vertex shader word is a different key");
+        REQUIRE((changed.hash != found.hash && changed.lookup != found.lookup));
+    }
+    // A word the entry's draw read but the key does not name: the bucket holds no match.
+    {
+        auto repeat = query();
+        auto shadow = std::vector<std::uint8_t>(repeat.shadow.begin(), repeat.shadow.end());
+        shadow[0x2ABC] ^= 0x10;
+        repeat.shadow      = shadow;
+        repeat.serial      = found.serial;
+        const auto changed = scene->IdentifyRepeat(repeat);
+        UNSCOPED_INFO("a changed read word keeps the key and finds no entry");
+        REQUIRE((changed.hash == found.hash && changed.outcome == NativeDrawRepeatOutcome::NoEntry && changed.serial == 0));
+        UNSCOPED_INFO("the entry the guest matched is in the bucket but no longer matches");
+        REQUIRE(changed.held == NativeDrawRepeatHeld::Differs);
+    }
+    // Before a key.
+    {
+        auto repeat = query();
+        repeat.hook = NativeDrawHook::IndexedUp;
+        UNSCOPED_INFO("another hook is not a scene draw");
+        REQUIRE(scene->IdentifyRepeat(repeat).outcome == NativeDrawRepeatOutcome::NotScene);
+        repeat        = query();
+        repeat.caller = 0x82000000;
+        UNSCOPED_INFO("a caller outside the scene's is not a scene draw");
+        REQUIRE(scene->IdentifyRepeat(repeat).outcome == NativeDrawRepeatOutcome::NotScene);
+        repeat        = query();
+        repeat.header = repeat.header.first(16);
+        UNSCOPED_INFO("a header that is not whole leaves no key");
+        REQUIRE(scene->IdentifyRepeat(repeat).outcome == NativeDrawRepeatOutcome::Ineligible);
+        repeat        = query();
+        repeat.shadow = repeat.shadow.first(0x100);
+        UNSCOPED_INFO("a shadow that is not whole leaves no key");
+        REQUIRE(scene->IdentifyRepeat(repeat).outcome == NativeDrawRepeatOutcome::Ineligible);
+    }
+    // The free function answers from the cache the query names.
+    {
+        const auto live = SceneCorpusIdentifyRepeat(query());
+        UNSCOPED_INFO("the named cache answers as the family does");
+        REQUIRE((live.outcome == NativeDrawRepeatOutcome::Matched && live.serial == found.serial && live.hash == found.hash && live.cache == cacheId));
+        auto repeat     = query();
+        repeat.cache    = cacheId + 1000;
+        const auto gone = SceneCorpusIdentifyRepeat(repeat);
+        UNSCOPED_INFO("a cache that is gone is unavailable, with the key the query makes");
+        REQUIRE((gone.outcome == NativeDrawRepeatOutcome::Unavailable && gone.hash == found.hash && gone.serial == 0 && gone.HasHash() && !gone.Keyed()));
+    }
+    // A table that is off still makes its key.
+    SetSceneCorpusDrawMemo(true, 0, false, false, 0, true);
+    {
+        // The family takes the setting at its next lookup, which then has no key.
+        UNSCOPED_INFO("a table that is off leaves no key for the draw's own lookup");
+        REQUIRE(serve(true).outcome == NativeDrawRepeatOutcome::Ineligible);
+        const auto off     = scene->IdentifyRepeat(query());
+        const auto offLive = SceneCorpusIdentifyRepeat(query());
+        UNSCOPED_INFO("a table that is off is unavailable, with the key the query makes");
+        REQUIRE((off.outcome == NativeDrawRepeatOutcome::Unavailable && off.hash == found.hash && offLive.outcome == NativeDrawRepeatOutcome::Unavailable && offLive.hash == found.hash));
+    }
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene pack repeat identity: the worker's lookup finds the entry the draw's thread noted, by the same key, and moves no counter\n";
+}
+
+// A draw without a pixel shader takes the colour draws' route: a template of the memo, a
+// fast table entry keyed on every word the build read, and the same stamps and verify mode.
+void packDepthOnlyFastPath()
+{
+    Draw depthDraw;
+    depthDraw.pair      = depthPair();
+    depthDraw.form      = kSceneTargetForms[3];
+    depthDraw.depth     = 0x24F00776;
+    depthDraw.blend     = 0x00010001;
+    depthDraw.color     = 0x87000007;
+    const auto pack     = loadScenePack(writeScenePack(depthDraw));
+    const auto depthMem = [&]
+    {
+        auto  memory = corpusMemory(depthDraw);
+        auto& state  = memory.At(kG, false).bytes;
+        put(state, 0x3194, 0);
+        for (const auto [reg, value] : { std::pair{ 0x2104U, 0U }, { 0x2208U, 5U }, { 0x2180U, 0x10003U }, { 0x2181U, 0U }, { 0x2182U, 0x10003U } })
+            put(state, shadowOf(reg), value);
+        return memory;
+    };
+    using Change     = std::function<void(FakeMemory&, FastWiring&)>;
+    const auto admit = [&](FakeMemory& memory, const std::shared_ptr<FastWiring>& wiring)
+    {
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring), family, summary, error)));
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        return family;
+    };
+    const auto run = [](const auto& build)
+    {
+        FastServed  served;
+        std::string detail;
+        served.built  = build(served.recipe, detail);
+        served.detail = detail;
+        if (served.built)
+            served.bytes = fullRecipeBytes(served.recipe);
+        return served;
+    };
+    auto       submission = submissionFor(kSceneMeshDrawCaller);
+    const auto reference  = [&](const Change& change)
+    {
+        auto memory = depthMem();
+        auto wiring = std::make_shared<FastWiring>();
+        change(memory, *wiring);
+        const auto family = admit(memory, wiring);
+        return run([&](NativeDrawReplayRecipe& recipe, std::string& detail)
+                   {
+                       return family(submission, recipe, detail) == NativeDrawFamilyResult::Built;
+                   });
+    };
+    const auto flip = [](std::uint64_t address, bool physical, std::size_t offset) -> Change
+    {
+        return [=](FakeMemory& memory, FastWiring&)
+        {
+            memory.At(address, physical).bytes[offset] ^= 0x10;
+        };
+    };
+    const Change none = [](FakeMemory&, FastWiring&)
+    {
+    };
+
+    auto              memory = depthMem();
+    auto              wiring = std::make_shared<FastWiring>();
+    auto              family = admit(memory, wiring);
+    const auto* const scene  = family.target<SceneCorpusFamily>();
+    REQUIRE(scene != nullptr);
+    const auto composed = ComposeNativeDrawFamilies({ family });
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    scene->Counters(true);
+    const auto serve = [&]
+    {
+        return run([&](NativeDrawReplayRecipe& recipe, std::string& detail)
+                   {
+                       return composed(submission, recipe, detail);
+                   });
+    };
+    const auto expectHit = [&](const std::string& what, const FastServed& expected)
+    {
+        const auto before = scene->Counters();
+        const auto served = serve();
+        const auto after  = scene->Counters();
+        UNSCOPED_INFO(what + " hits the table");
+        REQUIRE((after.hits == before.hits + 1 && after.lookups == before.lookups + 1));
+        UNSCOPED_INFO(what + " is the recipe a fresh family builds");
+        REQUIRE((served == expected));
+    };
+    const auto expectMiss = [&](const std::string& what, std::uint64_t SceneDrawFastCounters::* cause, const FastServed& expected)
+    {
+        const auto before = scene->Counters();
+        const auto served = serve();
+        const auto after  = scene->Counters();
+        UNSCOPED_INFO(what + " is not served from the table");
+        REQUIRE(after.hits == before.hits);
+        UNSCOPED_INFO(what + " misses for its own cause");
+        REQUIRE(after.*cause == before.*cause + 1);
+        UNSCOPED_INFO(what + " is built as a fresh family builds it");
+        REQUIRE((served == expected));
+    };
+    const auto settle = [&](const std::string& what, const FastServed& expected)
+    {
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto before = scene->Counters().hits;
+            UNSCOPED_INFO(what + " settles on the draw's recipe");
+            REQUIRE((serve() == expected));
+            if (scene->Counters().hits > before)
+                return;
+        }
+        UNSCOPED_INFO(what + " is held again");
+        FAIL();
+    };
+
+    const auto first = serve();
+    UNSCOPED_INFO("the first depth-only draw builds a pixel-less recipe");
+    REQUIRE((first.built && first.recipe.depthOnly && first.recipe.pixelShaderHash == 0));
+    {
+        const auto counters = scene->Counters();
+        UNSCOPED_INFO("the first draw finds no entry and leaves one");
+        REQUIRE((counters.lookups == 1 && counters.noEntry == 1 && counters.hits == 0 && counters.entries == 1));
+    }
+    expectHit("a repeated depth-only draw", first);
+    {
+        const auto fresh = reference(none);
+        UNSCOPED_INFO("the first draw is the fresh family's");
+        REQUIRE((first == fresh));
+    }
+    // The float constants are not keyed; a hit carries the draw's own.
+    for (const std::size_t offset : { std::size_t(0x784), std::size_t(0x1784), std::size_t(0x2578) })
+    {
+        const auto change = flip(kG, false, offset);
+        change(memory, *wiring);
+        expectHit(std::format("a depth-only draw with state byte {:#x} changed", offset), reference(change));
+        change(memory, *wiring);
+        expectHit("the same draw as first", first);
+    }
+    // The mode word the commit reads, the dirty word that gates it and the viewport the build checks are keyed.
+    for (const auto& [what, change] : { std::pair{ "a depth-only draw with another mode word", flip(kG, false, 0x2957) },
+                                        std::pair{ "a depth-only draw with another dirty word", flip(kG, false, 0x15) },
+                                        std::pair{ "a depth-only draw with another viewport scale", flip(kG, false, 0x316B) } })
+    {
+        change(memory, *wiring);
+        expectMiss(what, &SceneDrawFastCounters::keyBytes, reference(change));
+        change(memory, *wiring);
+        settle(what, first);
+    }
+    // The copy registers and G+0x2928 (a depth-only draw ignores the interpolators) are no input; the SQ
+    // program words are while the commit leaves them, and none once it replaces them from the VS metadata.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 1, true);
+        const auto mismatches   = scene->Counters().mismatches;
+        const auto expectServed = [&](const std::string& what, const Change& change, const Change& base)
+        {
+            const Change both = [&](FakeMemory& changed, FastWiring& wired)
+            {
+                base(changed, wired);
+                change(changed, wired);
+            };
+            const auto before = scene->Counters();
+            change(memory, *wiring);
+            expectHit(what, reference(both));
+            change(memory, *wiring);
+            UNSCOPED_INFO(what + " is verified against the families' build");
+            REQUIRE((scene->Counters().verified == before.verified + 1 && scene->Counters().mismatches == mismatches));
+        };
+        for (const std::size_t offset : { std::size_t(0x2A18), std::size_t(0x2A1C), std::size_t(0x2A44), std::size_t(0x2928) })
+            expectServed(std::format("a depth-only draw with state byte {:#x} changed", offset), flip(kG, false, offset), none);
+        for (const std::size_t offset : { std::size_t(0x2920), std::size_t(0x2924) })
+        {
+            const auto change = flip(kG, false, offset);
+            change(memory, *wiring);
+            expectMiss(std::format("a depth-only draw with the SQ state byte {:#x} changed", offset), &SceneDrawFastCounters::keyBytes, reference(change));
+            change(memory, *wiring);
+            settle("a depth-only draw with the SQ words restored", first);
+        }
+        const auto   dirtyWord = word(memory.At(kG, false).bytes, 0x14);
+        const Change replaced  = [](FakeMemory& changed, FastWiring&)
+        {
+            put(changed.At(kG, false).bytes, 0x14, 0x180000U);
+        };
+        replaced(memory, *wiring);
+        const auto commits = reference(replaced);
+        settle("a depth-only draw whose commit replaces the SQ words", commits);
+        for (const std::size_t offset : { std::size_t(0x2920), std::size_t(0x2924), std::size_t(0x2928), std::size_t(0x2A1C) })
+            expectServed(std::format("a depth-only draw whose commit replaces the SQ words and with state byte {:#x} changed", offset), flip(kG, false, offset), replaced);
+        put(memory.At(kG, false).bytes, 0x14, dirtyWord);
+        settle("a depth-only draw whose commit leaves the SQ words", first);
+        UNSCOPED_INFO("no verified hit differed");
+        REQUIRE(scene->Counters().mismatches == mismatches);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+    // A mirrored buffer the guest wrote is seen through the stamps.
+    {
+        const Change write = [](FakeMemory& changed, FastWiring& wired)
+        {
+            auto& region = changed.At(kVertices, true);
+            region.bytes[3] ^= 0x10;
+            wired.mirrors.Written(kVertices, kVertices + region.bytes.size());
+        };
+        write(memory, *wiring);
+        expectMiss("a depth-only draw whose vertex stream was written", &SceneDrawFastCounters::stamp, reference(write));
+        write(memory, *wiring);
+        settle("a depth-only draw whose vertex stream was restored", first);
+    }
+    // The memo alone serves the repeat as a fresh build does.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, false, 0, true);
+        auto       held        = depthMem();
+        const auto heldWiring  = std::make_shared<FastWiring>();
+        auto       heldFamily  = admit(held, heldWiring);
+        const auto heldCompose = ComposeNativeDrawFamilies({ heldFamily });
+        const auto build       = [&]
+        {
+            return run([&](NativeDrawReplayRecipe& recipe, std::string& detail)
+                       {
+                           return heldCompose(submission, recipe, detail);
+                       });
+        };
+        UNSCOPED_INFO("a depth-only draw builds with the table off");
+        REQUIRE((build() == first && SceneCorpusDrawMemoCounters().stores == 1));
+        const auto again = build();
+        UNSCOPED_INFO("a repeated depth-only draw is a template of the memo and equals a fresh build");
+        REQUIRE((again == first && SceneCorpusDrawMemoCounters().hits == 1));
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+    // Verify mode builds every hit through the families as well; a stale entry is caught.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 1, true);
+        const auto before = scene->Counters();
+        for (int i = 0; i < 4; ++i)
+            REQUIRE((serve() == first));
+        const auto after = scene->Counters();
+        UNSCOPED_INFO("every depth-only hit is verified and none differs");
+        REQUIRE((after.hits == before.hits + 4 && after.verified == before.verified + 4 && after.mismatches == 0 && after.causes.empty()));
+        memory.At(kVsResource, true).bytes[0] ^= 1;
+        const auto stale = serve();
+        UNSCOPED_INFO("a stale depth-only hit is counted as a mismatch and the families' answer wins");
+        REQUIRE((scene->Counters().mismatches == 1 && stale == reference([](FakeMemory& changed, FastWiring&)
+                                                                         {
+                                                                             changed.At(kVsResource, true).bytes[0] ^= 1;
+                                                                         })));
+        memory.At(kVsResource, true).bytes[0] ^= 1;
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene pack depth-only fast table: a repeat hits and equals a fresh build; read words and written buffers miss; a stale entry is caught as for colour draws\n";
+}
+
+// A draw clipped by user plane 0 carries its own plane through the memo and the
+// fast table; the other planes are not read.
+void packClipPlane()
+{
+    constexpr std::size_t kPlaneOffset = 464;
+    Draw                  wideDraw;
+    wideDraw.pair = wideLayout();
+    ScenePackOptions options;
+    options.userClip     = true;
+    const auto  pack     = loadScenePack(writeScenePack(wideDraw, options));
+    const auto& scene    = *pack->FindFamily("scene");
+    const auto  setPlane = [](std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t seed)
+    {
+        for (std::uint32_t i = 0; i < 4; ++i)
+            put(bytes, offset + i * 4, seed + i);
+    };
+    const auto planeOf = [&](const NativeDrawReplayRecipe& recipe)
+    {
+        std::array<std::uint32_t, 4> plane{};
+        REQUIRE(recipe.userClipPlane);
+        REQUIRE(recipe.sharedConstants.size() >= kPlaneOffset + 16);
+        for (std::size_t i = 0; i < 4; ++i)
+            std::memcpy(&plane[i], recipe.sharedConstants.data() + kPlaneOffset + i * 4, 4);
+        return plane;
+    };
+    const auto planeAt = [](std::uint32_t seed)
+    {
+        return std::array<std::uint32_t, 4>{ seed, seed + 1, seed + 2, seed + 3 };
+    };
+    constexpr std::uint32_t kClipControl = 0x2944, kPlane0 = 0x2820, kPlane1 = 0x2830, kPlane5 = 0x2870;
+
+    auto memory = corpusMemory(wideDraw);
+    put(memory.At(kG, false).bytes, kClipControl, 0x80001);
+    setPlane(memory.At(kG, false).bytes, kPlane0, 0x3F800000);
+    std::optional<ShadowReadScope> readScope(std::in_place);
+    auto                           inputs = readScene(memory, SceneCorpusPixelShaders(*pack, scene));
+    inputs.shadowReads                    = keepReads(readScope->Reads());
+    readScope.reset();
+    CorpusVertexIdentity identity;
+    std::string          error;
+    UNSCOPED_INFO("the identity reads: " + error);
+    REQUIRE(ReadCorpusVertexIdentity(kG, readerFor(memory), identity, error));
+    const auto shared = [](const GuestBytes& bytes)
+    {
+        return GuestBytes::Shared(std::make_shared<const std::vector<std::uint8_t>>(std::vector<std::uint8_t>(bytes)));
+    };
+    inputs.streamBytes[0] = shared(inputs.streamBytes[0]);
+    for (std::size_t slot = 0; slot < inputs.textureFetches.size(); ++slot)
+    {
+        inputs.textureBaseBytes[slot] = shared(inputs.textureBaseBytes[slot]);
+        if (!inputs.textureMipBytes[slot].empty())
+            inputs.textureMipBytes[slot] = shared(inputs.textureMipBytes[slot]);
+    }
+    if (!inputs.indexBytes.empty())
+        inputs.indexBytes = shared(inputs.indexBytes);
+
+    for (const bool keepFirst : { true, false })
+    {
+        SceneBuildCache cache{ std::shared_ptr<const SceneDrawCatalog>{} };
+        cache.SetDrawMemoAdmission(!keepFirst);
+        // The memo's answer, which must be the fresh build's, and whether a template served it.
+        const auto build = [&](const IndexedBufferDrawInputs& draw, const std::string& what)
+        {
+            NativeDrawReplayRecipe reference, recipe;
+            std::string            referenceDetail, detail;
+            const bool             referenceOk = BuildSceneCorpusDraw(draw, identity, *pack, scene, reference, referenceDetail);
+            const auto             before      = cache.DrawMemoCounters().hits;
+            const bool             ok          = BuildSceneCorpusDraw(draw, identity, *pack, scene, recipe, detail, nullptr, &cache);
+            UNSCOPED_INFO(what + " builds as without the memo: " + referenceDetail + " | " + detail);
+            REQUIRE((ok && referenceOk && detail == referenceDetail && fullRecipeBytes(recipe) == fullRecipeBytes(reference)));
+            return std::pair{ std::move(recipe), cache.DrawMemoCounters().hits - before };
+        };
+        const auto [first, none] = build(inputs, "a plane clipped draw");
+        UNSCOPED_INFO("a draw clipped by plane 0 binds its plane");
+        REQUIRE((none == 0 && planeOf(first) == planeAt(0x3F800000)));
+        if (!keepFirst)
+            build(inputs, "a plane clipped draw seen twice");
+        auto other = inputs;
+        setPlane(other.state, kPlane0, 0x40000000);
+        const auto [served, hits] = build(other, "a draw with another plane 0");
+        UNSCOPED_INFO("a draw that differs in plane 0 alone hits and binds its own plane");
+        REQUIRE((hits == 1 && planeOf(served) == planeAt(0x40000000)));
+        for (const std::uint32_t offset : { kPlane1, kPlane5 })
+        {
+            auto beside = inputs;
+            setPlane(beside.state, offset, 0x41000000);
+            const auto [unread, unreadHits] = build(beside, "a draw with another clip plane beyond plane 0");
+            UNSCOPED_INFO("a draw that differs in a later plane alone hits");
+            REQUIRE((unreadHits == 1 && planeOf(unread) == planeAt(0x3F800000)));
+        }
+    }
+
+    // The fast table's hit takes the draw's own plane 0.
+    const auto       wiring = std::make_shared<FastWiring>();
+    NativeDrawFamily family;
+    std::string      summary;
+    REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring), family, summary, error)));
+    const auto* const kept = family.target<SceneCorpusFamily>();
+    REQUIRE(kept != nullptr);
+    kept->Vouch(0);
+    const auto composed   = ComposeNativeDrawFamilies({ family });
+    auto       submission = submissionFor(kSceneMeshDrawCaller);
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    kept->Counters(true);
+    const auto serve = [&]
+    {
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        const bool             built = composed(submission, recipe, detail);
+        UNSCOPED_INFO("the family builds: " + detail);
+        REQUIRE(built);
+        return recipe;
+    };
+    const auto freshPlane = [&](std::uint32_t seed)
+    {
+        auto changed = corpusMemory(wideDraw);
+        put(changed.At(kG, false).bytes, kClipControl, 0x80001);
+        setPlane(changed.At(kG, false).bytes, kPlane0, seed);
+        const auto       freshWiring = std::make_shared<FastWiring>();
+        NativeDrawFamily fresh;
+        std::string      freshSummary, freshError;
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(changed, freshWiring), fresh, freshSummary, freshError)));
+        fresh.target<SceneCorpusFamily>()->Vouch(0);
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        REQUIRE(ComposeNativeDrawFamilies({ fresh })(submission, recipe, detail));
+        return recipe;
+    };
+    serve();
+    const auto before = kept->Counters().hits;
+    REQUIRE(planeOf(serve()) == planeAt(0x3F800000));
+    UNSCOPED_INFO("a repeated clipped draw hits the table");
+    REQUIRE(kept->Counters().hits == before + 1);
+    setPlane(memory.At(kG, false).bytes, kPlane0, 0x40000000);
+    const auto served = serve();
+    UNSCOPED_INFO("a draw with another plane 0 hits the table and binds its own plane");
+    REQUIRE((kept->Counters().hits == before + 2 && planeOf(served) == planeAt(0x40000000) && fullRecipeBytes(served) == fullRecipeBytes(freshPlane(0x40000000))));
+    setPlane(memory.At(kG, false).bytes, kPlane1, 0x41000000);
+    const auto beside = serve();
+    UNSCOPED_INFO("a draw with another plane 1 hits the table");
+    REQUIRE((kept->Counters().hits == before + 3 && planeOf(beside) == planeAt(0x40000000)));
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene pack user clip plane: a memo template and a fast hit bind the draw's own plane 0; later planes are not keyed\n";
+}
+
+// A hit finished from its block alone is the recipe the shadow, the plan and the
+// resolved textures give, whatever happens to the shadow and the cache after the capture.
+void packHitBlock()
+{
+    constexpr std::size_t kPlane = kNativeGameplayUserClipPlaneOffset;
+    std::uint32_t         seed   = 0x9E3779B9;
+    const auto            next   = [&]
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    const auto swapped = [](const std::vector<std::uint8_t>& bytes, std::size_t offset)
+    {
+        return std::uint32_t(bytes[offset]) << 24 | std::uint32_t(bytes[offset + 1]) << 16 | std::uint32_t(bytes[offset + 2]) << 8 | bytes[offset + 3];
+    };
+    for (const bool clipped : { false, true })
+        for (const bool literals : { false, true })
+            for (std::uint32_t round = 0; round < 3; ++round)
+            {
+                auto native           = std::make_shared<NativeDrawReplayRecipe>();
+                native->userClipPlane = clipped;
+                native->sharedConstants.assign(kPlane + 64, 0xAB);
+                native->textures[1].frameTextureId = 7;
+                auto plan                          = std::make_shared<HitPlan>();
+                plan->native                       = native;
+                plan->resolved                     = { { 4, 2 }, { 9, 0 } };
+                plan->detail                       = "synthetic hit";
+                if (literals)
+                {
+                    plan->vertexRegisters = { { 0x4000, 0x11223344 }, { 0x43FF, 0x55667788 } };
+                    plan->pixelRegisters  = { { 0x4400, 0x99AABBCC }, { 0x4405, 1 }, { 0x47FF, 7 } };
+                }
+                std::vector<std::uint8_t> shadow(0x3500);
+                for (auto& value : shadow)
+                    value = static_cast<std::uint8_t>(next());
+                std::array<std::optional<NativeResolvedTexture>, 32> answers;
+                answers[4].emplace().frameTextureId = 100 + round;
+                answers[9].emplace().frameTextureId = 200 + round;
+
+                // What the inline hit builds: the recipe with the shadow's constants, the plane,
+                // the literal records over them and the frame ids.
+                NativeDrawReplayRecipe want = *native;
+                RefreshNativeRecipeConstants(shadow, want);
+                for (const auto* records : { &plan->vertexRegisters, &plan->pixelRegisters })
+                    for (const auto& [index, value] : *records)
+                    {
+                        const std::size_t offset = std::size_t(index - 0x4000) * 4;
+                        auto&             file   = offset < 4096 ? want.vertexConstants : want.pixelConstants;
+                        std::memcpy(file.data() + offset % 4096, &value, 4);
+                    }
+                want.textures[2].frameTextureId = 100 + round;
+                want.textures[0].frameTextureId = 200 + round;
+
+                const auto block = CaptureHit(plan, shadow, answers);
+                // The guest moves on and the cache lets the template and entry go.
+                plan.reset();
+                native.reset();
+                std::ranges::fill(shadow, 0xEE);
+                UNSCOPED_INFO("the block alone keeps the plan");
+                REQUIRE(block.plan.use_count() == 1);
+
+                for (int attempt = 0; attempt < 2; ++attempt)
+                {
+                    NativeDrawReplayRecipe got;
+                    std::string            detail;
+                    FinishHit(block, got, detail);
+                    const char* difference = NativeRecipeDifference(got, want);
+                    UNSCOPED_INFO(std::string("a finished hit is the inline recipe: ") + (difference ? difference : ""));
+                    REQUIRE((!difference && detail == "synthetic hit"));
+                    UNSCOPED_INFO("an unresolved texture keeps its built id");
+                    REQUIRE(got.textures[1].frameTextureId == 7);
+                }
+            }
+
+    // The constants and the plane are the shadow's words, byte-swapped to register order.
+    {
+        auto                      native = std::make_shared<NativeDrawReplayRecipe>();
+        std::vector<std::uint8_t> shadow(0x3500);
+        for (auto& value : shadow)
+            value = static_cast<std::uint8_t>(next());
+        native->userClipPlane = true;
+        native->sharedConstants.assign(kPlane + 16, 0);
+        auto plan    = std::make_shared<HitPlan>();
+        plan->native = native;
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        FinishHit(CaptureHit(plan, shadow, {}), recipe, detail);
+        std::uint32_t first = 0, last = 0, plane = 0;
+        std::memcpy(&first, recipe.vertexConstants.data(), 4);
+        std::memcpy(&last, recipe.pixelConstants.data() + 895 * 4, 4);
+        std::memcpy(&plane, recipe.sharedConstants.data() + kPlane + 12, 4);
+        REQUIRE((recipe.vertexConstants.size() == 4096 && recipe.pixelConstants.size() == 4096));
+        REQUIRE((first == swapped(shadow, 0x780) && last == swapped(shadow, 0x2580 - 4) && plane == swapped(shadow, 0x282C)));
+    }
+    std::cout << "Scene hit block: a finished hit equals the inline recipe and outlives the cache and the shadow\n";
+}
+
+// native_shadow_race_probe on for a scope, with the counts zeroed at both ends.
+struct ShadowRaceProbing
+{
+    ShadowRaceProbing()
+    {
+        ResetShadowRaceProbe();
+        SetShadowRaceProbe(true);
+    }
+
+    ~ShadowRaceProbing()
+    {
+        SetShadowRaceProbe(false);
+        ResetShadowRaceProbe();
+    }
+
+    ShadowRaceProbing(const ShadowRaceProbing&)            = delete;
+    ShadowRaceProbing& operator=(const ShadowRaceProbing&) = delete;
+};
+
+// With the split worker a fast hit is captured at its lookup, for the worker to finish as the
+// inline hit would; a miss drains the hits queued before it, and a hit does not.
+void packSplitWorkerHit()
+{
+    Draw wideDraw;
+    wideDraw.pair = wideLayout();
+    NativeDrawDispatchConfig dispatchConfig;
+    dispatchConfig.splitWorker = true;
+    NativeDrawDispatcher dispatcher(std::move(dispatchConfig));
+    UNSCOPED_INFO("the dispatcher installs");
+    REQUIRE(InstallNativeDrawDispatcher(dispatcher));
+
+    struct Scope
+    {
+        ~Scope()
+        {
+            nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+            DiscardNativeDrawHit();
+            RemoveNativeDrawDispatcher(std::chrono::seconds(1));
+            SetSceneCorpusDrawMemo(true, 0);
+        }
+    } scope;
+
+    for (const bool clipped : { false, true })
+    {
+        ScenePackOptions options;
+        options.userClip  = clipped;
+        const auto pack   = loadScenePack(writeScenePack(wideDraw, options));
+        auto       memory = corpusMemory(wideDraw);
+        if (clipped)
+        {
+            put(memory.At(kG, false).bytes, 0x2944, 0x80001);
+            for (std::uint32_t i = 0; i < 4; ++i)
+                put(memory.At(kG, false).bytes, 0x2820 + i * 4, 0x3F800000 + i);
+        }
+        // The words the decisions on a built draw take, as the shadow holds them.
+        const auto shadowWord = [&](std::size_t index)
+        {
+            const auto& bytes  = memory.At(kG, false).bytes;
+            const auto  offset = kHitGuestWordOffsets[index];
+            return std::uint32_t(bytes[offset]) << 24 | std::uint32_t(bytes[offset + 1]) << 16 | std::uint32_t(bytes[offset + 2]) << 8 | bytes[offset + 3];
+        };
+        const auto       wiring = std::make_shared<FastWiring>();
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring), family, summary, error)));
+        const auto* const scene = family.target<SceneCorpusFamily>();
+        REQUIRE(scene != nullptr);
+        scene->Vouch(0);
+        const auto composed   = ComposeNativeDrawFamilies({ family });
+        auto       submission = submissionFor(kSceneMeshDrawCaller);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        scene->Counters(true);
+
+        struct Served
+        {
+            NativeDrawReplayRecipe                                 recipe;
+            bool                                                   captured = false;
+            std::array<std::uint32_t, kHitGuestWordOffsets.size()> words{};
+        };
+
+        // One lookup under `mode`: a captured hit is finished from its block alone.
+        const auto serve = [&](NativeDrawHitMode mode)
+        {
+            nativeDrawHitSlot.mode = mode;
+            Served      served;
+            std::string detail;
+            REQUIRE(composed(submission, served.recipe, detail));
+            nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+            if (auto* hit = PendingNativeDrawHit())
+            {
+                served.captured = true;
+                served.words    = hit->block.guestWords;
+                UNSCOPED_INFO("a captured hit leaves the recipe to the worker");
+                REQUIRE(served.recipe.indexCount == 0);
+                FinishHit(hit->block, served.recipe, detail);
+                DiscardNativeDrawHit();
+            }
+            return served;
+        };
+        const auto drains = [&]
+        {
+            return dispatcher.Sequencer().drainCalls;
+        };
+        const auto declined = [](NativeDrawSplitDecline reason)
+        {
+            return NativeDrawSplitSnapshot().inlined[static_cast<std::size_t>(reason)];
+        };
+
+        // The first sighting is a miss: it builds here, after a drain.
+        auto calls = drains();
+        auto first = serve(NativeDrawHitMode::On);
+        UNSCOPED_INFO("a miss builds inline after draining");
+        REQUIRE((!first.captured && drains() == calls + 1 && first.recipe.indexCount != 0));
+        // Repeats are hits: captured, equal to the inline hit, and draining nothing.
+        calls = drains();
+        for (int i = 0; i < 3; ++i)
+        {
+            const auto got  = serve(NativeDrawHitMode::On);
+            const auto want = serve(NativeDrawHitMode::Off);
+            UNSCOPED_INFO("a repeated draw is captured");
+            REQUIRE(got.captured);
+            const char* difference = NativeRecipeDifference(got.recipe, want.recipe);
+            UNSCOPED_INFO(std::string("the finished hit is the inline hit: ") + (difference ? difference : ""));
+            REQUIRE(!difference);
+            UNSCOPED_INFO("the capture holds the shadow's words the decisions take");
+            for (std::size_t w = 0; w < got.words.size(); ++w)
+                REQUIRE(got.words[w] == shadowWord(w));
+        }
+        UNSCOPED_INFO("a hit drains nothing");
+        REQUIRE(drains() == calls);
+
+        // Another constant is the draw's own, taken as the shadow holds it.
+        memory.At(kG, false).bytes[0x784] ^= 0x10;
+        const auto moved = serve(NativeDrawHitMode::On);
+        const auto base  = serve(NativeDrawHitMode::Off);
+        UNSCOPED_INFO("a draw with other constants is captured with them");
+        REQUIRE((moved.captured && !NativeRecipeDifference(moved.recipe, base.recipe)));
+
+        // native_shadow_race_probe over a lookup that captures a slotted hit. The probe reads the shadow and counts:
+        // the served hit is the one served without it, and a write during the resolve query (the table's lock is
+        // off) is counted in the class of the word it wrote.
+        {
+            const auto refile = [&]
+            {
+                for (int attempt = 0; attempt < 3; ++attempt)
+                    (void)serve(NativeDrawHitMode::Off);
+            };
+            refile();
+            const auto slotted = wiring->resolves;
+            (void)serve(NativeDrawHitMode::Off);
+            UNSCOPED_INFO("the entry's sampled slot is asked");
+            REQUIRE(wiring->resolves > slotted);
+            const auto asked = [&](const ShadowRaceCounts& counts, ShadowRaceClass kind)
+            {
+                return counts.changed[static_cast<std::size_t>(kind)];
+            };
+            const auto none = [&](const ShadowRaceCounts& counts)
+            {
+                std::uint64_t total = 0;
+                for (const auto count : counts.changed)
+                    total += count;
+                return total;
+            };
+
+            // An unraced run: nothing changes, and the hit, the counters and the drains are those of the run without it.
+            struct Run
+            {
+                std::vector<Served> served;
+                std::uint64_t       hits = 0, lookups = 0, ineligible = 0;
+                ShadowRaceCounts    counts;
+            };
+
+            const auto run = [&](bool probing)
+            {
+                std::optional<ShadowRaceProbing> on;
+                if (probing)
+                    on.emplace();
+                const auto before = scene->Counters();
+                Run        result;
+                for (int i = 0; i < 4; ++i)
+                    result.served.push_back(serve(NativeDrawHitMode::On));
+                const auto after  = scene->Counters();
+                result.hits       = after.hits - before.hits;
+                result.lookups    = after.lookups - before.lookups;
+                result.ineligible = after.ineligible - before.ineligible;
+                if (probing)
+                    result.counts = SnapshotShadowRaceCounts();
+                return result;
+            };
+            const auto plain  = run(false);
+            const auto probed = run(true);
+            UNSCOPED_INFO("the probed run captured the hits the plain run did");
+            REQUIRE((plain.hits == probed.hits && plain.lookups == probed.lookups && plain.ineligible == probed.ineligible && plain.served.size() == probed.served.size()));
+            for (std::size_t i = 0; i < plain.served.size(); ++i)
+                REQUIRE((plain.served[i].captured && probed.served[i].captured && plain.served[i].words == probed.served[i].words && !NativeRecipeDifference(plain.served[i].recipe, probed.served[i].recipe)));
+            UNSCOPED_INFO("every slotted capture was probed and nothing changed");
+            REQUIRE((probed.counts.probed == 4 && none(probed.counts) == 0));
+
+            // A write during the query, by the word it writes.
+            struct Case
+            {
+                const char*                             name;
+                std::size_t                             offset;
+                std::uint8_t                            mask;
+                std::array<bool, kShadowRaceClassCount> classes;
+            };
+
+            using Kind         = ShadowRaceClass;
+            const auto classes = [](std::initializer_list<Kind> list)
+            {
+                std::array<bool, kShadowRaceClassCount> value{};
+                for (const auto kind : list)
+                    value[static_cast<std::size_t>(kind)] = true;
+                return value;
+            };
+            const std::array<Case, 6> cases{ {
+                { "a constant", kSceneFloatConstantWords.begin + 4 + 1, 0x10, classes({ Kind::Constants }) },
+                { "a dirty mask", 0, 0x80, classes({ Kind::Masks }) },
+                { "the clip plane", kSceneClipPlaneWords.begin + 1, 0x10, classes({ Kind::Clip }) },
+                { "a keyed word", 0x2934, 0x10, classes({ Kind::Key }) },
+                { "a fetch word of the sampled slot", 0x480 + 4 + 1, 0x10, classes({ Kind::Fetch, Kind::Key }) },
+                { "a byte of the index header the key reads", 0, 0x20, classes({ Kind::Header }) },
+            } };
+            for (const auto& c : cases)
+            {
+                refile();
+                ShadowRaceProbing on;
+                const bool        header = std::string_view(c.name).find("header") != std::string_view::npos;
+                auto&             bytes  = header ? memory.At(kIndexBuffer, false).bytes : memory.At(kG, false).bytes;
+                wiring->onResolve        = [&]
+                {
+                    wiring->onResolve = nullptr;
+                    bytes[c.offset] ^= c.mask;
+                };
+                nativeDrawHitSlot.mode = NativeDrawHitMode::On;
+                NativeDrawReplayRecipe recipe;
+                std::string            detail;
+                (void)composed(submission, recipe, detail);
+                nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+                DiscardNativeDrawHit();
+                UNSCOPED_INFO(std::string(c.name) + " was written during the query");
+                REQUIRE(!wiring->onResolve);
+                const auto raced = SnapshotShadowRaceCounts();
+                UNSCOPED_INFO(std::string(c.name) + " is counted in its class and in no other");
+                REQUIRE(raced.probed == 1);
+                for (std::size_t k = 0; k < kShadowRaceClassCount; ++k)
+                    REQUIRE(raced.changed[k] == (c.classes[k] ? 1u : 0u));
+                bytes[c.offset] ^= c.mask;
+                refile();
+            }
+            // The index header bytes the key ignores are masked as the key masks them.
+            {
+                refile();
+                ShadowRaceProbing on;
+                auto&             bytes = memory.At(kIndexBuffer, false).bytes;
+                wiring->onResolve       = [&]
+                {
+                    wiring->onResolve = nullptr;
+                    bytes[8] ^= 0x10;
+                };
+                nativeDrawHitSlot.mode = NativeDrawHitMode::On;
+                NativeDrawReplayRecipe recipe;
+                std::string            detail;
+                (void)composed(submission, recipe, detail);
+                nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+                DiscardNativeDrawHit();
+                REQUIRE(!wiring->onResolve);
+                const auto raced = SnapshotShadowRaceCounts();
+                UNSCOPED_INFO("an ignored header byte written during the query changes nothing the probe counts");
+                REQUIRE((raced.probed == 1 && none(raced) == 0));
+                bytes[8] ^= 0x10;
+                refile();
+            }
+            // With the option off nothing is probed.
+            {
+                ResetShadowRaceProbe();
+                (void)serve(NativeDrawHitMode::On);
+                const auto idle = SnapshotShadowRaceCounts();
+                UNSCOPED_INFO("with the option off no root is probed");
+                REQUIRE((idle.probed == 0 && none(idle) == 0 && asked(idle, ShadowRaceClass::Key) == 0));
+            }
+        }
+
+        // The modes that keep a hit inline build it here, count why, and agree.
+        const auto alias   = declined(NativeDrawSplitDecline::Alias);
+        const auto inlined = serve(NativeDrawHitMode::Alias);
+        UNSCOPED_INFO("with no surface registry the hit builds inline and is counted");
+        REQUIRE((!inlined.captured && declined(NativeDrawSplitDecline::Alias) == alias + 1 && !NativeRecipeDifference(inlined.recipe, base.recipe)));
+        const auto unexpressible = declined(NativeDrawSplitDecline::Unexpressible);
+        const auto unsupported   = serve(NativeDrawHitMode::Unsupported);
+        UNSCOPED_INFO("a hit the assembler cannot decide builds inline and is counted");
+        REQUIRE((!unsupported.captured && declined(NativeDrawSplitDecline::Unexpressible) == unexpressible + 1 && !NativeRecipeDifference(unsupported.recipe, base.recipe)));
+        const auto off = serve(NativeDrawHitMode::Off);
+        UNSCOPED_INFO("with the option off a hit is built here and nothing is counted");
+        REQUIRE((!off.captured && declined(NativeDrawSplitDecline::Alias) == alias + 1));
+
+        // The verify interval builds its hit through the families, which drain first.
+        SetSceneCorpusDrawMemo(true, 0, false, true, 2, true);
+        const auto verify = declined(NativeDrawSplitDecline::Verify);
+        calls             = drains();
+        unsigned captured = 0;
+        for (int i = 0; i < 6; ++i)
+            captured += serve(NativeDrawHitMode::On).captured;
+        const auto verified = declined(NativeDrawSplitDecline::Verify) - verify;
+        UNSCOPED_INFO("hits at the verify interval are declined and the rest captured");
+        REQUIRE((verified >= 2 && captured >= 2 && drains() >= calls + verified));
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+    std::cout << "Scene split worker: a fast hit is captured with its guest words, finishes as the inline hit, and a miss drains first\n";
+}
+
+// The wide draw's scene family under a split-worker dispatcher, for the scene lane: the draw is served
+// through the families (the chain) or offered to the table as the lane does.
+struct LaneRig
+{
+    // What one lookup left: the hit captured for the worker with its guest words and finished recipe.
+    struct Served
+    {
+        NativeDrawReplayRecipe                                 recipe;
+        std::string                                            detail;
+        bool                                                   captured = false;
+        std::array<std::uint32_t, kHitGuestWordOffsets.size()> words{};
+    };
+
+    static NativeDrawDispatchConfig configure(bool stores)
+    {
+        NativeDrawDispatchConfig config;
+        config.splitWorker = true;
+        if (stores)
+        {
+            config.read = [](const std::uint8_t*, std::uint32_t, std::uint32_t&)
+            {
+                return false;
+            };
+            config.write = [](const std::uint8_t*, std::uint32_t, std::uint32_t)
+            {
+                return false;
+            };
+            config.writable = [](const std::uint8_t*, std::uint32_t, std::uint32_t)
+            {
+                return false;
+            };
+        }
+        return config;
+    }
+
+    // The wide draw samples a texture unless this is false.
+    bool textured = true;
+    // The vertex stage holds a literal table (addVertexTable).
+    bool table    = false;
+    Draw wideDraw = [this]
+    {
+        Draw draw;
+        draw.pair          = wideLayout();
+        draw.pair.textured = textured;
+        return draw;
+    }();
+    NativeDrawDispatcher              dispatcher;
+    std::shared_ptr<NativeCorpusPack> pack   = loadScenePack(writeScenePack(wideDraw, [this]
+                                                                            {
+                                                                              ScenePackOptions options;
+                                                                              options.textureless = !textured;
+                                                                              options.table       = table;
+                                                                              return options;
+                                                                            }()));
+    FakeMemory                        memory = [this]
+    {
+        auto made = corpusMemory(wideDraw);
+        if (table)
+            addVertexTable(made);
+        return made;
+    }();
+    std::shared_ptr<FastWiring> wiring = std::make_shared<FastWiring>();
+    NativeDrawFamily            family;
+    const SceneCorpusFamily*    scene = nullptr;
+    NativeFrameDrawBuilder      composed;
+    NativeDrawSubmission        submission = submissionFor(kSceneMeshDrawCaller);
+
+    explicit LaneRig(bool stores = false, bool textured = true, bool table = false)
+    : textured(textured)
+    , table(table)
+    , dispatcher(configure(stores))
+    {
+        UNSCOPED_INFO("the dispatcher installs");
+        REQUIRE(InstallNativeDrawDispatcher(dispatcher));
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring), family, summary, error)));
+        scene = family.target<SceneCorpusFamily>();
+        REQUIRE(scene != nullptr);
+        scene->Vouch(0);
+        composed = ComposeNativeDrawFamilies({ family });
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        scene->Counters(true);
+    }
+
+    ~LaneRig()
+    {
+        nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+        DiscardNativeDrawHit();
+        RemoveNativeDrawDispatcher(std::chrono::seconds(1));
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+
+    LaneRig(const LaneRig&)            = delete;
+    LaneRig& operator=(const LaneRig&) = delete;
+
+    // The draw through the families under `mode`; a captured hit is finished from its block alone.
+    Served chain(NativeDrawHitMode mode)
+    {
+        nativeDrawHitSlot.mode = mode;
+        Served served;
+        REQUIRE(composed(submission, served.recipe, served.detail));
+        nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+        take(served);
+        return served;
+    }
+
+    // The draw offered to the table as the lane offers it; a taken hit is finished as a chain's is.
+    SceneLaneServe lane(Served& served)
+    {
+        SceneLaneClock   clock;
+        SceneLaneEpochIo io;
+        const auto       result = scene->ServeLane(submission, clock, io);
+        take(served);
+        return result;
+    }
+
+    // The same offer under native_scene_lane_epoch: `io` names the option and the draft's decoded target, and
+    // answers with the decision the lookup took.
+    SceneLaneServe lane(Served& served, SceneLaneEpochIo& io)
+    {
+        SceneLaneClock clock;
+        const auto     result = scene->ServeLane(submission, clock, io);
+        take(served);
+        return result;
+    }
+
+    // The offer with native_scene_lane_renew as `renew` names it; `io` may be null.
+    SceneLaneServe lane(Served& served, SceneLaneEpochIo* io, bool renew)
+    {
+        SceneLaneClock   clock;
+        SceneLaneEpochIo none;
+        const auto       result = scene->ServeLane(submission, clock, io ? *io : none, renew);
+        take(served);
+        return result;
+    }
+
+    // The families serve the draw until the table holds it.
+    void settle()
+    {
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto before = scene->Counters().hits;
+            chain(NativeDrawHitMode::Off);
+            if (scene->Counters().hits > before)
+                return;
+        }
+        FAIL("the draw is not held again");
+    }
+
+    // The shadow's words the decisions on a built draw take.
+    std::array<std::uint32_t, kHitGuestWordOffsets.size()> shadowWords()
+    {
+        std::array<std::uint32_t, kHitGuestWordOffsets.size()> words{};
+        const auto&                                            bytes = memory.At(kG, false).bytes;
+        for (std::size_t i = 0; i < words.size(); ++i)
+        {
+            const auto offset = kHitGuestWordOffsets[i];
+            words[i]          = std::uint32_t(bytes[offset]) << 24 | std::uint32_t(bytes[offset + 1]) << 16 | std::uint32_t(bytes[offset + 2]) << 8 | bytes[offset + 3];
+        }
+        return words;
+    }
+
+private:
+    static void take(Served& served)
+    {
+        if (auto* hit = PendingNativeDrawHit())
+        {
+            served.captured = true;
+            served.words    = hit->block.guestWords;
+            FinishHit(hit->block, served.recipe, served.detail);
+            DiscardNativeDrawHit();
+        }
+    }
+};
+
+// The counters a lookup moved, one by one.
+std::array<std::uint64_t, 16> laneCounterDelta(const SceneDrawFastCounters& before, const SceneDrawFastCounters& after)
+{
+    return { after.lookups - before.lookups, after.hits - before.hits, after.deferredLookups - before.deferredLookups, after.deferredHits - before.deferredHits, after.noEntry - before.noEntry, after.keyBytes - before.keyBytes, after.stamp - before.stamp, after.shaderEpoch - before.shaderEpoch, after.slotPattern - before.slotPattern, after.facts - before.facts, after.ineligible - before.ineligible, after.frameChange - before.frameChange, after.framesSeen - before.framesSeen, after.revalidated - before.revalidated, after.verified - before.verified, after.mismatches - before.mismatches };
+}
+
+// An established repeat the lane takes is the hit the chain captures: the same guest words, the same
+// finished recipe and the same counters, whatever the table's own order of effects.
+void packSceneLaneServe()
+{
+    LaneRig     rig;
+    const auto& scene = *rig.scene;
+    {
+        LaneRig::Served none;
+        UNSCOPED_INFO("a table that holds nothing under the draw's hash does not serve it");
+        REQUIRE(rig.lane(none) == SceneLaneServe::NoBucket);
+        REQUIRE((!none.captured && scene.Counters().lookups == 0));
+    }
+    const auto first = rig.chain(NativeDrawHitMode::On);
+    UNSCOPED_INFO("the first sighting builds and files the draw");
+    REQUIRE((!first.captured && first.recipe.indexCount != 0));
+    for (int i = 0; i < 3; ++i)
+    {
+        const auto      beforeChain = scene.Counters();
+        const auto      want        = rig.chain(NativeDrawHitMode::On);
+        const auto      afterChain  = scene.Counters();
+        LaneRig::Served got;
+        const auto      result    = rig.lane(got);
+        const auto      afterLane = scene.Counters();
+        UNSCOPED_INFO("a repeat is taken");
+        REQUIRE((result == SceneLaneServe::Hit && want.captured && got.captured));
+        UNSCOPED_INFO("the lane captures the words the chain captures, which are the shadow's");
+        REQUIRE((got.words == want.words && got.words == rig.shadowWords()));
+        const char* difference = NativeRecipeDifference(got.recipe, want.recipe);
+        UNSCOPED_INFO(std::string("the finished hit is the chain's hit: ") + (difference ? difference : ""));
+        REQUIRE((!difference && got.detail == want.detail));
+        UNSCOPED_INFO("the lane moves the counters the chain's hit moves");
+        REQUIRE(laneCounterDelta(afterChain, afterLane) == laneCounterDelta(beforeChain, afterChain));
+    }
+    // Entries and recency are the table's own: after the lane's hits the chain still serves the draw.
+    const auto again = rig.chain(NativeDrawHitMode::On);
+    UNSCOPED_INFO("the chain serves the draw after the lane's hits");
+    REQUIRE(again.captured);
+    std::cout << "Scene lane: a repeat the lane takes captures the chain's hit words, finishes as its recipe and moves its counters\n";
+}
+
+// Every draw the lane does not take leaves nothing: no hit staged, no counter moved, and the chain then
+// serves it as it would have.
+void packSceneLaneDeclines()
+{
+    LaneRig    rig;
+    auto&      scene = *rig.scene;
+    const auto first = rig.chain(NativeDrawHitMode::On);
+    REQUIRE(!first.captured);
+    rig.chain(NativeDrawHitMode::On);
+    {
+        LaneRig::Served taken;
+        UNSCOPED_INFO("an established repeat is taken");
+        REQUIRE((rig.lane(taken) == SceneLaneServe::Hit && taken.captured));
+    }
+
+    const auto declines = [&](const std::string& what, SceneLaneServe expected)
+    {
+        const auto      before = scene.Counters();
+        LaneRig::Served served;
+        const auto      result = rig.lane(served);
+        const auto      after  = scene.Counters();
+        UNSCOPED_INFO(what + " is declined");
+        REQUIRE(result == expected);
+        UNSCOPED_INFO(what + " stages no hit and moves no counter");
+        REQUIRE((!served.captured && laneCounterDelta(before, after) == std::array<std::uint64_t, 16>{}));
+    };
+    const auto flip = [&](std::uint64_t address, bool physical, std::size_t offset)
+    {
+        rig.memory.At(address, physical).bytes[offset] ^= 0x10;
+    };
+    const auto write = [&](std::uint64_t address, std::size_t offset)
+    {
+        auto& region = rig.memory.At(address, true);
+        region.bytes[offset] ^= 0x10;
+        rig.wiring->mirrors.Written(address, address + region.bytes.size());
+    };
+    const auto resumed = [&](const std::string& what)
+    {
+        LaneRig::Served served;
+        UNSCOPED_INFO(what + " is taken again");
+        REQUIRE((rig.lane(served) == SceneLaneServe::Hit && served.captured));
+    };
+
+    // A word the entry read, and a word of the lookup's own key: the table has no matching entry.
+    flip(kG, false, 0x2934);
+    declines("a draw whose read state word changed", SceneLaneServe::NoEntry);
+    flip(kG, false, 0x2934);
+    resumed("the draw restored");
+    flip(kIndexBuffer, false, 3);
+    declines("a draw whose index object word changed", SceneLaneServe::NoBucket);
+    flip(kIndexBuffer, false, 3);
+    resumed("the index object restored");
+
+    // A mirrored buffer the guest wrote: the entry's stamps no longer hold, and the chain builds it again.
+    write(kVertices, 3);
+    declines("a draw whose vertex stream was written", SceneLaneServe::Stamp);
+    write(kVertices, 3);
+    rig.settle();
+    resumed("the rebuilt draw");
+
+    // A record not proved for the frame or the shader epoch is renewed by the chain.
+    ++rig.submission.frame;
+    declines("the first draw of a frame", SceneLaneServe::Record);
+    rig.chain(NativeDrawHitMode::On);
+    resumed("a draw of the frame the chain renewed");
+    AdvanceGuestShaderEpoch();
+    declines("a draw after a shader object was created", SceneLaneServe::Record);
+    rig.chain(NativeDrawHitMode::On);
+    resumed("a draw of the epoch the chain renewed");
+
+    // A resolved texture the entry did not see.
+    {
+        REQUIRE(!first.recipe.textures.empty());
+        const auto&           texture = first.recipe.textures[0];
+        NativeResolvedTexture resolved;
+        resolved.layout         = { texture.width, texture.height, texture.format, 1, texture.dimension };
+        resolved.frameTextureId = 5;
+        rig.wiring->resolved    = resolved;
+        declines("a draw whose texture is now resolved", SceneLaneServe::Slots);
+        rig.wiring->resolved = std::nullopt;
+        resumed("the draw with its texture unresolved again");
+    }
+
+    // The verify interval's hit is built fresh through the chain.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 2, true);
+        unsigned verify = 0;
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto      before = scene.Counters();
+            LaneRig::Served served;
+            const auto      result = rig.lane(served);
+            const auto      after  = scene.Counters();
+            if (result == SceneLaneServe::Verify)
+            {
+                ++verify;
+                UNSCOPED_INFO("the verify interval's hit stages nothing and moves nothing");
+                REQUIRE((!served.captured && laneCounterDelta(before, after) == std::array<std::uint64_t, 16>{}));
+            }
+            else
+                REQUIRE((result == SceneLaneServe::Hit && served.captured));
+        }
+        UNSCOPED_INFO("the interval names a hit the lane declines");
+        REQUIRE(verify >= 2);
+        const auto before = scene.Counters();
+        rig.chain(NativeDrawHitMode::On);
+        UNSCOPED_INFO("the chain builds the interval's hit fresh and judges it");
+        REQUIRE(scene.Counters().verified == before.verified + 1);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+
+    // The miss classifier and a table that is off observe lookups the lane does not make.
+    SetSceneCorpusDrawMemo(true, 0, true, true, 0, true);
+    declines("a lookup under the miss classifier", SceneLaneServe::Off);
+    SetSceneCorpusDrawMemo(true, 0, false, false, 0, true);
+    declines("a lookup with the fast table off", SceneLaneServe::Off);
+    SetSceneCorpusDrawMemo(false, 0, false, true, 0, true);
+    declines("a lookup with the draw memo off", SceneLaneServe::Off);
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    std::cout << "Scene lane: a draw the lane does not take stages no hit, moves no counter and is served by the chain\n";
+}
+
+// A draw built fresh by an adapter and cache of its own over a copy of the rig's guest memory, which holds no
+// entry the lane or the chain served from.
+struct FreshBuild
+{
+    bool                   built = false;
+    NativeDrawReplayRecipe recipe;
+    std::string            detail;
+};
+
+FreshBuild freshSceneBuild(LaneRig& rig)
+{
+    FakeMemory       copy   = rig.memory;
+    auto             wiring = std::make_shared<FastWiring>();
+    NativeDrawFamily family;
+    std::string      summary, error;
+    UNSCOPED_INFO("the independent family admits: " + error);
+    REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(rig.pack, fastReaderFor(copy, wiring), family, summary, error)));
+    FreshBuild fresh;
+    fresh.built = family(rig.submission, fresh.recipe, fresh.detail) == NativeDrawFamilyResult::Built;
+    return fresh;
+}
+
+// Puts the lane's options back as they are without the options.
+struct LaneOptionsRestore
+{
+    ~LaneOptionsRestore()
+    {
+        SetSceneLaneOptions(false, false);
+    }
+};
+
+// The proof of the listed stages runs once for a generation, again for another, never for generation 0, and a
+// failed proof is not kept.
+void packLaneListedMemo()
+{
+    const GenerationMemo memo;
+    int                  runs  = 0;
+    const auto           prove = [&](bool result)
+    {
+        return [&runs, result]
+        {
+            ++runs;
+            return result;
+        };
+    };
+    UNSCOPED_INFO("the first use of a generation proves");
+    REQUIRE((memo.Holds(7, prove(true)) && runs == 1));
+    UNSCOPED_INFO("a repeat of the generation does not prove again");
+    REQUIRE((memo.Holds(7, prove(true)) && memo.Holds(7, prove(false)) && runs == 1));
+    UNSCOPED_INFO("a generation bump proves again, and a failed proof is not kept");
+    REQUIRE((!memo.Holds(8, prove(false)) && runs == 2));
+    REQUIRE((!memo.Holds(8, prove(false)) && runs == 3));
+    REQUIRE((memo.Holds(8, prove(true)) && runs == 4 && memo.Holds(8, prove(false)) && runs == 4));
+    UNSCOPED_INFO("an earlier generation is no longer held after the bump");
+    REQUIRE((memo.Holds(7, prove(true)) && runs == 5));
+    UNSCOPED_INFO("generation 0 is never kept");
+    REQUIRE((memo.Holds(0, prove(true)) && memo.Holds(0, prove(true)) && runs == 7));
+    UNSCOPED_INFO("generation 0 neither stores nor clears a proof kept for a generation");
+    REQUIRE((memo.Holds(7, prove(false)) && runs == 7 && memo.Holds(0, prove(true)) && runs == 8 && memo.Holds(7, prove(false)) && runs == 8));
+    std::cout << "Scene lane: the listed-stage proof is kept per pack generation and never for a failed proof\n";
+}
+
+// native_lane_listed_memo in the lane: the repeat is the hit the lane serves without it, and a changed read word
+// is declined as without it.
+void packSceneLaneListedMemo()
+{
+    LaneOptionsRestore         restore;
+    std::array<std::size_t, 2> accounted{};
+    for (const bool on : { true, false })
+    {
+        SetSceneLaneOptions(on, false);
+        LaneRig rig;
+        rig.chain(NativeDrawHitMode::On);
+        rig.chain(NativeDrawHitMode::On);
+        for (int i = 0; i < 3; ++i)
+        {
+            LaneRig::Served got;
+            UNSCOPED_INFO("a repeat is served with the memo as it is without it");
+            REQUIRE((rig.lane(got) == SceneLaneServe::Hit && got.captured && got.words == rig.shadowWords()));
+        }
+        rig.memory.At(kG, false).bytes[0x2934] ^= 0x10;
+        LaneRig::Served declined;
+        REQUIRE((rig.lane(declined) == SceneLaneServe::NoEntry && !declined.captured));
+        accounted[on ? 0 : 1] = rig.scene->DrawMemoBytes();
+    }
+    // A template's accounted size is its size without the memo (a static_assert beside DrawTemplate), so the
+    // budget and every admission against it are those of the option off.
+    UNSCOPED_INFO("the draw memo accounts the same bytes with the memo on and off");
+    REQUIRE((accounted[0] != 0 && accounted[0] == accounted[1]));
+    std::cout << "Scene lane: the listed-stage memo serves and declines as the lane does without it\n";
+}
+
+// native_lane_successor_prefetch: the entry served after another is recorded on it, a lane hit that follows
+// the record counts as predicted and one that does not as missed, the chain's hits neither train nor count, the
+// option off records and counts nothing, and an entry removed from the table is never predicted from or to: a
+// survivor whose hint names it, and the table's last-served entry when it is the removed one, give a miss or no
+// prediction, never a hit.
+void packSceneLaneSuccessorPrefetch()
+{
+    LaneOptionsRestore restore;
+    const auto         establish = [](LaneRig& rig)
+    {
+        const auto settleCaller = [&](std::uint32_t caller)
+        {
+            rig.submission.caller = caller;
+            rig.chain(NativeDrawHitMode::On);
+            rig.settle();
+        };
+        settleCaller(kSceneMeshDrawCaller);
+        settleCaller(kFogDrawCaller);
+        settleCaller(kSceneMeshDrawCaller);
+    };
+    // What the lane's begin counts for each lane hit, which the test counts alongside.
+    std::uint64_t hits = 0, misses = 0;
+    const auto    serve = [&](LaneRig& rig, std::uint32_t caller)
+    {
+        rig.submission.caller = caller;
+        LaneRig::Served  served;
+        SceneLaneEpochIo io;
+        REQUIRE(rig.lane(served, io) == SceneLaneServe::Hit);
+        NoteSceneLanePrefetch(io.prefetch);
+        hits += io.prefetch == SuccessorOutcome::Hit;
+        misses += io.prefetch == SuccessorOutcome::Miss;
+        return io.prefetch;
+    };
+    // Alternates the two entries until each holds the other as its successor; returns the last two outcomes.
+    const auto learn = [&](LaneRig& rig)
+    {
+        auto a = SuccessorOutcome::None, b = SuccessorOutcome::None;
+        for (int round = 0; round < 3; ++round)
+        {
+            a = serve(rig, kSceneMeshDrawCaller);
+            b = serve(rig, kFogDrawCaller);
+        }
+        return std::pair{ a, b };
+    };
+    const auto learned = [&](LaneRig& rig)
+    {
+        const auto [a, b] = learn(rig);
+        REQUIRE((a == SuccessorOutcome::Hit && b == SuccessorOutcome::Hit));
+    };
+
+    {
+        SetSceneLaneOptions(false, true);
+        ResetSceneLaneCounts();
+        LaneRig rig;
+        establish(rig);
+        UNSCOPED_INFO("the lane line names the prediction counts when the option is on");
+        REQUIRE(FormatSceneLaneCounts(SnapshotSceneLaneCounts()).contains("prefetch_pred_hit="));
+        learned(rig);
+        UNSCOPED_INFO("an entry served again in a row is not its predecessor's successor");
+        REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::Hit);
+        REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::Miss);
+        // The miss recorded the entry as its own successor; the other entry now follows it again.
+        REQUIRE(serve(rig, kFogDrawCaller) == SuccessorOutcome::Miss);
+        REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::Hit);
+        // The chain's hit of the other entry between two lane hits: were it to train, the second lane hit would
+        // follow it and be predicted.
+        rig.submission.caller = kFogDrawCaller;
+        UNSCOPED_INFO("the chain serves the other entry");
+        REQUIRE(rig.chain(NativeDrawHitMode::On).captured);
+        UNSCOPED_INFO("a chain hit is no part of the lane's sequence");
+        REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::Miss);
+        const auto counts = SnapshotSceneLaneCounts();
+        UNSCOPED_INFO("the lane line's counts are the lane hits' outcomes and no more");
+        REQUIRE((counts.prefetchPredHit == hits && counts.prefetchPredMiss == misses && hits >= 3 && misses >= 2));
+        REQUIRE(FormatSceneLaneCounts(counts).contains(std::format("prefetch_pred_hit={} prefetch_pred_miss={}", hits, misses)));
+    }
+
+    {
+        SetSceneLaneOptions(false, false);
+        LaneRig rig;
+        establish(rig);
+        const auto before = SnapshotSceneLaneCounts();
+        for (int round = 0; round < 4; ++round)
+        {
+            UNSCOPED_INFO("with the option off a lane hit moves no prediction counter");
+            REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::None);
+            REQUIRE(serve(rig, kFogDrawCaller) == SuccessorOutcome::None);
+            UNSCOPED_INFO("and the table remembers no entry served last");
+            REQUIRE(rig.scene->LastServedSerial() == 0);
+        }
+        const auto after = SnapshotSceneLaneCounts();
+        REQUIRE((after.prefetchPredHit == before.prefetchPredHit && after.prefetchPredMiss == before.prefetchPredMiss));
+        UNSCOPED_INFO("the lane line is without the prediction counts with the option off");
+        REQUIRE(!FormatSceneLaneCounts(after).contains("prefetch_pred"));
+    }
+
+    // Removal. Each entry holds the other as its hint; one is erased from the table as an eviction erases it.
+    {
+        SetSceneLaneOptions(false, true);
+        LaneRig rig;
+        establish(rig);
+        const auto& scene = *rig.scene;
+        learned(rig);
+
+        // The removed entry is the one served last: the table forgets it, the survivor's hint names it, and the
+        // survivor's next hit has no prediction to follow, then misses.
+        serve(rig, kSceneMeshDrawCaller);
+        const auto serialA = scene.LastServedSerial();
+        serve(rig, kFogDrawCaller);
+        const auto serialB = scene.LastServedSerial();
+        UNSCOPED_INFO("each served entry is the table's last served");
+        REQUIRE((serialA != 0 && serialB != 0 && serialA != serialB));
+        UNSCOPED_INFO("the entry served last is erased");
+        REQUIRE(scene.EraseEntry(serialB));
+        UNSCOPED_INFO("the table no longer names it as served last");
+        REQUIRE(scene.LastServedSerial() == 0);
+        UNSCOPED_INFO("the survivor's hint names the erased entry, and a hit with nothing served before it follows nothing");
+        REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::None);
+        UNSCOPED_INFO("the next hit finds the hint stale and misses");
+        REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::Miss);
+        REQUIRE(scene.LastServedSerial() == serialA);
+
+        // The removed entry is not the one served last: that one stays, its hint names the erased entry, and the
+        // entry filed in its place (which may take its address) is not the predicted one.
+        rig.submission.caller = kFogDrawCaller;
+        rig.chain(NativeDrawHitMode::On);
+        rig.settle();
+        learned(rig);
+        serve(rig, kFogDrawCaller);
+        const auto serialC = scene.LastServedSerial();
+        serve(rig, kSceneMeshDrawCaller);
+        UNSCOPED_INFO("the entry that stays is the table's last served");
+        REQUIRE(scene.LastServedSerial() == serialA);
+        REQUIRE(scene.EraseEntry(serialC));
+        UNSCOPED_INFO("erasing another entry leaves the last served alone");
+        REQUIRE(scene.LastServedSerial() == serialA);
+        rig.submission.caller = kFogDrawCaller;
+        rig.chain(NativeDrawHitMode::On);
+        rig.settle();
+        UNSCOPED_INFO("the entry filed in the erased one's place is not the predicted successor");
+        REQUIRE((serve(rig, kFogDrawCaller) == SuccessorOutcome::Miss && scene.LastServedSerial() != serialC));
+        learned(rig);
+
+        // A clear drops every entry and the last served with them.
+        SetSceneCorpusDrawMemo(true, 0, false, false, 0, true);
+        {
+            LaneRig::Served off;
+            UNSCOPED_INFO("a table with the fast path off is cleared");
+            REQUIRE(rig.lane(off) == SceneLaneServe::Off);
+        }
+        REQUIRE(scene.LastServedSerial() == 0);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        establish(rig);
+        UNSCOPED_INFO("the first lane hit after a clear has no prediction to follow");
+        REQUIRE(serve(rig, kSceneMeshDrawCaller) == SuccessorOutcome::None);
+        learned(rig);
+    }
+    std::cout << "Scene lane: the successor of a lane hit is recorded and counted as predicted or missed, chain hits neither train nor count, and a removed entry is neither followed nor named as served last\n";
+}
+
+// Another thread creates a shader while the renewal's journal is compared.
+void advanceEpochHook()
+{
+    AdvanceGuestShaderEpoch();
+}
+
+// native_scene_lane_renew: the lane renews the record of an entry last proved in an earlier frame on the
+// journal the chain renews it by, serves the draw a fresh build makes, refuses what the journal no longer holds,
+// leaves every Nth candidate to the chain, and leaves the old refusal and counters alone with the option off.
+void packSceneLaneRenew()
+{
+    LaneRig    rig;
+    auto&      scene = *rig.scene;
+    const auto first = rig.chain(NativeDrawHitMode::On);
+    rig.chain(NativeDrawHitMode::On);
+    {
+        LaneRig::Served established;
+        UNSCOPED_INFO("an established repeat of the frame is taken");
+        REQUIRE((rig.lane(established, nullptr, true) == SceneLaneServe::Hit && established.captured));
+    }
+
+    // Nothing changed since the last frame: the lane renews the record and serves what a fresh build makes.
+    {
+        ++rig.submission.frame;
+        const auto       before = scene.Counters();
+        SceneLaneEpochIo io;
+        LaneRig::Served  got;
+        const auto       result = rig.lane(got, &io, true);
+        const auto       after  = scene.Counters();
+        UNSCOPED_INFO("the first root of a frame is served with its record renewed");
+        REQUIRE((result == SceneLaneServe::Hit && got.captured && io.renewed));
+        const auto delta = laneCounterDelta(before, after);
+        UNSCOPED_INFO("the renewal and the hit are counted, and no refusal counter moves");
+        REQUIRE((delta[0] == 1 && delta[1] == 1 && delta[13] == 1 && delta[11] == 0 && delta[7] == 0));
+        const auto  fresh      = freshSceneBuild(rig);
+        const char* difference = NativeRecipeDifference(got.recipe, fresh.recipe);
+        UNSCOPED_INFO(std::string("the served draw is a fresh build's: ") + (difference ? difference : ""));
+        REQUIRE((fresh.built && !difference && got.detail == fresh.detail));
+        rig.chain(NativeDrawHitMode::On);
+        UNSCOPED_INFO("the chain finds the record renewed and revalidates nothing");
+        REQUIRE(scene.Counters().revalidated == after.revalidated);
+
+        LaneRig::Served  again;
+        SceneLaneEpochIo second;
+        UNSCOPED_INFO("a second root of the frame is no renewal");
+        REQUIRE((rig.lane(again, &second, true) == SceneLaneServe::Hit && again.captured && !second.renewed));
+    }
+
+    // A byte of the shader's reads that changed since the record was proved: the lane takes nothing, moves
+    // nothing, and serves the draw again once the bytes are back.
+    {
+        ++rig.submission.frame;
+        auto& code = rig.memory.At(kPsResource, true).bytes;
+        code[0] ^= 0xFF;
+        const auto      before = scene.Counters();
+        LaneRig::Served refused;
+        UNSCOPED_INFO("a changed shader byte is left to the chain");
+        REQUIRE((rig.lane(refused, nullptr, true) == SceneLaneServe::RenewChanged && !refused.captured));
+        REQUIRE(laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{});
+        code[0] ^= 0xFF;
+        LaneRig::Served  restored;
+        SceneLaneEpochIo io;
+        UNSCOPED_INFO("the bytes restored, the draw is renewed and served");
+        REQUIRE((rig.lane(restored, &io, true) == SceneLaneServe::Hit && restored.captured && io.renewed));
+    }
+
+    // A root the lane refuses after its journal held does not mark the record: the chain's fallback makes its
+    // own journal check, as with the option off.
+    {
+        ++rig.submission.frame;
+        REQUIRE(!first.recipe.textures.empty());
+        const auto&           texture = first.recipe.textures[0];
+        NativeResolvedTexture resolved;
+        resolved.layout         = { texture.width, texture.height, texture.format, 1, texture.dimension };
+        resolved.frameTextureId = 5;
+        rig.wiring->resolved    = resolved;
+        const auto      before  = scene.Counters();
+        LaneRig::Served refused;
+        UNSCOPED_INFO("a texture the entry did not see refuses the renewal's root");
+        REQUIRE((rig.lane(refused, nullptr, true) == SceneLaneServe::Slots && !refused.captured));
+        REQUIRE(laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{});
+        rig.wiring->resolved = std::nullopt;
+        rig.chain(NativeDrawHitMode::On);
+        UNSCOPED_INFO("the fallback renewed the record itself");
+        REQUIRE(scene.Counters().revalidated == before.revalidated + 1);
+    }
+
+    // The epoch moves while the journal is being compared: the lane refuses and leaves the record unmarked.
+    {
+        ++rig.submission.frame;
+        SetSceneRenewJournalHook(&advanceEpochHook);
+        const auto      before = scene.Counters();
+        LaneRig::Served refused;
+        UNSCOPED_INFO("a shader created during the journal comparison refuses the renewal");
+        REQUIRE((rig.lane(refused, nullptr, true) == SceneLaneServe::RenewEpoch && !refused.captured));
+        SetSceneRenewJournalHook(nullptr);
+        REQUIRE(laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{});
+        rig.chain(NativeDrawHitMode::On);
+        UNSCOPED_INFO("the record was not marked, so the chain renewed it");
+        REQUIRE(scene.Counters().revalidated == before.revalidated + 1);
+    }
+
+    // A shader created since the record was proved moves the epoch, which the lane does not renew under.
+    {
+        ++rig.submission.frame;
+        AdvanceGuestShaderEpoch();
+        LaneRig::Served refused;
+        UNSCOPED_INFO("a moved shader epoch is left to the chain");
+        REQUIRE((rig.lane(refused, nullptr, true) == SceneLaneServe::RenewEpoch && !refused.captured));
+        rig.chain(NativeDrawHitMode::On);
+        LaneRig::Served resumed;
+        REQUIRE((rig.lane(resumed, nullptr, true) == SceneLaneServe::Hit && resumed.captured));
+    }
+
+    // The verify interval refuses every Nth renewal candidate before any renewal: nothing is kept and the record
+    // is untouched, so the chain renews it itself, as without the option.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 2, true);
+        unsigned refusedByInterval = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            ++rig.submission.frame;
+            const auto      before = scene.Counters();
+            LaneRig::Served got;
+            const auto      result = rig.lane(got, nullptr, true);
+            if (result == SceneLaneServe::RenewVerify)
+            {
+                ++refusedByInterval;
+                UNSCOPED_INFO("a candidate the interval names stages nothing and moves no counter");
+                REQUIRE((!got.captured && laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{}));
+                rig.chain(NativeDrawHitMode::On);
+                UNSCOPED_INFO("the record was untouched, so the chain renewed it");
+                REQUIRE(scene.Counters().revalidated == before.revalidated + 1);
+            }
+            else if (result != SceneLaneServe::Hit)
+                rig.chain(NativeDrawHitMode::On);
+        }
+        UNSCOPED_INFO("the interval names every second candidate");
+        REQUIRE(refusedByInterval >= 2);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+
+    // With the option off the record is left to the chain, as before: the old refusal, no renewal counted.
+    {
+        ++rig.submission.frame;
+        const auto       before = scene.Counters();
+        SceneLaneEpochIo io;
+        LaneRig::Served  refused;
+        UNSCOPED_INFO("without the option the first root of a frame is the record refusal");
+        REQUIRE((rig.lane(refused, &io, false) == SceneLaneServe::Record && !refused.captured && !io.renewed));
+        REQUIRE(laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{});
+        rig.chain(NativeDrawHitMode::On);
+        ResetSceneLaneCounts();
+        const auto text = FormatSceneLaneCounts(SnapshotSceneLaneCounts());
+        UNSCOPED_INFO("the lane's counts name no renewal until a lane with the option is published");
+        REQUIRE(text.find("renew") == std::string::npos);
+        SceneLaneCounts named;
+        named.renewOn     = true;
+        named.renewServed = 7;
+        const auto shown  = FormatSceneLaneCounts(named);
+        REQUIRE(shown.find("renew_served=7") != std::string::npos);
+    }
+    std::cout << "Scene lane: a record renewed in the lane serves a fresh build's draw, a changed shader byte or epoch is refused, the interval leaves candidates to the chain, and the option off keeps the old refusal\n";
+}
+
+// The same with a vertex literal table: a literal that changed between frames is not served from the stale
+// recording, and a fresh build of the changed draw differs from it.
+void packSceneLaneRenewLiteral()
+{
+    LaneRig rig(false, true, true);
+    auto&   scene = *rig.scene;
+    rig.chain(NativeDrawHitMode::On);
+    rig.chain(NativeDrawHitMode::On);
+
+    ++rig.submission.frame;
+    LaneRig::Served  stale;
+    SceneLaneEpochIo io;
+    UNSCOPED_INFO("the draw with its literal table is renewed and served");
+    REQUIRE((rig.lane(stale, &io, true) == SceneLaneServe::Hit && stale.captured && io.renewed));
+    const auto first = freshSceneBuild(rig);
+    UNSCOPED_INFO("the served draw is a fresh build's");
+    REQUIRE((first.built && !NativeRecipeDifference(stale.recipe, first.recipe) && stale.detail == first.detail));
+
+    // The literal the vertex stage's table names changes in the next frame.
+    ++rig.submission.frame;
+    auto&      literal = rig.memory.At(kPsResource + 0x80000, true).bytes;
+    const auto kept    = literal;
+    put(literal, 0, 0x40000000U);
+    const auto      before = scene.Counters();
+    LaneRig::Served refused;
+    UNSCOPED_INFO("a literal that changed since the record was proved is left to the full path");
+    REQUIRE((rig.lane(refused, nullptr, true) == SceneLaneServe::RenewChanged && !refused.captured));
+    REQUIRE(laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{});
+    const auto changed = freshSceneBuild(rig);
+    UNSCOPED_INFO("a fresh build of the changed draw is not what the stale recording served");
+    REQUIRE((!changed.built || NativeRecipeDifference(stale.recipe, changed.recipe) || stale.detail != changed.detail));
+
+    literal = kept;
+    LaneRig::Served  restored;
+    SceneLaneEpochIo again;
+    UNSCOPED_INFO("with the literal restored the draw is renewed and served");
+    REQUIRE((rig.lane(restored, &again, true) == SceneLaneServe::Hit && restored.captured && again.renewed));
+    std::cout << "Scene lane: a changed shader literal is refused by the renewal and a fresh build differs from the stale recording\n";
+}
+
+// The hit is staged after the lookup, the queries and their recheck, and the table counts it only then. A
+// recheck that finds the verify interval at this hit, because another thread counted one during the queries,
+// declines it. A guest reader that throws declines the lookup instead of escaping the lane.
+void packSceneLaneRecheck()
+{
+    LaneRig rig;
+    auto&   scene = *rig.scene;
+    rig.chain(NativeDrawHitMode::On);
+    rig.chain(NativeDrawHitMode::On);
+
+    // No hit stands before the queries, and the one the queries lead to counts once.
+    {
+        bool queried = false, staged = true;
+        rig.wiring->onResolve = [&]
+        {
+            queried = true;
+            staged  = PendingNativeDrawHit() != nullptr;
+        };
+        const auto      before = scene.Counters();
+        LaneRig::Served served;
+        UNSCOPED_INFO("a repeat is taken after the queries, and nothing was staged while they ran");
+        REQUIRE((rig.lane(served) == SceneLaneServe::Hit && served.captured && queried && !staged));
+        UNSCOPED_INFO("the table counted the lookup and its hit once");
+        const auto delta = laneCounterDelta(before, scene.Counters());
+        REQUIRE((delta[0] == 1 && delta[1] == 1));
+        rig.wiring->onResolve = nullptr;
+    }
+
+    // Another thread's hit during the queries moves the verify interval onto this one.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 2, true);
+        unsigned    rechecked = 0;
+        std::string results;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            bool                          fired = false;
+            std::array<std::uint64_t, 16> inner{};
+            rig.wiring->onResolve = [&]
+            {
+                if (std::exchange(fired, true))
+                    return;
+                const auto before = scene.Counters();
+                rig.chain(NativeDrawHitMode::Off);
+                inner = laneCounterDelta(before, scene.Counters());
+            };
+            const auto      before = scene.Counters();
+            LaneRig::Served served;
+            const auto      result = rig.lane(served);
+            const auto      after  = scene.Counters();
+            rig.wiring->onResolve  = nullptr;
+            results += std::format(" {}{}", static_cast<int>(result), fired ? "f" : "");
+            if (result == SceneLaneServe::Verify && fired)
+            {
+                ++rechecked;
+                UNSCOPED_INFO("a recheck that names this hit stages nothing and leaves only the other thread's counts");
+                REQUIRE((!served.captured && laneCounterDelta(before, after) == inner));
+            }
+            else if (result == SceneLaneServe::Hit)
+                REQUIRE(served.captured);
+            rig.chain(NativeDrawHitMode::On);
+        }
+        UNSCOPED_INFO("the lane declined at the recheck:" + results);
+        REQUIRE(rechecked >= 1);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+
+    // native_shadow_race_probe over the lane's queries: nothing changes in an unraced root, which is served as
+    // without it, and a fetch word written during the queries is counted as a fetch word and a keyed word.
+    {
+        const auto counts = [](ShadowRaceClass kind)
+        {
+            return SnapshotShadowRaceCounts().changed[static_cast<std::size_t>(kind)];
+        };
+        const auto      before = scene.Counters();
+        LaneRig::Served plain;
+        REQUIRE((rig.lane(plain) == SceneLaneServe::Hit && plain.captured));
+        const auto        plainDelta = laneCounterDelta(before, scene.Counters());
+        ShadowRaceProbing probing;
+        const auto        probedBefore = scene.Counters();
+        LaneRig::Served   probed;
+        REQUIRE((rig.lane(probed) == SceneLaneServe::Hit && probed.captured));
+        UNSCOPED_INFO("a probed root is served as an unprobed one is");
+        REQUIRE((laneCounterDelta(probedBefore, scene.Counters()) == plainDelta && probed.words == plain.words && !NativeRecipeDifference(probed.recipe, plain.recipe)));
+        {
+            const auto idle = SnapshotShadowRaceCounts();
+            UNSCOPED_INFO("an unraced root is probed and nothing changed");
+            REQUIRE(idle.probed == 1);
+            for (const auto count : idle.changed)
+                REQUIRE(count == 0);
+        }
+        auto& fetch           = rig.memory.At(kG, false).bytes[0x480 + 4 + 1];
+        rig.wiring->onResolve = [&]
+        {
+            rig.wiring->onResolve = nullptr;
+            fetch ^= 0x10;
+        };
+        LaneRig::Served raced;
+        const auto      result = rig.lane(raced);
+        UNSCOPED_INFO("the fetch word was written during the queries");
+        REQUIRE(!rig.wiring->onResolve);
+        fetch ^= 0x10;
+        UNSCOPED_INFO("the write is counted as a fetch word and as a keyed word, and nothing else changed");
+        REQUIRE((result == SceneLaneServe::Hit && SnapshotShadowRaceCounts().probed == 2 && counts(ShadowRaceClass::Fetch) == 1 && counts(ShadowRaceClass::Key) == 1 && counts(ShadowRaceClass::Constants) == 0 && counts(ShadowRaceClass::Masks) == 0 &&
+                 counts(ShadowRaceClass::Clip) == 0 && counts(ShadowRaceClass::Header) == 0));
+        rig.settle();
+    }
+
+    // A reader that throws while the key is made declines, and the root's table stays as it was.
+    {
+        const auto      before = scene.Counters();
+        LaneRig::Served served;
+        fakeViewsThrow    = true;
+        const auto result = rig.lane(served);
+        fakeViewsThrow    = false;
+        UNSCOPED_INFO("a throwing view is a failed lookup that stages and counts nothing");
+        REQUIRE((result == SceneLaneServe::Failed && !served.captured && laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{}));
+        LaneRig::Served again;
+        UNSCOPED_INFO("and the next lookup is served");
+        REQUIRE((rig.lane(again) == SceneLaneServe::Hit && again.captured));
+    }
+    std::cout << "Scene lane: the hit is staged after the queries and recheck, and a failing reader leaves the table unchanged\n";
+}
+
+// The base page the rig's draw samples. A change of the registry entry that holds it moves its bucket; one of
+// a surface 1 MiB on, in another bucket, does not; one 64 MB on shares the bucket and the answer.
+const std::uint64_t     kSampledPage = kTexture[1] & 0x1FFFF000U;
+constexpr std::uint64_t kElsewhere = 0x100000, kCollides = 0x4000000;
+
+void bumpSampled() noexcept
+{
+    BumpSceneInputRange(kSampledPage, kSampledPage + 0x1000);
+}
+
+void bumpElsewhere() noexcept
+{
+    BumpSceneInputRange(kSampledPage + kElsewhere, kSampledPage + kElsewhere + 0x1000);
+}
+
+void bumpCollides() noexcept
+{
+    BumpSceneInputRange(kSampledPage + kCollides, kSampledPage + kCollides + 0x1000);
+}
+
+// A writer that lands in the lane's replay, after the remembered answers were taken and before the epoch is
+// compared again.
+void landSurfaceWriter() noexcept
+{
+    bumpSampled();
+}
+
+// A writer of another surface's bucket that lands in the replay.
+void landElsewhereWriter() noexcept
+{
+    bumpElsewhere();
+}
+
+// native_scene_lane_epoch at the table: an entry whose queries ran under the words that stand, in this frame
+// or an earlier one, replays them, and every change the words name (the device's, and the resolve surface
+// registry's in the bucket of a sampled page) runs the queries again, with the lane's answer the chain's in
+// each case. The pack, the stamps, the record and the template's facts are checked on every root, so a change
+// of those is never a replay.
+void packSceneLaneEpoch()
+{
+    using Fate = SceneLaneEpochFate;
+    LaneRig    rig;
+    auto&      scene       = *rig.scene;
+    const auto tableBefore = SceneInputBumps(SceneInputSource::Table);
+    const auto first       = rig.chain(NativeDrawHitMode::On);
+    UNSCOPED_INFO("filing an entry is counted");
+    REQUIRE(SceneInputBumps(SceneInputSource::Table) > tableBefore);
+    rig.chain(NativeDrawHitMode::On);
+
+    // A root offered under the option, expected to be answered as `expected`, by the decision `fate` (any but
+    // a replay when none is named).
+    const auto offer = [&](const std::string& what, SceneLaneServe expected, std::optional<Fate> fate, bool decoded = false)
+    {
+        SceneLaneEpochIo io;
+        io.on      = true;
+        io.decoded = decoded;
+        LaneRig::Served served;
+        const auto      result    = rig.lane(served, io);
+        const auto      described = std::format("{}: result {} fate {}", what, static_cast<int>(result), kSceneLaneEpochFateNames[static_cast<std::size_t>(io.fate)]);
+        UNSCOPED_INFO(described);
+        REQUIRE(result == expected);
+        UNSCOPED_INFO(described);
+        if (fate)
+            REQUIRE(io.fate == *fate);
+        else
+            REQUIRE(io.fate != Fate::Fast);
+        UNSCOPED_INFO(described);
+        REQUIRE(served.captured == (expected == SceneLaneServe::Hit));
+        return std::pair{ io, std::move(served) };
+    };
+    const auto queries = [&]
+    {
+        return rig.wiring->resolves;
+    };
+
+    // The first root of an entry runs the checks and queries and remembers them; the next replays them,
+    // asking nothing. The lane asks through the query's plain function, which the chain's roots do not use.
+    {
+        const auto asked  = queries();
+        const auto direct = rig.wiring->direct;
+        offer("the first root of the entry", SceneLaneServe::Hit, Fate::First);
+        UNSCOPED_INFO("the full path asks the sampled slot's query");
+        REQUIRE(queries() > asked);
+        UNSCOPED_INFO("and the lane's asks all came in directly");
+        REQUIRE(rig.wiring->direct - direct == queries() - asked);
+        const auto chained = rig.wiring->direct;
+        const auto before  = queries();
+        rig.chain(NativeDrawHitMode::On);
+        UNSCOPED_INFO("the chain's root asks through the function object, as it did");
+        REQUIRE((queries() > before && rig.wiring->direct == chained));
+    }
+    {
+        const auto before       = scene.Counters();
+        const auto asked        = queries();
+        const auto [io, served] = offer("the next root", SceneLaneServe::Hit, Fate::Fast);
+        const auto laneDelta    = laneCounterDelta(before, scene.Counters());
+        UNSCOPED_INFO("a replayed root asks no query");
+        REQUIRE((queries() == asked && io.counts.depthViews == 0));
+        const auto chainBefore = scene.Counters();
+        const auto want        = rig.chain(NativeDrawHitMode::On);
+        UNSCOPED_INFO("a replayed hit is the chain's hit: the words, the recipe and the counters");
+        REQUIRE((served.words == want.words && served.detail == want.detail && !NativeRecipeDifference(served.recipe, want.recipe)));
+        REQUIRE(laneDelta == laneCounterDelta(chainBefore, scene.Counters()));
+    }
+
+    // Only the sources the remembered queries read move a word: the device, and the registry in the sampled
+    // page's bucket. The next root asks again, and the one after replays. A change of any other source is counted
+    // and leaves the replay in place.
+    for (std::size_t source = 0; source < kSceneInputSourceCount; ++source)
+    {
+        const auto kind  = static_cast<SceneInputSource>(source);
+        const auto asked = queries();
+        bool       moves = SceneInputMovesEpoch(kind);
+        if (kind == SceneInputSource::Surface)
+        {
+            bumpSampled();
+            moves = true;
+        }
+        else
+            BumpSceneInputEpoch(kind);
+        if (moves)
+        {
+            const auto [io, served] = offer(std::format("a root after a {} change", kSceneInputSourceNames[source]), SceneLaneServe::Hit, Fate::Moved);
+            UNSCOPED_INFO("the full path asks again, and names what moved it");
+            REQUIRE((queries() > asked && io.movedBy == (kind == SceneInputSource::Surface ? SceneLaneMovedBy::Surface : SceneLaneMovedBy::Device)));
+        }
+        else
+        {
+            offer(std::format("a root after a {} change", kSceneInputSourceNames[source]), SceneLaneServe::Hit, Fate::Fast);
+            UNSCOPED_INFO("the replay asks nothing");
+            REQUIRE(queries() == asked);
+        }
+        offer(std::format("the root after it ({})", kSceneInputSourceNames[source]), SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    // The lane's answer is the chain's: the words, the recipe and the table's counters.
+    const auto sameAsChain = [&](const auto& before, const LaneRig::Served& served)
+    {
+        const auto laneDelta   = laneCounterDelta(before, scene.Counters());
+        const auto chainBefore = scene.Counters();
+        const auto want        = rig.chain(NativeDrawHitMode::On);
+        UNSCOPED_INFO("the root is the chain's hit: the words, the recipe and the counters");
+        REQUIRE((served.words == want.words && served.detail == want.detail && !NativeRecipeDifference(served.recipe, want.recipe)));
+        REQUIRE(laneDelta == laneCounterDelta(chainBefore, scene.Counters()));
+    };
+
+    // A writer that lands after the replay took the remembered answers and before they are used: the answers
+    // are dropped, the root runs what the replay skipped, and nothing is remembered under the epoch it read.
+    {
+        const auto asked  = queries();
+        const auto before = scene.Counters();
+        sceneInputReplayHook.store(&landSurfaceWriter);
+        const auto [io, served] = offer("a root whose replay met a writer", SceneLaneServe::Hit, Fate::Moved);
+        sceneInputReplayHook.store(nullptr);
+        UNSCOPED_INFO("the root asked its queries again and took nothing of the replay");
+        REQUIRE((queries() > asked && io.counts.depthViews == 0 && io.counts.hits == 0 && io.counts.misses == 0));
+        sameAsChain(before, served);
+        // The writer had ended when the root loaded the slot's bucket word for its queries, so what the queries
+        // then read is what the word stands for: the root remembers it.
+        offer("the next root, which the root that asked again remembered", SceneLaneServe::Hit, Fate::Fast);
+    }
+    // A writer of another bucket that lands in the replay changes nothing the answers read: the replay stands.
+    {
+        const auto asked = queries();
+        sceneInputReplayHook.store(&landElsewhereWriter);
+        offer("a root whose replay met a writer of another bucket", SceneLaneServe::Hit, Fate::Fast);
+        sceneInputReplayHook.store(nullptr);
+        UNSCOPED_INFO("the replay asked nothing");
+        REQUIRE(queries() == asked);
+    }
+    // A writer of a source the queries do not read, still in progress: the replay stands.
+    for (const auto source : { SceneInputSource::Mirror, SceneInputSource::Shader, SceneInputSource::Pack, SceneInputSource::Table })
+    {
+        const auto               asked = queries();
+        const SceneInputMutation paused(source);
+        offer(std::format("a root while a {} writer is in progress", kSceneInputSourceNames[static_cast<std::size_t>(source)]), SceneLaneServe::Hit, Fate::Fast);
+        UNSCOPED_INFO("the replay asks nothing");
+        REQUIRE(queries() == asked);
+    }
+    // A writer still in progress, between its change and its end: neither a replay nor a memo.
+    {
+        const auto asked  = queries();
+        const auto before = scene.Counters();
+        {
+            SceneInputBracket paused;
+            paused.Begin(kSampledPage, kSampledPage + 0x1000);
+            const auto [io, served] = offer("a root while a writer is in progress", SceneLaneServe::Hit, Fate::Moved);
+            UNSCOPED_INFO("the root asked its queries again, and the writer in progress is what it names");
+            REQUIRE((queries() > asked && io.movedBy == SceneLaneMovedBy::Busy));
+            sameAsChain(before, served);
+            offer("and the next, the writer still in progress", SceneLaneServe::Hit, Fate::Moved);
+        }
+        offer("the root after the writer ended", SceneLaneServe::Hit, Fate::Moved);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+    }
+    // A writer that runs while an entry would first remember: nothing is remembered under it.
+    {
+        BumpSceneInputEpoch(SceneInputSource::Device);
+        {
+            SceneInputBracket paused;
+            paused.Begin(kSampledPage, kSampledPage + 0x1000);
+            offer("a root of a moved epoch during a writer", SceneLaneServe::Hit, Fate::Moved);
+        }
+        offer("the root after it", SceneLaneServe::Hit, Fate::Moved);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    // The words are per bucket. A change of a surface elsewhere, at the instant it ends or while it is in
+    // progress, and across a frame close, is none of this entry's concern: the replay stands. A surface that
+    // shares the bucket moves it, which costs the entry a slow root with the chain's answer, never a wrong one.
+    {
+        const auto asked = queries();
+        bumpElsewhere();
+        offer("a root after a change of a surface in another bucket", SceneLaneServe::Hit, Fate::Fast);
+        {
+            SceneInputBracket paused;
+            paused.Begin(kSampledPage + kElsewhere, kSampledPage + kElsewhere + 0x1000);
+            offer("a root while a writer of another bucket is in progress", SceneLaneServe::Hit, Fate::Fast);
+        }
+        UNSCOPED_INFO("the replays asked nothing");
+        REQUIRE(queries() == asked);
+        ++rig.submission.frame;
+        offer("the first root of a frame", SceneLaneServe::Record, std::nullopt);
+        rig.chain(NativeDrawHitMode::On);
+        bumpElsewhere();
+        const auto renewed             = queries();
+        const auto [crossed, wasThere] = offer("a root of the next frame after a change elsewhere", SceneLaneServe::Hit, Fate::Fast);
+        UNSCOPED_INFO("the replay crosses the frame close and the other surface's change, and asks nothing");
+        REQUIRE((queries() == renewed && crossed.newFrame));
+
+        const auto before = scene.Counters();
+        bumpCollides();
+        const auto [shared, served] = offer("a root after a change of a surface in the sampled bucket", SceneLaneServe::Hit, Fate::Moved);
+        UNSCOPED_INFO("the root asks again, and names the collision, not the surface");
+        REQUIRE((queries() > renewed && shared.movedBy == SceneLaneMovedBy::Collision));
+        sameAsChain(before, served);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+        bumpSampled();
+        const auto [own, ownServed] = offer("a root after a change of the sampled surface", SceneLaneServe::Hit, Fate::Moved);
+        UNSCOPED_INFO("the latest range of the bucket is the sampled page's again");
+        REQUIRE(own.movedBy == SceneLaneMovedBy::Surface);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+        {
+            SceneInputBracket paused;
+            paused.Begin(kSampledPage + kCollides, kSampledPage + kCollides + 0x1000);
+            const auto [busy, busyServed] = offer("a root while a writer of a surface sharing the bucket is in progress", SceneLaneServe::Hit, Fate::Moved);
+            UNSCOPED_INFO("a change still in progress is the busy one");
+            REQUIRE(busy.movedBy == SceneLaneMovedBy::Busy);
+        }
+        offer("the root after it", SceneLaneServe::Hit, Fate::Moved);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    const auto flip = [&](std::uint64_t address, bool physical, std::size_t offset)
+    {
+        rig.memory.At(address, physical).bytes[offset] ^= 0x10;
+    };
+    const auto write = [&](std::uint64_t address, std::size_t offset)
+    {
+        auto& region = rig.memory.At(address, true);
+        region.bytes[offset] ^= 0x10;
+        rig.wiring->mirrors.Written(address, address + region.bytes.size());
+    };
+
+    // A mirrored buffer the guest wrote is counted and leaves the epoch, and the entry's stamps no longer hold:
+    // they are checked on every root, so the replay does not get past them.
+    {
+        const auto before = SceneInputBumps(SceneInputSource::Mirror);
+        const auto epoch  = SceneInputEpoch();
+        write(kVertices, 3);
+        UNSCOPED_INFO("a watched write is counted and leaves the epoch");
+        REQUIRE((SceneInputBumps(SceneInputSource::Mirror) > before && SceneInputEpoch() == epoch));
+        offer("a root after the vertex stream was written", SceneLaneServe::Stamp, std::nullopt);
+        write(kVertices, 3);
+        rig.settle();
+        offer("the rebuilt draw", SceneLaneServe::Hit, std::nullopt);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    // The frame and the shader epoch are compared live, in the record; the memo is of no frame, so it replays
+    // across a frame close once the chain has renewed the record.
+    {
+        ++rig.submission.frame;
+        offer("the first root of a frame", SceneLaneServe::Record, std::nullopt);
+        rig.chain(NativeDrawHitMode::On);
+        const auto asked              = queries();
+        const auto [crossed, wasHere] = offer("a root of the frame the chain renewed", SceneLaneServe::Hit, Fate::Fast);
+        UNSCOPED_INFO("the remembered queries are replayed across the frame close, and the root says it is the entry's first of its frame");
+        REQUIRE((queries() == asked && crossed.newFrame));
+        const auto [again, there] = offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+        REQUIRE(!again.newFrame);
+        AdvanceGuestShaderEpoch();
+        offer("a root after a shader object was created", SceneLaneServe::Record, std::nullopt);
+        rig.chain(NativeDrawHitMode::On);
+        offer("a root of the epoch the chain renewed", SceneLaneServe::Hit, Fate::Fast);
+
+        // A frame close and a change of what the queries read together: the root says both.
+        ++rig.submission.frame;
+        rig.chain(NativeDrawHitMode::On);
+        bumpSampled();
+        const auto [both, here] = offer("a root of a new frame after a registry change", SceneLaneServe::Hit, Fate::Moved);
+        UNSCOPED_INFO("the root is of a new frame and names the registry");
+        REQUIRE((both.newFrame && both.movedBy == SceneLaneMovedBy::Surface));
+        const auto [next, nextHere] = offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+        REQUIRE(!next.newFrame);
+    }
+
+    // A resolved texture the entry did not see: the registry's change moves the epoch, and the query answers.
+    {
+        REQUIRE(!first.recipe.textures.empty());
+        const auto&           texture = first.recipe.textures[0];
+        NativeResolvedTexture resolved;
+        resolved.layout         = { texture.width, texture.height, texture.format, 1, texture.dimension };
+        resolved.frameTextureId = 5;
+        rig.wiring->resolved    = resolved;
+        bumpSampled();
+        offer("a root whose texture is now resolved", SceneLaneServe::Slots, Fate::Moved);
+        rig.wiring->resolved = std::nullopt;
+        bumpSampled();
+        offer("the texture unresolved again", SceneLaneServe::Hit, Fate::Moved);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    // Queries that did more than look up are not remembered, and the entry takes the full path until they stop.
+    {
+        rig.wiring->impureResolve = true;
+        bumpSampled();
+        offer("a root whose queries reserved or flushed", SceneLaneServe::Hit, Fate::Moved);
+        const auto asked = queries();
+        offer("the next root of such queries", SceneLaneServe::Hit, Fate::Excluded);
+        offer("and the next", SceneLaneServe::Hit, Fate::Excluded);
+        UNSCOPED_INFO("an excluded entry asks its queries every root");
+        REQUIRE(queries() >= asked + 2);
+        rig.wiring->impureResolve = false;
+        offer("the root after the queries became plain lookups", SceneLaneServe::Hit, Fate::Excluded);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    // The depth view flag a query sets is set again by a replayed answer.
+    {
+        rig.wiring->depthResolve = true;
+        bumpSampled();
+        const auto [full, ignored] = offer("a root whose query binds a depth view", SceneLaneServe::Hit, Fate::Moved);
+        UNSCOPED_INFO("the full path leaves the flag to the query itself");
+        REQUIRE(full.counts.depthViews == 0);
+        const auto [replayed, again] = offer("its repeat", SceneLaneServe::Hit, Fate::Fast);
+        UNSCOPED_INFO("a replayed root asks its caller to set the draft's flag");
+        REQUIRE(replayed.counts.depthViews == 1);
+        rig.wiring->depthResolve = false;
+        bumpSampled();
+        offer("a root after the view is gone", SceneLaneServe::Hit, Fate::Moved);
+        const auto [plain, last] = offer("its repeat", SceneLaneServe::Hit, Fate::Fast);
+        REQUIRE(plain.counts.depthViews == 0);
+    }
+
+    // The memo is of one decoded target: the queries bind only with one.
+    {
+        offer("a root with a decoded target", SceneLaneServe::Hit, Fate::First, true);
+        offer("its repeat", SceneLaneServe::Hit, Fate::Fast, true);
+        offer("a root without it", SceneLaneServe::Hit, Fate::First, false);
+        offer("its repeat", SceneLaneServe::Hit, Fate::Fast, false);
+    }
+
+    // A change during the queries leaves nothing remembered for the epoch the root started under.
+    {
+        bumpSampled();
+        bool fired            = false;
+        rig.wiring->onResolve = [&]
+        {
+            if (!std::exchange(fired, true))
+                bumpSampled();
+        };
+        offer("a root whose queries met a change", SceneLaneServe::Hit, Fate::Moved);
+        rig.wiring->onResolve = nullptr;
+        UNSCOPED_INFO("the change happened during the queries");
+        REQUIRE(fired);
+        offer("the next root", SceneLaneServe::Hit, Fate::Moved);
+        offer("and its repeat", SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    // A fetch word of the sampled slot is in the entry's key, so a changed one finds no entry.
+    {
+        SceneLaneEpochIo io;
+        io.on = true;
+        LaneRig::Served served;
+        flip(kG, false, 0x480 + 4);
+        const auto result = rig.lane(served, io);
+        UNSCOPED_INFO("a changed fetch word is a key miss or a fetch compare, never a replay");
+        REQUIRE((result == SceneLaneServe::NoEntry || io.fate == Fate::Fetch));
+        REQUIRE(!served.captured);
+        flip(kG, false, 0x480 + 4);
+        offer("the fetch word restored: nothing moved the epoch", SceneLaneServe::Hit, Fate::Fast);
+    }
+
+    // The verify interval's hit is built fresh, and the replay does not skip it.
+    {
+        SetSceneCorpusDrawMemo(true, 0, false, true, 2, true);
+        unsigned verify = 0, fast = 0;
+        for (int i = 0; i < 6; ++i)
+        {
+            SceneLaneEpochIo io;
+            io.on = true;
+            LaneRig::Served served;
+            const auto      before = scene.Counters();
+            const auto      result = rig.lane(served, io);
+            if (result == SceneLaneServe::Verify)
+            {
+                ++verify;
+                UNSCOPED_INFO("a verify root with a valid memo is counted as such, and stages nothing");
+                REQUIRE((io.fate == Fate::Verify && !served.captured && laneCounterDelta(before, scene.Counters()) == std::array<std::uint64_t, 16>{}));
+                rig.chain(NativeDrawHitMode::On);
+            }
+            else
+            {
+                REQUIRE((result == SceneLaneServe::Hit && served.captured));
+                fast += io.fate == Fate::Fast;
+            }
+        }
+        UNSCOPED_INFO("the interval names hits the lane declines, and the others replay");
+        REQUIRE((verify >= 2 && fast >= 1));
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    }
+
+    // The option off runs no epoch decision.
+    {
+        LaneRig::Served  served;
+        SceneLaneEpochIo io;
+        UNSCOPED_INFO("with the option off the decision stays off");
+        REQUIRE((rig.lane(served, io) == SceneLaneServe::Hit && io.fate == Fate::Off));
+    }
+
+    // The table's own changes are counted: the leader entries erased, and the table emptied. They move no epoch,
+    // for the memo is of its entry, which goes with it.
+    {
+        SceneLaneEpochIo io;
+        io.on = true;
+        LaneRig::Served served;
+        SetSceneCorpusLeaderFast(true);
+        (void)rig.lane(served, io);
+        const auto before = SceneInputBumps(SceneInputSource::Table);
+        SetSceneCorpusLeaderFast(false);
+        (void)rig.lane(served, io);
+        UNSCOPED_INFO("erasing the leader entries is counted");
+        REQUIRE(SceneInputBumps(SceneInputSource::Table) > before);
+        offer("a root after it: the entry's own memo stands", SceneLaneServe::Hit, Fate::Fast);
+
+        const auto emptied = SceneInputBumps(SceneInputSource::Table);
+        SetSceneCorpusDrawMemo(true, 0, false, false, 0, true);
+        LaneRig::Served off;
+        UNSCOPED_INFO("a table with the fast path off serves nothing");
+        REQUIRE((rig.lane(off, io) == SceneLaneServe::Off && !off.captured));
+        UNSCOPED_INFO("turning the fast path off empties the table and is counted");
+        REQUIRE(SceneInputBumps(SceneInputSource::Table) > emptied);
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        LaneRig::Served after;
+        UNSCOPED_INFO("an emptied table has no memo to replay");
+        REQUIRE((rig.lane(after, io) == SceneLaneServe::NoBucket && !after.captured));
+        rig.settle();
+        offer("a root of the refiled entry", SceneLaneServe::Hit, Fate::First);
+    }
+    std::cout << "Scene lane epoch: replayed roots equal the chain's, and every named change, frame, depth view and excluded query runs the full path\n";
+}
+
+// An entry that samples no resolved texture depends on the device word alone: no change of the resolve
+// surface registry, at whatever range, however many buckets it holds, slows it, and the device's change does.
+void packSceneLaneSlotless()
+{
+    using Fate = SceneLaneEpochFate;
+    LaneRig rig(false, false);
+    rig.chain(NativeDrawHitMode::On);
+    rig.chain(NativeDrawHitMode::On);
+    const auto offer = [&](const std::string& what, std::optional<Fate> fate)
+    {
+        SceneLaneEpochIo io;
+        io.on = true;
+        LaneRig::Served served;
+        const auto      result = rig.lane(served, io);
+        UNSCOPED_INFO(std::format("{}: result {} fate {}", what, static_cast<int>(result), kSceneLaneEpochFateNames[static_cast<std::size_t>(io.fate)]));
+        REQUIRE((result == SceneLaneServe::Hit && served.captured));
+        if (fate)
+            REQUIRE(io.fate == *fate);
+        return io;
+    };
+    const auto asked = [&]
+    {
+        return rig.wiring->resolves;
+    };
+    const auto before = asked();
+    offer("the first root of the entry", Fate::First);
+    UNSCOPED_INFO("the draw samples nothing, so the lane asks no query");
+    REQUIRE(asked() == before);
+    offer("the next root", Fate::Fast);
+    // A registry change at every range a change can name, the whole space included.
+    for (const auto& [first, last] : std::vector<std::pair<std::uint64_t, std::uint64_t>>{ { kSampledPage, kSampledPage + 0x1000 }, { 0, std::uint64_t(1) << 29 }, { kSampledPage + kCollides, kSampledPage + kCollides + 0x1000 } })
+    {
+        BumpSceneInputRange(first, last);
+        offer(std::format("a root after a registry change of {:x}..{:x}", first, last), Fate::Fast);
+        SceneInputBracket paused;
+        paused.Begin(first, last);
+        offer(std::format("a root while a registry change of {:x}..{:x} is in progress", first, last), Fate::Fast);
+    }
+    BumpSceneInputEpoch(SceneInputSource::Device);
+    const auto io = offer("a root after a device change", Fate::Moved);
+    UNSCOPED_INFO("the device is what moved it");
+    REQUIRE(io.movedBy == SceneLaneMovedBy::Device);
+    offer("and its repeat", Fate::Fast);
+    std::cout << "Scene lane epoch: an entry that samples no texture replays across every registry change and goes slow only for the device\n";
+}
+
+// What the hook sees of the lane: a call from no scene caller is not counted, diagnostics, a consume the
+// options leave off, a root already open and unreadable state each decline and leave the thread free.
+void packSceneLaneEntry()
+{
+    LaneRig     rig(true);
+    const auto& scene = *rig.scene;
+    // The state words of this rig's dispatcher are unreadable, so no root reaches the assembler it names.
+    SceneLaneParts            parts{ nullptr, nullptr, scene, 0 };
+    std::vector<std::uint8_t> base(0x1000);
+    NativeDrawToken           lane;
+
+    struct Options
+    {
+        bool saved = REXCVAR_GET(native_consume_indexed_buffer);
+
+        ~Options()
+        {
+            REXCVAR_SET(native_consume_indexed_buffer, saved);
+            ringStubsActive.store(false);
+            ringStubsValidatedDevice.store(0);
+        }
+    } options;
+
+    struct Published
+    {
+        explicit Published(NativeDrawDispatcher& value, const SceneLaneParts& parts)
+        : dispatcher(value)
+        {
+            PublishSceneLane(dispatcher, &parts);
+        }
+
+        ~Published()
+        {
+            PublishSceneLane(dispatcher, nullptr);
+        }
+
+        NativeDrawDispatcher& dispatcher;
+    } published(rig.dispatcher, parts);
+
+    const auto counts = [&]
+    {
+        return SnapshotSceneLaneCounts();
+    };
+    const auto ctxFor = [&](std::uint32_t caller)
+    {
+        PPCContext ctx{};
+        ctx.r3.u64 = kG;
+        ctx.lr     = caller;
+        return ctx;
+    };
+    const auto notTaken = [](const SceneLaneCounts& value, SceneLaneReason reason)
+    {
+        return value.notTaken[static_cast<std::size_t>(reason)];
+    };
+    ResetSceneLaneCounts();
+    REXCVAR_SET(native_consume_indexed_buffer, false);
+
+    {
+        auto ctx = ctxFor(0x82000000);
+        UNSCOPED_INFO("a call from a caller that is not a scene draw is not the lane's");
+        REQUIRE(!TryNativeSceneLane(ctx, base.data(), false, lane));
+        REQUIRE(counts().tried == 0);
+    }
+    auto ctx = ctxFor(kSceneMeshDrawCaller);
+    UNSCOPED_INFO("an observer of the hook's body keeps the lane out");
+    REQUIRE(!TryNativeSceneLane(ctx, base.data(), true, lane));
+    UNSCOPED_INFO("so does a consume the options leave off");
+    REQUIRE(!TryNativeSceneLane(ctx, base.data(), false, lane));
+    {
+        const auto value = counts();
+        REQUIRE((value.tried == 2 && value.taken == 0 && notTaken(value, SceneLaneReason::Diagnostics) == 1 && notTaken(value, SceneLaneReason::Off) == 1));
+    }
+
+    REXCVAR_SET(native_consume_indexed_buffer, true);
+    ringStubsActive.store(true);
+    ringStubsValidatedDevice.store(0);
+    {
+        // A root already open on the thread is not nested in.
+        NativeDrawToken token;
+        auto            open = ctxFor(kSceneMeshDrawCaller);
+        REQUIRE(OpenNativeLaneRoot(open, base.data(), token) == NativeLaneOpen::Opened);
+        const auto before = counts();
+        UNSCOPED_INFO("a lane call with a root open declines as busy");
+        REQUIRE(!TryNativeSceneLane(ctx, base.data(), false, lane));
+        AbortNativeLaneRoot(token);
+        REQUIRE(notTaken(counts(), SceneLaneReason::Busy) == notTaken(before, SceneLaneReason::Busy) + 1);
+    }
+    {
+        // This rig's dispatcher cannot read the root's state words, so the root declines before any table is asked.
+        const auto before = counts();
+        UNSCOPED_INFO("a root whose state words are unreadable declines the lane");
+        REQUIRE(!TryNativeSceneLane(ctx, base.data(), false, lane));
+        const auto after = counts();
+        REQUIRE(notTaken(after, SceneLaneReason::NoViews) == notTaken(before, SceneLaneReason::NoViews) + 1);
+        UNSCOPED_INFO("the refusal leaves the thread free for the next root");
+        NativeDrawToken token;
+        auto            open = ctxFor(kSceneMeshDrawCaller);
+        REQUIRE(OpenNativeLaneRoot(open, base.data(), token) == NativeLaneOpen::Opened);
+        AbortNativeLaneRoot(token);
+        UNSCOPED_INFO("and nothing was taken or looked up");
+        REQUIRE((after.taken == 0 && rig.scene->Counters().lookups == 0));
+    }
+    const auto text = FormatSceneLaneCounts(counts());
+    UNSCOPED_INFO("the line names the counts: " + text);
+    REQUIRE((text.find(" tried=") == 0 && text.find(" not_taken_no_views=1") != std::string::npos));
+    std::cout << "Scene lane: a call outside the scene callers, diagnostics, an off consume, an open root and unreadable state decline without effect\n";
+}
+
+// The guest memory the whole hook path reads and writes: the scene's regions, and the stack and processor block
+// words around the draw. One rig at a time owns the reader, as the dispatcher's readers are plain functions.
+struct HookMemory
+{
+    static constexpr std::uint32_t kStack = 0x7018F930, kPcr = 0x70100000, kStackReach = 0x2000;
+
+    FakeMemory*                            scene = nullptr;
+    std::map<std::uint32_t, std::uint32_t> words;
+    // The stores the consume made, in order, since they were last taken.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> stores;
+    // The dirty clear's destination is not writable: the consume's preflight refuses the draw.
+    bool refuseDirty = false;
+
+    bool Read(std::uint32_t address, std::uint32_t& value) const
+    {
+        if (const auto bytes = scene->View(address, 4, false); bytes.size() == 4)
+        {
+            value = std::uint32_t(bytes[0]) << 24 | std::uint32_t(bytes[1]) << 16 | std::uint32_t(bytes[2]) << 8 | bytes[3];
+            return true;
+        }
+        const auto found = words.find(address);
+        if (found != words.end())
+        {
+            value = found->second;
+            return true;
+        }
+        if (address >= kStack - kStackReach && address < kStack + kStackReach)
+        {
+            value = 0;
+            return true;
+        }
+        return false;
+    }
+
+    bool Write(std::uint32_t address, std::uint32_t value)
+    {
+        for (auto& region : scene->regions)
+            if (!region.physical && address >= region.address && address - region.address + 4 <= region.bytes.size())
+            {
+                stores.emplace_back(address, value);
+                for (unsigned i = 0; i < 4; ++i)
+                    region.bytes[address - region.address + i] = static_cast<std::uint8_t>(value >> (24 - 8 * i));
+                return true;
+            }
+        return false;
+    }
+
+    // Only the device's shadow takes the consume's stores.
+    bool Writable(std::uint32_t address, std::uint32_t bytes) const
+    {
+        if (refuseDirty && address < kG + 0x28)
+            return false;
+        return address >= kG && std::uint64_t{ address } + bytes <= std::uint64_t{ kG } + 0x3500;
+    }
+};
+
+HookMemory* hookMemory = nullptr;
+
+bool hookRead(const std::uint8_t*, std::uint32_t address, std::uint32_t& value)
+{
+    return hookMemory && hookMemory->Read(address, value);
+}
+
+bool hookWrite(const std::uint8_t*, std::uint32_t address, std::uint32_t value)
+{
+    return hookMemory && hookMemory->Write(address, value);
+}
+
+bool hookWritable(const std::uint8_t*, std::uint32_t address, std::uint32_t bytes)
+{
+    return hookMemory && hookMemory->Writable(address, bytes);
+}
+
+// The real IndexedBuffer hook over the wide scene draw: the dispatcher with its draw worker, the frame
+// assembler, the scene family and its fast table, the consume path and the completion ledger, wired as the
+// app wires them. The lane is published on it or not.
+struct HookRig
+{
+    Draw wideDraw = []
+    {
+        Draw draw;
+        draw.pair = wideLayout();
+        return draw;
+    }();
+    std::shared_ptr<NativeCorpusPack>             pack   = loadScenePack(writeScenePack(wideDraw));
+    FakeMemory                                    memory = corpusMemory(wideDraw);
+    std::shared_ptr<FastWiring>                   wiring = std::make_shared<FastWiring>();
+    HookMemory                                    guest;
+    FakeCompletion                                completion;
+    NativeDrawFamily                              family;
+    const SceneCorpusFamily*                      scene = nullptr;
+    NativeFrameDrawBuilder                        composed;
+    std::shared_ptr<ResolveSurfaceRegistry>       surfaces = std::make_shared<ResolveSurfaceRegistry>();
+    std::unique_ptr<NativeFrameAssembler>         assembler;
+    std::unique_ptr<completion::CompletionLedger> ledger;
+    std::unique_ptr<NativeDrawDispatcher>         dispatcher;
+    std::optional<SceneLaneParts>                 parts;
+    std::mutex                                    mutex;
+    // What the ledger was told of each draw, what the worker built and the hit each posted draw carried, in order.
+    std::vector<std::string> finished, observed, hits;
+    unsigned                 originals = 0;
+    unsigned                 failures  = 0;
+    // Original runs a draw nested in the root, as the guest's body calls the lowerer.
+    bool nestInOriginal = false;
+
+    // The hit as the worker holds it when it records the draw: the complete block, the delta chain's numbering
+    // and the detached ledger record.
+    static std::string hitText(const NativeDrawHit& hit)
+    {
+        const auto fnv = [](const auto& bytes)
+        {
+            std::uint64_t digest = 0xCBF29CE484222325ULL;
+            for (const auto byte : bytes)
+                digest = (digest ^ static_cast<std::uint64_t>(byte)) * 0x100000001B3ULL;
+            return digest;
+        };
+        const auto& block = hit.block;
+        std::string text  = std::format("kind={} seq={} masks={:x}/{:x} constants={:016x} clip={:016x} ids={:016x} words={:016x} ledger={}/{}/{} end={} nested={} calls=", static_cast<int>(block.kind), block.seq, block.masks.vertex, block.masks.pixel, fnv(block.constants), fnv(block.clip), fnv(block.frameIds), fnv(block.guestWords), hit.ledger.open, hit.ledger.span, hit.ledger.index, hit.end, hit.submission.nested);
+        for (const auto count : hit.calls)
+            text += std::format("{},", count);
+        // What the draft left the worker: the decoded target, tiling, view flag, the resolves it needs and the
+        // depth surface's words.
+        const auto& begin = hit.begin;
+        text += std::format(" begin: decoded={} {}x{}@{:x} mapped={} view={} needs={} tiling={} {:x}/{} surface={:x}/{:x}/{:x} depth={}/{:x}",
+                            begin.decoded.has_value(),
+                            begin.decoded ? begin.decoded->width : 0,
+                            begin.decoded ? begin.decoded->height : 0,
+                            begin.decoded ? begin.decoded->edramBase : 0,
+                            begin.mapped,
+                            begin.depthView,
+                            begin.needs,
+                            begin.tiling.has_value(),
+                            begin.tiling ? begin.tiling->flags : 0,
+                            begin.tiling ? begin.tiling->count : 0,
+                            begin.target.surface,
+                            begin.target.colorInfo,
+                            begin.target.surfaceInfo,
+                            begin.depthCaptured,
+                            begin.depthSurface);
+        for (const auto& depthWord : begin.depthWords)
+            text += depthWord ? std::format(" {:x}", *depthWord) : std::string(" -");
+        return text;
+    }
+
+    explicit HookRig(bool strict = false)
+    {
+        guest.scene                          = &memory;
+        guest.words[HookMemory::kPcr + 0x70] = HookMemory::kStack + 0x100;
+        guest.words[HookMemory::kPcr + 0x74] = HookMemory::kStack - 0x400;
+        hookMemory                           = &guest;
+        std::string summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring), family, summary, error)));
+        scene = family.target<SceneCorpusFamily>();
+        REQUIRE(scene != nullptr);
+        scene->Vouch(0);
+        composed = ComposeNativeDrawFamilies({ family });
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+        scene->Counters(true);
+
+        const auto                 mode = strict ? NativeDrawMode::Strict : NativeDrawMode::Skip;
+        NativeFrameAssemblerConfig config;
+        config.mode           = mode;
+        config.completion     = &completion;
+        config.splitHits      = true;
+        config.hitDirectAdmit = true;
+        config.surfaces       = surfaces;
+        config.build          = [this](const NativeDrawSubmission& value, NativeDrawReplayRecipe& draw, std::string& detail)
+        {
+            return composed(value, draw, detail);
+        };
+        config.readTarget = [this](std::uint32_t address, std::uint32_t& out)
+        {
+            return guest.Read(address, out);
+        };
+        config.observeDraw = [this](unsigned index, const NativeDrawSubmission&, const NativeDrawReplayRecipe& recipe)
+        {
+            std::lock_guard lock(mutex);
+            observed.push_back(std::format("{} {}x{} indices={} textures={:x}", index, recipe.width, recipe.height, recipe.indexCount, recipe.textureMask));
+        };
+        assembler = std::make_unique<NativeFrameAssembler>(std::move(config));
+        // The scene family's resolved-texture queries are the assembler's, over its surface registry, as the app
+        // wires them.
+        wiring->through = [this](const std::array<std::uint32_t, 6>& fetch, std::uint64_t mark, NativeResolvedTextureMiss& miss)
+        {
+            return assembler->ResolvedTexture(fetch, mark, miss);
+        };
+        ledger = std::make_unique<completion::CompletionLedger>(completion::LedgerConfig{ mode, nullptr, assembler.get(), [this](const completion::LedgerFailure&)
+                                                                                          {
+                                                                                              std::lock_guard lock(mutex);
+                                                                                              ++failures;
+                                                                                          } });
+
+        NativeDrawDispatchConfig attached;
+        assembler->Attach(attached);
+        attached.read             = hookRead;
+        attached.write            = hookWrite;
+        attached.writable         = hookWritable;
+        attached.hitConstantDelta = true;
+        attached.began            = [this](const NativeDrawSubmission& submission)
+        {
+            assembler->Began(submission);
+            BeginDrawLedger(*ledger, submission.hook, submission.caller);
+        };
+        attached.recorded = [this](const NativeDrawSubmission& submission, std::optional<NativeDrawReason> verdict)
+        {
+            record(submission, verdict, std::nullopt);
+        };
+        attached.hitRecorded = [this](const NativeDrawSubmission& submission, NativeDrawHit& hit, std::optional<NativeDrawReason> verdict)
+        {
+            {
+                std::lock_guard lock(mutex);
+                hits.push_back(hitText(hit));
+            }
+            record(submission, verdict, hit.ledger.open ? std::optional<completion::CompletionLedger::DetachedDraw>({ hit.ledger.span, hit.ledger.index }) : std::nullopt);
+        };
+        attached.hitAbandoned = [this](const NativeDrawSubmission&, NativeDrawHit& hit)
+        {
+            if (hit.ledger.open)
+                ledger->AbandonDraw({ hit.ledger.span, hit.ledger.index });
+        };
+        attached.failed = [this](const NativeDrawFailure&)
+        {
+            std::lock_guard lock(mutex);
+            ++failures;
+        };
+        // The dirty clear's block option as the app runs it: over this rig's accessors, which are not the kernel's,
+        // the root takes the word path the option leaves to them.
+        attached.dirtyClearBlock = true;
+        dispatcher               = std::make_unique<NativeDrawDispatcher>(std::move(attached));
+        UNSCOPED_INFO("the dispatcher installs");
+        REQUIRE(InstallNativeDrawDispatcher(*dispatcher));
+        parts.emplace(SceneLaneParts{ assembler.get(), ledger.get(), *scene, 0 });
+    }
+
+    ~HookRig()
+    {
+        PublishSceneLane(*dispatcher, nullptr);
+        nativeDrawHitSlot.mode = NativeDrawHitMode::Off;
+        DiscardNativeDrawHit();
+        RemoveNativeDrawDispatcher(std::chrono::seconds(1));
+        SetSceneCorpusDrawMemo(true, 0);
+        hookMemory = nullptr;
+    }
+
+    HookRig(const HookRig&)            = delete;
+    HookRig& operator=(const HookRig&) = delete;
+
+    void record(const NativeDrawSubmission& submission, std::optional<NativeDrawReason> verdict, const std::optional<completion::CompletionLedger::DetachedDraw>& detached)
+    {
+        std::string refusal;
+        const auto  mark = assembler->Recorded(submission, verdict, &refusal);
+        if (detached)
+            ledger->FinishDraw(*detached, mark, submission.hook, submission.caller, verdict, refusal);
+        else
+            ledger->FinishDraw(mark, submission.hook, submission.caller, verdict, refusal);
+        std::lock_guard lock(mutex);
+        finished.push_back(std::format("mark={} caller={:08X} verdict={} detached={} refusal={}", mark, submission.caller, verdict ? NativeDrawReasonName(*verdict) : "-", detached.has_value(), refusal));
+    }
+
+    // One draw through the real hook, then the worker's drain: what the guest sees and what the layers recorded.
+    std::string draw(std::size_t& finishedSeen, std::size_t& observedSeen, std::size_t& hitsSeen)
+    {
+        PPCContext ctx{};
+        ctx.r1.u64  = HookMemory::kStack;
+        ctx.r13.u64 = HookMemory::kPcr;
+        ctx.r3.u64  = kG;
+        ctx.r4.u64  = 4;
+        ctx.r7.u64  = kIndexCount;
+        ctx.lr      = kSceneMeshDrawCaller;
+        std::vector<std::uint8_t> flat(64);
+        sub_826A39F8(ctx, flat.data());
+        DrainNativeDraws();
+
+        std::uint64_t digest = 0xCBF29CE484222325ULL;
+        for (const std::uint8_t byte : memory.At(kG, false).bytes)
+            digest = (digest ^ byte) * 0x100000001B3ULL;
+        const auto  totals   = dispatcher->Totals();
+        const auto  counters = laneCounterDelta({}, scene->Counters());
+        std::string text     = std::format("r3={:x} lr={:x} device={:016x} originals={} numbered={} roots={} nested={} counters=", ctx.r3.u64, ctx.lr, digest, originals, dispatcher->NumberedThrough(), totals.invocations[static_cast<std::size_t>(NativeDrawHook::IndexedBuffer)], totals.nested);
+        for (const auto count : counters)
+            text += std::format("{},", count);
+        // The consume's stores in order, as the production helper made them.
+        text += " stores=[";
+        for (const auto& [address, value] : std::exchange(guest.stores, {}))
+            text += std::format("{:x}={:x};", address, value);
+        std::lock_guard lock(mutex);
+        text += std::format("] failures={} hits=[", failures);
+        for (; hitsSeen < hits.size(); ++hitsSeen)
+            text += hits[hitsSeen] + ";";
+        text += "] finished=[";
+        for (; finishedSeen < finished.size(); ++finishedSeen)
+            text += finished[finishedSeen] + ";";
+        text += "] observed=[";
+        for (; observedSeen < observed.size(); ++observedSeen)
+            text += observed[observedSeen] + ";";
+        text += "]";
+        return text;
+    }
+};
+
+// A resolve whose destination is the scene draw's sampled texture, and the image its frame stored.
+ResolveSurfaceRecord hookResolve(std::uint64_t mark, bool staged)
+{
+    ResolveSurfaceRecord value;
+    const std::uint32_t  width = (kTexture[2] & 8191) + 1, height = ((kTexture[2] >> 13) & 8191) + 1;
+    value.mark             = mark;
+    value.staged           = staged;
+    value.copy.copyControl = 0x00100000;
+    value.copy.destBase    = kTexture[1] & 0x1FFFF000U;
+    value.copy.destPitch   = (height << 16) | width;
+    value.copy.destFetch   = kTexture;
+    value.copy.rectWidth   = width;
+    value.copy.rectHeight  = height;
+    value.copy.packing     = GuestResolvePacking::HostRgba8;
+    value.destEnd          = std::uint64_t(value.copy.destBase) + std::uint64_t(width) * height * 4;
+    return value;
+}
+
+NativeRenderFrameTexture hookResolveImage(std::uint64_t mark)
+{
+    const auto record = hookResolve(mark, false);
+    return { ResolveSurfaceTexture(mark), record.copy.rectWidth, record.copy.rectHeight, NativeDrawReplayTextureFormat::Rgba8, ResolveSurfaceKey(mark), true };
+}
+
+// A resolve to a surface the scene draw does not sample, committed at once: 128 MiB above the sampled page, in
+// a bucket of its own.
+constexpr std::uint32_t kUnrelatedBase = 0x0A000000;
+
+ResolveSurfaceRecord unrelatedResolve(std::uint64_t mark)
+{
+    auto value              = hookResolve(mark, false);
+    value.copy.destBase     = kUnrelatedBase;
+    value.copy.destFetch[1] = kUnrelatedBase | (kTexture[1] & 0xFFF);
+    value.destEnd           = std::uint64_t(kUnrelatedBase) + std::uint64_t(value.copy.rectWidth) * value.copy.rectHeight * 4;
+    return value;
+}
+
+NativeRenderFrameTexture unrelatedResolveImage(std::uint64_t mark)
+{
+    const auto record = unrelatedResolve(mark);
+    return { ResolveSurfaceTexture(mark), record.copy.rectWidth, record.copy.rectHeight, NativeDrawReplayTextureFormat::Rgba8, ResolveSurfaceKey(mark), true };
+}
+
+// What the lane counted for one root of the sequence, as a change of the totals.
+struct HookProbe
+{
+    std::string   name;
+    std::uint64_t taken = 0, fast = 0, moved = 0, otherSlow = 0;
+};
+
+// A run of the same scene draw through the hook, with the state changing under it, with the lane off or on and,
+// on, with native_scene_lane_epoch off or on. `probes` collects, for the first two roots after each change of
+// the sequence's second half, what the lane counted for each.
+std::vector<std::string> runHookSequence(bool lane, bool epoch, bool strict, SceneLaneCounts& counts, std::vector<HookProbe>* probes = nullptr)
+{
+    HookRig rig(strict);
+    rig.parts->epoch = epoch;
+    // The Original runs only for a consume that refuses; it may run a draw nested in the root, as the guest's body does.
+    rerevved::tests::guest_imports::ScopedImport original(0x826A39F8, [&](std::uint32_t, PPCContext& ctx, std::uint8_t* base)
+                                                          {
+                                                              ++rig.originals;
+                                                              if (rig.nestInOriginal)
+                                                              {
+                                                                  auto child = ctx;
+                                                                  child.r1.u64 -= 0x40;
+                                                                  child.lr = 0x826A3D00;
+                                                                  sub_826A3048(child, base);
+                                                              }
+                                                              ctx.r3.u64 += 1;
+                                                          });
+    rerevved::tests::guest_imports::ScopedImport nested(0x826A3048, [](std::uint32_t, PPCContext&, std::uint8_t*)
+                                                        {
+                                                        });
+    ResetSceneLaneCounts();
+    const auto started = SnapshotSceneLaneCounts();
+    if (lane)
+        PublishSceneLane(*rig.dispatcher, &*rig.parts);
+    std::vector<std::string> steps;
+    std::size_t              finishedSeen = 0, observedSeen = 0, hitsSeen = 0;
+    const auto               draw = [&](unsigned times)
+    {
+        for (unsigned i = 0; i < times; ++i)
+            steps.push_back(rig.draw(finishedSeen, observedSeen, hitsSeen));
+    };
+    // The draws after a change, the first two of which are probed: what each root added to the lane's totals.
+    const auto drawAfter = [&](const char* name, unsigned times)
+    {
+        for (unsigned i = 0; i < times; ++i)
+        {
+            const auto before = probes ? SnapshotSceneLaneCounts() : SceneLaneCounts{};
+            draw(1);
+            if (probes && i < 2)
+            {
+                const auto after = SnapshotSceneLaneCounts();
+                auto&      probe = probes->emplace_back();
+                probe.name       = std::format("{} (root {})", name, i + 1);
+                probe.taken      = after.taken - before.taken;
+                probe.fast       = after.epochFast - before.epochFast;
+                probe.moved      = after.epochSlow[static_cast<std::size_t>(SceneLaneEpochFate::Moved)] - before.epochSlow[static_cast<std::size_t>(SceneLaneEpochFate::Moved)];
+                for (std::size_t fate = 0; fate < after.epochSlow.size(); ++fate)
+                    if (fate != static_cast<std::size_t>(SceneLaneEpochFate::Moved))
+                        probe.otherSlow += after.epochSlow[fate] - before.epochSlow[fate];
+            }
+        }
+    };
+    const auto flip = [&](std::size_t offset)
+    {
+        rig.memory.At(kG, false).bytes[offset] ^= 0x10;
+    };
+    const auto setWord = [&](std::size_t offset, std::uint32_t value)
+    {
+        auto& bytes = rig.memory.At(kG, false).bytes;
+        for (unsigned i = 0; i < 4; ++i)
+            bytes[offset + i] = static_cast<std::uint8_t>(value >> (24 - 8 * i));
+    };
+    const auto wordAt = [&](std::size_t offset)
+    {
+        const auto& bytes = rig.memory.At(kG, false).bytes;
+        return std::uint32_t(bytes[offset]) << 24 | std::uint32_t(bytes[offset + 1]) << 16 | std::uint32_t(bytes[offset + 2]) << 8 | bytes[offset + 3];
+    };
+    // The target the draws render to is cleared first, color and then depth, when the device's words decode as a
+    // clear, so the worker has a pass to record them in.
+    {
+        const GuestWordReader reader = [&](std::uint32_t address, std::uint32_t& out)
+        {
+            return rig.guest.Read(address, out);
+        };
+        std::string text = "clears";
+        for (const auto& call : { std::array<std::uint32_t, 8>{ kG, 0x3F, 0, 0, 0, 1280, 720, kSurface }, std::array<std::uint32_t, 8>{ kG, 0x30, kGuestDepthOnlyClearIndex, 0, 0, 1280, 720, 0 } })
+        {
+            GuestClear  clear;
+            std::string detail, error;
+            const bool  decoded = ReadGuestClear(reader, call, HookMemory::kStack, 1.0, clear, &detail);
+            const bool  cleared = decoded && rig.assembler->Clear(clear, error);
+            text += std::format(" [decoded={} cleared={} {} {}]", decoded, cleared, detail, error);
+        }
+        steps.push_back(text);
+    }
+    // The first sightings build and file the draw; the repeats are the lane's.
+    draw(6);
+    // A state word the entry read changed: a new entry, then its repeats.
+    flip(0x2934);
+    draw(3);
+    flip(0x2934);
+    draw(3);
+    // A frame ends: the first draw of the next renews the record.
+    rig.dispatcher->CloseFrame();
+    draw(4);
+    // The consume refuses a repeat the lane has already begun: the dirty clear's destination is not writable,
+    // so Original runs under the same root, which then ends with the staged hit posted.
+    rig.guest.refuseDirty = true;
+    draw(2);
+    // The same refusal with a draw nested in the root, which folds into it.
+    rig.nestInOriginal = true;
+    draw(2);
+    rig.nestInOriginal    = false;
+    rig.guest.refuseDirty = false;
+    draw(2);
+    // The dirty bit and the recorded shader flag set: the consume's verdict refuses.
+    const auto dirty = wordAt(0x14), flags = wordAt(0x2ABC);
+    setWord(0x14, dirty | 0x20000);
+    setWord(0x2ABC, flags | 0x4000);
+    draw(2);
+    setWord(0x14, dirty);
+    setWord(0x2ABC, flags);
+    draw(3);
+    // A frame ends between repeats: the first root of the next frame renews the record through the chain, and
+    // the repeats after it are the lane's again.
+    rig.dispatcher->CloseFrame();
+    draw(3);
+
+    // What the lane's remembered queries read changes between draws, class by class, and frames close between
+    // the repeats. A change of what a query reads is followed by a root that asks again and repeats that replay;
+    // one of anything else is followed by replays. Every draw equals the chain's.
+    const std::uint64_t texture = kTexture[1] & 0x1FFFF000U;
+    const auto          write   = [&](std::size_t offset)
+    {
+        auto& region = rig.memory.At(kVertices, true);
+        region.bytes[offset] ^= 0x10;
+        rig.wiring->mirrors.Written(kVertices, kVertices + region.bytes.size());
+    };
+    // A texture locked and unlocked, in the surface registry and in the mirror registry.
+    {
+        ResolveSurfaceLockRanges ranges{};
+        ranges[0] = { texture, texture + 0x1000 };
+        rig.surfaces->Locked(0x40ABC000, ranges, true);
+        drawAfter("surface texture lock", 2);
+        rig.surfaces->Unlocked(0x40ABC000);
+        drawAfter("surface texture unlock", 2);
+        for (const auto& [key, header] : rig.wiring->headers)
+            rig.wiring->mirrors.Locked(std::get<0>(key), header);
+        drawAfter("mirror texture lock", 2);
+        for (const auto& [key, header] : rig.wiring->headers)
+            rig.wiring->mirrors.Unlocked(header);
+        drawAfter("mirror texture unlock", 2);
+    }
+    // A mirrored buffer the guest wrote, and written back.
+    write(3);
+    drawAfter("mirrored write", 3);
+    write(3);
+    drawAfter("mirrored write back", 3);
+    rig.dispatcher->CloseFrame();
+    drawAfter("frame closed after the write back", 3);
+    // Every buffer released with the device, which the next binds register again.
+    rig.wiring->mirrors.ReleasedAll();
+    drawAfter("buffers released", 3);
+    // A resolve to the sampled texture: pending, committed and admitted, landed, then overwritten by the guest.
+    rig.surfaces->Record(hookResolve(901, true));
+    drawAfter("resolve recorded", 2);
+    rig.surfaces->CommitTiles();
+    rig.surfaces->Admit(901, hookResolveImage(901));
+    drawAfter("resolve committed and admitted", 3);
+    rig.dispatcher->CloseFrame();
+    drawAfter("frame closed over the admitted resolve", 3);
+    rig.surfaces->Landed(901);
+    drawAfter("resolve landed", 2);
+    rig.surfaces->Overwritten(texture, texture + 0x1000);
+    drawAfter("resolve overwritten", 3);
+    // A frame closes with a resolve recorded: the first taken root of the new frame is also the first to find
+    // the registry changed.
+    rig.dispatcher->CloseFrame();
+    rig.surfaces->Record(hookResolve(902, true));
+    drawAfter("frame closed over a resolve recorded", 3);
+    rig.surfaces->Overwritten(texture, texture + 0x1000);
+    drawAfter("resolve recorded over, again", 3);
+    // The render target resized under the draws, and restored.
+    {
+        auto& surface = rig.memory.At(kSurface, false).bytes;
+        surface[0x24 + 3] ^= 0x08;
+        drawAfter("target resized", 3);
+        surface[0x24 + 3] ^= 0x08;
+        drawAfter("target restored", 3);
+    }
+    // A shader object created: the journal's epoch moves.
+    AdvanceGuestShaderEpoch();
+    drawAfter("shader epoch advanced", 3);
+    rig.dispatcher->CloseFrame();
+    drawAfter("frame closed after the shader epoch", 3);
+    // A resolve to another surface once each frame, between the repeats: the registry changes every frame, and
+    // what the sampled slot's query reads does not.
+    for (std::uint64_t frame = 0; frame < 2; ++frame)
+    {
+        rig.surfaces->Record(unrelatedResolve(910 + frame));
+        rig.surfaces->Admit(910 + frame, unrelatedResolveImage(910 + frame));
+        rig.dispatcher->CloseFrame();
+        drawAfter(frame ? "unrelated resolve again" : "unrelated resolve", 3);
+        rig.surfaces->Overwritten(kUnrelatedBase, kUnrelatedBase + 0x1000);
+        drawAfter(frame ? "unrelated resolve overwritten again" : "unrelated resolve overwritten", 2);
+    }
+    // The fast table emptied with the fast path off, and filled again.
+    SetSceneCorpusDrawMemo(true, 0, false, false, 0, true);
+    drawAfter("fast table emptied", 2);
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    drawAfter("fast table refilled", 4);
+    // The frame closes.
+    rig.dispatcher->CloseFrame();
+    draw(4);
+    counts = SnapshotSceneLaneCounts();
+    for (std::size_t i = 0; i < counts.epochBumps.size(); ++i)
+        counts.epochBumps[i] -= started.epochBumps[i];
+    PublishSceneLane(*rig.dispatcher, nullptr);
+    return steps;
+}
+
+// The consume options the hook's roots run under in these sequences: the whole consume, dirty clear included.
+struct HookConsumeOptions
+{
+    std::array<bool, 3> saved{ REXCVAR_GET(native_consume_indexed_buffer), REXCVAR_GET(native_consume_indexed_buffer_tiled), REXCVAR_GET(native_consume_indexed_buffer_dirty) };
+
+    HookConsumeOptions()
+    {
+        REXCVAR_SET(native_consume_indexed_buffer, true);
+        REXCVAR_SET(native_consume_indexed_buffer_tiled, true);
+        REXCVAR_SET(native_consume_indexed_buffer_dirty, true);
+        ringStubsActive.store(true);
+        ringStubsValidatedDevice.store(kG);
+    }
+
+    ~HookConsumeOptions()
+    {
+        REXCVAR_SET(native_consume_indexed_buffer, saved[0]);
+        REXCVAR_SET(native_consume_indexed_buffer_tiled, saved[1]);
+        REXCVAR_SET(native_consume_indexed_buffer_dirty, saved[2]);
+        ringStubsActive.store(false);
+        ringStubsValidatedDevice.store(0);
+    }
+
+    HookConsumeOptions(const HookConsumeOptions&)            = delete;
+    HookConsumeOptions& operator=(const HookConsumeOptions&) = delete;
+};
+
+// The real hook with the lane off and on, over a sequence of the same scene draw: every draw leaves the guest
+// the same memory and registers, the ledger the same records, the worker the same recipes and the table the
+// same counts, and the lane takes the repeats.
+void packSceneLaneHook()
+{
+    const HookConsumeOptions options;
+
+    for (const bool strict : { false, true })
+    {
+        SceneLaneCounts        off, on, epoch;
+        std::vector<HookProbe> probes;
+        // What each run counted of the delta chain, with the lane's own counts and a digest of every draw's text.
+        using Chain            = decltype(NativeDrawHitChainSnapshot());
+        const auto fingerprint = [](const SceneLaneCounts& counts, const Chain& chainBefore, const std::vector<std::string>& steps)
+        {
+            const auto  chainAfter = NativeDrawHitChainSnapshot();
+            std::string text       = std::format("taken={} consumed={} refused={} dropped={} fast={} target={}/{}", counts.taken, counts.consumed, counts.refused, counts.tailDropped, counts.epochFast, counts.targetFast, counts.targetSlow);
+            for (const auto* list : { &counts.memoApplied, &counts.memoDeclined })
+            {
+                text += " memo";
+                for (const auto count : *list)
+                    text += std::format(",{}", count);
+            }
+            for (const auto* list : { &counts.epochSlow, &counts.epochSlowNewFrame })
+            {
+                text += " slow";
+                for (const auto count : *list)
+                    text += std::format(",{}", count);
+            }
+            text += " moved";
+            for (const auto count : counts.epochMovedBy)
+                text += std::format(",{}", count);
+            text += " chain";
+            for (std::size_t i = 0; i < chainAfter.size(); ++i)
+                text += std::format(",{}", chainAfter[i] - chainBefore[i]);
+            std::uint64_t digest = 0xCBF29CE484222325ULL;
+            for (const auto& step : steps)
+                for (const auto byte : step)
+                    digest = (digest ^ static_cast<std::uint8_t>(byte)) * 0x100000001B3ULL;
+            return std::format("{} draws={:016x}", text, digest);
+        };
+        const auto chainStart = NativeDrawHitChainSnapshot();
+        const auto chain      = runHookSequence(false, false, strict, off);
+        const auto chainText  = fingerprint(off, chainStart, chain);
+        const auto laneStart  = NativeDrawHitChainSnapshot();
+        const auto lane       = runHookSequence(true, false, strict, on);
+        const auto laneText   = fingerprint(on, laneStart, lane);
+        const auto gatedStart = NativeDrawHitChainSnapshot();
+        const auto gated      = runHookSequence(true, true, strict, epoch, &probes);
+        const auto gatedText  = fingerprint(epoch, gatedStart, gated);
+        // No guest write races a query in this sequence: its draws, the lane's memos and the chain's counts are the
+        // recorded ones, which proving a hit's key again after its queries must not move.
+        const char* const draws = strict ? "a87ab80dfe8e4714" : "9895aaf21bddb147";
+        UNSCOPED_INFO(std::format("strict {}: the chain run is the recorded run\n  {}", strict, chainText));
+        REQUIRE(chainText == std::format("taken=0 consumed=0 refused=0 dropped=0 fast=0 target=0/0 memo,0,0,0 memo,0,0,0 slow,0,0,0,0,0,0,0 slow,0,0,0,0,0,0,0 moved,0,0,0,0,0 chain,10,76,0,0,0,10,0 draws={}", draws));
+        UNSCOPED_INFO(std::format("strict {}: the lane run is the recorded run\n  {}", strict, laneText));
+        REQUIRE(laneText == std::format("taken=73 consumed=69 refused=4 dropped=0 fast=0 target=97/4 memo,0,0,0 memo,73,0,101 slow,0,0,0,0,0,0,0 slow,0,0,0,0,0,0,0 moved,0,0,0,0,0 chain,10,76,0,0,0,10,0 draws={}", draws));
+        UNSCOPED_INFO(std::format("strict {}: the epoch run is the recorded run\n  {}", strict, gatedText));
+        REQUIRE(gatedText == std::format("taken=73 consumed=69 refused=4 dropped=0 fast=56 target=97/4 memo,0,0,0 memo,73,0,101 slow,0,0,6,4,7,0,0 slow,0,0,0,1,1,0,0 moved,0,3,0,0,1 chain,10,76,0,0,0,10,0 draws={}", draws));
+        // The same sequences with native_shadow_race_probe on are the recorded ones too, and the probe finds no
+        // change in them: every slotted capture was probed, and every draw came on the thread that first used the
+        // device.
+        {
+            const ShadowRaceProbing probing;
+            SceneLaneCounts         chainCounts, laneCounts;
+            const auto              chainProbeStart = NativeDrawHitChainSnapshot();
+            const auto              chainProbed     = runHookSequence(false, false, strict, chainCounts);
+            const auto              chainProbedText = fingerprint(chainCounts, chainProbeStart, chainProbed);
+            const auto              afterChain      = SnapshotShadowRaceCounts();
+            const auto              laneProbeStart  = NativeDrawHitChainSnapshot();
+            const auto              laneProbed      = runHookSequence(true, true, strict, laneCounts);
+            const auto              laneProbedText  = fingerprint(laneCounts, laneProbeStart, laneProbed);
+            const auto              afterLane       = SnapshotShadowRaceCounts();
+            UNSCOPED_INFO(std::format("strict {}: the chain run with the probe on is the recorded run\n  {}", strict, chainProbedText));
+            REQUIRE(chainProbedText == chainText);
+            UNSCOPED_INFO(std::format("strict {}: the epoch run with the probe on is the recorded run\n  {}", strict, laneProbedText));
+            REQUIRE(laneProbedText == gatedText);
+            UNSCOPED_INFO(std::format("strict {}: the chain's slotted captures were probed and nothing changed", strict));
+            REQUIRE((afterChain.probed > 0 && afterChain.draws[0] > 0 && afterChain.draws[1] == 0));
+            UNSCOPED_INFO(std::format("strict {}: the lane's slotted captures were probed and nothing changed", strict));
+            REQUIRE((afterLane.probed > afterChain.probed && afterLane.draws[1] > 0));
+            for (const auto& counts : { afterChain, afterLane })
+            {
+                for (const auto count : counts.changed)
+                    REQUIRE(count == 0);
+                REQUIRE((counts.otherThread[0] == 0 && counts.otherThread[1] == 0 && counts.devices == 1));
+            }
+        }
+        // Each probed root is counted once, as one decision, when the lane took it. The first root after a change
+        // never replays; where the entry stays established, it takes the full path for the moved epoch and the
+        // next replays again.
+        UNSCOPED_INFO("every probed root the lane took has one decision, and none is counted for a root it did not");
+        REQUIRE(probes.size() == 50);
+        for (std::size_t i = 0; i < probes.size(); ++i)
+        {
+            const auto& probe = probes[i];
+            UNSCOPED_INFO(std::format("strict {}: {}: taken={} fast={} moved={} other={}", strict, probe.name, probe.taken, probe.fast, probe.moved, probe.otherSlow));
+            REQUIRE(probe.fast + probe.moved + probe.otherSlow == probe.taken);
+        }
+        const auto probed = [&](const char* name)
+        {
+            const auto found = std::ranges::find_if(probes, [&](const HookProbe& probe)
+                                                    {
+                                                        return probe.name.starts_with(name);
+                                                    });
+            REQUIRE(found != probes.end());
+            return found;
+        };
+        {
+            const auto found = probed("resolve recorded");
+            UNSCOPED_INFO(std::format("strict {}: after a resolve recorded the next root asks again for the moved epoch, and the one after replays", strict));
+            REQUIRE((found[0].taken == 1 && found[0].moved == 1 && found[0].fast == 0 && found[1].fast == 1));
+        }
+        for (const char* quiet : { "surface texture lock", "surface texture unlock" })
+        {
+            const auto found = probed(quiet);
+            UNSCOPED_INFO(std::format("strict {}: after {} with no entry over the texture the epoch stands and the next root replays", strict, quiet));
+            REQUIRE((found[0].taken == 1 && found[0].moved == 0 && found[0].fast == 1 && found[1].fast == 1));
+        }
+        for (const char* closed : { "frame closed after the write back", "frame closed after the shader epoch" })
+        {
+            const auto found = probed(closed);
+            UNSCOPED_INFO(std::format("strict {}: after {} the chain renews the record and the next root replays what an earlier frame asked (taken {} {}, fast {} {}, moved {} {}, other {} {})", strict, closed, found[0].taken, found[1].taken, found[0].fast, found[1].fast, found[0].moved, found[1].moved, found[0].otherSlow, found[1].otherSlow));
+            REQUIRE((found[0].taken == 0 && found[1].taken == 1 && found[1].fast == 1));
+        }
+        {
+            // The entry's queries bind the admitted image, which reserves it: they are not remembered, so the root
+            // asks again whatever frame it is of.
+            const auto found = probed("frame closed over the admitted resolve");
+            UNSCOPED_INFO(std::format("strict {}: after a frame closed over an admitted resolve the chain renews the record and the next root is taken", strict));
+            REQUIRE((found[0].taken == 0 && found[1].taken == 1));
+        }
+        {
+            const auto found = probed("frame closed over a resolve recorded");
+            UNSCOPED_INFO(std::format("strict {}: a frame closed over a resolve recorded: the first taken root of the frame asks again for the changed registry", strict));
+            REQUIRE((found[0].taken == 0 && found[1].taken == 1 && found[1].moved == 1 && found[1].fast == 0));
+        }
+        for (const char* unrelated : { "unrelated resolve", "unrelated resolve again", "unrelated resolve overwritten", "unrelated resolve overwritten again" })
+        {
+            // The sampled slot's answer stands while another surface's entry is made, admitted and ended in
+            // every frame: the first taken root after each change replays, and so does the one after it.
+            const auto found = probed(unrelated);
+            UNSCOPED_INFO(std::format("strict {}: after {} the roots the lane takes replay (taken {} {}, fast {} {}, moved {} {}, other {} {})", strict, unrelated, found[0].taken, found[1].taken, found[0].fast, found[1].fast, found[0].moved, found[1].moved, found[0].otherSlow, found[1].otherSlow));
+            REQUIRE((found[0].moved == 0 && found[1].moved == 0 && found[1].taken == 1 && found[1].fast == 1 && found[0].fast == found[0].taken));
+        }
+        UNSCOPED_INFO(std::format("all three runs drew the same number of draws (strict {})", strict));
+        REQUIRE((chain.size() == 102 && lane.size() == chain.size() && gated.size() == chain.size()));
+        for (std::size_t i = 0; i < chain.size(); ++i)
+        {
+            UNSCOPED_INFO(std::format("strict {}: draw {} with the lane on equals the draw without it:\n  off: {}\n  on:  {}", strict, i, chain[i], lane[i]));
+            REQUIRE(chain[i] == lane[i]);
+            UNSCOPED_INFO(std::format("strict {}: draw {} with the lane and the epoch on equals the draw without them:\n  off:   {}\n  epoch: {}", strict, i, chain[i], gated[i]));
+            REQUIRE(chain[i] == gated[i]);
+        }
+        UNSCOPED_INFO("the option off never offers a root to the lane");
+        REQUIRE((off.tried == 0 && off.taken == 0));
+        UNSCOPED_INFO("the lane took repeats of the established draw: " + FormatSceneLaneCounts(on));
+        REQUIRE((on.taken >= 6 && on.tailDropped == 0));
+        UNSCOPED_INFO("the hook's consume ended lane roots both ways, consuming the plain repeats and refusing the rest");
+        REQUIRE((on.consumed >= 4 && on.refused >= 4 && on.consumed + on.refused == on.taken));
+        UNSCOPED_INFO("without the epoch option no root takes an epoch decision, and the lane's target decode is counted");
+        std::uint64_t slowOff = 0;
+        for (const auto count : on.epochSlow)
+            slowOff += count;
+        REQUIRE((on.epochFast == 0 && slowOff == 0 && on.targetFast >= on.taken && on.targetFast + on.targetSlow >= on.taken));
+        UNSCOPED_INFO("with the epoch option the lane takes the repeats the same, replays checks and queries, and runs them again after each class of change: " + FormatSceneLaneCounts(epoch));
+        std::uint64_t slow = 0;
+        for (const auto count : epoch.epochSlow)
+            slow += count;
+        const auto bumped = [&](SceneInputSource source)
+        {
+            return epoch.epochBumps[static_cast<std::size_t>(source)];
+        };
+        REQUIRE((epoch.taken >= on.taken && epoch.tailDropped == 0 && epoch.epochFast >= 6 && epoch.epochFast + slow >= epoch.taken));
+        REQUIRE((epoch.epochSlow[static_cast<std::size_t>(SceneLaneEpochFate::First)] > 0 && epoch.epochSlow[static_cast<std::size_t>(SceneLaneEpochFate::Moved)] > 0));
+        UNSCOPED_INFO("a root slow after a frame close and a registry change is counted as both: " + FormatSceneLaneCounts(epoch));
+        REQUIRE((epoch.epochSlowNewFrame[static_cast<std::size_t>(SceneLaneEpochFate::Moved)] >= 1 && epoch.epochMovedBy[static_cast<std::size_t>(SceneLaneMovedBy::Surface)] >= 1));
+        const auto text = FormatSceneLaneCounts(epoch);
+        UNSCOPED_INFO("the timing line carries both counts: " + text);
+        REQUIRE((text.find(" epoch_slow_epoch_moved_newframe=") != std::string::npos && text.find(" epoch_moved_by_surface=") != std::string::npos && text.find(" epoch_moved_by_collision=") != std::string::npos &&
+                 text.find(" epoch_moved_by_device=") != std::string::npos && text.find(" epoch_moved_by_busy=") != std::string::npos));
+        UNSCOPED_INFO("no surface of the sequence shares a bucket with the sampled one: " + text);
+        REQUIRE(epoch.epochMovedBy[static_cast<std::size_t>(SceneLaneMovedBy::Collision)] == 0);
+        UNSCOPED_INFO("the sequence's changes moved the epoch from the registries, the shader epoch and the table");
+        REQUIRE((bumped(SceneInputSource::Mirror) > 0 && bumped(SceneInputSource::Surface) > 0 && bumped(SceneInputSource::Shader) > 0 && bumped(SceneInputSource::Table) > 0 && bumped(SceneInputSource::Device) > 0));
+        std::size_t firstFailure = chain.size();
+        for (std::size_t i = 0; i < chain.size() && firstFailure == chain.size(); ++i)
+            if (chain[i].find(" failures=0 ") == std::string::npos)
+                firstFailure = i;
+        std::cout << std::format("scene lane hook sequence strict={}: first failure at draw {} of {}\n", strict, firstFailure, chain.size());
+    }
+    std::cout << "Scene lane: the real hook over a sequence of scene draws, plain, refused, missed and nested, leaves the same guest memory, stores, hits, ledger records, recipes and counts with the lane on, in strict and skip modes\n";
+}
+
+// native_shadow_race_probe's draw counts: the first thread to arrive for a device owns it, a draw on another
+// thread is counted by its hook, and the line's fields name the counts only with the option on.
+void packShadowRaceOwners()
+{
+    {
+        ResetShadowRaceProbe();
+        UNSCOPED_INFO("with the option off the line carries nothing");
+        REQUIRE(FormatShadowRaceCounts(SnapshotShadowRaceCounts()).empty());
+    }
+    const ShadowRaceProbing probing;
+    NoteShadowRaceDraw(kG, ShadowRaceHook::Chain);
+    NoteShadowRaceDraw(kG, ShadowRaceHook::Lane);
+    NoteShadowRaceDraw(kG + 0x10000, ShadowRaceHook::Chain);
+    {
+        const auto counts = SnapshotShadowRaceCounts();
+        UNSCOPED_INFO("draws of the thread that first used a device are its own");
+        REQUIRE((counts.draws[0] == 2 && counts.draws[1] == 1 && counts.otherThread[0] == 0 && counts.otherThread[1] == 0 && counts.devices == 2));
+    }
+    std::thread other(
+        []
+        {
+            NoteShadowRaceDraw(kG, ShadowRaceHook::Lane);
+            NoteShadowRaceDraw(kG, ShadowRaceHook::Chain);
+            NoteShadowRaceDraw(kG + 0x20000, ShadowRaceHook::Chain);
+        });
+    other.join();
+    const auto counts = SnapshotShadowRaceCounts();
+    UNSCOPED_INFO("a draw of another thread is counted by the hook it arrived at, and a new device is that thread's");
+    REQUIRE((counts.draws[0] == 4 && counts.draws[1] == 2 && counts.otherThread[0] == 1 && counts.otherThread[1] == 1 && counts.devices == 3));
+    const auto text = FormatShadowRaceCounts(counts);
+    UNSCOPED_INFO("the line names every class and hook: " + text);
+    REQUIRE((text.find(" shadow_race_probed=0") == 0 && text.find(" shadow_race_constants=0") != std::string::npos && text.find(" shadow_race_masks=0") != std::string::npos && text.find(" shadow_race_clip=0") != std::string::npos &&
+             text.find(" shadow_race_key=0") != std::string::npos && text.find(" shadow_race_fetch=0") != std::string::npos && text.find(" shadow_race_header=0") != std::string::npos && text.find(" shadow_race_other_thread_chain=1") != std::string::npos &&
+             text.find(" shadow_race_other_thread_lane=1") != std::string::npos));
+    std::cout << "Scene shadow race probe: draws on a thread other than a device's first are counted by hook, and the line carries the counts only with the option on\n";
+}
+
+// The lane's begin per plain repeat of the scene draw through the hook, by stage, over this rig's fakes: what
+// each root costs here, which the guest memory's heap queries and the registry's locks do not make up. Run by
+// name; it asserts nothing but that the lane took the repeats.
+void benchSceneLane()
+{
+    const std::array<bool, 3> saved{ REXCVAR_GET(native_consume_indexed_buffer), REXCVAR_GET(native_consume_indexed_buffer_tiled), REXCVAR_GET(native_consume_indexed_buffer_dirty) };
+    REXCVAR_SET(native_consume_indexed_buffer, true);
+    REXCVAR_SET(native_consume_indexed_buffer_tiled, true);
+    REXCVAR_SET(native_consume_indexed_buffer_dirty, true);
+    ringStubsActive.store(true);
+    ringStubsValidatedDevice.store(kG);
+    constexpr unsigned kDraws = 1 << 15;
+    for (const bool lane : { false, true })
+    {
+        HookRig                                      rig(false);
+        rerevved::tests::guest_imports::ScopedImport original(0x826A39F8, [&](std::uint32_t, PPCContext& ctx, std::uint8_t*)
+                                                              {
+                                                                  ++rig.originals;
+                                                                  ctx.r3.u64 += 1;
+                                                              });
+        ResetSceneLaneCounts();
+        if (lane)
+            PublishSceneLane(*rig.dispatcher, &*rig.parts);
+        {
+            const GuestWordReader reader = [&](std::uint32_t address, std::uint32_t& out)
+            {
+                return rig.guest.Read(address, out);
+            };
+            for (const auto& call : { std::array<std::uint32_t, 8>{ kG, 0x3F, 0, 0, 0, 1280, 720, kSurface }, std::array<std::uint32_t, 8>{ kG, 0x30, kGuestDepthOnlyClearIndex, 0, 0, 1280, 720, 0 } })
+            {
+                GuestClear  clear;
+                std::string detail, error;
+                if (ReadGuestClear(reader, call, HookMemory::kStack, 1.0, clear, &detail))
+                    (void)rig.assembler->Clear(clear, error);
+            }
+        }
+        std::size_t finishedSeen = 0, observedSeen = 0, hitsSeen = 0;
+        for (int i = 0; i < 6; ++i)
+            (void)rig.draw(finishedSeen, observedSeen, hitsSeen);
+        ResetSceneLaneCounts();
+        PPCContext ctx{};
+        ctx.r1.u64  = HookMemory::kStack;
+        ctx.r13.u64 = HookMemory::kPcr;
+        std::vector<std::uint8_t> flat(64);
+        const auto                started = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < kDraws; ++i)
+        {
+            ctx.r3.u64 = kG;
+            ctx.r4.u64 = 4;
+            ctx.r7.u64 = kIndexCount;
+            ctx.lr     = kSceneMeshDrawCaller;
+            sub_826A39F8(ctx, flat.data());
+            if (i % 64 == 63)
+                DrainNativeDraws();
+            rig.guest.stores.clear();
+        }
+        DrainNativeDraws();
+        const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+        const auto counts      = SnapshotSceneLaneCounts();
+        std::cout << std::format("scene lane bench lane={}: {} ns per draw through the hook; {}\n", lane, nanoseconds / kDraws, FormatSceneLaneCounts(counts));
+        if (lane)
+        {
+            UNSCOPED_INFO("the lane took the repeats: " + FormatSceneLaneCounts(counts));
+            REQUIRE(counts.taken > kDraws / 2);
+            if (counts.samples)
+                std::cout << std::format("scene lane bench: begin {} ns per sampled root\n", counts.totalNanoseconds / counts.samples);
+        }
+        PublishSceneLane(*rig.dispatcher, nullptr);
+    }
+    REXCVAR_SET(native_consume_indexed_buffer, saved[0]);
+    REXCVAR_SET(native_consume_indexed_buffer_tiled, saved[1]);
+    REXCVAR_SET(native_consume_indexed_buffer_dirty, saved[2]);
+    ringStubsActive.store(false);
+    ringStubsValidatedDevice.store(0);
+}
+
+// A hit staged in a chain holds only the groups its masks name and finishes as the full capture
+// of the same shadow does; a verify sample counts what the masks missed; a hit out of sequence
+// fails its draw; with no chain the block is the full copy.
+void packHitConstantDelta()
+{
+    constexpr std::size_t kPlane = kNativeGameplayUserClipPlaneOffset;
+    std::uint32_t         seed   = 0xC0FFEE11;
+    const auto            next   = [&]
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    using Count          = NativeDrawHitChainCount;
+    const auto     me    = std::this_thread::get_id();
+    constexpr auto g     = 0x1000U;
+    const auto     kinds = [](const std::vector<HitBlock>& blocks)
+    {
+        std::string out;
+        for (const auto& block : blocks)
+            out += block.kind == HitConstantKind::Full ? 'k' : block.kind == HitConstantKind::Delta ? 'd'
+                                                                                                    : 'v';
+        return out;
+    };
+
+    struct Setup
+    {
+        std::shared_ptr<NativeDrawReplayRecipe>              native = std::make_shared<NativeDrawReplayRecipe>();
+        std::shared_ptr<HitPlan>                             plan   = std::make_shared<HitPlan>();
+        std::array<std::optional<NativeResolvedTexture>, 32> answers;
+    };
+
+    const auto setup = [&](bool clipped, bool literals)
+    {
+        Setup out;
+        out.native->userClipPlane = clipped;
+        out.native->sharedConstants.assign(kPlane + 64, 0xAB);
+        out.plan->native   = out.native;
+        out.plan->resolved = { { 4, 2 }, { 9, 0 } };
+        out.plan->detail   = "synthetic hit";
+        if (literals)
+        {
+            out.plan->vertexRegisters = { { 0x4000, 0x11223344 }, { 0x43FF, 0x55667788 } };
+            out.plan->pixelRegisters  = { { 0x4400, 0x99AABBCC }, { 0x4405, 1 }, { 0x47FF, 7 } };
+        }
+        out.answers[4].emplace().frameTextureId = 100;
+        out.answers[9].emplace().frameTextureId = 200;
+        return out;
+    };
+    // The guest's pending masks sit big-endian at the top of the shadow; a capture reads them again.
+    const auto setMasks = [](std::vector<std::uint8_t>& shadow, HitDeltaMasks masks)
+    {
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            shadow[i]     = static_cast<std::uint8_t>(masks.vertex >> (56 - 8 * i));
+            shadow[8 + i] = static_cast<std::uint8_t>(masks.pixel >> (56 - 8 * i));
+        }
+    };
+    const auto noMasks = [&](std::vector<std::uint8_t>& shadow)
+    {
+        setMasks(shadow, {});
+    };
+    // Changes `count` groups of the shadow's constants and returns the masks naming them.
+    const auto change = [&](std::vector<std::uint8_t>& shadow, std::size_t count)
+    {
+        HitDeltaMasks masks;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const bool        vertex = next() % 2 == 0;
+            const std::size_t group  = next() % (vertex ? kHitDeltaVertexGroups : kHitDeltaPixelGroups);
+            const std::size_t at     = kSceneFloatConstantWords.begin + (vertex ? 0 : kHitDeltaVertexGroups * 64) + group * 64;
+            for (std::size_t b = 0; b < 64; ++b)
+                shadow[at + b] = static_cast<std::uint8_t>(next());
+            (vertex ? masks.vertex : masks.pixel) |= std::uint64_t{ 1 } << (63 - group);
+        }
+        return masks;
+    };
+    const auto sameAsFull = [&](const Setup& s, const HitBlock& block, HitDeltaState* state, const std::vector<std::uint8_t>& shadow, const char* what)
+    {
+        NativeDrawReplayRecipe got, want;
+        std::string            gotDetail, wantDetail;
+        FinishHit(block, got, gotDetail, state);
+        FinishHit(CaptureHit(s.plan, shadow, s.answers), want, wantDetail);
+        const char* difference = NativeRecipeDifference(got, want);
+        UNSCOPED_INFO(std::string(what) + ": " + (difference ? difference : ""));
+        REQUIRE((!difference && gotDetail == wantDetail && got.vertexConstants == want.vertexConstants && got.pixelConstants == want.pixelConstants && got.sharedConstants == want.sharedConstants));
+    };
+
+    // A keyframe then deltas, finished from the chain, equal full captures of the same shadows.
+    for (const bool clipped : { false, true })
+        for (const bool literals : { false, true })
+        {
+            const auto    s = setup(clipped, literals);
+            HitDeltaState state;
+            state.producer.Enable(0);
+            std::vector<std::uint8_t> shadow(0x3500);
+            for (auto& value : shadow)
+                value = static_cast<std::uint8_t>(next());
+            noMasks(shadow);
+            std::vector<HitBlock> blocks;
+            const auto            before = NativeDrawHitChainSnapshot();
+            std::uint64_t         groups = 0;
+            for (std::size_t step = 0; step < 14; ++step)
+            {
+                HitDeltaMasks masks;
+                if (step == 7)
+                {
+                    // Every vertex group: past the threshold.
+                    for (std::size_t b = 0; b < kHitDeltaVertexGroups * 64; ++b)
+                        shadow[kSceneFloatConstantWords.begin + b] = static_cast<std::uint8_t>(next());
+                    masks.vertex = ~std::uint64_t{ 0 };
+                }
+                else if (step)
+                    masks = change(shadow, step % 5);
+                // The clip plane is held whole by every hit.
+                if (clipped && step)
+                    for (std::size_t b = 0; b < 16; ++b)
+                        shadow[kSceneClipPlaneWords.begin + b] ^= static_cast<std::uint8_t>(step);
+                state.producer.NoteRoot(me, g, &masks);
+                blocks.emplace_back();
+                CaptureHit(s.plan, shadow, s.answers, blocks.back(), &state.producer, g);
+                const auto& block = blocks.back();
+                REQUIRE(block.seq == step + 1);
+                if (block.kind == HitConstantKind::Delta)
+                {
+                    // Only the named groups, in mask order, at the front of the block.
+                    std::array<std::uint8_t, kHitDeltaImageBytes> packed{};
+                    const auto                                    written = PackHitDelta(HitConstantView(std::span<const std::uint8_t>(shadow).subspan(kSceneFloatConstantWords.begin, kHitConstantBytes)), block.masks, packed);
+                    REQUIRE((written < kHitConstantBytes / 2 + 1 && std::memcmp(block.constants.data(), packed.data(), written) == 0));
+                    groups += HitDeltaGroups(block.masks);
+                }
+                sameAsFull(s, block, &state, shadow, "a chained hit is the full capture's recipe");
+            }
+            const auto after = NativeDrawHitChainSnapshot();
+            const auto kind  = kinds(blocks);
+            UNSCOPED_INFO("block kinds: " + kind);
+            // The first hit and the one past the threshold are keyframes.
+            REQUIRE(kind == "kddddddkdddddd");
+            REQUIRE((after[std::size_t(Count::Keyframe)] - before[std::size_t(Count::Keyframe)] == 2 && after[std::size_t(Count::Delta)] - before[std::size_t(Count::Delta)] == 12 &&
+                     after[std::size_t(Count::DeltaGroup)] - before[std::size_t(Count::DeltaGroup)] == groups && after[std::size_t(Count::SeqError)] == before[std::size_t(Count::SeqError)]));
+        }
+
+    // A verify sample forms its delta from the chain, counts a change the masks missed, and the next hit is right.
+    {
+        const auto    s = setup(true, true);
+        HitDeltaState state;
+        state.producer.Enable(2);
+        std::vector<std::uint8_t> shadow(0x3500);
+        for (auto& value : shadow)
+            value = static_cast<std::uint8_t>(next());
+        noMasks(shadow);
+        std::vector<HitBlock> blocks;
+        const auto            before = NativeDrawHitChainSnapshot();
+        for (std::size_t step = 0; step < 5; ++step)
+        {
+            HitDeltaMasks masks = step ? change(shadow, 2) : HitDeltaMasks{};
+            // Step 2 is a sample that changed a group outside its masks.
+            if (step == 2)
+            {
+                std::size_t missed = 17;
+                while (masks.vertex >> (63 - missed) & 1)
+                    ++missed;
+                shadow[kSceneFloatConstantWords.begin + missed * 64 + 3] ^= 0x40;
+            }
+            state.producer.NoteRoot(me, g, &masks);
+            blocks.emplace_back();
+            CaptureHit(s.plan, shadow, s.answers, blocks.back(), &state.producer, g);
+            if (blocks.back().kind == HitConstantKind::Verify)
+            {
+                UNSCOPED_INFO("a sample holds the full bytes and its masks");
+                REQUIRE((blocks.back().masks == masks && std::memcmp(blocks.back().constants.data(), shadow.data() + kSceneFloatConstantWords.begin, kHitConstantBytes) == 0));
+            }
+            sameAsFull(s, blocks.back(), &state, shadow, "the picture uses the full bytes");
+        }
+        UNSCOPED_INFO("block kinds: " + kinds(blocks));
+        REQUIRE(kinds(blocks) == "kdvdv");
+        const auto after = NativeDrawHitChainSnapshot();
+        UNSCOPED_INFO("two samples were verified and the one with the missed change counted");
+        REQUIRE((after[std::size_t(Count::Verified)] - before[std::size_t(Count::Verified)] == 2 && after[std::size_t(Count::Mismatch)] - before[std::size_t(Count::Mismatch)] == 1));
+    }
+
+    // A hit that does not follow the chain fails its draw, is counted and ends the chain.
+    {
+        const auto    s = setup(false, true);
+        HitDeltaState state;
+        state.producer.Enable(0);
+        std::vector<std::uint8_t> shadow(0x3500);
+        for (auto& value : shadow)
+            value = static_cast<std::uint8_t>(next());
+        noMasks(shadow);
+        const auto before = NativeDrawHitChainSnapshot();
+        const auto stage  = [&](bool deltaFirst)
+        {
+            HitDeltaMasks masks = deltaFirst ? change(shadow, 3) : HitDeltaMasks{};
+            state.producer.NoteRoot(me, g, &masks);
+            HitBlock block;
+            CaptureHit(s.plan, shadow, s.answers, block, &state.producer, g);
+            return block;
+        };
+        sameAsFull(s, stage(false), &state, shadow, "the keyframe");
+        const auto dropped = stage(true);
+        const auto late    = stage(true);
+        REQUIRE((dropped.kind == HitConstantKind::Delta && late.kind == HitConstantKind::Delta));
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        UNSCOPED_INFO("a delta whose predecessor never finished fails its draw");
+        REQUIRE_THROWS_AS(FinishHit(late, recipe, detail, &state), std::runtime_error);
+        UNSCOPED_INFO("a chained block with no chain fails the same way");
+        REQUIRE_THROWS_AS(FinishHit(late, recipe, detail, nullptr), std::runtime_error);
+        const auto after = NativeDrawHitChainSnapshot();
+        REQUIRE(after[std::size_t(Count::SeqError)] - before[std::size_t(Count::SeqError)] == 1);
+        REQUIRE(after[std::size_t(Count::Break)] - before[std::size_t(Count::Break)] >= 1);
+        const auto recovered = stage(true);
+        UNSCOPED_INFO("the hit after a sequence error is a keyframe and finishes right");
+        REQUIRE(recovered.kind == HitConstantKind::Full);
+        sameAsFull(s, recovered, &state, shadow, "the keyframe after the error");
+        const auto following = stage(true);
+        REQUIRE(following.kind == HitConstantKind::Delta);
+        sameAsFull(s, following, &state, shadow, "the delta after it");
+    }
+
+    // The masks the shadow holds at capture join those the root read.
+    {
+        const auto    s = setup(false, false);
+        HitDeltaState state;
+        state.producer.Enable(0);
+        std::vector<std::uint8_t> shadow(0x3500);
+        for (auto& value : shadow)
+            value = static_cast<std::uint8_t>(next());
+        noMasks(shadow);
+        HitDeltaMasks none;
+        state.producer.NoteRoot(me, g, &none);
+        HitBlock first;
+        CaptureHit(s.plan, shadow, s.answers, first, &state.producer, g);
+        sameAsFull(s, first, &state, shadow, "the keyframe");
+        // The root read no mask for this group; the shadow's masks at capture name it.
+        const auto changed = change(shadow, 2);
+        setMasks(shadow, changed);
+        state.producer.NoteRoot(me, g, &none);
+        HitBlock second;
+        CaptureHit(s.plan, shadow, s.answers, second, &state.producer, g);
+        UNSCOPED_INFO("masks read at capture reach the delta");
+        REQUIRE((second.kind == HitConstantKind::Delta && second.masks == changed));
+        sameAsFull(s, second, &state, shadow, "a change named only by the capture's masks");
+    }
+
+    // With no chain a block is the full copy as before, and a pooled hit comes back cleared.
+    {
+        const auto    s = setup(true, false);
+        HitDeltaState state;
+        state.producer.Enable(0);
+        std::vector<std::uint8_t> shadow(0x3500);
+        for (auto& value : shadow)
+            value = static_cast<std::uint8_t>(next());
+        noMasks(shadow);
+        HitBlock block;
+        state.producer.NoteRoot(me, g, nullptr);
+        CaptureHit(s.plan, shadow, s.answers, block, &state.producer, g);
+        HitDeltaMasks small = change(shadow, 1);
+        state.producer.NoteRoot(me, g, &small);
+        CaptureHit(s.plan, shadow, s.answers, block, &state.producer, g);
+        REQUIRE((block.kind == HitConstantKind::Delta && block.seq == 2));
+        const auto before = NativeDrawHitChainSnapshot();
+        CaptureHit(s.plan, shadow, s.answers, block);
+        const auto after = NativeDrawHitChainSnapshot();
+        UNSCOPED_INFO("a capture with no producer is a full, unnumbered copy");
+        REQUIRE((block.kind == HitConstantKind::Full && block.seq == 0 && block.masks == HitDeltaMasks{} && after == before));
+        REQUIRE(std::memcmp(block.constants.data(), shadow.data() + kSceneFloatConstantWords.begin, kHitConstantBytes) == 0);
+        sameAsFull(s, block, nullptr, shadow, "an unchained block finishes with no chain");
+        const auto byValue = CaptureHit(s.plan, shadow, s.answers);
+        REQUIRE((byValue.kind == HitConstantKind::Full && byValue.seq == 0 && std::memcmp(byValue.constants.data(), block.constants.data(), kHitConstantBytes) == 0));
+
+        // A hit released with a chain's numbering and delta comes back from the pool unchained.
+        auto           pooled = AcquireNativeDrawHit();
+        NativeDrawHit* raw    = pooled.get();
+        HitDeltaMasks  one    = change(shadow, 1);
+        state.producer.NoteRoot(me, g, &one);
+        CaptureHit(s.plan, shadow, s.answers, pooled->block, &state.producer, g);
+        pooled->delta = &state;
+        REQUIRE((pooled->block.seq != 0 && pooled->block.kind == HitConstantKind::Delta));
+        ReleaseNativeDrawHit(std::move(pooled));
+        const auto again = AcquireNativeDrawHit();
+        UNSCOPED_INFO("the pooled hit is the one released, with no chain left on it");
+        REQUIRE((again.get() == raw && again->block.kind == HitConstantKind::Full && again->block.seq == 0 && !again->delta));
+
+        // Staging takes pooled hits several at a time and hands them out one a root: each root has its own hit,
+        // unchained, whether the pool had hits for it or not.
+        {
+            std::vector<std::unique_ptr<NativeDrawHit>> held;
+            for (int i = 0; i < 20; ++i)
+            {
+                auto& staged = StageNativeDrawHit();
+                UNSCOPED_INFO(std::format("staged hit {} is unchained", i));
+                REQUIRE((staged.block.kind == HitConstantKind::Full && staged.block.seq == 0 && !staged.delta));
+                PublishNativeDrawHit();
+                held.push_back(TakeNativeDrawHit());
+                REQUIRE(held.back());
+                for (std::size_t other = 0; other + 1 < held.size(); ++other)
+                    REQUIRE(held[other].get() != held.back().get());
+                UNSCOPED_INFO("the thread's slot is empty once its hit is taken");
+                REQUIRE(!PendingNativeDrawHit());
+            }
+            for (auto& hit : held)
+                ReleaseNativeDrawHit(std::move(hit));
+            UNSCOPED_INFO("a hit staged and discarded goes back to the pool and the next one is staged");
+            StageNativeDrawHit();
+            DiscardNativeDrawHit();
+            REQUIRE(!PendingNativeDrawHit());
+            auto& next = StageNativeDrawHit();
+            REQUIRE((next.block.kind == HitConstantKind::Full && next.block.seq == 0));
+            DiscardNativeDrawHit();
+        }
+    }
+    std::cout << "Scene hit constant delta: chained hits finish as full captures, a verify sample counts a missed change, a hit out of sequence fails its draw\n";
+}
+
+// A hit admitted from its plan in one copy (AdmitHit) holds the recipe FinishHit makes and the admission
+// the owned recipe gets, or that recipe raw when it fails validation: through a chain's keyframe and
+// deltas, literal records, a clip plane, resolved frame ids, and a hit out of sequence.
+void packHitDirectAdmit()
+{
+    constexpr std::size_t kPlane = kNativeGameplayUserClipPlaneOffset;
+    std::uint32_t         seed   = 0xD1EC7ADD;
+    const auto            next   = [&]
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    const auto     me = std::this_thread::get_id();
+    constexpr auto g  = 0x1000U;
+
+    // Valid: a recipe that validates once its frame ids are patched in. Invalid: one that never does.
+    // Unbound: a valid one whose plan patches no frame id, so its textures fail validation.
+    enum class Kind
+    {
+        Valid,
+        Invalid,
+        Unbound,
+    };
+
+    struct Setup
+    {
+        std::shared_ptr<NativeDrawReplayRecipe>              native = std::make_shared<NativeDrawReplayRecipe>();
+        std::shared_ptr<HitPlan>                             plan   = std::make_shared<HitPlan>();
+        std::array<std::optional<NativeResolvedTexture>, 32> answers;
+    };
+
+    const auto setup = [&](Kind kind, bool clipped, bool literals)
+    {
+        Setup out;
+        auto& native = *out.native;
+        if (kind != Kind::Invalid)
+        {
+            native.schemaVersion        = 2;
+            native.width                = 1280;
+            native.height               = 720;
+            native.sampleCount          = 4;
+            native.sampleMask           = 9;
+            native.vertexShaderHash     = 1;
+            native.pixelShaderHash      = 2;
+            native.vertexAttributeCount = 2;
+            native.vertexStrideBytes    = 32;
+            native.indexCount           = 3;
+            native.indices              = { 0, 1, 2 };
+            native.vertexShaderDxil.resize(4);
+            native.pixelShaderDxil.resize(4);
+            native.vertexData.resize(3 * 32);
+            native.viewport    = { 0, 0, 1280, 720, 0, 1 };
+            native.scissor     = { 0, 0, 1280, 720 };
+            native.textureMask = 3;
+            for (std::size_t slot = 0; slot < 2; ++slot)
+                native.textures[slot].width = native.textures[slot].height = 4;
+        }
+        native.userClipPlane = clipped;
+        native.sharedConstants.assign(kPlane + 64, 0xAB);
+        out.plan->native = out.native;
+        if (kind != Kind::Unbound)
+            out.plan->resolved = { { 4, 1 }, { 9, 0 } };
+        out.plan->detail = "synthetic hit";
+        if (literals)
+        {
+            out.plan->vertexRegisters = { { 0x4000, 0x11223344 }, { 0x43FF, 0x55667788 } };
+            out.plan->pixelRegisters  = { { 0x4400, 0x99AABBCC }, { 0x4405, 1 }, { 0x47FF, 7 } };
+        }
+        out.answers[4].emplace().frameTextureId = 100;
+        out.answers[9].emplace().frameTextureId = 200;
+        return out;
+    };
+    const auto randomShadow = [&]
+    {
+        std::vector<std::uint8_t> shadow(0x3500);
+        for (auto& value : shadow)
+            value = static_cast<std::uint8_t>(next());
+        // The guest's pending masks name nothing.
+        std::fill_n(shadow.begin(), 16, std::uint8_t{ 0 });
+        return shadow;
+    };
+    // Changes `count` groups of the shadow's constants and returns the masks naming them.
+    const auto change = [&](std::vector<std::uint8_t>& shadow, std::size_t count)
+    {
+        HitDeltaMasks masks;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const bool        vertex = next() % 2 == 0;
+            const std::size_t group  = next() % (vertex ? kHitDeltaVertexGroups : kHitDeltaPixelGroups);
+            const std::size_t at     = kSceneFloatConstantWords.begin + (vertex ? 0 : kHitDeltaVertexGroups * 64) + group * 64;
+            for (std::size_t b = 0; b < 64; ++b)
+                shadow[at + b] = static_cast<std::uint8_t>(next());
+            (vertex ? masks.vertex : masks.pixel) |= std::uint64_t{ 1 } << (63 - group);
+        }
+        return masks;
+    };
+    // `want` finishes through FinishHit and `got` through AdmitHit, each with its own copy of the chain.
+    const auto sameAdmitted = [&](Kind kind, const HitBlock& want, HitDeltaState* wantState, const HitBlock& got, HitDeltaState* gotState, const char* what)
+    {
+        NativeDrawReplayRecipe recipe;
+        std::string            detail, error;
+        FinishHit(want, recipe, detail, wantState);
+        const bool valid = ValidateNativeDrawReplayRecipe(recipe, error);
+        UNSCOPED_INFO(std::string(what) + ": the recipe validates only for a valid plan: " + error);
+        REQUIRE(valid == (kind == Kind::Valid));
+
+        std::shared_ptr<const NativeDrawReplayAdmission> admission;
+        std::shared_ptr<const NativeDrawReplayRecipe>    refused;
+        std::string                                      gotDetail, gotError;
+        REQUIRE(AdmitHit(got, gotDetail, gotState, admission, refused, gotError));
+        UNSCOPED_INFO(std::string(what) + ": an admission holds a valid recipe and a raw recipe an invalid one");
+        REQUIRE((bool(admission) == valid && bool(refused) == !valid && gotError == error));
+        const auto& direct     = admission ? admission->Recipe() : *refused;
+        const char* difference = NativeRecipeDifference(direct, recipe);
+        UNSCOPED_INFO(std::string(what) + ": " + (difference ? difference : ""));
+        REQUIRE((!difference && gotDetail == detail && direct.vertexConstants == recipe.vertexConstants && direct.pixelConstants == recipe.pixelConstants && direct.sharedConstants == recipe.sharedConstants));
+        if (!valid)
+            return;
+        // The admission is the one the owned recipe gets.
+        std::shared_ptr<const NativeDrawReplayAdmission> owned;
+        std::string                                      ownedError;
+        REQUIRE(TryAdmitNativeDrawReplayRecipe(recipe, owned, ownedError));
+        const auto& a = admission->Forecast();
+        const auto& b = owned->Forecast();
+        REQUIRE((admission->PipelineStateKey() == owned->PipelineStateKey() &&
+                 std::tie(a.occurrences, a.owners, a.cpuKeys, a.subresources, a.textures, a.legacyKeyCapacity) == std::tie(b.occurrences, b.owners, b.cpuKeys, b.subresources, b.textures, b.legacyKeyCapacity)));
+        const auto gotBindings = admission->TextureBindings();
+        const auto ownBindings = owned->TextureBindings();
+        REQUIRE((gotBindings.size() == 2 && ownBindings.size() == 2));
+        for (std::size_t i = 0; i < gotBindings.size(); ++i)
+        {
+            const auto& x = gotBindings[i];
+            const auto& y = ownBindings[i];
+            const auto& p = x.sampler;
+            const auto& q = y.sampler;
+            UNSCOPED_INFO(std::string(what) + ": texture binding " + std::to_string(i));
+            REQUIRE((x.source == y.source && x.layout == y.layout && x.textureVersion == y.textureVersion && x.frameTextureId == y.frameTextureId && x.swizzle == y.swizzle &&
+                     std::tie(p.minLinear, p.magLinear, p.mipLinear, p.anisotropy, p.address, p.border, p.minLod, p.maxLod, p.mipBias) ==
+                         std::tie(q.minLinear, q.magLinear, q.mipLinear, q.anisotropy, q.address, q.border, q.minLod, q.maxLod, q.mipBias)));
+        }
+        // The plan binds slot 4's answer to texture 1 and slot 9's to texture 0.
+        REQUIRE((gotBindings[0].source == NativeDrawReplayTextureSource::FrameTexture && gotBindings[0].frameTextureId == 200 && gotBindings[1].frameTextureId == 100));
+        std::string payloads;
+        REQUIRE(admission->ValidateSharedPayloads(payloads));
+    };
+
+    // A keyframe then deltas through two chains fed the same shadows.
+    for (const auto kind : { Kind::Valid, Kind::Invalid, Kind::Unbound })
+        for (const bool clipped : { false, true })
+            for (const bool literals : { false, true })
+            {
+                const auto    s = setup(kind, clipped, literals);
+                HitDeltaState finished, admitted;
+                finished.producer.Enable(0);
+                admitted.producer.Enable(0);
+                auto shadow = randomShadow();
+                for (std::size_t step = 0; step < 8; ++step)
+                {
+                    HitDeltaMasks masks;
+                    if (step == 5)
+                    {
+                        // Every vertex group: past the threshold, so a keyframe again.
+                        for (std::size_t b = 0; b < kHitDeltaVertexGroups * 64; ++b)
+                            shadow[kSceneFloatConstantWords.begin + b] = static_cast<std::uint8_t>(next());
+                        masks.vertex = ~std::uint64_t{ 0 };
+                    }
+                    else if (step)
+                        masks = change(shadow, step % 4);
+                    if (clipped && step)
+                        for (std::size_t b = 0; b < 16; ++b)
+                            shadow[kSceneClipPlaneWords.begin + b] ^= static_cast<std::uint8_t>(step);
+                    // The thread's root record follows one producer at a time.
+                    HitBlock want, got;
+                    finished.producer.NoteRoot(me, g, &masks);
+                    CaptureHit(s.plan, shadow, s.answers, want, &finished.producer, g);
+                    admitted.producer.NoteRoot(me, g, &masks);
+                    CaptureHit(s.plan, shadow, s.answers, got, &admitted.producer, g);
+                    REQUIRE((want.seq == step + 1 && got.seq == step + 1 && want.kind == got.kind));
+                    sameAdmitted(kind, want, &finished, got, &admitted, "a chained hit");
+                }
+            }
+
+    // With no chain the block is a full copy.
+    for (const auto kind : { Kind::Valid, Kind::Invalid, Kind::Unbound })
+    {
+        const auto s      = setup(kind, true, true);
+        const auto shadow = randomShadow();
+        const auto block  = CaptureHit(s.plan, shadow, s.answers);
+        REQUIRE(block.seq == 0);
+        sameAdmitted(kind, block, nullptr, block, nullptr, "an unchained hit");
+    }
+
+    // A hit out of sequence fails its draw as FinishHit's does, counts it, and leaves no admission.
+    {
+        const auto    s = setup(Kind::Valid, false, true);
+        HitDeltaState state;
+        state.producer.Enable(0);
+        auto       shadow = randomShadow();
+        const auto stage  = [&](bool deltaFirst)
+        {
+            HitDeltaMasks masks = deltaFirst ? change(shadow, 3) : HitDeltaMasks{};
+            state.producer.NoteRoot(me, g, &masks);
+            HitBlock block;
+            CaptureHit(s.plan, shadow, s.answers, block, &state.producer, g);
+            return block;
+        };
+        std::shared_ptr<const NativeDrawReplayAdmission> admission;
+        std::shared_ptr<const NativeDrawReplayRecipe>    refused;
+        std::string                                      detail, error;
+        REQUIRE_NOTHROW(AdmitHit(stage(false), detail, &state, admission, refused, error));
+        REQUIRE(bool(admission));
+        const auto dropped = stage(true);
+        const auto late    = stage(true);
+        REQUIRE((dropped.kind == HitConstantKind::Delta && late.kind == HitConstantKind::Delta));
+        const auto before = NativeDrawHitChainSnapshot();
+        UNSCOPED_INFO("a delta whose predecessor never finished fails its draw");
+        REQUIRE_THROWS_AS(AdmitHit(late, detail, &state, admission, refused, error), std::runtime_error);
+        UNSCOPED_INFO("a chained block with no chain fails the same way");
+        REQUIRE_THROWS_AS(AdmitHit(late, detail, nullptr, admission, refused, error), std::runtime_error);
+        const auto after = NativeDrawHitChainSnapshot();
+        REQUIRE(after[std::size_t(NativeDrawHitChainCount::SeqError)] - before[std::size_t(NativeDrawHitChainCount::SeqError)] == 1);
+        UNSCOPED_INFO("the hit after the error is a keyframe and admits as FinishHit finishes it");
+        const auto recovered = stage(true);
+        REQUIRE(recovered.kind == HitConstantKind::Full);
+        REQUIRE_NOTHROW(AdmitHit(recovered, detail, &state, admission, refused, error));
+        REQUIRE(bool(admission));
+    }
+    std::cout << "Scene hit direct admit: a hit admitted in one copy equals the finished recipe and its admission, or stays raw when it fails validation\n";
+}
+
+// A hit admitted from its plan's prepared parts (AdmitHitLean) holds what AdmitHit makes for the same hit, member by
+// member, through chains, interleaved plans, a plan whose recipe is replaced, a copied plan and a hit the parts do not
+// fit; the parts are published once, belong to their plan and are freed with it.
+void packHitLeanAdmit()
+{
+    constexpr std::size_t kPlane = kNativeGameplayUserClipPlaneOffset;
+    std::uint32_t         seed   = 0x1EA7ADD1;
+    const auto            next   = [&]
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    const auto     me = std::this_thread::get_id();
+    constexpr auto g  = 0x1000U;
+
+    // Plain: two bound frame textures. CpuSlot: a third bound slot with its own payload. Samplers: a sampler per slot.
+    // DirtyUnbound: a slot past the bound ones that holds a size, which the parts cannot reproduce.
+    enum class Shape
+    {
+        Plain,
+        CpuSlot,
+        Samplers,
+        DirtyUnbound,
+    };
+
+    struct Setup
+    {
+        std::shared_ptr<NativeDrawReplayRecipe>              native = std::make_shared<NativeDrawReplayRecipe>();
+        std::shared_ptr<HitPlan>                             plan   = std::make_shared<HitPlan>();
+        std::array<std::optional<NativeResolvedTexture>, 32> answers;
+    };
+
+    const auto setup = [&](Shape shape, bool clipped, bool literals, std::uint8_t variant)
+    {
+        Setup out;
+        auto& native                = *out.native;
+        native.schemaVersion        = 2;
+        native.width                = 1280;
+        native.height               = 720;
+        native.sampleCount          = 4;
+        native.sampleMask           = 9;
+        native.vertexShaderHash     = std::uint64_t{ 1 } + variant;
+        native.pixelShaderHash      = 2;
+        native.vertexAttributeCount = 2;
+        native.vertexStrideBytes    = 32;
+        native.indexCount           = 3;
+        native.indices              = { 0, 1, 2 };
+        native.vertexShaderDxil.resize(4);
+        native.pixelShaderDxil.resize(4);
+        native.vertexData.resize(3 * 32);
+        native.viewport        = { 0, 0, 1280, 720, 0, 1 };
+        native.scissor         = { 0, 0, 1280, 720 };
+        native.rasterizer.cull = static_cast<decltype(native.rasterizer.cull)>(variant % 3);
+        native.textureMask     = shape == Shape::CpuSlot ? 7 : 3;
+        for (std::size_t slot = 0; slot < (shape == Shape::CpuSlot ? 3U : 2U); ++slot)
+            native.textures[slot].width = native.textures[slot].height = 4;
+        if (shape == Shape::CpuSlot)
+        {
+            native.textures[2].bytes.assign(64, 0x5A);
+            native.textures[2].swizzle = { 2, 1, 0, 3 };
+        }
+        if (shape == Shape::Samplers)
+        {
+            native.samplers.resize(2);
+            native.samplers[1].minLinear  = true;
+            native.samplers[1].anisotropy = 2;
+            native.samplers[1].mipBias    = 0.5F;
+        }
+        if (shape == Shape::DirtyUnbound)
+            native.textures[5].width = native.textures[5].height = 4;
+        native.userClipPlane = clipped;
+        native.sharedConstants.assign(kPlane + 64, 0xAB);
+        out.plan->native   = out.native;
+        out.plan->resolved = { { 4, 1 }, { 9, 0 } };
+        out.plan->detail   = "synthetic hit";
+        if (literals)
+        {
+            out.plan->vertexRegisters = { { 0x4000, 0x11223344 }, { 0x43FF, 0x55667788 } };
+            out.plan->pixelRegisters  = { { 0x4400, 0x99AABBCC }, { 0x4405, 1 }, { 0x47FF, 7 } };
+        }
+        out.answers[4].emplace().frameTextureId = 100;
+        out.answers[9].emplace().frameTextureId = 200;
+        return out;
+    };
+    const auto randomShadow = [&]
+    {
+        std::vector<std::uint8_t> shadow(0x3500);
+        for (auto& value : shadow)
+            value = static_cast<std::uint8_t>(next());
+        std::fill_n(shadow.begin(), 16, std::uint8_t{ 0 });
+        return shadow;
+    };
+    // Changes `count` groups of the shadow's constants and returns the masks naming them.
+    const auto change = [&](std::vector<std::uint8_t>& shadow, std::size_t count)
+    {
+        HitDeltaMasks masks;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const bool        vertex = next() % 2 == 0;
+            const std::size_t group  = next() % (vertex ? kHitDeltaVertexGroups : kHitDeltaPixelGroups);
+            const std::size_t at     = kSceneFloatConstantWords.begin + (vertex ? 0 : kHitDeltaVertexGroups * 64) + group * 64;
+            for (std::size_t b = 0; b < 64; ++b)
+                shadow[at + b] = static_cast<std::uint8_t>(next());
+            (vertex ? masks.vertex : masks.pixel) |= std::uint64_t{ 1 } << (63 - group);
+        }
+        return masks;
+    };
+    // Every member of two admissions, through the public readers and through the difference helper.
+    const auto sameAdmission = [&](const NativeDrawReplayAdmission& want, const NativeDrawReplayAdmission& got, const std::string& what)
+    {
+        const char* difference = NativeRecipeDifference(got.Recipe(), want.Recipe());
+        UNSCOPED_INFO(what + ": recipe " + (difference ? difference : ""));
+        REQUIRE(!difference);
+        const auto& w = want.Recipe();
+        const auto& r = got.Recipe();
+        // Frame deduplication and byte accounting key on the owner of a shared payload, not its contents.
+        const auto sameOwner = [](const auto& x, const auto& y)
+        {
+            return x == y && !x.owner_before(y) && !y.owner_before(x);
+        };
+        UNSCOPED_INFO(what + ": shared payload owners");
+        REQUIRE((sameOwner(r.sharedVertexData, w.sharedVertexData) && sameOwner(r.sharedIndices, w.sharedIndices) && sameOwner(r.sharedVertexShaderDxil, w.sharedVertexShaderDxil) &&
+                 sameOwner(r.sharedPixelShaderDxil, w.sharedPixelShaderDxil) && sameOwner(r.shaderVersion, w.shaderVersion)));
+        for (std::size_t slot = 0; slot < r.textures.size(); ++slot)
+            REQUIRE((sameOwner(r.textures[slot].sharedBytes, w.textures[slot].sharedBytes) && sameOwner(r.textures[slot].textureVersion, w.textures[slot].textureVersion)));
+        UNSCOPED_INFO(what + ": constants and their capacities");
+        REQUIRE((r.vertexConstants == w.vertexConstants && r.pixelConstants == w.pixelConstants && r.sharedConstants == w.sharedConstants && r.vertexConstants.capacity() == w.vertexConstants.capacity() &&
+                 r.pixelConstants.capacity() == w.pixelConstants.capacity() && r.sharedConstants.capacity() == w.sharedConstants.capacity() && r.samplers.capacity() == w.samplers.capacity()));
+        const auto& a = want.Forecast();
+        const auto& b = got.Forecast();
+        UNSCOPED_INFO(what + ": key, forecast and accounting");
+        REQUIRE((want.PipelineStateKey() == got.PipelineStateKey() &&
+                 std::tie(a.occurrences, a.owners, a.cpuKeys, a.subresources, a.textures, a.legacyKeyCapacity) == std::tie(b.occurrences, b.owners, b.cpuKeys, b.subresources, b.textures, b.legacyKeyCapacity) &&
+                 want.ChargesEachOccurrence() == got.ChargesEachOccurrence() && want.MetadataBytes() == got.MetadataBytes() && want.TextureBindingCapacity() == got.TextureBindingCapacity()));
+        const auto wantBindings = want.TextureBindings();
+        const auto gotBindings  = got.TextureBindings();
+        REQUIRE(wantBindings.size() == gotBindings.size());
+        for (std::size_t i = 0; i < gotBindings.size(); ++i)
+        {
+            const auto& x = gotBindings[i];
+            const auto& y = wantBindings[i];
+            const auto& p = x.sampler;
+            const auto& q = y.sampler;
+            UNSCOPED_INFO(what + ": texture binding " + std::to_string(i));
+            REQUIRE((x.source == y.source && x.layout == y.layout && x.textureVersion == y.textureVersion && x.frameTextureId == y.frameTextureId && x.swizzle == y.swizzle &&
+                     std::tie(p.minLinear, p.magLinear, p.mipLinear, p.anisotropy, p.address, p.border, p.minLod, p.maxLod, p.mipBias) ==
+                         std::tie(q.minLinear, q.magLinear, q.mipLinear, q.anisotropy, q.address, q.border, q.minLod, q.maxLod, q.mipBias)));
+        }
+        std::string wantPayloads, gotPayloads;
+        REQUIRE(want.ValidateSharedPayloads(wantPayloads) == got.ValidateSharedPayloads(gotPayloads));
+        const auto* member = NativeDrawReplayAdmissionDifference(want, got);
+        UNSCOPED_INFO(what + ": admission " + (member ? member : ""));
+        REQUIRE(!member);
+    };
+    // `want` is AdmitHit's admission of one block and `got` AdmitHitLean's of another, each with its own copy of the chain.
+    const auto admitBoth = [&](const HitBlock& wantBlock, HitDeltaState* wantState, const HitBlock& gotBlock, HitDeltaState* gotState, bool expectLean, const std::string& what)
+    {
+        std::shared_ptr<const NativeDrawReplayAdmission> want, got;
+        std::shared_ptr<const NativeDrawReplayRecipe>    wantRefused, gotRefused;
+        std::string                                      wantDetail, gotDetail, wantError, gotError;
+        REQUIRE(AdmitHit(wantBlock, wantDetail, wantState, want, wantRefused, wantError));
+        bool leaned = false;
+        REQUIRE(AdmitHitLean(gotBlock, gotDetail, gotState, got, gotRefused, gotError, leaned));
+        UNSCOPED_INFO(what + (expectLean ? ": admitted from the prepared parts" : ": admitted the long way"));
+        REQUIRE(leaned == expectLean);
+        REQUIRE((bool(want) == bool(got) && bool(wantRefused) == bool(gotRefused) && wantError == gotError && wantDetail == gotDetail));
+        if (want)
+            sameAdmission(*want, *got, what);
+        else
+        {
+            const char* difference = NativeRecipeDifference(*gotRefused, *wantRefused);
+            UNSCOPED_INFO(what + ": refused recipe " + (difference ? difference : ""));
+            REQUIRE(!difference);
+        }
+        return got;
+    };
+    const auto lean = [&]
+    {
+        return NativeDrawHitLeanSnapshot();
+    };
+    constexpr auto kHit = std::size_t(NativeDrawHitLeanCount::Hit), kPrepared = std::size_t(NativeDrawHitLeanCount::Prepared), kDropped = std::size_t(NativeDrawHitLeanCount::Dropped);
+
+    // A keyframe then deltas through two chains fed the same shadows, with the counts of one plan's life.
+    for (const auto shape : { Shape::Plain, Shape::CpuSlot, Shape::Samplers })
+        for (const bool clipped : { false, true })
+            for (const bool literals : { false, true })
+            {
+                const auto before = lean();
+                {
+                    const auto    s = setup(shape, clipped, literals, 0);
+                    HitDeltaState plain, leaned;
+                    plain.producer.Enable(0);
+                    leaned.producer.Enable(0);
+                    auto shadow = randomShadow();
+                    for (std::size_t step = 0; step < 8; ++step)
+                    {
+                        HitDeltaMasks masks;
+                        if (step == 5)
+                        {
+                            // Every vertex group: past the threshold, so a keyframe again.
+                            for (std::size_t b = 0; b < kHitDeltaVertexGroups * 64; ++b)
+                                shadow[kSceneFloatConstantWords.begin + b] = static_cast<std::uint8_t>(next());
+                            masks.vertex = ~std::uint64_t{ 0 };
+                        }
+                        else if (step)
+                            masks = change(shadow, step % 4);
+                        if (clipped && step)
+                            for (std::size_t b = 0; b < 16; ++b)
+                                shadow[kSceneClipPlaneWords.begin + b] ^= static_cast<std::uint8_t>(step);
+                        HitBlock want, got;
+                        plain.producer.NoteRoot(me, g, &masks);
+                        CaptureHit(s.plan, shadow, s.answers, want, &plain.producer, g);
+                        leaned.producer.NoteRoot(me, g, &masks);
+                        CaptureHit(s.plan, shadow, s.answers, got, &leaned.producer, g);
+                        REQUIRE((want.seq == step + 1 && got.seq == step + 1 && want.kind == got.kind));
+                        admitBoth(want, &plain, got, &leaned, step != 0, "a chained hit " + std::to_string(step));
+                    }
+                    const auto during = lean();
+                    UNSCOPED_INFO("seven hits came from the parts that the first hit published once");
+                    REQUIRE((during[kHit] - before[kHit] == 7 && during[kPrepared] - before[kPrepared] == 1 && during[kDropped] == before[kDropped]));
+                }
+                const auto after = lean();
+                UNSCOPED_INFO("the parts were freed with the plan");
+                REQUIRE(after[kDropped] - before[kDropped] == 1);
+            }
+
+    // Two plans with different keys, interleaved through one chain: each publishes its own parts.
+    {
+        const auto    a = setup(Shape::Plain, true, true, 0);
+        const auto    b = setup(Shape::CpuSlot, false, true, 1);
+        HitDeltaState plain, leaned;
+        plain.producer.Enable(0);
+        leaned.producer.Enable(0);
+        auto                shadow = randomShadow();
+        std::array<bool, 2> seen{};
+        for (std::size_t step = 0; step < 10; ++step)
+        {
+            const std::size_t which = (step % 3 == 2) ? 1 : step % 2;
+            const auto&       s     = which ? b : a;
+            const auto        masks = step ? change(shadow, 1 + step % 3) : HitDeltaMasks{};
+            HitBlock          want, got;
+            auto              noted = masks;
+            plain.producer.NoteRoot(me, g, &noted);
+            CaptureHit(s.plan, shadow, s.answers, want, &plain.producer, g);
+            leaned.producer.NoteRoot(me, g, &noted);
+            CaptureHit(s.plan, shadow, s.answers, got, &leaned.producer, g);
+            admitBoth(want, &plain, got, &leaned, seen[which], "interleaved hit " + std::to_string(step));
+            seen[which] = true;
+        }
+        UNSCOPED_INFO("the plans hold different parts");
+        REQUIRE((a.plan->prepared.Get() && b.plan->prepared.Get() && a.plan->prepared.Get() != b.plan->prepared.Get() && !(a.plan->prepared.Get()->key == b.plan->prepared.Get()->key)));
+    }
+
+    // Hits outside a chain, full constants, with other frame texture ids from hit to hit.
+    {
+        auto s = setup(Shape::Samplers, true, true, 0);
+        for (std::size_t step = 0; step < 4; ++step)
+        {
+            s.answers[4]->frameTextureId = 100 + step * 7;
+            s.answers[9]->frameTextureId = 900 - step * 3;
+            const auto shadow            = randomShadow();
+            const auto block             = CaptureHit(s.plan, shadow, s.answers);
+            REQUIRE(block.seq == 0);
+            const auto admitted = admitBoth(block, nullptr, block, nullptr, step != 0, "an unchained hit " + std::to_string(step));
+            REQUIRE((admitted->TextureBindings()[1].frameTextureId == 100 + step * 7 && admitted->TextureBindings()[0].frameTextureId == 900 - step * 3));
+        }
+    }
+
+    // A plan whose recipe is replaced between hits: the parts are used only for the recipe they were made from.
+    {
+        auto s = setup(Shape::Plain, true, false, 0);
+        // The same plan with another recipe: its key differs.
+        const auto other  = setup(Shape::CpuSlot, true, false, 2);
+        const auto shadow = randomShadow();
+        const auto admit  = [&](bool expectLean, const char* what)
+        {
+            const auto block = CaptureHit(s.plan, shadow, s.answers);
+            return admitBoth(block, nullptr, block, nullptr, expectLean, what);
+        };
+        const auto first = lean();
+        admit(false, "first hit");
+        admit(true, "second hit");
+        const auto* held = s.plan->prepared.Get();
+        REQUIRE((held && held->usable));
+        s.plan->native      = other.native;
+        const auto replaced = lean();
+        const auto changed  = admit(false, "hit after the recipe was replaced");
+        UNSCOPED_INFO("the other recipe's key and bindings, not the old parts'");
+        REQUIRE((!(changed->PipelineStateKey() == held->key) && changed->TextureBindings().size() == 3 && lean()[kHit] == replaced[kHit]));
+        UNSCOPED_INFO("the parts stay with the plan, unchanged, and are not published over");
+        REQUIRE((s.plan->prepared.Get() == held && s.plan->prepared.Publish(PrepareNativeDrawReplayAdmission(s.plan->native, *changed)) == held));
+        UNSCOPED_INFO("a late publish counted nothing");
+        REQUIRE(lean()[kPrepared] - first[kPrepared] == 1);
+        s.plan->native = s.native;
+        admit(true, "hit after the first recipe came back");
+    }
+
+    // A copy of a plan starts without the parts and publishes its own.
+    {
+        const auto s      = setup(Shape::Plain, false, true, 0);
+        const auto shadow = randomShadow();
+        const auto block  = CaptureHit(s.plan, shadow, s.answers);
+        admitBoth(block, nullptr, block, nullptr, false, "first hit");
+        REQUIRE(s.plan->prepared.Get() != nullptr);
+        const auto copy = std::make_shared<HitPlan>(*s.plan);
+        UNSCOPED_INFO("the copy holds no parts");
+        REQUIRE(copy->prepared.Get() == nullptr);
+        const auto copied = CaptureHit(copy, shadow, s.answers);
+        admitBoth(copied, nullptr, copied, nullptr, false, "first hit of the copy");
+        REQUIRE((copy->prepared.Get() != nullptr && copy->prepared.Get() != s.plan->prepared.Get()));
+        admitBoth(copied, nullptr, copied, nullptr, true, "second hit of the copy");
+    }
+
+    // A hit the parts do not fit is admitted the long way, as the long way refuses it, and leaves the parts as they were.
+    {
+        const auto s      = setup(Shape::Plain, true, true, 0);
+        const auto shadow = randomShadow();
+        const auto block  = CaptureHit(s.plan, shadow, s.answers);
+        admitBoth(block, nullptr, block, nullptr, false, "first hit");
+        const auto* held = s.plan->prepared.Get();
+        auto        noId = CaptureHit(s.plan, shadow, s.answers);
+        noId.frameIds[0] = 0;
+        std::shared_ptr<const NativeDrawReplayAdmission> admission;
+        std::shared_ptr<const NativeDrawReplayRecipe>    refused;
+        std::string                                      detail, error;
+        bool                                             leaned = true;
+        REQUIRE(AdmitHitLean(noId, detail, nullptr, admission, refused, error, leaned));
+        UNSCOPED_INFO("a frame texture id that is gone refuses the draw as the long way does: " + error);
+        REQUIRE((!leaned && !admission && refused && !error.empty()));
+        std::shared_ptr<const NativeDrawReplayAdmission> plainAdmission;
+        std::shared_ptr<const NativeDrawReplayRecipe>    plainRefused;
+        std::string                                      plainDetail, plainError;
+        REQUIRE(AdmitHit(noId, plainDetail, nullptr, plainAdmission, plainRefused, plainError));
+        REQUIRE((!plainAdmission && plainError == error && plainDetail == detail && !NativeRecipeDifference(*plainRefused, *refused)));
+        REQUIRE(s.plan->prepared.Get() == held);
+        admitBoth(block, nullptr, block, nullptr, true, "the next hit");
+    }
+
+    // A plan that never admits publishes nothing; one the parts cannot reproduce publishes parts that stay unused.
+    {
+        auto s = setup(Shape::Plain, false, false, 0);
+        s.plan->resolved.clear();
+        const auto shadow = randomShadow();
+        const auto block  = CaptureHit(s.plan, shadow, s.answers);
+        for (std::size_t step = 0; step < 2; ++step)
+            admitBoth(block, nullptr, block, nullptr, false, "an unbound hit");
+        UNSCOPED_INFO("a refused hit publishes no parts");
+        REQUIRE(s.plan->prepared.Get() == nullptr);
+
+        const auto dirty  = setup(Shape::DirtyUnbound, false, true, 0);
+        const auto before = lean();
+        for (std::size_t step = 0; step < 3; ++step)
+        {
+            const auto hit = CaptureHit(dirty.plan, shadow, dirty.answers);
+            const auto got = admitBoth(hit, nullptr, hit, nullptr, false, "a hit of a plan with a sized unbound slot " + std::to_string(step));
+            REQUIRE(got->Forecast().cpuKeys == 1);
+        }
+        const auto after = lean();
+        UNSCOPED_INFO("the parts record that the plan cannot use them and count nothing");
+        REQUIRE((dirty.plan->prepared.Get() && !dirty.plan->prepared.Get()->usable && after[kHit] == before[kHit] && after[kPrepared] == before[kPrepared]));
+    }
+
+    // A shared payload resized by one stride between hits is measured again: the long way admits it with the new extent.
+    {
+        auto s       = setup(Shape::Plain, true, true, 0);
+        auto payload = std::make_shared<std::vector<std::uint8_t>>(3 * 32);
+        s.native->vertexData.clear();
+        s.native->sharedVertexData = payload;
+        const auto shadow          = randomShadow();
+        const auto admit           = [&](bool expectLean, const char* what)
+        {
+            const auto block = CaptureHit(s.plan, shadow, s.answers);
+            return admitBoth(block, nullptr, block, nullptr, expectLean, what);
+        };
+        admit(false, "first hit");
+        admit(true, "second hit");
+        payload->resize(4 * 32);
+        const auto  resized = admit(false, "hit after the payload grew");
+        std::string error;
+        UNSCOPED_INFO("the admission measured the new extent");
+        REQUIRE(resized->ValidateSharedPayloads(error));
+        admit(false, "next hit");
+    }
+
+    // A frame texture id for a slot the plan leaves unbound is refused as the long way refuses it, though the first hit
+    // carried none there: the plan's parts are never usable.
+    {
+        auto s = setup(Shape::Plain, false, false, 0);
+        s.plan->resolved.emplace_back(12, 5);
+        s.answers[12].emplace().frameTextureId = 300;
+        const auto shadow                      = randomShadow();
+        auto       first                       = CaptureHit(s.plan, shadow, s.answers);
+        first.frameIds[2]                      = 0;
+        admitBoth(first, nullptr, first, nullptr, false, "first hit");
+        UNSCOPED_INFO("the parts exist but cannot be used");
+        REQUIRE((s.plan->prepared.Get() && !s.plan->prepared.Get()->usable));
+        const auto second  = CaptureHit(s.plan, shadow, s.answers);
+        const auto refused = admitBoth(second, nullptr, second, nullptr, false, "hit with an id in an unbound slot");
+        UNSCOPED_INFO("the draw is refused");
+        REQUIRE(!refused);
+    }
+
+    // AdmitHit never publishes parts or counts.
+    {
+        const auto                                       s      = setup(Shape::Plain, true, true, 0);
+        const auto                                       shadow = randomShadow();
+        const auto                                       block  = CaptureHit(s.plan, shadow, s.answers);
+        const auto                                       before = lean();
+        std::shared_ptr<const NativeDrawReplayAdmission> admission;
+        std::shared_ptr<const NativeDrawReplayRecipe>    refused;
+        std::string                                      detail, error;
+        for (std::size_t step = 0; step < 3; ++step)
+            REQUIRE(AdmitHit(block, detail, nullptr, admission, refused, error));
+        UNSCOPED_INFO("without the option nothing is published or counted");
+        REQUIRE((s.plan->prepared.Get() == nullptr && lean() == before));
+    }
+
+    // native_draw_drain_help: hits joined in order and admitted from their images in reverse order hold what the chain's
+    // in-order admission makes, and their rebuilt recipes match the chain's; a skipped seq fails the join.
+    for (const bool clipped : { false, true })
+    {
+        const auto    a = setup(Shape::Plain, clipped, true, 0);
+        const auto    b = setup(Shape::CpuSlot, clipped, true, 1);
+        HitDeltaState plain, joined;
+        plain.producer.Enable(0);
+        joined.producer.Enable(0);
+        auto                                                          shadow = randomShadow();
+        constexpr std::size_t                                         kSteps = 10;
+        std::vector<HitBlock>                                         gots(kSteps);
+        std::vector<std::array<std::uint8_t, kHitDeltaImageBytes>>    images(kSteps);
+        std::vector<std::shared_ptr<const NativeDrawReplayAdmission>> wants(kSteps);
+        std::vector<NativeDrawReplayRecipe>                           rebuilt(kSteps);
+        std::vector<std::string>                                      details(kSteps);
+        std::vector<std::size_t>                                      plans(kSteps);
+        for (std::size_t step = 0; step < kSteps; ++step)
+        {
+            plans[step]       = (step % 3 == 2) ? 1 : step % 2;
+            const auto& s     = plans[step] ? b : a;
+            auto        masks = step ? change(shadow, 1 + step % 3) : HitDeltaMasks{};
+            if (clipped && step)
+                for (std::size_t c = 0; c < 16; ++c)
+                    shadow[kSceneClipPlaneWords.begin + c] ^= static_cast<std::uint8_t>(step);
+            HitBlock want;
+            auto     noted = masks;
+            plain.producer.NoteRoot(me, g, &noted);
+            CaptureHit(s.plan, shadow, s.answers, want, &plain.producer, g);
+            noted = masks;
+            joined.producer.NoteRoot(me, g, &noted);
+            CaptureHit(s.plan, shadow, s.answers, gots[step], &joined.producer, g);
+            std::shared_ptr<const NativeDrawReplayRecipe> refused;
+            std::string                                   error;
+            REQUIRE(AdmitHit(want, details[step], &plain, wants[step], refused, error));
+            REQUIRE(wants[step]);
+            std::string rebuiltDetail;
+            RebuildHit(want, rebuilt[step], rebuiltDetail, &plain);
+            bool sequenceError = false;
+            REQUIRE(JoinHit(gots[step], &joined, images[step], sequenceError));
+        }
+        std::array<bool, 2> published{};
+        for (std::size_t back = kSteps; back-- > 0;)
+        {
+            const auto                                       what = "joined hit " + std::to_string(back) + (clipped ? " clipped" : "");
+            std::shared_ptr<const NativeDrawReplayAdmission> got;
+            std::shared_ptr<const NativeDrawReplayRecipe>    refused;
+            std::string                                      detail, error;
+            bool                                             leaned = false;
+            REQUIRE(AdmitJoinedHitLean(gots[back], images[back].data(), detail, got, refused, error, leaned));
+            UNSCOPED_INFO(what + ": the latest hit of each plan admits the long way and publishes, the rest lean");
+            REQUIRE((got && !refused && detail == details[back] && leaned == published[plans[back]]));
+            published[plans[back]] = true;
+            sameAdmission(*wants[back], *got, what);
+            std::shared_ptr<const NativeDrawReplayAdmission> plainGot;
+            REQUIRE(AdmitJoinedHit(gots[back], images[back].data(), detail, plainGot, refused, error));
+            sameAdmission(*wants[back], *plainGot, what + " the long way");
+            NativeDrawReplayRecipe recipe;
+            RebuildJoinedHit(gots[back], images[back].data(), recipe, detail);
+            const char* difference = NativeRecipeDifference(recipe, rebuilt[back]);
+            UNSCOPED_INFO(what + ": rebuilt recipe " + (difference ? difference : ""));
+            REQUIRE(!difference);
+        }
+        UNSCOPED_INFO("an unchained block has no image to join");
+        std::array<std::uint8_t, kHitDeltaImageBytes> unused{};
+        bool                                          sequenceError = false;
+        REQUIRE(!JoinHit(CaptureHit(a.plan, shadow, a.answers), nullptr, unused, sequenceError));
+        HitBlock skipped, next;
+        auto     masks = change(shadow, 1);
+        joined.producer.NoteRoot(me, g, &masks);
+        CaptureHit(a.plan, shadow, a.answers, skipped, &joined.producer, g);
+        masks = change(shadow, 1);
+        joined.producer.NoteRoot(me, g, &masks);
+        CaptureHit(a.plan, shadow, a.answers, next, &joined.producer, g);
+        UNSCOPED_INFO("a join that skips a seq reports it as a value and throws nothing");
+        REQUIRE_NOTHROW(JoinHit(next, &joined, unused, sequenceError));
+        REQUIRE(sequenceError);
+    }
+    std::cout << "Scene hit lean admit:a hit admitted from its plan's prepared parts equals the long way's admission, and a hit or plan the parts do not fit is admitted the long way\n";
+}
+
+#if REREVVED_DEVELOPER
+// A capture of synthetic draws round-trips: its draws replay to the outcomes and recipe hashes
+// the live path made, a write between frames is a stamp miss of the fast table in replay, and
+// a read the capture does not hold is counted.
+void frameCaptureRoundTrip()
+{
+    PackRoots roots;
+    gRoots = &roots;
+
+    struct Reset
+    {
+        ~Reset()
+        {
+            gRoots = nullptr;
+        }
+    } reset;
+
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+
+    namespace fs          = std::filesystem;
+    const fs::path  first = "frame_capture_round_trip", second = "frame_capture_round_trip_budget";
+    std::error_code ignored;
+    fs::remove_all(first, ignored);
+    fs::remove_all(second, ignored);
+
+    const auto bypass = [](bool on)
+    {
+        if (on)
+            SetSceneCorpusDrawMemo(false, 0, false, false, 0);
+        else
+            SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    };
+    const auto compose = [&](const ReadMemory& read, std::string& error) -> NativeFrameDrawBuilder
+    {
+        NativeDrawFamily family;
+        std::string      summary;
+        if (!sceneRegistration().admitPack || !sceneRegistration().admitPack(pack, read, family, summary, error))
+            return {};
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        return ComposeNativeDrawFamilies({ family });
+    };
+
+    // Five frames of two draws each; the capture starts at the second and takes three.
+    FrameCaptureOptions options;
+    options.directory = first;
+    options.frames    = 3;
+    options.sets      = 1;
+    options.minDraws  = 1;
+    options.spacing   = std::chrono::milliseconds(0);
+    options.bypass    = bypass;
+    std::string                error;
+    auto                       memory = corpusMemory(wideDraw);
+    auto                       wiring = std::make_shared<FastWiring>();
+    std::vector<std::uint64_t> liveDigests;
+    SetSceneCorpusDrawMemo(true, 0, false, true, 0, true);
+    {
+        const auto capture = FrameCapture::Open(options, error);
+        UNSCOPED_INFO("the capture opens: " + error);
+        REQUIRE(capture);
+        {
+            std::string again;
+            UNSCOPED_INFO("a directory that exists is refused");
+            REQUIRE((!FrameCapture::Open(options, again) && !again.empty()));
+        }
+        std::string composeError;
+        const auto  build = capture->WrapBuild(compose(capture->WrapReads(fastReaderFor(memory, wiring)), composeError));
+        UNSCOPED_INFO("the composition admits: " + composeError);
+        REQUIRE(build);
+        auto       submission = submissionFor(kSceneMeshDrawCaller);
+        const auto draw       = [&]
+        {
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            UNSCOPED_INFO("the draw builds: " + detail);
+            REQUIRE(build(submission, recipe, detail));
+            if (submission.frame >= 2 && submission.frame <= 4)
+                liveDigests.push_back(NativeRecipeDigest(recipe));
+        };
+        for (std::uint64_t frame = 1; frame <= 5; ++frame)
+        {
+            if (frame == 3)
+            {
+                // A guest write to a vertex stream between two frames.
+                auto& region = memory.At(kVertices, true);
+                region.bytes[3] ^= 0x10;
+                wiring->mirrors.Written(kVertices, kVertices + region.bytes.size());
+            }
+            submission.frame = frame;
+            draw();
+            if (frame != 5)
+                draw();
+        }
+        const auto counts = capture->Counts();
+        UNSCOPED_INFO("one set of three frames and six draws is recorded");
+        REQUIRE((counts.sets == 1 && counts.frames == 3 && counts.draws == 6 && !counts.exhausted && counts.bytes > 0));
+        UNSCOPED_INFO("the capture times its own work");
+        REQUIRE((counts.digestNs > 0 && counts.hashedBytes > 0 && counts.buildNs >= counts.innerNs && counts.innerNs >= counts.noteNs));
+    }
+
+    CaptureFiles files;
+    UNSCOPED_INFO("the capture loads: " + error);
+    REQUIRE(CaptureFiles::Load(first, files, error));
+    UNSCOPED_INFO("the capture holds one complete set");
+    REQUIRE((files.sets.size() == 1 && files.sets[0].endReason == 0 && files.sets[0].frames.size() == 3 && files.sets[0].draws.size() == 6 && files.droppedDraws == 0 && files.droppedBytes == 0));
+    for (std::size_t i = 0; i < files.sets[0].draws.size(); ++i)
+    {
+        UNSCOPED_INFO("the capture's recipe hash is the live draw's");
+        REQUIRE((files.sets[0].draws[i].outcome.result == 1 && files.sets[0].draws[i].outcome.digest == liveDigests[i]));
+    }
+
+    ReplayOptions replay;
+    replay.compose = compose;
+    {
+        replay.name       = "neither";
+        replay.memo       = false;
+        replay.fast       = false;
+        const auto result = ReplayFrameCapture(files, replay);
+        UNSCOPED_INFO(FormatReplay(files, result));
+        REQUIRE((result.failures.empty() && result.sets.size() == 1));
+        const auto& set = result.sets[0];
+        REQUIRE(set.frames.size() == 3);
+        for (const auto& frame : set.frames)
+            REQUIRE((frame.draws == 2 && frame.built == 2 && frame.mismatches == 0 && frame.fast.lookups == 0));
+        UNSCOPED_INFO("every read and bind came from the journal");
+        REQUIRE(set.errors.Total() == 0);
+    }
+    {
+        // Entries are kept at the first miss, as the fast table tests do, so one repeat shows a hit.
+        replay.name          = "fast";
+        replay.memo          = true;
+        replay.fast          = true;
+        replay.fastVerify    = 1;
+        replay.keepFirstMiss = true;
+        const auto result    = ReplayFrameCapture(files, replay);
+        std::cout << FormatReplay(files, result);
+        REQUIRE((result.failures.empty() && result.sets.size() == 1));
+        const auto& set = result.sets[0];
+        REQUIRE(set.frames.size() == 3);
+        UNSCOPED_INFO("the outcomes are the capture's, served from the table or built");
+        REQUIRE((set.errors.Total() == 0 && set.frames[0].mismatches == 0 && set.frames[1].mismatches == 0 && set.frames[2].mismatches == 0));
+        UNSCOPED_INFO("a verified hit equals a fresh build");
+        REQUIRE((set.frames[0].fast.mismatches == 0 && set.frames[1].fast.mismatches == 0 && set.frames[2].fast.mismatches == 0));
+        UNSCOPED_INFO("the set's first draw finds no entry and its repeat hits");
+        REQUIRE((set.frames[0].fast.noEntry == 1 && set.frames[0].fast.hits == 1));
+        UNSCOPED_INFO("the write between frames is a stamp miss, and the draw after it hits");
+        REQUIRE((set.frames[1].fast.stamp == 1 && set.frames[1].fast.hits == 1 && set.frames[0].fast.stamp == 0));
+        UNSCOPED_INFO("the next frame hits");
+        REQUIRE((set.frames[2].fast.hits == 2 && set.frames[2].fast.stamp == 0));
+        UNSCOPED_INFO("the report names the fast table's misses");
+        REQUIRE(FormatReplay(files, result).find("stamp 1") != std::string::npos);
+    }
+    {
+        // The timing bench's samples and its workload check: one sample per draw in capture order, a repeat of
+        // the replay is the same workload, and a table that serves fewer draws is another.
+        struct Timed
+        {
+            ReplayResult                  result;
+            std::vector<ReplayDrawSample> samples;
+        };
+
+        const auto timed = [&](bool fast, bool profile)
+        {
+            auto options          = replay;
+            options.name          = "workload";
+            options.memo          = true;
+            options.fast          = fast;
+            options.fastVerify    = 0;
+            options.keepFirstMiss = true;
+            options.profile       = profile;
+            Timed run;
+            options.sample = [&run](const ReplayDrawSample& sample)
+            {
+                run.samples.push_back(sample);
+            };
+            run.result = ReplayFrameCapture(files, options);
+            return run;
+        };
+        const auto plain = timed(true, false), again = timed(true, false), profiled = timed(true, true), off = timed(false, false);
+        UNSCOPED_INFO("a sample for each of the six draws, in frame and draw order");
+        REQUIRE(plain.samples.size() == 6);
+        for (std::size_t i = 0; i < plain.samples.size(); ++i)
+            REQUIRE((plain.samples[i].set == files.sets[0].index && plain.samples[i].frame == i / 2 && plain.samples[i].draw == i % 2 && plain.samples[i].built && plain.samples[i].same && plain.samples[i].nanoseconds > 0));
+        UNSCOPED_INFO("the profile classes are the scene table's: two misses (no entry, then a stale stamp) and four hits");
+        std::array<std::uint64_t, kDrawProfileClassCount> classes{};
+        for (const auto& sample : plain.samples)
+            ++classes[std::size_t(sample.cls)];
+        REQUIRE((classes[std::size_t(DrawProfileClass::SceneMiss)] == 2 && classes[std::size_t(DrawProfileClass::SceneHit)] == 4));
+        UNSCOPED_INFO("a plain replay leaves the stages empty and a profiled one times them");
+        for (const auto& sample : plain.samples)
+            REQUIRE(std::ranges::all_of(sample.stages, [](std::uint64_t value)
+                                        {
+                                            return value == 0;
+                                        }));
+        for (const auto& sample : profiled.samples)
+            REQUIRE(std::ranges::any_of(sample.stages, [](std::uint64_t value)
+                                        {
+                                            return value != 0;
+                                        }));
+        UNSCOPED_INFO("a replay with no errors and no mismatches is clean");
+        REQUIRE(CheckReplayClean(plain.result).empty());
+        const auto workload = ReplayWorkload(plain.result, plain.samples);
+        UNSCOPED_INFO("the workload lists each frame with its class counts");
+        REQUIRE((workload.size() == 3 && workload[0].draws == 2 && workload[0].classes[std::size_t(DrawProfileClass::SceneHit)] == 1 && workload[2].classes[std::size_t(DrawProfileClass::SceneHit)] == 2));
+        UNSCOPED_INFO("the same replay is the same workload, with or without the profile");
+        REQUIRE(DiffReplayWorkload(workload, ReplayWorkload(again.result, again.samples), 0).empty());
+        REQUIRE(DiffReplayWorkload(workload, ReplayWorkload(profiled.result, profiled.samples), 0).empty());
+        UNSCOPED_INFO("a workload survives its text form");
+        std::vector<ReplayFrameWorkload> parsed;
+        REQUIRE(ParseReplayWorkload(FormatReplayWorkload(workload), parsed));
+        REQUIRE(DiffReplayWorkload(workload, parsed, 0).empty());
+        REQUIRE(!ParseReplayWorkload("not a workload", parsed));
+        UNSCOPED_INFO("hits that become misses are a different workload, named by class and frame");
+        const auto differs = DiffReplayWorkload(workload, ReplayWorkload(off.result, off.samples), 0);
+        REQUIRE(!differs.empty());
+        REQUIRE((differs.find("scene_hit 1 -> 0") != std::string::npos && differs.find("frame 0") != std::string::npos));
+        UNSCOPED_INFO("frames before the compared frame do not count");
+        REQUIRE(DiffReplayWorkload(workload, ReplayWorkload(off.result, off.samples), 3).empty());
+        UNSCOPED_INFO("a tolerance lets a count move by that many draws, never the draws of a frame");
+        REQUIRE(DiffReplayWorkload(workload, ReplayWorkload(off.result, off.samples), 0, 1000).empty());
+        auto fewer = ReplayWorkload(off.result, off.samples);
+        for (auto& row : fewer)
+            ++row.draws;
+        REQUIRE(!DiffReplayWorkload(workload, fewer, 0, 1000).empty());
+        UNSCOPED_INFO("a frame the replay lacks is named");
+        auto shorter = workload;
+        shorter.pop_back();
+        REQUIRE(DiffReplayWorkload(workload, shorter, 0).find("no such frame") != std::string::npos);
+    }
+    {
+        // A read that no capture holds is an error, not invented bytes.
+        auto unheld    = replay;
+        unheld.name    = "unheld";
+        unheld.memo    = false;
+        unheld.fast    = false;
+        unheld.compose = [&](const ReadMemory& read, std::string& composeError) -> NativeFrameDrawBuilder
+        {
+            const auto inner = compose(read, composeError);
+            return [inner, read](const NativeDrawSubmission& submission, NativeDrawReplayRecipe& recipe, std::string& detail)
+            {
+                (void)read(0x7FFF0000, 16, true);
+                return inner(submission, recipe, detail);
+            };
+        };
+        const auto result = ReplayFrameCapture(files, unheld);
+        UNSCOPED_INFO("a read the journal does not hold is counted for each draw");
+        REQUIRE((result.sets.size() == 1 && result.sets[0].errors.read == 6));
+    }
+
+    // A capture that reaches its budget stops cleanly and loads.
+    {
+        FrameCaptureOptions small = options;
+        small.directory           = second;
+        small.budgetBytes         = (std::uint64_t(1) << 20) + 2000;
+        const auto capture        = FrameCapture::Open(small, error);
+        UNSCOPED_INFO("the second capture opens: " + error);
+        REQUIRE(capture);
+        std::string composeError;
+        const auto  build = capture->WrapBuild(compose(capture->WrapReads(fastReaderFor(memory, wiring)), composeError));
+        REQUIRE(build);
+        auto submission = submissionFor(kSceneMeshDrawCaller);
+        for (std::uint64_t frame = 1; frame <= 6; ++frame)
+        {
+            submission.frame = frame;
+            NativeDrawReplayRecipe recipe;
+            std::string            detail;
+            REQUIRE(build(submission, recipe, detail));
+        }
+        capture->Close();
+        UNSCOPED_INFO("the budget is reached and held");
+        REQUIRE((capture->Counts().exhausted && capture->Counts().bytes <= small.budgetBytes));
+        CaptureFiles partial;
+        UNSCOPED_INFO("a capture that stopped at its budget loads: " + error);
+        REQUIRE(CaptureFiles::Load(second, partial, error));
+        for (const auto& set : partial.sets)
+            REQUIRE(set.endReason == 1);
+    }
+    SetSceneCorpusDrawMemo(true, 0);
+    fs::remove_all(first, ignored);
+    fs::remove_all(second, ignored);
+    std::cout << "Frame capture: synthetic draws round-trip; replay equals the capture, a write between frames is a stamp miss, an unheld read is counted, the budget stops cleanly\n";
+}
+#endif
+
+// Through a family with the fast table: a template a draw was served from outlives the idle sweeps, serves after
+// its fast entries were dropped and filed again, and goes at the proven idle sweeps; one never served goes at the
+// idle sweeps with its fast entries.
+void packDrawMemoLife()
+{
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    // Draws that differ in a word their build reads (and their recipes do not): a template and an entry each.
+    constexpr std::size_t kVariantByte = 0x2ABD;
+    const auto            admit        = [&](FakeMemory& memory, const std::shared_ptr<FastWiring>& wiring)
+    {
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("the family admits: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, wiring), family, summary, error)));
+        family.target<SceneCorpusFamily>()->Vouch(0);
+        return family;
+    };
+    const auto submission = submissionFor(kSceneMeshDrawCaller);
+    const auto variant    = [](FakeMemory& memory, std::uint8_t value)
+    {
+        memory.At(kG, false).bytes[kVariantByte] = value;
+    };
+    const auto served = [&](const auto& build)
+    {
+        FastServed  out;
+        std::string detail;
+        out.built  = build(submission, out.recipe, detail);
+        out.detail = detail;
+        if (out.built)
+            out.bytes = fullRecipeBytes(out.recipe);
+        return out;
+    };
+    SetSceneCorpusDrawMemo(true, 0);
+    // The live setters, as the options apply them: a family reads them on its next call.
+    SetSceneCorpusDrawMemoIdleSweeps(2);
+    SetSceneCorpusDrawMemoProvenIdleSweeps(4);
+    const auto         original = corpusMemory(wideDraw).At(kG, false).bytes[kVariantByte];
+    const std::uint8_t a = original, b = std::uint8_t(original ^ 0x11), c = std::uint8_t(original ^ 0x22), d = std::uint8_t(original ^ 0x33);
+    // What a family with nothing kept builds for each draw; made first, since the newest family's counters are read.
+    std::map<std::uint8_t, FastServed> fresh;
+    for (const auto value : { a, b, c, d })
+    {
+        auto memory = corpusMemory(wideDraw);
+        variant(memory, value);
+        const auto family = admit(memory, std::make_shared<FastWiring>());
+        fresh[value]      = served(ComposeNativeDrawFamilies({ family }));
+        UNSCOPED_INFO("each draw builds");
+        REQUIRE(fresh[value].built);
+    }
+
+    SetSceneCorpusDrawMemoSightings(true);
+    auto        memory   = corpusMemory(wideDraw);
+    auto        wiring   = std::make_shared<FastWiring>();
+    const auto  family   = admit(memory, wiring);
+    const auto* scene    = family.target<SceneCorpusFamily>();
+    const auto  composed = ComposeNativeDrawFamilies({ family });
+    SetSceneCorpusDrawMemoSightings(false);
+    const auto draw = [&](std::uint8_t value)
+    {
+        variant(memory, value);
+        return served(composed);
+    };
+    const auto hits = [&]
+    {
+        return scene->Counters().hits;
+    };
+    const auto entries = [&]
+    {
+        return scene->Counters().entries;
+    };
+    const auto memo = [&]
+    {
+        return SceneCorpusDrawMemoCounters();
+    };
+    // Repeats of draw b, each a fast hit, which counts toward the sweeps as a build does.
+    const auto repeat = [&](std::size_t count)
+    {
+        variant(memory, b);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            FastServed  out;
+            std::string detail;
+            UNSCOPED_INFO("draw b repeats: " + detail);
+            REQUIRE(composed(submission, out.recipe, detail));
+        }
+    };
+
+    UNSCOPED_INFO("a new draw builds and is not kept at its first sighting");
+    REQUIRE((draw(a) == fresh[a] && memo().stores == 0 && entries() == 0));
+    UNSCOPED_INFO("its second sighting is kept and leaves an entry");
+    REQUIRE((draw(a) == fresh[a] && memo().stores == 1 && entries() == 1));
+    auto before = hits();
+    UNSCOPED_INFO("its third sighting is a fast hit equal to a fresh build");
+    REQUIRE((draw(a) == fresh[a] && hits() == before + 1));
+    // The draws share a's key hash, which has missed before: each is kept at its first sighting.
+    UNSCOPED_INFO("a draw of a key hash missed before is kept with its entry at its first sighting");
+    REQUIRE((draw(c) == fresh[c] && memo().templates == 2 && entries() == 2));
+    REQUIRE(draw(b) == fresh[b]);
+    repeat(2 * SceneBuildCache::kSweepBuilds);
+    UNSCOPED_INFO("the draw never served goes at the idle sweeps with its entry; the served draws are kept");
+    REQUIRE((memo().evictions == 1 && memo().templates == 2 && entries() == 2));
+    {
+        const auto missed = memo();
+        UNSCOPED_INFO("the dropped draw builds again as fresh and counts as a recent idle return");
+        REQUIRE((draw(c) == fresh[c] && memo().missEvictedIdle == missed.missEvictedIdle + 1 && memo().missEvictedIdleAge8 == missed.missEvictedIdleAge8 + 1));
+    }
+
+    // Draw a's template outlived the idle sweeps. Its entries go as a clear takes them; it serves and files again.
+    SetSceneCorpusDrawMemo(true, 0, false, false, 0);
+    {
+        const auto memoHits = memo().hits;
+        UNSCOPED_INFO("with no entries the kept template serves the draw as a fresh build");
+        REQUIRE((draw(a) == fresh[a] && memo().hits == memoHits + 1 && entries() == 0));
+    }
+    SetSceneCorpusDrawMemo(true, 0);
+    UNSCOPED_INFO("the template files an entry again");
+    REQUIRE((draw(a) == fresh[a] && entries() == 1));
+    before = hits();
+    UNSCOPED_INFO("and the next draw is a fast hit equal to a fresh build");
+    REQUIRE((draw(a) == fresh[a] && hits() == before + 1));
+
+    const auto evictions = memo().evictions;
+    repeat(3 * SceneBuildCache::kSweepBuilds);
+    UNSCOPED_INFO("three sweeps unseen keep the served template; the one kept again and not served is gone");
+    REQUIRE((memo().evictions == evictions + 1 && memo().templates == 2 && entries() == 2));
+    repeat(SceneBuildCache::kSweepBuilds);
+    UNSCOPED_INFO("the proven idle sweeps drop it and its entry");
+    REQUIRE((memo().evictions == evictions + 2 && memo().templates == 1 && entries() == 1));
+    UNSCOPED_INFO("it then builds as fresh and, seen before, is kept again");
+    REQUIRE((draw(a) == fresh[a] && memo().templates == 2 && entries() == 2));
+
+    // Templates of one key hash differ in the words they read: a drop is returned to by its own draw alone.
+    repeat(2 * SceneBuildCache::kSweepBuilds);
+    {
+        const auto missed = memo();
+        UNSCOPED_INFO("the rebuilt draw, not served since, goes at the idle sweeps");
+        REQUIRE(missed.templates == 1);
+        UNSCOPED_INFO("a draw never seen, of the dropped draw's key hash, is no return of it");
+        REQUIRE((draw(d) == fresh[d] && memo().missEvictedIdle == missed.missEvictedIdle && memo().missFirst + memo().missSecond == missed.missFirst + missed.missSecond + 1));
+        UNSCOPED_INFO("the dropped draw is");
+        REQUIRE((draw(a) == fresh[a] && memo().missEvictedIdle == missed.missEvictedIdle + 1));
+    }
+
+    // A served template's entry that the table itself pushed out (more draws under its hash than a bucket keeps)
+    // leaves the template serving through the sweeps it outlives. A sweep erases only the entries of the
+    // templates it drops, so it cannot take a surviving template's entry.
+    before = hits();
+    UNSCOPED_INFO("the rebuilt draw is served from its entry");
+    REQUIRE((draw(a) == fresh[a] && hits() == before + 1));
+    {
+        const auto overflows = scene->Counters().bucketOverflows;
+        for (std::size_t k = 0; k < kSceneFastBucketLimit; ++k)
+            REQUIRE(draw(std::uint8_t(original ^ (0x40 + k))).built);
+        UNSCOPED_INFO("new draws under the hash push its entry out of the bucket");
+        REQUIRE(scene->Counters().bucketOverflows > overflows);
+    }
+    repeat(3 * SceneBuildCache::kSweepBuilds);
+    {
+        const auto memoHits = memo().hits;
+        UNSCOPED_INFO("after three sweeps its template serves it as a fresh build");
+        REQUIRE((draw(a) == fresh[a] && memo().hits == memoHits + 1));
+    }
+    before = hits();
+    UNSCOPED_INFO("and files it again: the next draw is a fast hit");
+    REQUIRE((draw(a) == fresh[a] && hits() == before + 1));
+
+    SetSceneCorpusDrawMemoIdleSweeps(0);
+    SetSceneCorpusDrawMemoProvenIdleSweeps(0);
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene draw memo life: a served template outlives the idle sweeps, serves after its entries go and goes at the proven idle sweeps\n";
+}
+
+// With an idle limit of 1 a sweep drops every template it finds, and with a proven idle limit of 1 every template
+// a draw was served from, but the one the sweeping draw was served from. A memo hit that lands on a sweep files
+// that template after the sweep, and a fast hit keeps its entry.
+void packDrawMemoBoundary()
+{
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto pack   = loadScenePack(writeScenePack(particleDraw));
+    auto       memory = corpusMemory(wideDraw);
+    // A word the build reads and the recipe does not: another value is another template of the same draw.
+    constexpr std::size_t kVariantByte = 0x2ABD;
+    const std::uint8_t    hit = memory.At(kG, false).bytes[kVariantByte], other = std::uint8_t(hit ^ 0x11);
+    for (const auto [idle, proven] : { std::pair{ 1U, 0U }, std::pair{ 2U, 1U } })
+        for (const bool fast : { false, true })
+        {
+            SetSceneCorpusDrawMemo(true, 0);
+            SetSceneCorpusDrawMemoIdleSweeps(idle);
+            SetSceneCorpusDrawMemoProvenIdleSweeps(proven);
+            // The sightings option, read as the family is made, gives the counters the table sizes.
+            SetSceneCorpusDrawMemoSightings(true);
+            NativeDrawFamily family;
+            std::string      summary, error;
+            UNSCOPED_INFO("the family admits: " + error);
+            REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, fastReaderFor(memory, std::make_shared<FastWiring>()), family, summary, error)));
+            SetSceneCorpusDrawMemoSightings(false);
+            family.target<SceneCorpusFamily>()->Vouch(0);
+            const auto* scene      = family.target<SceneCorpusFamily>();
+            const auto  composed   = ComposeNativeDrawFamilies({ family });
+            const auto  submission = submissionFor(kSceneMeshDrawCaller);
+            const auto  draw       = [&](std::uint8_t value)
+            {
+                memory.At(kG, false).bytes[kVariantByte] = value;
+                NativeDrawReplayRecipe recipe;
+                std::string            detail;
+                UNSCOPED_INFO("the draw builds: " + detail);
+                REQUIRE(composed(submission, recipe, detail));
+            };
+            // Each round empties the fast table (the fast path off for its draws) and draws the other draw, which a
+            // sweep then drops, and the draw up to twice; with the fast path on, the draw is then a memo hit that
+            // files, and with `fast` up to three fast hits of that entry. The rounds' lengths vary, so the hits take
+            // every place against the sweeps.
+            bool boundary = false;
+            for (std::size_t round = 0; round < 3 * SceneBuildCache::kSweepBuilds && !boundary; ++round)
+            {
+                SetSceneCorpusDrawMemo(true, 0, false, false, 0);
+                draw(other);
+                for (std::size_t i = 0; i < round % 3; ++i)
+                    draw(hit);
+                SetSceneCorpusDrawMemo(true, 0);
+                for (std::size_t i = 0; i <= (fast ? 1 + round % 3 : 0) && !boundary; ++i)
+                {
+                    const auto before     = SceneCorpusDrawMemoCounters();
+                    const auto fastBefore = scene->Counters().hits;
+                    draw(hit);
+                    const auto after  = SceneCorpusDrawMemoCounters();
+                    const bool served = i == 0 ? after.hits == before.hits + 1 : scene->Counters().hits == fastBefore + 1;
+                    if (!served || after.evictions == before.evictions || fast != (i > 0))
+                        continue;
+                    boundary = true;
+                    UNSCOPED_INFO(std::format("idle {}, proven {}: a {} hit on the sweep keeps the template it was served from and its entry, and drops the other", idle, proven, fast ? "fast" : "memo"));
+                    REQUIRE((after.templates == 1 && after.fastEntries == 1 && scene->Counters().entries == 1));
+                }
+            }
+            UNSCOPED_INFO(std::format("idle {}, proven {}: a {} hit landed on a sweep", idle, proven, fast ? "fast" : "memo"));
+            REQUIRE(boundary);
+            const auto hits = scene->Counters().hits;
+            draw(hit);
+            UNSCOPED_INFO("the next draw is a fast hit of the kept template");
+            REQUIRE(scene->Counters().hits == hits + 1);
+        }
+    SetSceneCorpusDrawMemoIdleSweeps(0);
+    SetSceneCorpusDrawMemoProvenIdleSweeps(0);
+    SetSceneCorpusDrawMemo(true, 0);
+    std::cout << "Scene draw memo boundary: a memo or fast hit on a sweep with the smallest idle limits keeps the template it was served from\n";
+}
+
+void corpus()
+{
+    PackRoots roots;
+    gRoots = &roots;
+
+    struct Reset
+    {
+        ~Reset()
+        {
+            gRoots = nullptr;
+        }
+    } reset;
+
+    Draw particleDraw, wideDraw;
+    particleDraw.pair = particlePair();
+    wideDraw.pair     = wideLayout();
+    const auto  pack  = loadScenePack(writeScenePack(particleDraw));
+    const auto  hash  = NativeCorpusStageHash(*pack->FindStage("vs-main"));
+    std::string detail;
+    // The detail is read after the call, so a failure names the call's own error.
+    const auto call = [&](const NativeDrawFamily& family, const NativeDrawSubmission& submission, NativeDrawReplayRecipe& recipe)
+    {
+        const auto result = family(submission, recipe, detail);
+        UNSCOPED_INFO("family detail: " + detail);
+        return result;
+    };
+    const auto buildScene = [&](const IndexedBufferDrawInputs& inputs, const CorpusVertexIdentity& identity, const NativeCorpusPack& from, const NativeCorpusFamily& family, NativeDrawReplayRecipe& recipe)
+    {
+        const bool built = BuildSceneCorpusDraw(inputs, identity, from, family, recipe, detail);
+        UNSCOPED_INFO("build detail: " + detail);
+        return built;
+    };
+
+    // One pack stage serves every layout, and a particle batch needs no
+    // layout-specific entry of its own.
+    {
+        auto                   memory = corpusMemory(wideDraw);
+        const auto             family = admitScene(pack, memory);
+        NativeDrawReplayRecipe mesh;
+        UNSCOPED_INFO("a mesh draw of the wide layout builds from the pack");
+        REQUIRE((call(family, submissionFor(kSceneMeshDrawCaller), mesh) == NativeDrawFamilyResult::Built && mesh.vertexShaderHash == hash && mesh.vertexAttributeCount == 4 &&
+                 mesh.width == 1280 && mesh.sampleCount == 4));
+        auto particle = particleFor(particleDraw);
+        applyTemplates(particle.memory);
+        NativeDrawReplayRecipe batch;
+        UNSCOPED_INFO("a particle batch of the 36-byte layout builds from the same pack");
+        REQUIRE((call(admitScene(pack, particle.memory), particle.submission, batch) == NativeDrawFamilyResult::Built && batch.vertexShaderHash == hash &&
+                 batch.vertexAttributeCount == 4 && batch.vertexData.size() == std::size_t(kVertexCount) * batch.vertexStrideBytes && batch.indexCount == kIndexCount));
+        // Both layouts hold the same vertex values at different offsets, so the
+        // wide draw decodes from its own offsets only if every decoded slot equals
+        // the particle batch's; vertex v's UV is (80 + v / 4, 80 + (v + 1) / 4).
+        UNSCOPED_INFO("the wide layout decodes the same vertex values as the particle layout");
+        REQUIRE((mesh.vertexData == batch.vertexData && mesh.vertexStrideBytes == batch.vertexStrideBytes));
+        for (std::uint32_t v = 0; v < kVertexCount; ++v)
+        {
+            bool uv = false;
+            for (std::uint32_t a = 0; a < mesh.vertexAttributeCount; ++a)
+            {
+                std::array<float, 4> slot{};
+                std::memcpy(slot.data(), mesh.vertexData.data() + std::size_t(v) * mesh.vertexStrideBytes + a * 16, sizeof(slot));
+                uv = uv || (slot[0] == float(v) * 0.25F + 80.0F && slot[1] == float(v + 1) * 0.25F + 80.0F && slot[2] == 0.0F);
+            }
+            UNSCOPED_INFO("vertex " + std::to_string(v) + " holds its UV");
+            REQUIRE(uv);
+        }
+        UNSCOPED_INFO("both layouts select the one corpus vertex stage and the one pixel stage");
+        REQUIRE((mesh.pixelShaderHash == batch.pixelShaderHash && mesh.pixelShaderHash == NativeCorpusStageHash(*pack->FindStage("ps-tex"))));
+        auto strip         = particle.submission;
+        strip.arguments[1] = 6;
+        UNSCOPED_INFO("a particle strip is refused");
+        REQUIRE((call(admitScene(pack, particle.memory), strip, batch) == NativeDrawFamilyResult::Refused && refusedAs(detail, "scene_draw_tuple")));
+        memory.reads = 0;
+        UNSCOPED_INFO("another caller is not the family's");
+        REQUIRE((call(family, submissionFor(0x82345678), mesh) == NativeDrawFamilyResult::NotMine && detail.empty() && memory.reads == 0));
+    }
+    // A repeated draw is answered by the identity and draw memos, with the recipe of
+    // the first, and a change to the shader words is read again.
+    {
+        auto             memory = corpusMemory(wideDraw);
+        const auto       cache  = std::make_shared<GuestShaderReadCache>();
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("the family admits with a view: " + error);
+        REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(pack, cachedReaderFor(memory, cache), family, summary, error)));
+        NativeDrawReplayRecipe first, second, third;
+        TakeVertexShaderIdentityCounts();
+        memory.reads = 0;
+        REQUIRE(call(family, submissionFor(kSceneMeshDrawCaller), first) == NativeDrawFamilyResult::Built);
+        const auto firstCounts = TakeVertexShaderIdentityCounts();
+        const auto firstReads  = memory.reads;
+        memory.reads           = 0;
+        REQUIRE(call(family, submissionFor(kSceneMeshDrawCaller), second) == NativeDrawFamilyResult::Built);
+        const auto secondCounts = TakeVertexShaderIdentityCounts();
+        UNSCOPED_INFO("the first draw reads the identity: " + std::to_string(firstCounts.guestBytes) + " bytes, " + std::to_string(firstCounts.hits) + " hits, " + std::to_string(firstCounts.misses) + " misses");
+        REQUIRE(firstCounts.guestBytes > 0);
+        UNSCOPED_INFO("the repeat reads only the object pair, takes the built draw, and has the first's recipe");
+        UNSCOPED_INFO("second: " + std::to_string(secondCounts.guestBytes) + " bytes, " + std::to_string(secondCounts.hits) + " hits, " + std::to_string(secondCounts.misses) + " misses, " + std::to_string(memory.reads) + " of " + std::to_string(firstReads) + " reads");
+        REQUIRE((secondCounts.guestBytes == 8 && secondCounts.hits >= 1 && secondCounts.misses == 0 && memory.reads < firstReads && recipeBytes(second) == recipeBytes(first)));
+        UNSCOPED_INFO("other shader words at the same address are read and built again");
+        memory.At(kVsResource, true).bytes[0] ^= 1;
+        memory.reads           = 0;
+        const auto changed     = call(family, submissionFor(kSceneMeshDrawCaller), third);
+        const auto changedWhy  = detail;
+        const auto thirdCounts = TakeVertexShaderIdentityCounts();
+        REQUIRE((thirdCounts.guestBytes > 0 && thirdCounts.hits == 0 && thirdCounts.misses >= 1));
+        UNSCOPED_INFO("the changed words give what a read with no memo gives");
+        auto fresh = corpusMemory(wideDraw);
+        fresh.At(kVsResource, true).bytes[0] ^= 1;
+        NativeDrawReplayRecipe uncached;
+        const auto             uncachedResult = call(admitScene(pack, fresh), submissionFor(kSceneMeshDrawCaller), uncached);
+        REQUIRE((uncachedResult == changed && detail == changedWhy && (changed != NativeDrawFamilyResult::Built || recipeBytes(uncached) == recipeBytes(third))));
+        UNSCOPED_INFO("the words changed the outcome, so a stale answer would show");
+        REQUIRE((changed != NativeDrawFamilyResult::Built || recipeBytes(third) != recipeBytes(first)));
+    }
+    // An unlinked pixel shader with interpolator inputs: the corpus route reads its
+    // interface words, so the draw resolves and builds; the catalog route reads
+    // the 32 bytes it always read.
+    {
+        Draw inputDraw;
+        inputDraw.pair                   = wideLayout();
+        inputDraw.pair.psInputs          = 2;
+        const auto             inputPack = loadScenePack(writeScenePack(inputDraw));
+        auto                   memory    = corpusMemory(inputDraw);
+        NativeDrawReplayRecipe mesh;
+        UNSCOPED_INFO("a mesh draw with two unlinked pixel inputs builds from the pack");
+        REQUIRE((call(admitScene(inputPack, memory), submissionFor(kSceneMeshDrawCaller), mesh) == NativeDrawFamilyResult::Built && mesh.vertexAttributeCount == 4));
+        const std::array<IndexedBufferPixelShader, 1> shaders{ { { IndexedBufferMicrocodeWordDigest(psCode(inputDraw.pair)), 0 } } };
+        for (const bool corpusRoute : { false, true })
+        {
+            IndexedBufferDrawInputs inputs;
+            std::string             error;
+            UNSCOPED_INFO("the scene draw reads: " + error);
+            REQUIRE(ReadIndexedBufferDrawInputs(submissionFor(kSceneMeshDrawCaller), readerFor(memory), shaders, inputs, error, IndexedBufferForm::Scene, {}, {}, corpusRoute));
+            UNSCOPED_INFO(std::string(corpusRoute ? "the corpus route" : "the catalog route") + " reads the pixel metadata extent");
+            REQUIRE(inputs.pixelMetadata.size() == (corpusRoute ? 40U : 32U));
+        }
+        // Catalog and corpus snapshots never share a cache entry, in either order.
+        {
+            const auto corpusShaders = SceneCorpusPixelShaders(*inputPack, *inputPack->FindFamily("scene"));
+            for (const bool corpusFirst : { false, true })
+            {
+                const auto cache = std::make_shared<GuestShaderReadCache>();
+                for (const bool corpusRoute : { corpusFirst, !corpusFirst, corpusFirst, !corpusFirst })
+                {
+                    IndexedBufferDrawInputs inputs;
+                    std::string             error;
+                    UNSCOPED_INFO("the cached scene draw reads: " + error);
+                    REQUIRE(ReadIndexedBufferDrawInputs(submissionFor(kSceneMeshDrawCaller), cachedReaderFor(memory, cache), corpusShaders, inputs, error, IndexedBufferForm::Scene, {}, {}, corpusRoute));
+                    UNSCOPED_INFO(std::string(corpusFirst ? "corpus first: " : "catalog first: ") + (corpusRoute ? "the corpus route" : "the catalog route") + " keeps its own pixel metadata extent");
+                    REQUIRE(inputs.pixelMetadata.size() == (corpusRoute ? 40U : 32U));
+                }
+            }
+        }
+        // A pixel metadata object that ends at its header is refused at read time on
+        // the corpus route, which asked for the words past it; the catalog route
+        // never did.
+        {
+            auto       shortMemory   = memory;
+            const auto corpusShaders = SceneCorpusPixelShaders(*inputPack, *inputPack->FindFamily("scene"));
+            shortMemory.At(kPs + 0x100 + 40, false).bytes.resize(32);
+            for (const bool corpusRoute : { false, true })
+            {
+                IndexedBufferDrawInputs inputs;
+                std::string             error;
+                const bool              read = ReadIndexedBufferDrawInputs(submissionFor(kSceneMeshDrawCaller), readerFor(shortMemory), corpusShaders, inputs, error, IndexedBufferForm::Scene, {}, {}, corpusRoute);
+                UNSCOPED_INFO(std::string(corpusRoute ? "the corpus route" : "the catalog route") + " reads a short pixel metadata object: " + error);
+                REQUIRE((corpusRoute ? (!read && error == "indexed_buffer_pixel_metadata_extent") : (read && inputs.pixelMetadata.size() == 32)));
+            }
+        }
+        // The unlinked draw's linkage data is part of what the identity must still
+        // match: a changed interpolator word or list after the inputs were read is stale.
+        {
+            IndexedBufferDrawInputs inputs;
+            std::string             error;
+            const auto              corpusShaders = SceneCorpusPixelShaders(*inputPack, *inputPack->FindFamily("scene"));
+            UNSCOPED_INFO("the scene draw reads: " + error);
+            REQUIRE(ReadIndexedBufferDrawInputs(submissionFor(kSceneMeshDrawCaller), readerFor(memory), corpusShaders, inputs, error, IndexedBufferForm::Scene, {}, {}, true));
+            CorpusVertexIdentity fresh;
+            UNSCOPED_INFO("the identity reads: " + error);
+            REQUIRE(ReadCorpusVertexIdentity(kG, readerFor(memory), fresh, error));
+            const auto&            family = *inputPack->FindFamily("scene");
+            NativeDrawReplayRecipe recipe;
+            UNSCOPED_INFO("the unchanged linkage builds");
+            REQUIRE(buildScene(inputs, fresh, *inputPack, family, recipe));
+            const auto at = 36 + inputDraw.pair.elements.size() * 4;
+            for (const auto& [name, offset, mask] : { std::tuple<const char*, std::size_t, std::uint8_t>{ "an interpolator word", at + 3, 0x02 }, { "its list", at + 2 * 4 + 3, 0x01 } })
+            {
+                auto changed = fresh;
+                changed.vertexMetadata[offset] ^= mask;
+                UNSCOPED_INFO(std::string("a changed ") + name + " is stale");
+                REQUIRE((!buildScene(inputs, changed, *inputPack, family, recipe) && detail == "scene_corpus_identity_stale"));
+            }
+        }
+    }
+    // The catalog path keys its entries by layout: the same draw has none.
+    {
+        const auto             catalog = catalogOf({ interfaceFor(particleDraw, true, 4), interfaceFor(particleDraw, false, 4) });
+        auto                   memory  = corpusMemory(wideDraw);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("the catalog family has no entry for the wide layout");
+        REQUIRE((call(MakeSceneDrawFamily(readerFor(memory), catalog), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused &&
+                 refusedAs(detail.substr(0, detail.find(':')), "scene_catalog_vertex")));
+    }
+    // The family manifest states the contract the adapter checks.
+    {
+        auto             memory = corpusMemory(wideDraw);
+        const auto       other  = loadScenePack(writeScenePack(wideDraw, { {}, "scene.corpus.v0" }));
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("a family of another contract is refused: " + error);
+        REQUIRE((sceneRegistration().admitPack && !sceneRegistration().admitPack(other, readerFor(memory), family, summary, error) && error == "scene_family_contract: scene.corpus.v0" && !family));
+    }
+    // Refusals keep their names: a draw's pixel shader outside the pack, VS words
+    // changed outside the patch sites, an attribute format the scene does not
+    // convert, and a vertex stage the family does not list.
+    {
+        Draw other;
+        other.pair                    = wideLayout();
+        other.pair.psWord             = 0x9ABC;
+        auto                   memory = corpusMemory(other);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("a pixel shader outside the pack is named");
+        REQUIRE((call(admitScene(pack, memory), submissionFor(kFogDrawCaller), recipe) == NativeDrawFamilyResult::Refused &&
+                 detail == "scene_corpus_pixel: " + IndexedBufferMicrocodeWordDigest(psCode(other.pair)).substr(0, 16)));
+    }
+    {
+        auto memory = corpusMemory(wideDraw);
+        put(memory.At(kVsResource, true).bytes, 8, 0x1234);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("VS words changed outside the patch sites are refused by the resolver");
+        REQUIRE((call(admitScene(pack, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && detail == "mutation_outside_patch_site"));
+    }
+    {
+        Draw unsupported                    = wideDraw;
+        unsupported.pair.elements[3].type   = 0x002C23A6;
+        unsupported.pair.elements[3].format = 38;
+        auto                   memory       = corpusMemory(unsupported);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("a format the scene does not convert is refused");
+        REQUIRE((call(admitScene(pack, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && refusedAs(detail, "scene_vertex_fetch_layout")));
+    }
+
+    // A draw with both an unsupported layout and invalid fixed state reports the
+    // layout, as the catalog path does.
+    {
+        Draw badState                      = wideDraw;
+        badState.blend                     = 0xFFFFFFFF;
+        auto                   stateMemory = corpusMemory(badState);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("the state alone is refused for the state");
+        REQUIRE((call(admitScene(pack, stateMemory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && !refusedAs(detail, "scene_vertex_fetch_layout")));
+        badState.pair.elements[3].type   = 0x002C23A6;
+        badState.pair.elements[3].format = 38;
+        auto both                        = corpusMemory(badState);
+        UNSCOPED_INFO("the layout is named before the state");
+        REQUIRE((call(admitScene(pack, both), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && refusedAs(detail, "scene_vertex_fetch_layout")));
+    }
+    // A pixel stage that samples only slot 2 needs no fetch at slot 0.
+    {
+        Draw slotTwo;
+        slotTwo.pair                   = wideLayout();
+        slotTwo.pair.psSlot            = 2;
+        const auto             twoPack = loadScenePack(writeScenePack(slotTwo, { "", std::string(kSceneFamilyContract), 2 }));
+        auto                   memory  = corpusMemory(slotTwo);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("a pixel stage sampling only slot 2 builds with slot 0 unbound");
+        REQUIRE(call(admitScene(twoPack, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Built);
+        auto unbound = corpusMemory(slotTwo);
+        for (std::size_t i = 0; i < 6; ++i)
+            put(unbound.At(kG, false).bytes, 0x480 + 2 * 24 + i * 4, 0);
+        UNSCOPED_INFO("the sampled slot unbound is still refused");
+        REQUIRE(call(admitScene(twoPack, unbound), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused);
+    }
+    // A stage whose slot is 1d is named for it, not for the sampler decode of the
+    // guest texture that is bound there.
+    {
+        const auto             oneD   = loadScenePack(writeScenePack(wideDraw, { "", std::string(kSceneFamilyContract), 0, "[]", "[]", false, false, "[0]", "1d" }));
+        auto                   memory = corpusMemory(wideDraw);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("a pixel stage with a 1d slot is refused as corpus_texture_1d");
+        REQUIRE((call(admitScene(oneD, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && detail == "corpus_texture_1d"));
+
+        // A live 1D guest descriptor fails the shared reader's texture-range
+        // decode first, whatever dimension the stage declares.
+        xenos::xe_gpu_texture_fetch_t guest{};
+        std::memcpy(&guest, kTexture.data(), sizeof(guest));
+        guest.dimension  = xenos::DataDimension::k1D;
+        const auto words = fetchWords(guest);
+        for (const auto& served : { oneD, pack })
+        {
+            auto live = corpusMemory(wideDraw);
+            for (std::size_t i = 0; i < words.size(); ++i)
+                put(live.At(kG, false).bytes, 0x480 + i * 4, words[i]);
+            UNSCOPED_INFO("a live 1D guest descriptor is refused by the texture-range decode");
+            REQUIRE((call(admitScene(served, live), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused &&
+                     detail == "indexed_buffer_texture_range: unsupported native texture fetch representation"));
+        }
+    }
+    // A zero-bias stage refuses a biased texture; the descriptor words are in
+    // the draw's register file.
+    {
+        const auto             biased = loadScenePack(writeScenePack(wideDraw, { "", std::string(kSceneFamilyContract), 0, "[0]" }));
+        auto                   plain  = corpusMemory(wideDraw);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("an unbiased texture passes the zero-bias guard");
+        REQUIRE(call(admitScene(biased, plain), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Built);
+        auto memory = corpusMemory(wideDraw);
+        put(memory.At(kG, false).bytes, 0x480 + 4 * 4, kTexture[4] | (3U << 12));
+        UNSCOPED_INFO("a biased texture fails it");
+        REQUIRE((call(admitScene(biased, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && detail == "scene_recipe_rejected: descriptor_lod_bias_nonzero"));
+    }
+    // The scene binds RT0 alone: further exports are discarded, a pixel stage without RT0 is not admitted.
+    for (const char* exports : { "[0, 1]", "[0, 1, 2, 3]", "[1]" })
+    {
+        ScenePackOptions options;
+        options.colorTargets      = exports;
+        const bool       exported = std::string_view(exports) != "[1]";
+        const auto       pack     = loadScenePack(writeScenePack(wideDraw, options));
+        auto             memory   = corpusMemory(wideDraw);
+        NativeDrawFamily family;
+        std::string      summary, error;
+        REQUIRE(sceneRegistration().admitPack);
+        const bool admitted = sceneRegistration().admitPack(pack, readerFor(memory), family, summary, error);
+        UNSCOPED_INFO(std::string("a scene PS exporting ") + exports + ": " + error);
+        REQUIRE((admitted == exported && (exported || error == "scene_family_color_targets: ps-tex")));
+        if (exported)
+        {
+            NativeDrawReplayRecipe recipe;
+            REQUIRE(call(family, submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Built);
+            UNSCOPED_INFO("the draw binds one target and masks the others");
+            REQUIRE((recipe.maskUnboundTargets && recipe.extraTargetCount == 0));
+        }
+    }
+    // A vertex stage listing slot 16 without vertex texture fetch is refused at
+    // admission.
+    {
+        auto             memory  = corpusMemory(wideDraw);
+        const auto       sixteen = loadScenePack(writeScenePack(wideDraw, { "", std::string(kSceneFamilyContract), 0, "[]", "[{ slot = 16, dimension = \"2d\" }]" }));
+        NativeDrawFamily family;
+        std::string      summary, error;
+        UNSCOPED_INFO("a slot-16 vertex stage without vertex texture fetch is refused: " + error);
+        REQUIRE((sceneRegistration().admitPack && !sceneRegistration().admitPack(sixteen, readerFor(memory), family, summary, error) && error == "scene_family_texture_slot: vs-main" && !family));
+    }
+    // A VS with a literal table builds: its captured table is the identity's.
+    {
+        ScenePackOptions options;
+        options.table        = true;
+        const auto tablePack = loadScenePack(writeScenePack(wideDraw, options));
+        auto       memory    = corpusMemory(wideDraw);
+        addVertexTable(memory);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("a VS with a definition table builds from the pack");
+        REQUIRE(call(admitScene(tablePack, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Built);
+        auto changed = corpusMemory(wideDraw);
+        addVertexTable(changed);
+        put(changed.At(kPsResource + 0x80000, true).bytes, 0, 0x40000000U);
+        UNSCOPED_INFO("another literal value selects no stage of the pack");
+        REQUIRE(call(admitScene(tablePack, changed), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused);
+    }
+    // A VS with a memory ALLOC is refused, as the catalog path refuses it.
+    {
+        ScenePackOptions options;
+        options.memoryExport  = true;
+        const auto exportPack = loadScenePack(writeScenePack(wideDraw, options));
+        auto       memory     = corpusMemory(wideDraw);
+        addMemoryExport(memory);
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("a VS with a memory export is refused");
+        REQUIRE((call(admitScene(exportPack, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && detail.find("memory export") != std::string::npos));
+    }
+    // The family owns its pack.
+    {
+        auto       owned  = loadScenePack(writeScenePack(wideDraw));
+        auto       memory = corpusMemory(wideDraw);
+        const auto family = admitScene(owned, memory);
+        owned.reset();
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("the family builds after the caller releases the pack");
+        REQUIRE(call(family, submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Built);
+    }
+    // The identity must be the one the draw's inputs captured.
+    {
+        const auto& family  = *pack->FindFamily("scene");
+        auto        memoryA = corpusMemory(particleDraw);
+        auto        memoryB = corpusMemory(particleDraw);
+        // Stage B: the same shader object holding other microcode words.
+        put(memoryB.At(kVsResource, true).bytes, 8, 0x1234);
+        auto                 inputs = readScene(memoryA, SceneCorpusPixelShaders(*pack, family));
+        CorpusVertexIdentity identityA, identityB;
+        std::string          error;
+        UNSCOPED_INFO(std::string("the identities read: ") + error);
+        REQUIRE((ReadCorpusVertexIdentity(kG, readerFor(memoryA), identityA, error) && ReadCorpusVertexIdentity(kG, readerFor(memoryB), identityB, error)));
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("the captured identity builds");
+        REQUIRE(buildScene(inputs, identityA, *pack, family, recipe));
+        UNSCOPED_INFO("an identity read after the VS changed is refused");
+        REQUIRE((!buildScene(inputs, identityB, *pack, family, recipe) && detail == "scene_corpus_identity_stale"));
+    }
+
+    // Depth-only draws resolve through the pack and keep the catalog's state checks.
+    {
+        Draw depthDraw;
+        depthDraw.pair       = depthPair();
+        depthDraw.form       = kSceneTargetForms[3];
+        depthDraw.depth      = 0x24F00776;
+        depthDraw.blend      = 0x00010001;
+        depthDraw.color      = 0x87000007;
+        const auto depthPack = loadScenePack(writeScenePack(depthDraw));
+        const auto vsHash    = NativeCorpusStageHash(*depthPack->FindStage("vs-main"));
+        // The shadow of a draw with no pixel shader, with `edit` applied to it.
+        const auto depthMemory = [&](const Draw& draw, const std::function<void(std::vector<std::uint8_t>&)>& edit = {})
+        {
+            auto  memory = corpusMemory(draw);
+            auto& state  = memory.At(kG, false).bytes;
+            put(state, 0x3194, 0);
+            for (const auto [reg, value] : { std::pair{ 0x2104U, 0U }, { 0x2208U, 5U }, { 0x2180U, 0x10003U }, { 0x2181U, 0U }, { 0x2182U, 0x10003U } })
+                put(state, shadowOf(reg), value);
+            if (edit)
+                edit(state);
+            return memory;
+        };
+        NativeDrawReplayRecipe recipe;
+        {
+            auto memory = depthMemory(depthDraw);
+            UNSCOPED_INFO("a depth-only draw builds from the pack");
+            REQUIRE((call(admitScene(depthPack, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Built && recipe.depthOnly && recipe.pixelShaderHash == 0 &&
+                     recipe.vertexShaderHash == vsHash && recipe.vertexAttributeCount == 1));
+        }
+        // The draw's shader objects are the ones its snapshot named: the live
+        // binding may change once the shadow is read.
+        {
+            auto       memory                       = depthMemory(depthDraw);
+            bool       flipped                      = false;
+            const auto base                         = readerFor(memory);
+            ReadMemory flipping                     = base;
+            static_cast<GuestMemoryRead&>(flipping) = [&](std::uint64_t address, std::uint64_t size, bool physical) -> GuestBytes
+            {
+                auto bytes = base(address, size, physical);
+                if (!flipped && !physical && address == kG && size == 0x3500)
+                {
+                    flipped = true;
+                    put(memory.At(kG, false).bytes, 0x3198, 0x1234);
+                }
+                return bytes;
+            };
+            NativeDrawFamily family;
+            std::string      summary, error;
+            REQUIRE((sceneRegistration().admitPack && sceneRegistration().admitPack(depthPack, flipping, family, summary, error)));
+            UNSCOPED_INFO("a binding changed after the snapshot does not change the draw");
+            REQUIRE((call(family, submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Built && flipped));
+        }
+        const auto refused = [&](const char* name, const Draw& draw, const std::function<void(std::vector<std::uint8_t>&)>& edit, const std::string& code)
+        {
+            auto memory = depthMemory(draw, edit);
+            UNSCOPED_INFO(std::string("a depth-only draw with ") + name + " is refused");
+            return call(admitScene(depthPack, memory), submissionFor(kSceneMeshDrawCaller), recipe) == NativeDrawFamilyResult::Refused && detail.starts_with(code);
+        };
+        Draw packed = depthDraw;
+        packed.form = kSceneTargetForms[9];
+        REQUIRE(refused("a form with color", packed, {}, "scene_target_form"));
+        Draw otherColor  = depthDraw;
+        otherColor.color = 0x12345678;
+        REQUIRE(refused("another color control", otherColor, {}, "scene_color_control"));
+        Draw otherDepth  = depthDraw;
+        otherDepth.depth = 0;
+        REQUIRE(refused("another depth control", otherDepth, {}, "scene_depth_control"));
+        REQUIRE(refused("color writes", depthDraw, [](std::vector<std::uint8_t>& state)
+                        {
+                            put(state, shadowOf(0x2104), 0xF);
+                        },
+                        "scene_fixed_state"));
+        REQUIRE(refused("a zpass", depthDraw, [](std::vector<std::uint8_t>& state)
+                        {
+                            state[0x2ABC] |= 0x40;
+                        },
+                        "scene_conditional_or_recorded_shader"));
+        REQUIRE(refused("a layout the scene does not convert", [&]
+                        {
+                            Draw unsupported                    = depthDraw;
+                            unsupported.pair.elements[0].type   = 0x002C23A6;
+                            unsupported.pair.elements[0].format = 38;
+                            return unsupported;
+                        }(),
+                        {},
+                        "scene_vertex_fetch_layout"));
+    }
+
+    // Literal records overlay the shadow before the c0.x guard reads it.
+    {
+        const auto           guarded = loadScenePack(writeScenePack(wideDraw, { "effective_ps_c0_x_bits = 1069547520\n" }));
+        const auto&          family  = *guarded->FindFamily("scene");
+        auto                 memory  = corpusMemory(wideDraw);
+        const auto           shaders = SceneCorpusPixelShaders(*guarded, family);
+        auto                 inputs  = readScene(memory, shaders);
+        CorpusVertexIdentity identity;
+        std::string          error;
+        UNSCOPED_INFO(std::string("the identity reads: ") + error);
+        REQUIRE(ReadCorpusVertexIdentity(kG, readerFor(memory), identity, error));
+        NativeDrawReplayRecipe recipe;
+        UNSCOPED_INFO("the shadow's c0.x fails the guard");
+        REQUIRE((!buildScene(inputs, identity, *guarded, family, recipe) && refusedAs(detail, "scene_recipe_rejected: effective_ps_c0_x_mismatch")));
+        inputs.pixelLiteralRegisters = { { 0x4400, 0x3FC00000 } };
+        UNSCOPED_INFO("a pixel literal record sets c0.x before the guard");
+        REQUIRE(buildScene(inputs, identity, *guarded, family, recipe));
+        inputs.pixelLiteralRegisters = { { 0x4400, 0x3F800000 } };
+        UNSCOPED_INFO("another literal value fails it again");
+        REQUIRE((!buildScene(inputs, identity, *guarded, family, recipe) && refusedAs(detail, "scene_recipe_rejected: effective_ps_c0_x_mismatch")));
+        inputs.pixelLiteralRegisters = { { 0x4000, 0x3FC00000 } };
+        UNSCOPED_INFO("a record outside the pixel stage is refused");
+        REQUIRE((!buildScene(inputs, identity, *guarded, family, recipe) && refusedAs(detail, "scene_literal_stage")));
+        inputs.pixelLiteralRegisters  = { { 0x4400, 0x3FC00000 } };
+        NativeCorpusFamily vertexless = family;
+        vertexless.stages.erase(vertexless.stages.begin());
+        UNSCOPED_INFO("a stage the family does not list is refused");
+        REQUIRE((!buildScene(inputs, identity, *guarded, vertexless, recipe) && detail == "scene_corpus_stage_unlisted"));
+    }
+    packBuildCache();
+    packDrawMemo();
+    packFastPath();
+    packLeaderFast();
+    packDeferredFastPath();
+    packDepthOnlyFastPath();
+    packClipPlane();
+    packHitBlock();
+    packSplitWorkerHit();
+    packHitConstantDelta();
+    packHitDirectAdmit();
+    packHitLeanAdmit();
+    std::cout << "Scene corpus: one VS for the mesh and particle layouts, named refusals, literal overlay before the c0.x guard\n";
+}
+
+// The pack route's quad proof holds only while the fetch reading attribute 0
+// takes x, y, z from x, y, z and w as 1; the controls sit in the shared constants.
+void packQuadFetchSwizzle()
+{
+    const auto little = [](std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value)
+    {
+        for (unsigned c = 0; c < 4; ++c)
+            bytes[offset + c] = static_cast<std::uint8_t>(value >> (c * 8));
+    };
+    const auto quad = [&](std::uint64_t vertex, std::uint64_t pixel, std::uint32_t swizzle)
+    {
+        NativeDrawReplayRecipe draw;
+        draw.width                = 1280;
+        draw.height               = 720;
+        draw.sampleCount          = 1;
+        draw.vertexShaderHash     = vertex;
+        draw.pixelShaderHash      = pixel;
+        draw.vertexAttributeCount = 2;
+        draw.vertexStrideBytes    = 32;
+        draw.vertexData.assign(4 * 32, 0);
+        const std::array<std::array<float, 2>, 4> positions{ { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } } };
+        for (std::size_t i = 0; i < positions.size(); ++i)
+        {
+            little(draw.vertexData, i * 32, std::bit_cast<std::uint32_t>(positions[i][0]));
+            little(draw.vertexData, i * 32 + 4, std::bit_cast<std::uint32_t>(positions[i][1]));
+            little(draw.vertexData, i * 32 + 12, std::bit_cast<std::uint32_t>(1.0F));
+        }
+        draw.indices    = { 0, 1, 2, 0, 2, 3 };
+        draw.indexCount = 6;
+        draw.vertexConstants.assign(256 * 16, 0);
+        const std::array<float, 16> constants{ 2, 0, 0, -1.0007812976837158F, 0, -2, 0, 1.0013889074325562F, 0, 0, 0.00010001000191550702F, 2.3799999837592622e-07F, 0, 0, 0, 1 };
+        for (std::size_t i = 0; i < constants.size(); ++i)
+            little(draw.vertexConstants, i * 4, std::bit_cast<std::uint32_t>(constants[i]));
+        draw.sharedConstants.assign(kNativeCorpusSharedConstantBytes, 0);
+        little(draw.sharedConstants, 292, std::bit_cast<std::uint32_t>(1.0F / 1280));
+        little(draw.sharedConstants, 296, std::bit_cast<std::uint32_t>(-1.0F / 720));
+        draw.rasterizer.cull                  = 2;
+        draw.rasterizer.frontCounterClockwise = true;
+        draw.viewport                         = { 0, 0, 1280, 720, 0, 1 };
+        // Fetch 0 reads attribute 0 and fetch 1 attribute 1.
+        little(draw.sharedConstants, kNativeCorpusFetchControlOffset, 1);
+        little(draw.sharedConstants, kNativeCorpusFetchControlOffset + 4, swizzle);
+        little(draw.sharedConstants, kNativeCorpusFetchControlOffset + 16 + 4, 0x688);
+        little(draw.sharedConstants, kNativeCorpusFetchControlOffset + 16 + 8, 1);
+        return draw;
+    };
+    constexpr std::uint32_t kXyz1 = 0xA88, kYxz1 = 0xA81;
+    constexpr std::uint64_t kPackVertex = 0x0FD07CD6F2E74746ULL, kPackPixel = 0x1C046167AA92FB00ULL;
+    constexpr std::uint64_t kCatalogVertex = 0x3418D1CAA13CAF50ULL, kCatalogPixel = 0x1262103F2F06927FULL;
+    UNSCOPED_INFO("a pack quad whose position fetch is xyz1 keeps its coverage");
+    REQUIRE(SceneQuadCoverage(quad(kPackVertex, kPackPixel, kXyz1)).has_value());
+    UNSCOPED_INFO("a pack quad whose position fetch swaps x and y loses it");
+    REQUIRE(!SceneQuadCoverage(quad(kPackVertex, kPackPixel, kYxz1)));
+    UNSCOPED_INFO("a pack quad whose position fetch takes w from the vertex loses it");
+    REQUIRE(!SceneQuadCoverage(quad(kPackVertex, kPackPixel, 0x688)));
+    auto truncated = quad(kPackVertex, kPackPixel, kXyz1);
+    truncated.sharedConstants.resize(kNativeCorpusFetchControlOffset + 16 + 8);
+    UNSCOPED_INFO("a pack quad whose constants cannot hold the controls loses its coverage");
+    REQUIRE(!SceneQuadCoverage(truncated));
+    auto predicated = quad(kPackVertex, kPackPixel, kXyz1);
+    little(predicated.sharedConstants, kNativeCorpusFetchControlOffset, 0x101);
+    UNSCOPED_INFO("a pack quad whose position fetch is predicated loses its coverage");
+    REQUIRE(!SceneQuadCoverage(predicated));
+    UNSCOPED_INFO("a catalog quad is judged by its program hash alone");
+    REQUIRE(SceneQuadCoverage(quad(kCatalogVertex, kCatalogPixel, kYxz1)).has_value());
+}
+
 } // namespace synthetic
 
 void unit()
 {
+    synthetic::packQuadFetchSwizzle();
     synthetic::loops();
     synthetic::catalog();
     synthetic::reader();
@@ -5265,11 +16407,6 @@ int costFrame(const std::filesystem::path& world, const std::filesystem::path& c
         std::cout << std::format("  cached fastest pass per draw: color {:.2f}, depth-only {:.2f}\n",
                                  colorDraws ? fastest.first * iterations / 1e3 / colorDraws : 0.0,
                                  depthDraws ? fastest.second * iterations / 1e3 / depthDraws : 0.0);
-        // Geometry over budget is decoded again; recipes stay the same.
-        SceneBuildCache bounded{ held, 0 };
-        colorCached = depthCached = copyCached = 0;
-        cachedPasses(bounded, iterations, true, colorCached, depthCached, copyCached);
-        std::cout << std::format("  cached with no geometry budget: color {:.2f} us, depth-only {:.2f} us; recipes identical\n", colorDraws ? colorCached / 1e3 / colorDraws : 0.0, depthDraws ? depthCached / 1e3 / depthDraws : 0.0);
     }
 
     // Decomposition of the color draws' build, step by step.
@@ -5278,7 +16415,7 @@ int costFrame(const std::filesystem::path& world, const std::filesystem::path& c
     std::size_t                                                           decomposed = 0;
     LeaderTextureCache                                                    phaseCache;
     std::map<const SceneDrawShader*, NativeGameplayShaderValidationCache> validations;
-    NativeGameplayGeometryCache                                           geometry{ std::size_t(512) << 20 };
+    NativeGameplayGeometryCache                                           geometry;
     std::uint64_t                                                         cachedNs = 0;
     for (int iteration = 0; iteration < iterations + 1; ++iteration)
         for (std::size_t index = 0; index < draws.size(); ++index)
@@ -6476,7 +17613,4293 @@ int run(const std::string& captures, const std::filesystem::path& catalogDirecto
 
 } // namespace passes
 
+// Every draw of harvested world frames built through the catalog route and the
+// pack route from the same recorded inputs, and the two recipes compared.
+namespace blackdiff
+{
+
+using Target = NativeRenderFramePass::Target;
+
+std::vector<std::uint8_t> bytesOf(std::span<const std::uint8_t> bytes)
+{
+    return { bytes.begin(), bytes.end() };
+}
+
+void appendWord(std::vector<std::uint8_t>& out, std::uint32_t value)
+{
+    for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+// The guest literal table the stage's definitions and the draw's float records describe.
+std::vector<std::uint8_t> definitionTable(const CorpusVertexDefinitions& definitions, std::span<const ShaderLiteralRange> ranges)
+{
+    if (!definitions.present)
+        return {};
+    std::vector<std::uint32_t> body;
+    for (const auto& range : ranges)
+        body.insert(body.end(), { std::uint32_t(range.firstFloat4) << 16 | range.dwordCount, range.physical });
+    body.push_back(0);
+    for (const auto& record : definitions.int4)
+    {
+        body.push_back(record.registerIndex << 16 | std::uint32_t(record.values.size()));
+        body.insert(body.end(), record.values.begin(), record.values.end());
+        body.push_back(record.extraWord);
+    }
+    body.push_back(0);
+    body.insert(body.end(), definitions.trailingWords.begin(), definitions.trailingWords.end());
+    std::vector<std::uint8_t> table;
+    for (const auto header : definitions.header)
+        appendWord(table, header);
+    appendWord(table, static_cast<std::uint32_t>(body.size() * 4));
+    for (const auto value : body)
+        appendWord(table, value);
+    return table;
+}
+
+struct Assembled
+{
+    IndexedBufferDrawInputs inputs;
+    CorpusVertexIdentity    identity;
+    unsigned                vertexMatches = 0;
+};
+
+// The harvest holds the interface the catalog route reads: the pack route also
+// reads the VS linkage words and lists, the PS input words and the literal
+// table, which are taken from the pack stage the recorded words identify.
+bool assemble(const NativeCorpusPack& pack, const IndexedBufferDrawInputs& source, Assembled& out, std::string& why)
+{
+    out        = {};
+    out.inputs = source;
+    if (source.pixelObject)
+    {
+        bool        ambiguous = false;
+        const auto* pixel     = pack.FindPixelStage(IndexedBufferMicrocodeWordDigest(source.pixelCode), &ambiguous);
+        if (!pixel)
+        {
+            why = ambiguous ? "assemble_pixel_ambiguous" : "assemble_pixel_unknown";
+            return false;
+        }
+        auto metadata = bytesOf(source.pixelMetadata);
+        if (metadata.size() < 32 || ((word(metadata, 20) >> 5) & 31) != pixel->requirements.inputs.size())
+        {
+            why = "assemble_pixel_inputs";
+            return false;
+        }
+        metadata.resize(32);
+        for (const auto input : pixel->requirements.inputs)
+            appendWord(metadata, input << 8);
+        out.inputs.pixelMetadata = metadata;
+    }
+    const PreparedCorpusVertexStage* chosen         = nullptr;
+    const auto                       vertexMetadata = bytesOf(source.vertexMetadata);
+    for (const auto& stage : pack.PreparedVertexStages())
+    {
+        const auto& m = stage.manifest();
+        if (m.code.size() != source.vertexCode.size() || vertexMetadata.size() < 36 || source.fetchRecords.size() != m.fetchRecords.size() * 4 || !std::ranges::equal(std::span<const std::uint8_t>(source.fetchTemplates), stage.fetchTemplates()))
+            continue;
+        bool same = true;
+        for (std::size_t i = 1; i < 9; ++i)
+            same = same && word(vertexMetadata, i * 4) == m.header[i];
+        for (std::size_t i = 0; i < m.fetchRecords.size(); ++i)
+            same = same && word(source.fetchRecords, i * 4) == m.fetchRecords[i];
+        if (!same)
+            continue;
+        ++out.vertexMatches;
+        chosen = chosen ? chosen : &stage;
+    }
+    if (!chosen)
+    {
+        why = "assemble_vertex_unknown";
+        return false;
+    }
+    const auto metadata         = chosen->metadata();
+    out.inputs.vertexMetadata   = bytesOf(metadata);
+    out.inputs.vertexLiterals   = definitionTable(chosen->manifest().definitions, source.vertexLiteralRanges);
+    out.identity.vertexCode     = bytesOf(source.vertexCode);
+    out.identity.vertexMetadata = bytesOf(metadata);
+    out.identity.fetchRecords   = bytesOf(source.fetchRecords);
+    out.identity.fetchTemplates = bytesOf(source.fetchTemplates);
+    std::string error;
+    if (!ParseGuestVertexDefinitions(out.inputs.vertexLiterals, source.vertexLiteralRegisters, out.identity.definitions, error))
+    {
+        why = "assemble_definitions: " + error;
+        return false;
+    }
+    out.identity.definitionsRead = true;
+    return true;
+}
+
+struct Differences
+{
+    std::map<std::string, unsigned>    counts;
+    std::map<std::string, std::string> examples;
+
+    void note(const std::string& name, const std::string& text)
+    {
+        ++counts[name];
+        examples.try_emplace(name, text);
+    }
+
+    template <typename Value>
+    void check(const std::string& name, const Value& a, const Value& b)
+    {
+        if (a != b)
+            note(name, std::format("{} | {}", +a, +b));
+    }
+};
+
+std::uint64_t U(auto value)
+{
+    return static_cast<std::uint64_t>(value);
+}
+
+std::uint32_t floatBits(float value)
+{
+    return std::bit_cast<std::uint32_t>(value);
+}
+
+void compareBlend(Differences& d, const std::string& prefix, const NativeDrawReplayBlendState& a, const NativeDrawReplayBlendState& b)
+{
+    d.check(prefix + ".enabled", U(a.enabled), U(b.enabled));
+    d.check(prefix + ".alphaToCoverage", U(a.alphaToCoverage), U(b.alphaToCoverage));
+    d.check(prefix + ".logicOp", U(a.logicOpEnabled), U(b.logicOpEnabled));
+    d.check(prefix + ".sourceColor", U(a.sourceColor), U(b.sourceColor));
+    d.check(prefix + ".destinationColor", U(a.destinationColor), U(b.destinationColor));
+    d.check(prefix + ".colorOp", U(a.colorOp), U(b.colorOp));
+    d.check(prefix + ".sourceAlpha", U(a.sourceAlpha), U(b.sourceAlpha));
+    d.check(prefix + ".destinationAlpha", U(a.destinationAlpha), U(b.destinationAlpha));
+    d.check(prefix + ".alphaOp", U(a.alphaOp), U(b.alphaOp));
+    d.check(prefix + ".writeMask", U(a.writeMask), U(b.writeMask));
+}
+
+void compareSampler(Differences& d, const std::string& prefix, const NativeDrawReplaySampler& a, const NativeDrawReplaySampler& b)
+{
+    d.check(prefix + ".minLinear", U(a.minLinear), U(b.minLinear));
+    d.check(prefix + ".magLinear", U(a.magLinear), U(b.magLinear));
+    d.check(prefix + ".mipLinear", U(a.mipLinear), U(b.mipLinear));
+    d.check(prefix + ".anisotropy", U(a.anisotropy), U(b.anisotropy));
+    for (std::size_t i = 0; i < 3; ++i)
+        d.check(prefix + ".address", U(a.address[i]), U(b.address[i]));
+    for (std::size_t i = 0; i < 4; ++i)
+        d.check(prefix + ".border", U(floatBits(a.border[i])), U(floatBits(b.border[i])));
+    d.check(prefix + ".minLod", U(floatBits(a.minLod)), U(floatBits(b.minLod)));
+    d.check(prefix + ".maxLod", U(floatBits(a.maxLod)), U(floatBits(b.maxLod)));
+    d.check(prefix + ".mipBias", U(floatBits(a.mipBias)), U(floatBits(b.mipBias)));
+}
+
+void compareBytes(Differences& d, const std::string& name, std::span<const std::uint8_t> a, std::span<const std::uint8_t> b, std::size_t limit)
+{
+    d.check(name + ".size", a.size(), b.size());
+    const auto common = std::min(std::min(a.size(), b.size()), limit);
+    for (std::size_t offset = 0; offset + 4 <= common; offset += 4)
+        if (std::memcmp(a.data() + offset, b.data() + offset, 4))
+        {
+            std::uint32_t x, y;
+            std::memcpy(&x, a.data() + offset, 4);
+            std::memcpy(&y, b.data() + offset, 4);
+            d.note(std::format("{}@{}", name, offset), std::format("{:#x} | {:#x}", x, y));
+        }
+}
+
+// Catalog recipe `a` against pack recipe `b`.
+void compareRecipes(Differences& d, const NativeDrawReplayRecipe& a, const NativeDrawReplayRecipe& b)
+{
+    d.check("depthOnly", U(a.depthOnly), U(b.depthOnly));
+    d.check("width", U(a.width), U(b.width));
+    d.check("height", U(a.height), U(b.height));
+    d.check("sampleCount", U(a.sampleCount), U(b.sampleCount));
+    d.check("sampleMask", U(a.sampleMask), U(b.sampleMask));
+    d.check("targetFormat", U(a.targetFormat), U(b.targetFormat));
+    d.check("extraTargetCount", U(a.extraTargetCount), U(b.extraTargetCount));
+    d.check("maskUnboundTargets", U(a.maskUnboundTargets), U(b.maskUnboundTargets));
+    d.check("userClipPlane", U(a.userClipPlane), U(b.userClipPlane));
+    d.check("viewport.x", U(floatBits(a.viewport.x)), U(floatBits(b.viewport.x)));
+    d.check("viewport.y", U(floatBits(a.viewport.y)), U(floatBits(b.viewport.y)));
+    d.check("viewport.width", U(floatBits(a.viewport.width)), U(floatBits(b.viewport.width)));
+    d.check("viewport.height", U(floatBits(a.viewport.height)), U(floatBits(b.viewport.height)));
+    d.check("viewport.minDepth", U(floatBits(a.viewport.minDepth)), U(floatBits(b.viewport.minDepth)));
+    d.check("viewport.maxDepth", U(floatBits(a.viewport.maxDepth)), U(floatBits(b.viewport.maxDepth)));
+    d.check("scissor.left", U(a.scissor.left), U(b.scissor.left));
+    d.check("scissor.top", U(a.scissor.top), U(b.scissor.top));
+    d.check("scissor.right", U(a.scissor.right), U(b.scissor.right));
+    d.check("scissor.bottom", U(a.scissor.bottom), U(b.scissor.bottom));
+    compareBlend(d, "blend", a.blend, b.blend);
+    d.check("depth.enabled", U(a.depth.enabled), U(b.depth.enabled));
+    d.check("depth.writeEnabled", U(a.depth.writeEnabled), U(b.depth.writeEnabled));
+    d.check("depth.compare", U(a.depth.compare), U(b.depth.compare));
+    d.check("depth.initialClear", U(floatBits(a.depth.initialClear)), U(floatBits(b.depth.initialClear)));
+    d.check("rasterizer.cull", U(a.rasterizer.cull), U(b.rasterizer.cull));
+    d.check("rasterizer.frontCounterClockwise", U(a.rasterizer.frontCounterClockwise), U(b.rasterizer.frontCounterClockwise));
+    d.check("rasterizer.depthClip", U(a.rasterizer.depthClip), U(b.rasterizer.depthClip));
+    d.check("stencil.enabled", U(a.stencil.enabled), U(b.stencil.enabled));
+    d.check("clearColor", U(word(std::span<const std::uint8_t>(a.clearColor), 0)), U(word(std::span<const std::uint8_t>(b.clearColor), 0)));
+    d.check("vertexAttributeCount", U(a.vertexAttributeCount), U(b.vertexAttributeCount));
+    d.check("vertexStrideBytes", U(a.vertexStrideBytes), U(b.vertexStrideBytes));
+    d.check("indexCount", U(a.indexCount), U(b.indexCount));
+    d.check("indices", U(std::ranges::equal(a.indexSpan(), b.indexSpan())), U(1));
+    d.check("textureMask", U(a.textureMask), U(b.textureMask));
+    compareBytes(d, "vertexBytes", a.vertexBytes(), b.vertexBytes(), SIZE_MAX);
+    compareBytes(d, "vertexConstants", a.vertexConstants, b.vertexConstants, SIZE_MAX);
+    compareBytes(d, "pixelConstants", a.pixelConstants, b.pixelConstants, SIZE_MAX);
+    compareBytes(d, "sharedConstants", a.sharedConstants, b.sharedConstants, kNativeCorpusPixelControlOffset);
+    d.check("samplers.size", a.samplers.size(), b.samplers.size());
+    compareSampler(d, "sampler", a.sampler, b.sampler);
+    for (std::size_t i = 0; i < std::min(a.samplers.size(), b.samplers.size()); ++i)
+        compareSampler(d, "samplers", a.samplers[i], b.samplers[i]);
+    for (std::size_t i = 0; i < a.textures.size(); ++i)
+    {
+        const auto &x = a.textures[i], &y = b.textures[i];
+        d.check("texture.width", U(x.width), U(y.width));
+        d.check("texture.height", U(x.height), U(y.height));
+        d.check("texture.format", U(x.format), U(y.format));
+        d.check("texture.mipLevels", U(x.mipLevels), U(y.mipLevels));
+        d.check("texture.dimension", U(x.dimension), U(y.dimension));
+        d.check("texture.swizzle", U(word(std::span<const std::uint8_t>(x.swizzle), 0)), U(word(std::span<const std::uint8_t>(y.swizzle), 0)));
+        d.check("texture.payload", U(std::ranges::equal(x.payloadBytes(), y.payloadBytes())), U(1));
+    }
+}
+
+std::string describe(const NativeDrawReplayRecipe& r)
+{
+    const auto control = [&](std::size_t offset)
+    {
+        std::uint32_t value = 0;
+        if (r.sharedConstants.size() < offset + 4)
+            return std::string("-");
+        std::memcpy(&value, r.sharedConstants.data() + offset, 4);
+        return std::format("{:#x}", value);
+    };
+    return std::format("{}x{}x{} mask {} fmt {} depthOnly {} extra {} maskUnbound {} vp {},{},{},{} sc {},{},{},{} depth {}/{}/{} cull {} wm {} blend {}/{} {}/{} attrs {} stride {} idx {} tex {:#x} vs {}B ps {}B vc {}B pc {}B shared {}B c31 {} {} {} {} c32 {}", r.width, r.height, r.sampleCount, r.sampleMask, U(r.targetFormat), r.depthOnly, r.extraTargetCount, r.maskUnboundTargets, r.viewport.x, r.viewport.y, r.viewport.width, r.viewport.height, r.scissor.left, r.scissor.top, r.scissor.right, r.scissor.bottom, r.depth.enabled, r.depth.writeEnabled, r.depth.compare, r.rasterizer.cull, r.blend.writeMask, U(r.blend.sourceColor), U(r.blend.destinationColor), U(r.blend.sourceAlpha), U(r.blend.destinationAlpha), r.vertexAttributeCount, r.vertexStrideBytes, r.indexCount, r.textureMask, r.vertexShaderBytes().size(), r.pixelShaderBytes().size(), r.vertexConstants.size(), r.pixelConstants.size(), r.sharedConstants.size(), control(kNativeCorpusPixelControlOffset), control(kNativeCorpusPixelControlOffset + 4), control(kNativeCorpusPixelControlOffset + 8), control(kNativeCorpusPixelControlOffset + 12), control(kNativeCorpusOutputControlOffset));
+}
+
+struct Pair
+{
+    std::string            name;
+    Target                 target;
+    NativeDrawReplayRecipe catalog, corpus;
+};
+
+struct Image
+{
+    std::vector<std::uint8_t> texels;
+    std::uint32_t             pitch = 0;
+};
+
+bool render(NativeRendererD3D12& renderer, const Target& target, std::vector<NativeDrawReplayRecipe> draws, Image& image, std::string& error)
+{
+    NativeRenderFrame frame;
+    // A packed target resolves to its guest words, which the raw readback returns whole.
+    const bool packed = target.format != NativeDrawReplayTargetFormat::Rgba8;
+    frame.textures.push_back({ 1, target.width, target.height, packed ? NativeDrawReplayTextureFormat::R32Uint : NativeDrawReplayTextureFormat::Rgba8, 1 });
+    NativeRenderFramePass pass;
+    pass.target = target;
+    NativeRenderFramePass::Clear clear;
+    clear.rectangle = { 0, 0, std::int32_t(target.width), std::int32_t(target.height) };
+    clear.color = clear.depth = clear.stencil = true;
+    pass.clears.push_back(clear);
+    pass.draws = std::move(draws);
+    NativeRenderFrameResolve resolve;
+    resolve.textureId = 1;
+    resolve.width     = target.width;
+    resolve.height    = target.height;
+    if (packed)
+        resolve.guestWords = target.format == NativeDrawReplayTargetFormat::Rgb10a2 ? NativeGuestWordPacking::Color2101010 : NativeGuestWordPacking::Float16x2;
+    pass.resolves.push_back(resolve);
+    frame.passes.push_back(std::move(pass));
+    frame.outputTextureId = 1;
+    frame.retainOnly = frame.returnRawOutput = true;
+    std::shared_ptr<NativeRenderFrameTicket> ticket;
+    if (!renderer.QueueRenderFrame(std::move(frame), ticket, error))
+        return false;
+    if (const auto recording = ticket->Recording().get(); !recording.success)
+    {
+        error = recording.error;
+        return false;
+    }
+    const auto completion = ticket->Completion().get();
+    if (!completion.success)
+    {
+        error = completion.error;
+        return false;
+    }
+    image.texels = completion.rawOutput;
+    image.pitch  = completion.rawRowPitch;
+    return true;
+}
+
+std::string coverage(const Image& image, const Target& target)
+{
+    std::size_t colored = 0, any = 0;
+    for (std::uint32_t y = 0; y < target.height && image.pitch; ++y)
+        for (std::uint32_t x = 0; x < target.width; ++x)
+        {
+            const auto* texel = image.texels.data() + std::size_t(y) * image.pitch + x * 4;
+            if (std::size_t(y) * image.pitch + x * 4 + 4 > image.texels.size())
+                continue;
+            colored += (texel[0] | texel[1] | texel[2]) != 0;
+            any += (texel[0] | texel[1] | texel[2] | texel[3]) != 0;
+        }
+    return std::format("{} pixels with color, {} with any channel, of {}", colored, any, std::size_t(target.width) * target.height);
+}
+
+int run(const std::filesystem::path& world, const std::filesystem::path& catalogDirectory, const std::filesystem::path& packDirectory, const std::filesystem::path& capture, const std::string& frames, const std::string& pairFolders, const std::filesystem::path& outDirectory)
+{
+    SceneDrawCatalog catalog;
+    std::string      error;
+    UNSCOPED_INFO(std::string("the scene catalog loads: ") + error);
+    REQUIRE(LoadSceneDrawCatalog(catalogDirectory, catalog, error));
+    NativeCorpusPack        pack;
+    NativeCorpusPackOptions options;
+    options.prepareVertex = &PrepareCorpusVertexStage;
+    UNSCOPED_INFO(std::string("the pack loads: ") + error);
+    REQUIRE(LoadNativeCorpusPack(packDirectory, pack, error, options));
+    const auto* family = pack.FindFamily("scene");
+    UNSCOPED_INFO("the pack holds the scene family");
+    REQUIRE(family != nullptr);
+    const auto tables = harvest::fetchTables(capture);
+
+    std::ofstream logFile;
+    if (!outDirectory.empty())
+    {
+        std::filesystem::create_directories(outDirectory);
+        logFile.open(outDirectory / "black-diff.txt");
+    }
+    const auto say = [&](const std::string& line)
+    {
+        std::cout << line << '\n';
+        if (logFile)
+            logFile << line << '\n';
+    };
+
+    std::vector<Pair>                                          pairs;
+    std::map<std::string, unsigned>                            routeCounts;
+    std::map<std::string, std::string>                         routeExamples;
+    Differences                                                differences;
+    std::set<std::string>                                      described;
+    std::map<std::string, std::array<std::size_t, 5>>          coverCounts;
+    std::map<std::string, std::string>                         coverExamples;
+    std::map<std::string, std::pair<std::size_t, std::string>> programMap;
+    std::map<std::string, NativeDrawReplayTexture>             payloads;
+    std::size_t                                                draws = 0, both = 0;
+    for (std::size_t begin = 0; begin < frames.size();)
+    {
+        const auto end       = std::min(frames.find(';', begin), frames.size());
+        const auto signature = frames.substr(begin, end - begin);
+        begin                = end + 1;
+        const auto  frame    = toml::parse_file((world / "frames" / signature / "frame.toml").string());
+        const auto* events   = frame["events"].as_array();
+        UNSCOPED_INFO("frame events");
+        REQUIRE(events != nullptr);
+        for (const auto& node : *events)
+        {
+            const auto event = toml::node_view<const toml::node>(node);
+            const auto pair  = event["pair"].value_or(std::string());
+            if (event["kind"].value_or(std::string()) != "draw" || pair.empty() || !std::filesystem::exists(world / pair / "record.toml"))
+                continue;
+            ++draws;
+            const auto name   = std::format("{} draw {}", signature, event["index"].value_or<std::int64_t>(-1));
+            auto       inputs = harvest::frameDrawInputs(world, event, pair, tables, name);
+            for (std::size_t slot = 0; slot < inputs.textureFetches.size(); ++slot)
+            {
+                const auto seed = static_cast<std::uint8_t>((inputs.textureFetches[slot][1] >> 12) * 0x9E3779B1U >> 24);
+                inputs.textureBaseBytes[slot].assign(inputs.textureRanges[slot].base.size, seed);
+                inputs.textureMipBytes[slot].assign(inputs.textureRanges[slot].mips.size, static_cast<std::uint8_t>(seed ^ 0x5A));
+            }
+            const auto             caller = pair.substr(0, 8) + (inputs.pixelObject ? "" : " depth-only");
+            SceneDrawRecipe        catalogRecipe;
+            std::string            catalogError, corpusError;
+            const bool             catalogBuilt = BuildSceneDrawRecipe(inputs, catalog, catalogRecipe, catalogError);
+            NativeDrawReplayRecipe corpusRecipe;
+            Assembled              assembled;
+            bool                   corpusBuilt = false;
+            if (assemble(pack, inputs, assembled, corpusError))
+                corpusBuilt = BuildSceneCorpusDraw(assembled.inputs, assembled.identity, pack, *family, corpusRecipe, corpusError);
+            const auto refusal = [](const std::string& text)
+            {
+                return text.empty() ? std::string("-") : text.substr(0, text.find(':'));
+            };
+            const auto key = std::format("{} catalog {} / corpus {}", caller, catalogBuilt ? "built" : "refused " + refusal(catalogError), corpusBuilt ? "built" : "refused " + refusal(corpusError));
+            ++routeCounts[key];
+            routeExamples.try_emplace(key, std::format("{} cat=[{}] cor=[{}]", name, catalogError, corpusError));
+            if (!catalogBuilt || !corpusBuilt)
+                continue;
+            ++both;
+            // The assembler lets a draw define an uncleared off-screen target only through these hash-keyed covers.
+            const auto covers = [](const NativeDrawReplayRecipe& recipe)
+            {
+                return SceneQuadCoverage(recipe).has_value() || SceneCompositeCoverage(recipe).has_value();
+            };
+            auto& mapped = programMap[std::format("catalog {:#018x} {:#018x} -> pack {:#018x} {:#018x}", catalogRecipe.native.vertexShaderHash, catalogRecipe.native.pixelShaderHash, corpusRecipe.vertexShaderHash, corpusRecipe.pixelShaderHash)];
+            if (!mapped.first++)
+                mapped.second = name;
+            auto& cover = coverCounts[caller];
+            ++cover[0];
+            cover[1] += covers(catalogRecipe.native);
+            cover[2] += covers(corpusRecipe);
+            if (covers(catalogRecipe.native) && !covers(corpusRecipe))
+                coverExamples[caller] += std::format("{} {}x{}x{} catalog vs {:#018x} ps {:#018x}; corpus vs {:#018x} ps {:#018x}", name, catalogRecipe.native.width, catalogRecipe.native.height, catalogRecipe.native.sampleCount, catalogRecipe.native.vertexShaderHash, catalogRecipe.native.pixelShaderHash, corpusRecipe.vertexShaderHash, corpusRecipe.pixelShaderHash) + " | ";
+            Differences one;
+            compareRecipes(one, catalogRecipe.native, corpusRecipe);
+            for (const auto& [field, count] : one.counts)
+                differences.note(field, one.examples[field]), differences.counts[field] += count - 1;
+            const auto shape = std::format("{} {}", caller, NativeRenderFrameDrawTarget(catalogRecipe.native).width);
+            if (described.insert(shape).second)
+            {
+                say(std::format("sample {} ({}): ", shape, name));
+                say("  catalog: " + describe(catalogRecipe.native));
+                say("  corpus:  " + describe(corpusRecipe));
+            }
+            const auto target = NativeRenderFrameDrawTarget(catalogRecipe.native);
+            if (target == NativeRenderFrameDrawTarget(corpusRecipe))
+            {
+                for (auto* recipe : { &catalogRecipe.native, &corpusRecipe })
+                    for (auto& texture : recipe->textures)
+                        if (!texture.frameTextureId)
+                        {
+                            const auto digest = std::format("{}x{}x{} {} {} {}", texture.width, texture.height, texture.mipLevels, int(texture.format), int(texture.dimension), sha256(texture.payloadBytes()));
+                            auto&      shared = payloads.try_emplace(digest, texture).first->second;
+                            if (shared.sharedBytes)
+                                texture.bytes.clear();
+                            texture.sharedBytes    = shared.sharedBytes;
+                            texture.textureVersion = shared.textureVersion;
+                        }
+                pairs.push_back({ name, target, std::move(catalogRecipe.native), std::move(corpusRecipe) });
+            }
+            else
+                ++routeCounts["target differs between routes"];
+        }
+    }
+    say(std::format("Black diff: {} draws, {} built through both routes", draws, both));
+    for (const auto& [key, count] : routeCounts)
+        say(std::format("  {} x{}  e.g. {}", key, count, routeExamples.contains(key) ? routeExamples[key].substr(0, 400) : std::string()));
+    // Harvest pair folders named here are resolved on their own, for programs no frame draws.
+    for (std::size_t from = 0, to = 0; from < pairFolders.size(); from = to + 1)
+    {
+        to                                 = pairFolders.find(';', from);
+        to                                 = to == std::string::npos ? pairFolders.size() : to;
+        const std::filesystem::path folder = pairFolders.substr(from, to - from);
+        const auto                  record = toml::parse_file((folder / "record.toml").string());
+        auto                        inputs = harvest::inputsOf(folder, record, tables);
+        Assembled                   assembled;
+        std::string                 why;
+        NativeCorpusDraw            resolved;
+        const bool                  built = assemble(pack, inputs, assembled, why) && MakeNativeCorpusDraw(pack, assembled.inputs, assembled.identity, resolved, why);
+        say(std::format("  pair {}: vertex stages matching {}; {}; pack vertex {} pixel {}", folder.filename().string(), assembled.vertexMatches, built ? "resolved" : "refused " + why, built && resolved.vertex() ? resolved.vertex()->wordDigest.substr(0, 16) : std::string("-"), built && resolved.pixel() ? resolved.pixel()->wordDigest.substr(0, 16) : std::string("-")));
+    }
+    say("Program hashes of the catalog route and the pack route, with draws and the first witness:");
+    for (const auto& [programs, witness] : programMap)
+        say(std::format("  {} x{} {}", programs, witness.first, witness.second));
+    say("Draws with a proven full-rectangle cover (the assembler's scene coverage, recipe part only), by caller: built, catalog covers, pack covers:");
+    for (const auto& [caller, count] : coverCounts)
+        say(std::format("  {} {} {} {}  {}", caller, count[0], count[1], count[2], coverExamples.contains(caller) ? coverExamples[caller] : std::string()));
+    for (const auto& [caller, count] : coverCounts)
+    {
+        UNSCOPED_INFO("the pack route covers the draws of " + caller + " as the catalog route does");
+        CHECK(count[2] == count[1]);
+    }
+    say("Fields that differ between the catalog recipe and the pack recipe (draws, first example catalog | pack):");
+    for (const auto& [field, count] : differences.counts)
+        say(std::format("  {} x{}  {}", field, count, differences.examples[field]));
+
+    if (environment("REREVVED_TEST_NATIVE_D3D12") != "1")
+    {
+        say("Set REREVVED_TEST_NATIVE_D3D12=1 to render both recipes and compare pixels");
+        return 0;
+    }
+    std::vector<std::pair<Target, std::vector<std::size_t>>> groups;
+    for (std::size_t index = 0; index < pairs.size(); ++index)
+    {
+        auto found = std::ranges::find_if(groups, [&](const auto& group)
+                                          {
+                                              return group.first == pairs[index].target;
+                                          });
+        if (found == groups.end())
+            found = groups.insert(groups.end(), { pairs[index].target, {} });
+        found->second.push_back(index);
+    }
+    std::ranges::sort(groups, std::ranges::greater{}, [](const auto& group)
+                      {
+                          return group.second.size();
+                      });
+    NativeRendererD3D12 renderer;
+    UNSCOPED_INFO("native stream: " + error);
+    REQUIRE(renderer.StartDrawStream(error));
+    for (const auto& [target, members] : groups)
+    {
+        std::vector<NativeDrawReplayRecipe> catalogDraws, corpusDraws;
+        for (const auto index : members)
+        {
+            catalogDraws.push_back(pairs[index].catalog);
+            corpusDraws.push_back(pairs[index].corpus);
+        }
+        Image       catalogImage, corpusImage;
+        std::string catalogRender, corpusRender;
+        // The frame bounds its texture bytes, so a larger group renders its first draws.
+        std::size_t used = catalogDraws.size();
+        bool        a = false, b = false;
+        for (;; used = std::max<std::size_t>(1, used / 2))
+        {
+            a = render(renderer, target, { catalogDraws.begin(), catalogDraws.begin() + std::ptrdiff_t(used) }, catalogImage, catalogRender);
+            b = render(renderer, target, { corpusDraws.begin(), corpusDraws.begin() + std::ptrdiff_t(used) }, corpusImage, corpusRender);
+            if ((a && b) || used == 1 || catalogRender.find("exceed") == std::string::npos)
+                break;
+        }
+        std::size_t equal = 0, total = 0;
+        if (a && b && catalogImage.texels.size() == corpusImage.texels.size())
+            for (std::uint32_t y = 0; y < target.height; ++y)
+                for (std::uint32_t x = 0; x < target.width; ++x, ++total)
+                    equal += std::memcmp(catalogImage.texels.data() + std::size_t(y) * catalogImage.pitch + x * 4, corpusImage.texels.data() + std::size_t(y) * corpusImage.pitch + x * 4, 4) == 0;
+        say(std::format("target {}x{}x{} fmt {} depth {:#x}: {} draws ({} rendered); catalog {} [{}]; corpus {} [{}]; {} of {} pixels equal", target.width, target.height, target.sampleCount, U(target.format), target.depthEdramBase, members.size(), used, a ? "rendered" : "failed: " + catalogRender, a ? coverage(catalogImage, target) : "", b ? "rendered" : "failed: " + corpusRender, b ? coverage(corpusImage, target) : "", equal, total));
+        // A group that renders blank on both routes is probed one draw at a time.
+        if (a && b && !std::ranges::any_of(catalogImage.texels, [](std::uint8_t byte)
+                                           {
+                                               return byte != 0;
+                                           }))
+        {
+            std::size_t lit = 0, differ = 0, probed = 0;
+            for (std::size_t index = 0; index < catalogDraws.size(); index += std::max<std::size_t>(1, catalogDraws.size() / 128), ++probed)
+            {
+                Image       one, two;
+                std::string why;
+                if (!render(renderer, target, { catalogDraws[index] }, one, why) || !render(renderer, target, { corpusDraws[index] }, two, why))
+                    continue;
+                const auto nonzero = [](const Image& image)
+                {
+                    return std::ranges::any_of(image.texels, [](std::uint8_t byte)
+                                               {
+                                                   return byte != 0;
+                                               });
+                };
+                lit += nonzero(one) || nonzero(two);
+                differ += one.texels != two.texels;
+            }
+            say(std::format("  blank group probe: {} draws rendered alone, {} write something on either route, {} differ between routes", probed, lit, differ));
+        }
+    }
+    renderer.Shutdown();
+    return 0;
+}
+
+// Guest memory in which ReadCorpusVertexIdentity finds `assembled`'s identity.
+bool guestImage(const Assembled& assembled, std::uint32_t vertex, const IndexedBufferDrawInputs& source, FakeMemory& memory)
+{
+    const auto& identity = assembled.identity;
+    if (!identity.definitionsRead || identity.vertexMetadata.size() < 36)
+        return false;
+    constexpr std::uint32_t   kMetadataRelative = 0x100, kTableRelative = 0x2000;
+    std::vector<std::uint8_t> header(912);
+    std::ranges::copy(identity.fetchTemplates, header.begin() + 68);
+    header[892] = kTableRelative >> 24 & 0xFF, header[893] = kTableRelative >> 16 & 0xFF, header[894] = kTableRelative >> 8 & 0xFF, header[895] = kTableRelative & 0xFF;
+    header[896] = kMetadataRelative >> 24 & 0xFF, header[897] = kMetadataRelative >> 16 & 0xFF, header[898] = kMetadataRelative >> 8 & 0xFF, header[899] = kMetadataRelative & 0xFF;
+    memory.Add(vertex, false, header);
+    memory.Add(std::uint64_t(vertex) + 872 + kMetadataRelative, false, identity.vertexMetadata);
+    const auto codeAddress = word(identity.vertexMetadata, 0);
+    memory.Add((std::uint64_t(codeAddress) & 0x1FFFFFFF) + (((std::uint64_t(codeAddress) >> 20) + 512) & 0x1000), true, identity.vertexCode);
+    const auto table = definitionTable(identity.definitions, source.vertexLiteralRanges);
+    if (!table.empty())
+        memory.Add(std::uint64_t(vertex) + 872 + kTableRelative, false, table);
+    std::size_t next = 0;
+    for (const auto& range : source.vertexLiteralRanges)
+    {
+        std::vector<std::uint8_t> values;
+        for (std::uint32_t k = 0; k < range.dwordCount && next < source.vertexLiteralRegisters.size(); ++k)
+            appendWord(values, source.vertexLiteralRegisters[next++].second);
+        memory.Add(range.physical, true, std::move(values));
+    }
+    return true;
+}
+
+bool sameIdentity(const CorpusVertexIdentity& a, const CorpusVertexIdentity& b)
+{
+    return a.vertexCode == b.vertexCode && a.vertexMetadata == b.vertexMetadata && a.fetchRecords == b.fetchRecords && a.fetchTemplates == b.fetchTemplates && a.definitions == b.definitions && a.definitionsRead == b.definitionsRead;
+}
+
+struct RouteItem
+{
+    const Assembled*               assembled;
+    const IndexedBufferDrawInputs* source;
+};
+
+// The catalog route and the pack route over the same draws: whole builds, and the
+// color draws' build split into steps on both. A draw is counted when both routes
+// build it.
+void routeCompare(const NativeCorpusPack& pack, const NativeCorpusFamily& family, const std::vector<RouteItem>& items, const std::filesystem::path& catalogDirectory, int iterations, const std::function<void(const std::string&)>& say)
+{
+    using Clock   = std::chrono::steady_clock;
+    const auto ns = [](Clock::time_point a, Clock::time_point b)
+    {
+        return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+    };
+    SceneDrawCatalog loaded;
+    std::string      error;
+    UNSCOPED_INFO("the scene catalog loads: " + error);
+    REQUIRE(LoadSceneDrawCatalog(catalogDirectory, loaded, error));
+    const auto held = std::make_shared<const SceneDrawCatalog>(std::move(loaded));
+
+    LeaderTextureCache packTextures, catalogTextures;
+    SceneBuildCache    sceneCache(held), packCache{ std::shared_ptr<const SceneDrawCatalog>{} }, memoCache{ std::shared_ptr<const SceneDrawCatalog>{} };
+    // The build cache column leaves the whole-draw memo out; its own column has it.
+    packCache.SetDrawMemo(false);
+    std::vector<const RouteItem*> common;
+    std::size_t                   packRefused = 0, catalogRefused = 0;
+    for (const auto& item : items)
+    {
+        NativeDrawReplayRecipe a, b;
+        std::string            why;
+        const bool             packOk    = BuildSceneCorpusDraw(item.assembled->inputs, item.assembled->identity, pack, family, a, why, &packTextures);
+        const bool             catalogOk = BuildSceneDraw(*item.source, *held, b, why, &catalogTextures);
+        packRefused += !packOk;
+        catalogRefused += !catalogOk;
+        if (packOk && catalogOk)
+            common.push_back(&item);
+    }
+    std::array<std::array<std::uint64_t, 5>, 2> whole{};
+    std::array<std::size_t, 2>                  wholeCount{};
+    for (int iteration = 0; iteration < iterations + 1; ++iteration)
+        for (const auto* item : common)
+        {
+            const auto                   kind = item->assembled->inputs.pixelObject ? 0U : 1U;
+            std::array<std::uint64_t, 5> spent{};
+            {
+                NativeDrawReplayRecipe draw;
+                std::string            why;
+                const auto             t0 = Clock::now();
+                (void)BuildSceneCorpusDraw(item->assembled->inputs, item->assembled->identity, pack, family, draw, why, &packTextures, &packCache);
+                spent[0] = ns(t0, Clock::now());
+            }
+            {
+                NativeDrawReplayRecipe draw;
+                std::string            why;
+                const auto             t0 = Clock::now();
+                (void)BuildSceneCorpusDraw(item->assembled->inputs, item->assembled->identity, pack, family, draw, why, &packTextures, &memoCache);
+                spent[4] = ns(t0, Clock::now());
+            }
+            {
+                NativeDrawReplayRecipe draw;
+                std::string            why;
+                const auto             t0 = Clock::now();
+                (void)BuildSceneCorpusDraw(item->assembled->inputs, item->assembled->identity, pack, family, draw, why, &packTextures);
+                spent[3] = ns(t0, Clock::now());
+            }
+            {
+                NativeDrawReplayRecipe draw;
+                std::string            why;
+                const auto             t0 = Clock::now();
+                (void)BuildSceneDraw(*item->source, *held, draw, why, &catalogTextures, &sceneCache);
+                spent[1] = ns(t0, Clock::now());
+            }
+            {
+                NativeDrawReplayRecipe draw;
+                std::string            why;
+                const auto             t0 = Clock::now();
+                (void)BuildSceneDraw(*item->source, *held, draw, why, &catalogTextures);
+                spent[2] = ns(t0, Clock::now());
+            }
+            if (!iteration)
+                continue;
+            ++wholeCount[kind];
+            for (std::size_t i = 0; i < spent.size(); ++i)
+                whole[kind][i] += spent[i];
+        }
+    say(std::format("Route comparison over {} draws both routes build ({} pack refusals, {} catalog refusals among {}), {} iterations", common.size(), packRefused, catalogRefused, items.size(), iterations));
+    {
+        const auto memoCounters = memoCache.DrawMemoCounters();
+        say(std::format("Draw memo over the whole-build passes: {} hits, {} misses, {} stores, {} evictions, {} disqualified; {} bytes kept", memoCounters.hits, memoCounters.misses, memoCounters.stores, memoCounters.evictions, memoCounters.disqualified, memoCache.DrawMemoBytes()));
+    }
+    for (std::size_t kind = 0; kind < 2; ++kind)
+        if (wholeCount[kind])
+            say(std::format("{} whole build, us per draw ({} per pass): pack with build cache {:.2f}, pack without {:.2f}, catalog with build cache {:.2f}, catalog without build cache {:.2f}, pack with draw memo {:.2f}", kind ? "depth-only" : "color", wholeCount[kind] / iterations, whole[kind][0] / 1e3 / wholeCount[kind], whole[kind][3] / 1e3 / wholeCount[kind], whole[kind][1] / 1e3 / wholeCount[kind], whole[kind][2] / 1e3 / wholeCount[kind], whole[kind][4] / 1e3 / wholeCount[kind]));
+
+    // Color steps, each route's build replayed step by step on the same draws.
+    std::vector<std::pair<std::string, std::uint64_t>> packSteps, catalogSteps;
+    const auto                                         record = [](std::vector<std::pair<std::string, std::uint64_t>>& steps, const std::vector<std::pair<const char*, std::uint64_t>>& laps)
+    {
+        for (std::size_t i = 0; i < laps.size(); ++i)
+        {
+            if (steps.size() <= i)
+                steps.emplace_back(laps[i].first, 0);
+            steps[i].second += laps[i].second;
+        }
+    };
+    const auto toWords = [](std::span<const std::uint8_t> bytes)
+    {
+        std::vector<std::uint32_t> words;
+        for (std::size_t i = 0; i < bytes.size(); i += 4)
+            words.push_back(word(bytes, i));
+        return words;
+    };
+    const auto targetOf = [](const SceneTargetForm& form)
+    {
+        NativeGameplayDrawTarget target;
+        target.width      = form.width;
+        target.height     = form.height;
+        const auto format = SceneTargetColorFormat(form);
+        target.format     = format == 2 ? NativeDrawReplayTargetFormat::Rgb10a2 : format == 4 ? NativeDrawReplayTargetFormat::Rg16Snorm
+                                                                                              : NativeDrawReplayTargetFormat::Rgba8;
+        if (form.sampleCount == 4 && form.width == 1280 && form.height == 720)
+            target.fullViewportTarget = true;
+        else
+        {
+            target.sampleCount = form.sampleCount;
+            target.sampleMask  = form.sampleCount == 4 ? 9 : 1;
+        }
+        return target;
+    };
+    std::map<const SceneDrawShader*, NativeGameplayShaderValidationCache> validations;
+    std::size_t                                                           stepped = 0, replicaDiffers = 0;
+    LeaderTextureCache                                                    stepPackTextures, stepCatalogTextures;
+    for (int iteration = 0; iteration < iterations + 1; ++iteration)
+        for (const auto* item : common)
+        {
+            const auto& in = item->assembled->inputs;
+            if (!in.pixelObject)
+                continue;
+            const auto&                                        identity = item->assembled->identity;
+            std::vector<std::pair<const char*, std::uint64_t>> laps;
+            auto                                               mark = Clock::now();
+            const auto                                         lap  = [&](const char* name)
+            {
+                const auto now = Clock::now();
+                laps.emplace_back(name, ns(mark, now));
+                mark = Clock::now();
+            };
+            std::string why;
+            (void)CorpusIdentityMatchesInputs(in, in.vertexLiteralRegisters, identity);
+            lap("identity match");
+            NativeCorpusDraw corpus;
+            REQUIRE(MakeNativeCorpusDraw(pack, in, identity, corpus, why));
+            lap("draw memo (MakeNativeCorpusDraw)");
+            std::vector<std::uint8_t> folded(in.vertexCode.begin(), in.vertexCode.end()), effectiveState;
+            REQUIRE(FoldSolidShaderMetadata(in, folded, effectiveState, why));
+            lap("metadata fold");
+            auto registers = GuestDrawRegisters(effectiveState);
+            REQUIRE(OverlayShaderLiterals(registers, in.vertexLiteralRegisters, in.pixelLiteralRegisters, why));
+            const auto* form = FindSceneTargetForm(registers);
+            REQUIRE(form != nullptr);
+            lap("registers and literal overlay");
+            std::map<std::uint32_t, NativeDrawReplayTextureDimension> slots;
+            for (const auto* stage : { corpus.vertex(), corpus.pixel() })
+                for (const auto& texture : stage->requirements.textures)
+                    slots.emplace(texture.slot, texture.dimension);
+            const auto                                pixelTextures = in.textureFetches.size() - (in.vertexTextureFetch ? 1 : 0);
+            std::vector<NativeDrawReplayTexture>      textures(slots.size());
+            std::vector<NativeDrawReplaySampler>      samplers(slots.size());
+            std::vector<NativeGameplayTextureBinding> bindings;
+            std::size_t                               bound = 0;
+            for (const auto& [guestSlot, dimension] : slots)
+            {
+                const auto  index   = guestSlot < 16 ? guestSlot : pixelTextures;
+                const auto& fetch   = in.textureFetches[index];
+                auto        sampled = fetch;
+                const auto  bias    = static_cast<std::int32_t>(fetch[4] << 10) >> 22;
+                if (bias && ((fetch[3] >> 19) & 3) == ((fetch[3] >> 21) & 3))
+                    sampled[4] &= ~(0x3FFU << 12);
+                REQUIRE(DecodeLeaderSampler(sampled, dimension, samplers[bound], why, kLeaderAnisotropicOverride));
+                samplers[bound].mipBias = float(bias) / 32.0F;
+                REQUIRE(stepPackTextures.Decode(fetch, in.textureBaseBytes[index], in.textureMipBytes[index], textures[bound], why));
+                bindings.push_back({ guestSlot, &textures[bound], &samplers[bound] });
+                for (std::size_t i = 0; i < fetch.size(); ++i)
+                    registers[0x4800 + guestSlot * 6 + i] = fetch[i];
+                ++bound;
+            }
+            lap("textures and samplers");
+            registers[0x48BE] = in.streamFetches[0][0];
+            registers[0x48BF] = in.streamFetches[0][1];
+            const std::array<NativeGameplayVertexFetchSpan, 1> fetches{ { { 95, in.streamFetches[0][0] & ~3U, in.streamBytes[0] } } };
+            const auto                                         vertexWords = toWords(corpus.effectiveCode()), pixelWords = toWords(in.pixelCode);
+            lap("microcode words");
+            NativeGameplayDrawView view;
+            view.registers       = registers;
+            view.vertexMicrocode = vertexWords;
+            view.pixelMicrocode  = pixelWords;
+            view.vertexFetches   = fetches;
+            view.textureBindings = bindings;
+            view.indexBytes      = indexBytes(in);
+            view.primitive       = in.primitive;
+            view.indexCount      = in.indexCount;
+            view.indexFormat     = in.indexFormat;
+            view.indexEndian     = in.indexEndian;
+            auto target          = targetOf(*form);
+            REQUIRE(DecodeNativeGameplayViewportAndScissor(registers, target.viewport, target.scissor, why));
+            lap("view and target");
+            NativeCorpusSelection selection;
+            REQUIRE(SelectNativeCorpusVariants(view, corpus, target, selection, why));
+            lap("variant selection");
+            NativeDrawReplayRecipe whole;
+            REQUIRE(BuildNativeCorpusDrawRecipe(view, corpus, target, whole, why));
+            lap("recipe build (select, geometry decode, constants, state, validate)");
+            NativeGameplayDecodedGeometry prepared{ std::make_shared<const NativeDrawReplayIndices>(std::vector<std::uint32_t>(whole.indexSpan().begin(), whole.indexSpan().end())),
+                                                    std::make_shared<const std::vector<std::uint8_t>>(whole.vertexBytes().begin(), whole.vertexBytes().end()) };
+            mark                 = Clock::now();
+            view.decodedGeometry = &prepared;
+            NativeDrawReplayRecipe reused;
+            REQUIRE(BuildNativeCorpusDrawRecipe(view, corpus, target, reused, why));
+            lap("recipe build with geometry reused");
+            if (!iteration)
+            {
+                NativeDrawReplayRecipe production;
+                REQUIRE(BuildSceneCorpusDraw(in, identity, pack, family, production, why, &packTextures));
+                replicaDiffers += recipeBytes(production) != recipeBytes(whole) || recipeBytes(reused) != recipeBytes(whole);
+                continue;
+            }
+            ++stepped;
+            record(packSteps, laps);
+
+            // The catalog route's steps on the same draw.
+            laps.clear();
+            const auto&     src = *item->source;
+            SceneDrawRecipe recipe;
+            REQUIRE(BuildSceneDrawRecipe(src, *held, recipe, error, &stepCatalogTextures));
+            mark              = Clock::now();
+            const auto digest = IndexedBufferMicrocodeWordDigest(src.pixelCode);
+            (void)held->WithPixel(digest);
+            lap("pixel digest and candidate lookup");
+            std::vector<std::uint8_t> cfolded(src.vertexCode.begin(), src.vertexCode.end()), cstate;
+            REQUIRE(FoldSolidShaderMetadata(src, cfolded, cstate, error));
+            lap("metadata fold");
+            SolidDrawInputs linked = src;
+            linked.vertexCode      = cfolded;
+            lap("inputs copy");
+            std::vector<std::uint8_t> patched;
+            REQUIRE(PatchVertexFetch(linked, recipe.entry->attributeOffsets, patched, error));
+            (void)IndexedBufferMicrocodeWordDigest(patched);
+            lap("fetch patch and digest");
+            auto cregisters = GuestDrawRegisters(cstate);
+            lap("registers");
+            (void)MatchShaderFetches(patched, src.pixelCode, recipe.entry->shader);
+            lap("fetch layout match");
+            std::vector<NativeDrawReplayTexture> ctextures(recipe.textures.size());
+            std::vector<NativeDrawReplaySampler> csamplers(recipe.textures.size());
+            for (std::uint32_t slot = 0; slot < ctextures.size(); ++slot)
+            {
+                REQUIRE(DecodeLeaderSampler(src.textureFetches[slot], recipe.entry->shader.textureDimensions[slot], csamplers[slot], error, kLeaderAnisotropicOverride));
+                REQUIRE(stepCatalogTextures.Decode(src.textureFetches[slot], src.textureBaseBytes[slot], src.textureMipBytes[slot], ctextures[slot], error));
+            }
+            lap("textures and samplers");
+            const auto cvs = toWords(recipe.patchedVertexCode), cps = toWords(src.pixelCode);
+            lap("microcode words");
+            for (const auto* literals : { &src.vertexLiteralRegisters, &src.pixelLiteralRegisters })
+                for (const auto [reg, value] : *literals)
+                    cregisters[reg] = value;
+            cregisters[0x48BE] = src.streamFetches[0][0];
+            cregisters[0x48BF] = src.streamFetches[0][1];
+            const std::array<NativeGameplayVertexFetchSpan, 1> cfetches{ { { 95, src.streamFetches[0][0] & ~3U, src.streamBytes[0] } } };
+            std::vector<NativeGameplayTextureBinding>          cbindings;
+            for (std::uint32_t slot = 0; slot < ctextures.size(); ++slot)
+                cbindings.push_back({ recipe.entry->shader.textureFetchSlots[slot], &ctextures[slot], &csamplers[slot] });
+            NativeGameplayDrawView cview;
+            cview.registers       = cregisters;
+            cview.vertexMicrocode = cvs;
+            cview.pixelMicrocode  = cps;
+            cview.vertexFetches   = cfetches;
+            cview.textureBindings = cbindings;
+            cview.indexBytes      = indexBytes(src);
+            cview.primitive       = src.primitive;
+            cview.indexCount      = src.indexCount;
+            cview.indexFormat     = src.indexFormat;
+            cview.indexEndian     = src.indexEndian;
+            auto ctarget          = targetOf(*recipe.form);
+            REQUIRE(DecodeNativeGameplayViewportAndScissor(cregisters, ctarget.viewport, ctarget.scissor, error));
+            lap("view and target");
+            const auto&            shader = recipe.entry->shader;
+            NativeDrawReplayRecipe cwhole;
+            REQUIRE(BuildNativeGameplayDrawRecipe(cview, shader, ctarget, cwhole, error));
+            lap("recipe build (shader validation, geometry decode, constants, state)");
+            NativeGameplayDecodedGeometry cprepared{ std::make_shared<const NativeDrawReplayIndices>(std::vector<std::uint32_t>(cwhole.indexSpan().begin(), cwhole.indexSpan().end())),
+                                                     std::make_shared<const std::vector<std::uint8_t>>(cwhole.vertexBytes().begin(), cwhole.vertexBytes().end()) };
+            auto&                         validation = validations.try_emplace(recipe.entry, NativeGameplayShaderValidationCache::Hit::Digests).first->second;
+            NativeDrawReplayRecipe        warm;
+            cview.decodedGeometry = &cprepared;
+            REQUIRE(BuildNativeGameplayDrawRecipe(cview, shader, ctarget, warm, error, &validation));
+            mark = Clock::now();
+            NativeDrawReplayRecipe cached;
+            REQUIRE(BuildNativeGameplayDrawRecipe(cview, shader, ctarget, cached, error, &validation));
+            lap("recipe build with geometry reused and shader validation cached");
+            record(catalogSteps, laps);
+        }
+    say(std::format("Replica check: {} color draws' replayed pack steps gave a recipe unlike the family's (of {} per pass)", replicaDiffers, stepped / iterations));
+    say(std::format("Color draws replayed step by step, us per draw ({} per pass):", stepped / iterations));
+    say("pack route:");
+    for (const auto& [name, total] : packSteps)
+        say(std::format("  {:<72} {:8.2f}", name, total / 1e3 / double(stepped)));
+    say("catalog route:");
+    for (const auto& [name, total] : catalogSteps)
+        say(std::format("  {:<72} {:8.2f}", name, total / 1e3 / double(stepped)));
+}
+
+// Every color draw of the pack route built fresh and through the draw memo: the
+// draw as it is (stored, then repeated) and with its float shader constants
+// perturbed deterministically. Each memo answer must equal the fresh build,
+// recipe field for field and detail.
+void drawMemoDifferential(const NativeCorpusPack& pack, const NativeCorpusFamily& family, const std::vector<RouteItem>& items, const std::function<void(const std::string&)>& say)
+{
+    LeaderTextureCache textures;
+    SceneBuildCache    cache{ std::shared_ptr<const SceneDrawCatalog>{} };
+
+    struct Tally
+    {
+        std::size_t compared = 0, refused = 0, hits = 0, mismatches = 0;
+    };
+
+    Tally       stored, repeated, perturbed;
+    std::size_t color = 0, shown = 0;
+    for (const auto& item : items)
+    {
+        const auto& inputs   = item.assembled->inputs;
+        const auto& identity = item.assembled->identity;
+        if (!inputs.pixelObject)
+            continue;
+        const auto compare = [&](const IndexedBufferDrawInputs& in, Tally& tally)
+        {
+            NativeDrawReplayRecipe fresh, viaMemo;
+            std::string            freshDetail, memoDetail;
+            const bool             freshOk = BuildSceneCorpusDraw(in, identity, pack, family, fresh, freshDetail, &textures);
+            const auto             before  = cache.DrawMemoCounters();
+            const bool             memoOk  = BuildSceneCorpusDraw(in, identity, pack, family, viaMemo, memoDetail, &textures, &cache);
+            ++tally.compared;
+            tally.refused += !freshOk;
+            tally.hits += cache.DrawMemoCounters().hits - before.hits;
+            const bool same = freshOk == memoOk && freshDetail == memoDetail && (!freshOk || fullRecipeBytes(fresh) == fullRecipeBytes(viaMemo));
+            tally.mismatches += !same;
+            if (!same && shown++ < 5)
+                say(std::format("  draw memo mismatch: fresh {} '{}', memo {} '{}'", freshOk, freshDetail, memoOk, memoDetail));
+        };
+        ++color;
+        auto changed = inputs;
+        for (std::size_t i = 0; i < 1024; ++i)
+            put(changed.state, 0x780 + i * 4, word(inputs.state, 0x780 + i * 4) ^ std::uint32_t(0x9E3779B1U * (i + 1 + color)));
+        // Pixel c0.x stays: a stage may require it.
+        for (std::size_t i = 1; i < 896; ++i)
+            put(changed.state, 0x1780 + i * 4, word(inputs.state, 0x1780 + i * 4) ^ std::uint32_t(0x85EBCA6BU * (i + 1 + color)));
+        compare(inputs, stored);
+        compare(inputs, repeated);
+        compare(changed, perturbed);
+    }
+    const auto counters = cache.DrawMemoCounters();
+    say(std::format("Draw memo differential over {} color draws: counters {} hits, {} misses, {} stores, {} evictions, {} disqualified; {} bytes kept", color, counters.hits, counters.misses, counters.stores, counters.evictions, counters.disqualified, cache.DrawMemoBytes()));
+    for (const auto& [name, tally] : { std::pair<const char*, Tally>{ "first build", stored }, { "memo repeat", repeated }, { "perturbed constants", perturbed } })
+        say(std::format("  {:<20} compared {}, memo hits {}, refused by the build {}, mismatches {}", name, tally.compared, tally.hits, tally.refused, tally.mismatches));
+    UNSCOPED_INFO("every draw memo answer equals the fresh build");
+    REQUIRE((stored.mismatches == 0 && repeated.mismatches == 0 && perturbed.mismatches == 0));
+}
+
+// Test-only timing of the pack route's build of each draw, split by step. Steps are
+// timed as separate calls on the same inputs; `make` and `build` are the whole calls.
+int packCost(const std::filesystem::path& world, const std::filesystem::path& packDirectory, const std::filesystem::path& catalogDirectory, const std::filesystem::path& capture, const std::string& frames, int iterations, const std::filesystem::path& outDirectory)
+{
+    using Clock = std::chrono::steady_clock;
+    NativeCorpusPack        pack;
+    std::string             error;
+    NativeCorpusPackOptions options;
+    options.prepareVertex = &PrepareCorpusVertexStage;
+    UNSCOPED_INFO(std::string("the pack loads: ") + error);
+    REQUIRE(LoadNativeCorpusPack(packDirectory, pack, error, options));
+    const auto* family = pack.FindFamily("scene");
+    REQUIRE(family != nullptr);
+    const auto tables = harvest::fetchTables(capture);
+
+    struct Item
+    {
+        Assembled                   assembled;
+        std::shared_ptr<FakeMemory> memory;
+        IndexedBufferDrawInputs     source;
+    };
+
+    std::vector<Item>                                                                                       items;
+    std::map<std::tuple<std::uint32_t, std::size_t, int>, std::shared_ptr<const std::vector<std::uint8_t>>> buffers;
+    std::size_t                                                                                             draws = 0, unassembled = 0, unreadable = 0, differing = 0;
+    std::map<std::string, unsigned>                                                                         why_;
+    for (std::size_t begin = 0; begin < frames.size();)
+    {
+        const auto end       = std::min(frames.find(';', begin), frames.size());
+        const auto signature = frames.substr(begin, end - begin);
+        begin                = end + 1;
+        const auto  frame    = toml::parse_file((world / "frames" / signature / "frame.toml").string());
+        const auto* events   = frame["events"].as_array();
+        REQUIRE(events != nullptr);
+        for (const auto& node : *events)
+        {
+            const auto event = toml::node_view<const toml::node>(node);
+            const auto pair  = event["pair"].value_or(std::string());
+            if (event["kind"].value_or(std::string()) != "draw" || pair.empty() || !std::filesystem::exists(world / pair / "record.toml"))
+                continue;
+            ++draws;
+            auto inputs = harvest::frameDrawInputs(world, event, pair, tables, std::format("{} draw {}", signature, event["index"].value_or<std::int64_t>(-1)));
+            // One retained buffer per range, as the resource mirrors serve them.
+            const auto shared = [&](std::uint32_t address, std::size_t size, std::uint8_t fill)
+            {
+                auto& buffer = buffers[{ address, size, int(fill) }];
+                if (!buffer)
+                    buffer = std::make_shared<const std::vector<std::uint8_t>>(size, fill);
+                return GuestBytes::Shared(buffer);
+            };
+            for (std::size_t slot = 0; slot < inputs.textureFetches.size(); ++slot)
+            {
+                const auto  seed              = static_cast<std::uint8_t>((inputs.textureFetches[slot][1] >> 12) * 0x9E3779B1U >> 24);
+                const auto& ranges            = inputs.textureRanges[slot];
+                inputs.textureBaseBytes[slot] = shared(ranges.base.address, ranges.base.size, seed);
+                inputs.textureMipBytes[slot]  = shared(ranges.mips.address, ranges.mips.size, static_cast<std::uint8_t>(seed ^ 0x5A));
+            }
+            // The vertex stream is one retained buffer too, which geometry reuse needs.
+            {
+                auto& stream = buffers[{ inputs.streamFetches[0][0] & ~3U, inputs.streamBytes[0].size(), -1 }];
+                if (!stream)
+                    stream = std::make_shared<const std::vector<std::uint8_t>>(inputs.streamBytes[0].begin(), inputs.streamBytes[0].end());
+                inputs.streamBytes[0] = GuestBytes::Shared(stream);
+            }
+            Item        item;
+            std::string why;
+            if (!assemble(pack, inputs, item.assembled, why))
+            {
+                ++unassembled;
+                continue;
+            }
+            item.assembled.inputs.arguments.graphics = 0x50000000;
+            item.memory                              = std::make_shared<FakeMemory>();
+            if (!guestImage(item.assembled, item.assembled.inputs.vertexObject, inputs, *item.memory))
+            {
+                ++unreadable;
+                continue;
+            }
+            auto                 read = readerFor(*item.memory);
+            CorpusVertexIdentity again;
+            const bool           readable = ReadCorpusVertexIdentity(item.assembled.inputs.arguments.graphics, NativeDrawObjectSnapshot(read, item.assembled.inputs), again, why);
+            if (!readable || !sameIdentity(again, item.assembled.identity))
+            {
+                ++differing;
+                ++why_[readable ? "differs" : why];
+                continue;
+            }
+            item.source = inputs;
+            items.push_back(std::move(item));
+        }
+    }
+    REQUIRE(!items.empty());
+
+    enum Step
+    {
+        Read,
+        ReadView,
+        Match,
+        Offsets,
+        Resolve,
+        Pixel,
+        Decode,
+        Fold,
+        Make,
+        Build,
+        StepCount
+    };
+
+    const std::array<const char*, StepCount>            names{ "identity read (no view)", "identity read (view, repeat)", "identity match", "declared offsets", "vertex resolve", "pixel digest+lookup", "fetch decode", "metadata fold", "MakeNativeCorpusDraw (whole)", "BuildSceneCorpusDraw (whole, identity given)" };
+    std::array<std::array<std::uint64_t, StepCount>, 2> total{};
+    std::array<std::size_t, 2>                          count{};
+    std::size_t                                         built = 0;
+    LeaderTextureCache                                  textures;
+    TakeVertexShaderIdentityCounts();
+    for (int iteration = 0; iteration < iterations + 1; ++iteration)
+        for (auto& item : items)
+        {
+            const auto&                          inputs = item.assembled.inputs;
+            auto                                 read   = readerFor(*item.memory);
+            const auto                           kind   = inputs.pixelObject ? 0U : 1U;
+            auto                                 mark   = Clock::now();
+            std::array<std::uint64_t, StepCount> spent{};
+            const auto                           lap = [&](Step step)
+            {
+                const auto now = Clock::now();
+                spent[step]    = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
+                mark           = Clock::now();
+            };
+            CorpusVertexIdentity identity;
+            std::string          why;
+            if (!ReadCorpusVertexIdentity(inputs.arguments.graphics, NativeDrawObjectSnapshot(read, inputs), identity, why))
+                continue;
+            lap(Read);
+            // The memo serves a repeat of this object while the view shows its words.
+            auto                 viewed = cachedReaderFor(*item.memory, nullptr);
+            CorpusVertexIdentity again;
+            if (!ReadCorpusVertexIdentity(inputs.arguments.graphics, NativeDrawObjectSnapshot(viewed, inputs), again, why))
+                continue;
+            mark = Clock::now();
+            if (!ReadCorpusVertexIdentity(inputs.arguments.graphics, NativeDrawObjectSnapshot(viewed, inputs), again, why))
+                continue;
+            lap(ReadView);
+            (void)CorpusIdentityMatchesInputs(inputs, inputs.vertexLiteralRegisters, identity);
+            lap(Match);
+            const auto offsets = DeclaredFetchOffsets(inputs);
+            lap(Offsets);
+            CorpusVertexResolution resolution;
+            (void)ResolveCorpusVertexShader(inputs, identity, pack.PreparedVertexStages(), offsets, inputs.arguments.stride, resolution);
+            lap(Resolve);
+            if (inputs.pixelObject)
+            {
+                bool ambiguous = false;
+                (void)pack.FindPixelStage(IndexedBufferMicrocodeWordDigest(inputs.pixelCode), &ambiguous);
+            }
+            lap(Pixel);
+            std::vector<NativeGameplayVertexAttribute> attributes;
+            std::vector<std::uint32_t>                 slots;
+            std::vector<std::array<std::uint32_t, 3>>  fetchTextures;
+            (void)DecodeShaderVertexFetches(resolution.code, attributes, &fetchTextures, &slots);
+            lap(Decode);
+            if (resolution.ok && inputs.pixelObject)
+            {
+                SolidDrawInputs fold;
+                fold.variant        = inputs.variant;
+                const auto metadata = pack.PreparedVertexStages()[resolution.candidate].metadata();
+                fold.vertexMetadata.assign(metadata.begin(), metadata.end());
+                fold.pixelMetadata = inputs.pixelMetadata;
+                fold.state.assign(0x3500, 0);
+                auto                      code = pack.PreparedVertexStages()[resolution.candidate].manifest().code;
+                std::vector<std::uint8_t> state;
+                (void)FoldSolidShaderMetadata(fold, code, state, why);
+            }
+            lap(Fold);
+            NativeCorpusDraw draw;
+            (void)MakeNativeCorpusDraw(pack, inputs, identity, draw, why);
+            lap(Make);
+            NativeDrawReplayRecipe recipe;
+            const bool             ok = BuildSceneCorpusDraw(inputs, identity, pack, *family, recipe, why, &textures);
+            lap(Build);
+            if (!iteration)
+            {
+                built += ok;
+                continue;
+            }
+            ++count[kind];
+            for (std::size_t step = 0; step < StepCount; ++step)
+                total[kind][step] += spent[step];
+        }
+    const auto    counts = TakeVertexShaderIdentityCounts();
+    std::ofstream logFile;
+    if (!outDirectory.empty())
+    {
+        std::filesystem::create_directories(outDirectory);
+        logFile.open(outDirectory / "pack-cost.txt");
+    }
+    const auto say = [&](const std::string& line)
+    {
+        std::cout << line << '\n';
+        if (logFile)
+            logFile << line << '\n';
+    };
+    say(std::format("Pack-route cost: {} frame draws, {} unassembled, {} without a guest image, {} whose image reads back differently; {} timed ({} build), {} iterations", draws, unassembled, unreadable, differing, items.size(), built, iterations));
+    say(std::format("identity counters over the timed passes: {} hits, {} misses, {} patches, {} guest bytes read", counts.hits, counts.misses, counts.patches, counts.guestBytes));
+    for (const auto& [reason, number] : why_)
+        say(std::format("  image not usable: {} x{}", reason, number));
+    for (std::size_t kind = 0; kind < 2; ++kind)
+    {
+        if (!count[kind])
+            continue;
+        say(std::format("{} draws: {} per pass, us per draw by step:", kind ? "depth-only" : "color", count[kind] / iterations));
+        for (std::size_t step = 0; step < StepCount; ++step)
+            say(std::format("  {:<46} {:8.2f}", names[step], double(total[kind][step]) / 1e3 / double(count[kind])));
+        const auto parts = total[kind][Resolve] + total[kind][Pixel] + total[kind][Decode] + total[kind][Fold];
+        say(std::format("  {:<46} {:8.2f}", "(resolve+pixel+decode+fold) vs make", double(parts) / 1e3 / double(count[kind])));
+        say(std::format("  {:<46} {:8.2f}", "recipe remainder (build - make - match)", double(total[kind][Build] - total[kind][Make] - total[kind][Match]) / 1e3 / double(count[kind])));
+    }
+    std::vector<RouteItem> routeItems;
+    for (auto& item : items)
+        routeItems.push_back({ &item.assembled, &item.source });
+    if (!catalogDirectory.empty())
+        routeCompare(pack, *family, routeItems, catalogDirectory, iterations, say);
+    drawMemoDifferential(pack, *family, routeItems, say);
+    return 0;
+}
+
+namespace pipelinecost
+{
+
+namespace pc = rerevved::tests::pipeline_cost;
+
+pc::Bytes readBytes(const std::filesystem::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    return std::make_shared<const std::vector<std::uint8_t>>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+// One more than the largest TEXCOORD input index of a DXIL container, or 0.
+unsigned attributeCount(const std::vector<std::uint8_t>& dxil)
+{
+    const auto u32 = [&](std::size_t offset)
+    {
+        std::uint32_t value = 0;
+        if (offset + 4 <= dxil.size())
+            std::memcpy(&value, dxil.data() + offset, 4);
+        return value;
+    };
+    if (dxil.size() < 32 || std::memcmp(dxil.data(), "DXBC", 4) != 0)
+        return 0;
+    unsigned count = 0;
+    for (std::uint32_t part = 0, parts = u32(28); part < parts; ++part)
+    {
+        const auto offset = std::size_t(u32(32 + 4 * part));
+        const bool v1     = offset + 8 <= dxil.size() && std::memcmp(dxil.data() + offset, "ISG1", 4) == 0;
+        if (!v1 && !(offset + 8 <= dxil.size() && std::memcmp(dxil.data() + offset, "ISGN", 4) == 0))
+            continue;
+        const auto body = offset + 8, stride = std::size_t(v1 ? 32 : 24), skip = std::size_t(v1 ? 4 : 0);
+        for (std::uint32_t element = 0, elements = u32(body); element < elements; ++element)
+        {
+            const auto at   = body + 8 + element * stride + skip;
+            const auto name = body + u32(at);
+            if (name + 9 <= dxil.size() && std::memcmp(dxil.data() + name, "TEXCOORD", 9) == 0)
+                count = std::max(count, u32(at + 4) + 1);
+        }
+    }
+    return count;
+}
+
+pc::State stateOf(const NativeDrawReplayRecipe& recipe)
+{
+    const auto mapTarget = [](NativeDrawReplayTargetFormat format)
+    {
+        return format == NativeDrawReplayTargetFormat::Rgb10a2 ? DXGI_FORMAT_R10G10B10A2_UNORM : format == NativeDrawReplayTargetFormat::Rg16Snorm ? DXGI_FORMAT_R16G16_SNORM
+                                                                                                                                                   : DXGI_FORMAT_R8G8B8A8_UNORM;
+    };
+    const auto factor = [](NativeDrawReplayBlendFactor value)
+    {
+        const auto index = static_cast<int>(value);
+        return static_cast<D3D12_BLEND>(index < 11 ? index + 1 : index + 2);
+    };
+    pc::State state;
+    state.blend.AlphaToCoverageEnable  = recipe.blend.alphaToCoverage;
+    const auto blends                  = NativeDrawReplayPsoBlends(recipe);
+    state.blend.IndependentBlendEnable = blends.independent;
+    for (std::size_t slot = 0; slot < 8; ++slot)
+    {
+        auto&       target           = state.blend.RenderTarget[slot];
+        const auto& blend            = blends.slots[slot];
+        target.BlendEnable           = blend.enabled;
+        target.SrcBlend              = factor(blend.sourceColor);
+        target.DestBlend             = factor(blend.destinationColor);
+        target.BlendOp               = static_cast<D3D12_BLEND_OP>(static_cast<int>(blend.colorOp) + 1);
+        target.SrcBlendAlpha         = factor(blend.sourceAlpha);
+        target.DestBlendAlpha        = factor(blend.destinationAlpha);
+        target.BlendOpAlpha          = static_cast<D3D12_BLEND_OP>(static_cast<int>(blend.alphaOp) + 1);
+        target.RenderTargetWriteMask = blend.writeMask;
+    }
+    state.raster.FillMode              = D3D12_FILL_MODE_SOLID;
+    state.raster.CullMode              = static_cast<D3D12_CULL_MODE>(recipe.rasterizer.cull + 1);
+    state.raster.FrontCounterClockwise = recipe.rasterizer.frontCounterClockwise;
+    state.raster.DepthClipEnable       = recipe.rasterizer.depthClip;
+    state.raster.MultisampleEnable     = TRUE;
+    state.depth.DepthEnable            = recipe.depth.enabled;
+    state.depth.DepthWriteMask         = recipe.depth.writeEnabled ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+    state.depth.DepthFunc              = static_cast<D3D12_COMPARISON_FUNC>(recipe.depth.compare);
+    state.depth.StencilEnable          = recipe.stencil.enabled;
+    state.depth.StencilReadMask        = recipe.stencil.readMask;
+    state.depth.StencilWriteMask       = recipe.stencil.writeMask;
+    const auto face                    = [](const NativeDrawReplayStencilState::Face& value)
+    {
+        return D3D12_DEPTH_STENCILOP_DESC{ static_cast<D3D12_STENCIL_OP>(value.fail), static_cast<D3D12_STENCIL_OP>(value.depthFail), static_cast<D3D12_STENCIL_OP>(value.pass), static_cast<D3D12_COMPARISON_FUNC>(value.compare) };
+    };
+    state.depth.FrontFace = face(recipe.stencil.front);
+    state.depth.BackFace  = face(recipe.stencil.back);
+    state.dsv             = recipe.depth.enabled || recipe.stencil.enabled ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
+    state.samples         = recipe.sampleCount;
+    state.sampleMask      = NativeRasterSampleMask(recipe.schemaVersion, recipe.sampleCount, recipe.sampleMask);
+    const auto target     = NativeRenderFrameDrawTarget(recipe);
+    for (std::uint32_t slot = 0; slot < 4; ++slot)
+        state.rtv[slot] = mapTarget(NativeRenderFrameSlotFormat(target, slot));
+    state.attributes = recipe.vertexAttributeCount;
+    state.textures   = static_cast<UINT>(std::popcount(recipe.textureMask));
+    state.depthOnly  = recipe.depthOnly;
+    return state;
+}
+
+struct Row
+{
+    pc::Spec    spec;
+    std::string source;
+    bool        loops = false;
+    std::string vsStage, psStage;
+    double      enabled1 = -1, enabled2 = -1, disabled1 = -1, disabled2 = -1, enabled3 = -1;
+};
+
+std::string digest8(const pc::Bytes& bytes)
+{
+    return bytes ? sha256(*bytes).substr(0, 8) : std::string("-");
+}
+
+double processCpuMs()
+{
+    FILETIME created, exited, kernel, user;
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    const auto value = [](FILETIME t)
+    {
+        return double((ULONGLONG(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1e4;
+    };
+    return value(kernel) + value(user);
+}
+
+struct Stats
+{
+    std::vector<double> values;
+
+    void add(double value)
+    {
+        if (value >= 0)
+            values.push_back(value);
+    }
+
+    std::string text() const
+    {
+        if (values.empty())
+            return "n=0";
+        auto sorted = values;
+        std::ranges::sort(sorted);
+        const auto at = [&](double fraction)
+        {
+            return sorted[std::min(sorted.size() - 1, std::size_t(fraction * double(sorted.size())))];
+        };
+        double sum = 0;
+        for (const auto value : sorted)
+            sum += value;
+        return std::format("n={} sum={:.0f} mean={:.2f} p50={:.2f} p90={:.2f} p99={:.2f} max={:.2f} ms", sorted.size(), sum, sum / double(sorted.size()), at(0.5), at(0.9), at(0.99), sorted.back());
+    }
+};
+
+int run(const std::filesystem::path& world, const std::filesystem::path& packDirectory, const std::filesystem::path& capture, const std::string& frames, const std::filesystem::path& outDirectory)
+{
+    std::filesystem::create_directories(outDirectory);
+    std::ofstream report(outDirectory / "report.txt");
+    const auto    say = [&](const std::string& line)
+    {
+        std::cout << line << '\n';
+        report << line << std::endl;
+    };
+
+    NativeCorpusPack        pack;
+    NativeCorpusPackOptions options;
+    options.prepareVertex = &PrepareCorpusVertexStage;
+    std::string error;
+    UNSCOPED_INFO("the pack loads");
+    REQUIRE(LoadNativeCorpusPack(packDirectory, pack, error, options));
+    const auto* family = pack.FindFamily("scene");
+    REQUIRE(family != nullptr);
+    const auto tables = harvest::fetchTables(capture);
+
+    pc::Device device;
+    UNSCOPED_INFO("device");
+    REQUIRE(device.Create(error));
+    say(std::format("adapter {}; ShaderCacheControl {}", std::string(device.adapterName.begin(), device.adapterName.end()), device.HasShaderCacheControl() ? "available" : "missing"));
+
+    // Real scene draws of the harvest frames through the pack route.
+    std::vector<Row>                             real;
+    std::map<std::string, std::size_t>           seen;
+    std::size_t                                  draws = 0, built = 0;
+    std::map<std::string, std::set<std::string>> statesOfPair;
+    std::size_t                                  attributeMismatch = 0, attributeChecked = 0;
+    for (std::size_t begin = 0; begin < frames.size();)
+    {
+        const auto end       = std::min(frames.find(';', begin), frames.size());
+        const auto signature = frames.substr(begin, end - begin);
+        begin                = end + 1;
+        const auto  frame    = toml::parse_file((world / "frames" / signature / "frame.toml").string());
+        const auto* events   = frame["events"].as_array();
+        REQUIRE(events != nullptr);
+        for (const auto& node : *events)
+        {
+            const auto event = toml::node_view<const toml::node>(node);
+            const auto pair  = event["pair"].value_or(std::string());
+            if (event["kind"].value_or(std::string()) != "draw" || pair.empty() || !std::filesystem::exists(world / pair / "record.toml"))
+                continue;
+            ++draws;
+            const auto name   = std::format("{} draw {}", signature, event["index"].value_or<std::int64_t>(-1));
+            auto       inputs = harvest::frameDrawInputs(world, event, pair, tables, name);
+            for (std::size_t slot = 0; slot < inputs.textureFetches.size(); ++slot)
+            {
+                inputs.textureBaseBytes[slot].assign(inputs.textureRanges[slot].base.size, 0);
+                inputs.textureMipBytes[slot].assign(inputs.textureRanges[slot].mips.size, 0);
+            }
+            NativeDrawReplayRecipe recipe;
+            blackdiff::Assembled   assembled;
+            std::string            why;
+            if (!blackdiff::assemble(pack, inputs, assembled, why) || !BuildSceneCorpusDraw(assembled.inputs, assembled.identity, pack, *family, recipe, why))
+                continue;
+            ++built;
+            Row row;
+            row.source     = "scene:" + signature;
+            row.spec.vs    = recipe.shaderVersion ? recipe.shaderVersion->VertexBytecode() : std::make_shared<const std::vector<std::uint8_t>>(recipe.vertexShaderBytes().begin(), recipe.vertexShaderBytes().end());
+            row.spec.ps    = recipe.depthOnly ? pc::Bytes{} : recipe.shaderVersion ? recipe.shaderVersion->PixelBytecode()
+                                                                                   : std::make_shared<const std::vector<std::uint8_t>>(recipe.pixelShaderBytes().begin(), recipe.pixelShaderBytes().end());
+            row.spec.state = stateOf(recipe);
+            row.spec.vsId  = digest8(row.spec.vs);
+            row.spec.psId  = digest8(row.spec.ps);
+            const auto key = row.spec.vsId + "/" + row.spec.psId + "/" + pc::StateKey(row.spec.state);
+            ++attributeChecked;
+            attributeMismatch += attributeCount(*row.spec.vs) != row.spec.state.attributes;
+            if (seen.emplace(key, real.size()).second)
+            {
+                statesOfPair[row.spec.vsId + "/" + row.spec.psId].insert(pc::StateKey(row.spec.state));
+                row.spec.id = std::format("real{}", real.size());
+                real.push_back(std::move(row));
+            }
+        }
+    }
+    say(std::format("real scene draws: {} harvest draws, {} built by the pack route, {} distinct pipelines (shader pair + state), {} distinct shader pairs", draws, built, real.size(), statesOfPair.size()));
+    say(std::format("DXIL TEXCOORD input count disagrees with the recipe's attribute count in {} of {} draws", attributeMismatch, attributeChecked));
+    {
+        std::set<std::string> vs, ps;
+        for (const auto& row : real)
+            vs.insert(row.spec.vsId), ps.insert(row.spec.psId);
+        say(std::format("  distinct vertex objects {}, pixel objects {}", vs.size(), ps.size()));
+        std::map<std::size_t, std::size_t> histogram;
+        for (const auto& [pair, states] : statesOfPair)
+            ++histogram[states.size()];
+        std::string text;
+        for (const auto& [count, pairs] : histogram)
+            text += std::format(" {}x{}", pairs, count);
+        say("  state variants per shader pair (pairs x variants):" + text);
+        // Which state groups differ within a pair.
+        std::map<std::string, std::vector<const pc::State*>> byPair;
+        for (const auto& row : real)
+            byPair[row.spec.vsId + "/" + row.spec.psId].push_back(&row.spec.state);
+        std::array<std::size_t, 8> varies{};
+        const char*                groups[8] = { "blend", "rasterizer", "depth/stencil", "target formats", "samples/mask", "attributes/textures", "depthOnly", "dsv" };
+        for (const auto& [pair, states] : byPair)
+        {
+            const auto differs = [&](auto field)
+            {
+                return std::ranges::any_of(states, [&](const pc::State* state)
+                                           {
+                                               return field(*state) != field(*states[0]);
+                                           });
+            };
+            const auto bytes = [](const auto& value)
+            {
+                return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+            };
+            varies[0] += differs([&](const pc::State& s)
+                                 {
+                                     return bytes(s.blend);
+                                 });
+            varies[1] += differs([&](const pc::State& s)
+                                 {
+                                     return bytes(s.raster);
+                                 });
+            varies[2] += differs([&](const pc::State& s)
+                                 {
+                                     return bytes(s.depth);
+                                 });
+            varies[3] += differs([&](const pc::State& s)
+                                 {
+                                     return bytes(s.rtv);
+                                 });
+            varies[4] += differs([&](const pc::State& s)
+                                 {
+                                     return std::pair(s.samples, s.sampleMask);
+                                 });
+            varies[5] += differs([&](const pc::State& s)
+                                 {
+                                     return std::pair(s.attributes, s.textures);
+                                 });
+            varies[6] += differs([&](const pc::State& s)
+                                 {
+                                     return s.depthOnly;
+                                 });
+            varies[7] += differs([&](const pc::State& s)
+                                 {
+                                     return int(s.dsv);
+                                 });
+        }
+        text.clear();
+        for (int index = 0; index < 8; ++index)
+            text += std::format(" {}={}", groups[index], varies[index]);
+        say("  shader pairs whose state varies by group:" + text);
+    }
+
+    // Pack pair sweep: every VS variant with the first PS variant and the first VS variant with every other PS variant.
+    std::vector<Row>                                                                 sweep;
+    std::map<std::string, std::pair<std::vector<pc::Bytes>, std::vector<pc::Bytes>>> variantBytes;
+    {
+        const auto readStage = [&](const std::string& id, std::vector<std::string>& variants, unsigned& textures, bool& loops)
+        {
+            const auto table = toml::parse_file((packDirectory / "stages" / id / "stage.toml").string());
+            loops            = table["requirements"]["uses_loops"].value_or(false);
+            textures         = 0;
+            if (const auto* array = table["variants"].as_array())
+                for (const auto& node : *array)
+                {
+                    const auto variant = toml::node_view<const toml::node>(node);
+                    variants.push_back(variant["dxil"].value_or(std::string()));
+                    if (const auto* bindings = variant["texture_bindings"].as_array())
+                        for (const auto& binding : *bindings)
+                            textures = std::max(textures, binding.as_table() ? unsigned((*binding.as_table())["descriptor_index"].value_or<std::int64_t>(0)) + 1 : 0);
+                }
+        };
+        std::set<std::string> done;
+        for (const auto& entry : std::filesystem::directory_iterator(packDirectory))
+        {
+            const auto manifest = entry.path() / "family.toml";
+            if (!entry.is_directory() || entry.path().filename() == "scene" || !std::filesystem::exists(manifest))
+                continue;
+            const auto  table = toml::parse_file(manifest.string());
+            const auto* pairs = table["pairs"].as_array();
+            if (!pairs)
+                continue;
+            for (const auto& node : *pairs)
+            {
+                const auto pair = toml::node_view<const toml::node>(node);
+                const auto vsId = pair["vertex"].value_or(std::string()), psId = pair["pixel"].value_or(std::string());
+                if (!done.insert(vsId + psId).second)
+                    continue;
+                std::vector<std::string> vsVariants, psVariants;
+                unsigned                 vsTextures = 0, psTextures = 0;
+                bool                     vsLoops = false, psLoops = false;
+                readStage(vsId, vsVariants, vsTextures, vsLoops);
+                readStage(psId, psVariants, psTextures, psLoops);
+                for (std::size_t v = 0; v < vsVariants.size(); ++v)
+                    for (std::size_t p = 0; p < psVariants.size(); ++p)
+                    {
+                        if (v && p)
+                            continue;
+                        Row row;
+                        row.source                = entry.path().filename().string();
+                        row.loops                 = vsLoops || psLoops;
+                        row.vsStage               = vsId.substr(0, 8);
+                        row.psStage               = psId.substr(0, 8);
+                        row.spec.vs               = readBytes(packDirectory / "objects" / (vsVariants[v] + ".dxil"));
+                        row.spec.ps               = readBytes(packDirectory / "objects" / (psVariants[p] + ".dxil"));
+                        row.spec.vsId             = vsVariants[v].substr(0, 8);
+                        row.spec.psId             = psVariants[p].substr(0, 8);
+                        row.spec.id               = std::format("{}:{}:{}:v{}p{}", row.source, row.vsStage, row.psStage, v, p);
+                        row.spec.state            = pc::DefaultState();
+                        row.spec.state.attributes = std::max(1U, attributeCount(*row.spec.vs));
+                        row.spec.state.textures   = std::max(vsTextures, psTextures);
+                        auto& variants            = variantBytes[row.source + ":" + row.vsStage + ":" + row.psStage];
+                        if (!p)
+                            variants.first.push_back(row.spec.vs);
+                        if (!v)
+                            variants.second.push_back(row.spec.ps);
+                        sweep.push_back(std::move(row));
+                    }
+            }
+        }
+    }
+    say(std::format("pack pair sweep (non-scene families, default state): {} pipelines", sweep.size()));
+
+    if (environment("REREVVED_PIPELINE_PHASES").find("control") != std::string::npos)
+    {
+        // Pipelines an earlier process already compiled, created first with the implicit caches disabled.
+        say("shader cache control in a fresh process (ms per pipeline):");
+        std::vector<const Row*> picks;
+        for (const auto& row : sweep)
+            if (row.spec.id.ends_with("v0p0"))
+                picks.push_back(&row);
+        std::ranges::sort(picks, std::ranges::greater{}, [](const Row* row)
+                          {
+                              return row->spec.vs->size();
+                          });
+        picks.resize(std::min<std::size_t>(picks.size(), 12));
+        for (const auto kind : { D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER, D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS, D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED })
+            say(std::format("  disable cache kind {:#x}: HRESULT {:#010x}", static_cast<int>(kind), static_cast<std::uint32_t>(device.ShaderCache(kind, false))));
+        std::string line = "  disabled:";
+        for (const auto* row : picks)
+            line += std::format(" {:.1f}", device.Create(row->spec));
+        say(line);
+        device.SetImplicitCaches(true);
+        line = "  enabled again:";
+        for (const auto* row : picks)
+            line += std::format(" {:.1f}", device.Create(row->spec));
+        say(line);
+        // A depth-only pipeline of the vertex shader first, then the real pair, on a root signature no earlier run used.
+        say("  vertex shader alone first, then the pair (ms: depth-only pipeline, pair, pair with the next pixel variant):");
+        for (std::size_t index = 0; index < picks.size() && index < 8; ++index)
+        {
+            auto alone            = picks[index]->spec;
+            alone.state.textures  = 26;
+            alone.state.depthOnly = true;
+            auto pair             = picks[index]->spec;
+            pair.state.textures   = 26;
+            const auto& variants  = variantBytes[picks[index]->source + ":" + picks[index]->vsStage + ":" + picks[index]->psStage];
+            auto        next      = pair;
+            if (variants.second.size() > 1)
+                next.ps = variants.second[1];
+            const auto a = device.Create(alone);
+            const auto b = device.Create(pair);
+            const auto c = device.Create(next);
+            say(std::format("  {} vs {} B: {:.1f} {:.1f} {:.1f}", pair.id, pair.vs->size(), a, b, c));
+        }
+    }
+    if (environment("REREVVED_PIPELINE_PHASES").find("library") != std::string::npos)
+    {
+        std::vector<const pc::Spec*> libraryPicks;
+        for (const auto& row : sweep)
+            if (row.spec.id.ends_with("v0p0"))
+                libraryPicks.push_back(&row.spec);
+        Stats               created, loaded;
+        std::vector<double> loads;
+        std::string         why;
+        for (const auto* spec : libraryPicks)
+            created.add(device.Create(*spec));
+        const auto blob = device.LibraryRoundTrip(libraryPicks, loads, why);
+        for (const auto value : loads)
+            loaded.add(value);
+        say(std::format("  pipeline library of {} pipelines {}: {} bytes serialized ({} per pipeline)", libraryPicks.size(), why.empty() ? "ok" : why, blob.size(), libraryPicks.empty() ? 0 : blob.size() / libraryPicks.size()));
+        say("  create, driver cache warm: " + created.text());
+        say("  LoadGraphicsPipeline from the library: " + loaded.text());
+        std::ofstream(outDirectory / "pipeline-library.bin", std::ios::binary).write(reinterpret_cast<const char*>(blob.data()), std::streamsize(blob.size()));
+    }
+
+    const auto pass = [&](std::vector<Row>& rows, double Row::* field, bool enabled, const char* label)
+    {
+        device.SetImplicitCaches(enabled);
+        std::vector<const pc::Spec*> specs;
+        for (const auto& row : rows)
+            specs.push_back(&row.spec);
+        std::vector<double> each;
+        unsigned            failures  = 0;
+        const auto          cpuBefore = processCpuMs();
+        const auto          wall      = pc::CreateAll(device, specs, 1, &each, failures);
+        const auto          cpu       = processCpuMs() - cpuBefore;
+        Stats               stats;
+        for (std::size_t index = 0; index < rows.size(); ++index)
+        {
+            rows[index].*field = each[index];
+            stats.add(each[index]);
+        }
+        say(std::format("  {}: wall {:.0f} ms, process CPU {:.0f} ms, failures {}; {}", label, wall, cpu, failures, stats.text()));
+    };
+
+    const auto load = [&](const char* label)
+    {
+        say(std::format("machine busy {:.1f}% over 1 s before {} (this process idle)", pc::MachineBusyPercent(1000), label));
+    };
+
+    const bool cacheControl = device.SetImplicitCaches(false);
+    device.SetImplicitCaches(true);
+    say(std::string("disabling the implicit shader caches is ") + (cacheControl ? "accepted" : "rejected by the driver (every cache pass below runs with them enabled)"));
+    const auto phases       = environment("REREVVED_PIPELINE_PHASES");
+    const bool warmPhases   = phases.empty() || phases.find("warm") != std::string::npos;
+    const bool coldPhases   = phases.empty() || phases.find("cold") != std::string::npos;
+    const bool threadPhases = phases.empty() || phases.find("threads") != std::string::npos;
+    if (warmPhases)
+    {
+        for (auto* rows : { &real, &sweep })
+        {
+            const char* name = rows == &real ? "real scene pipelines" : "pack sweep pipelines";
+            load(name);
+            say(std::string(name) + ", serial, one device:");
+            pass(*rows, &Row::enabled1, true, "caches enabled, first creation in this process");
+            pass(*rows, &Row::enabled2, true, "caches enabled, second creation");
+            if (cacheControl)
+            {
+                pass(*rows, &Row::disabled1, false, "implicit caches disabled, first");
+                pass(*rows, &Row::disabled2, false, "implicit caches disabled, second");
+                pass(*rows, &Row::enabled3, true, "caches enabled again");
+            }
+        }
+        device.SetImplicitCaches(true);
+
+        // Slowest pipelines under disabled caches (or enabled when the control is missing), with size and structure.
+        std::vector<Row*> all;
+        for (auto* rows : { &real, &sweep })
+            for (auto& row : *rows)
+                all.push_back(&row);
+        const auto cost = [&](const Row* row)
+        {
+            return cacheControl ? row->disabled1 : row->enabled1;
+        };
+        std::ranges::sort(all, std::ranges::greater{}, cost);
+        say("slowest pipelines (disabled-cache first creation; enabled first/second in ms):");
+        for (std::size_t index = 0; index < std::min<std::size_t>(25, all.size()); ++index)
+        {
+            const auto* row = all[index];
+            say(std::format("  {:8.1f} {:8.1f} {:8.1f}  {} vs {} B {} ps {} B {} loops {} attrs {} tex {}", cost(row), row->enabled1, row->enabled2, row->spec.id, row->spec.vs->size(), row->spec.vsId, row->spec.ps ? row->spec.ps->size() : 0, row->spec.psId, row->loops, row->spec.state.attributes, row->spec.state.textures));
+        }
+        {
+            // Cost against total DXIL size.
+            std::array<Stats, 6> bySize;
+            const std::size_t    edges[5] = { 8 << 10, 16 << 10, 32 << 10, 64 << 10, 100 << 10 };
+            for (const auto* row : all)
+            {
+                const auto  size   = row->spec.vs->size() + (row->spec.ps ? row->spec.ps->size() : 0);
+                std::size_t bucket = 0;
+                while (bucket < 5 && size >= edges[bucket])
+                    ++bucket;
+                bySize[bucket].add(cost(row));
+            }
+            const char* labels[6] = { "<8K", "8-16K", "16-32K", "32-64K", "64-100K", ">=100K" };
+            say("cost by VS+PS DXIL size (the slow-cost column above):");
+            for (int bucket = 0; bucket < 6; ++bucket)
+                say(std::format("  {:7} {}", labels[bucket], bySize[bucket].text()));
+            Stats loops, noLoops;
+            for (const auto* row : all)
+                (row->loops ? loops : noLoops).add(cost(row));
+            say("  with loops (sweep only): " + loops.text());
+            say("  without loops (sweep only and real): " + noLoops.text());
+        }
+
+        {
+            std::ofstream csv(outDirectory / "pipelines.csv");
+            csv << "source,id,vs,ps,vs_bytes,ps_bytes,loops,attrs,textures,samples,enabled1,enabled2,disabled1,disabled2,enabled3\n";
+            for (const auto* row : all)
+                csv << std::format("{},{},{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}\n", row->source, row->spec.id, row->spec.vsId, row->spec.psId, row->spec.vs->size(), row->spec.ps ? row->spec.ps->size() : 0, row->loops, row->spec.state.attributes, row->spec.state.textures, row->spec.state.samples, row->enabled1, row->enabled2, row->disabled1, row->disabled2, row->enabled3);
+        }
+
+        if (!cacheControl)
+        {
+            say("ShaderCacheControl is missing: the state-variant and thread-scaling measurements below are warm only");
+        }
+
+        // 2b: the same shaders in other state, shaders first seen in one state or another.
+        {
+            say("state variants of the same shaders (cost of a first creation, then of each variant, caches " + std::string(cacheControl ? "disabled" : "enabled") + "):");
+            device.SetImplicitCaches(!cacheControl);
+            std::vector<const Row*> bases;
+            for (std::size_t index = 0, taken = 0; index < all.size() && taken < 8; index += std::max<std::size_t>(1, all.size() / 24), ++taken)
+                bases.push_back(all[index]);
+            const auto variants = [](const pc::State& base)
+            {
+                std::vector<std::pair<std::string, pc::State>> out;
+                auto                                           add = [&](const char* name, auto edit)
+                {
+                    auto state = base;
+                    edit(state);
+                    out.emplace_back(name, state);
+                };
+                add("blend alpha", [](pc::State& s)
+                    {
+                        for (auto& t : s.blend.RenderTarget)
+                        {
+                            t.BlendEnable = TRUE;
+                            t.SrcBlend    = D3D12_BLEND_SRC_ALPHA;
+                            t.DestBlend   = D3D12_BLEND_INV_SRC_ALPHA;
+                        }
+                    });
+                add("depth off", [](pc::State& s)
+                    {
+                        s.depth.DepthEnable = FALSE;
+                        s.dsv               = DXGI_FORMAT_UNKNOWN;
+                    });
+                add("target 10:10:10:2", [](pc::State& s)
+                    {
+                        for (auto& f : s.rtv)
+                            f = DXGI_FORMAT_R10G10B10A2_UNORM;
+                    });
+                add("1 sample", [](pc::State& s)
+                    {
+                        s.samples    = 1;
+                        s.sampleMask = 1;
+                    });
+                add("cull none", [](pc::State& s)
+                    {
+                        s.raster.CullMode = D3D12_CULL_MODE_NONE;
+                    });
+                add("depth func always", [](pc::State& s)
+                    {
+                        s.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                    });
+                return out;
+            };
+            Stats first, later;
+            for (const auto* base : bases)
+            {
+                pc::Spec    spec    = base->spec;
+                const auto  firstMs = device.Create(spec);
+                std::string line    = std::format("  {} base {:.1f}", spec.id, firstMs);
+                first.add(firstMs);
+                for (const auto& [name, state] : variants(base->spec.state))
+                {
+                    spec.state    = state;
+                    const auto ms = device.Create(spec);
+                    later.add(ms);
+                    line += std::format(" | {} {:.1f}", name, ms);
+                }
+                const auto again = device.Create(base->spec);
+                line += std::format(" | base again {:.1f}", again);
+                say(line);
+            }
+            say("  first creation of each shader pair: " + first.text());
+            say("  same pair, other state, after the first: " + later.text());
+            // Reverse order: a variant first, then the base state, to see whether the first one is just slower.
+            Stats reverseFirst, reverseLater;
+            say("  reverse order (a state variant first, then the base state, a new shader pair set):");
+            for (std::size_t index = 1; index < all.size() && reverseFirst.values.size() < 8; index += std::max<std::size_t>(1, all.size() / 24) + 1)
+            {
+                pc::Spec spec                  = all[index]->spec;
+                auto     variantState          = spec.state;
+                variantState.depth.DepthEnable = !variantState.depth.DepthEnable;
+                variantState.dsv               = variantState.depth.DepthEnable ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
+                auto variant                   = spec;
+                variant.state                  = variantState;
+                const auto a                   = device.Create(variant);
+                const auto b                   = device.Create(spec);
+                reverseFirst.add(a);
+                reverseLater.add(b);
+                say(std::format("  {} variant first {:.1f} then base {:.1f}", spec.id, a, b));
+            }
+            say("  variant first: " + reverseFirst.text());
+            say("  base after: " + reverseLater.text());
+            device.SetImplicitCaches(true);
+        }
+
+        // 2d: thread scaling on the slowest pipelines.
+        {
+            std::vector<const pc::Spec*> specs;
+            std::size_t                  total = 0;
+            for (std::size_t index = 0; index < all.size() && specs.size() < 48; ++index)
+            {
+                specs.push_back(&all[index]->spec);
+                total += 1;
+            }
+            for (const bool enabled : { false, true })
+            {
+                if (!enabled && !cacheControl)
+                    continue;
+                device.SetImplicitCaches(enabled);
+                load(enabled ? "the enabled thread run" : "the disabled thread run");
+                say(std::format("thread scaling, {} slowest pipelines, implicit caches {}:", total, enabled ? "enabled" : "disabled"));
+                double serial = 0;
+                for (const unsigned threads : { 1U, 2U, 4U, 8U, 1U })
+                {
+                    unsigned   failures  = 0;
+                    const auto cpuBefore = processCpuMs();
+                    const auto wall      = pc::CreateAll(device, specs, threads, nullptr, failures);
+                    const auto cpu       = processCpuMs() - cpuBefore;
+                    if (threads == 1 && serial == 0)
+                        serial = wall;
+                    say(std::format("  {} thread(s): wall {:.0f} ms, process CPU {:.0f} ms, speedup over the first serial run {:.2f}, failures {}", threads, wall, cpu, serial / wall, failures));
+                }
+            }
+            device.SetImplicitCaches(true);
+        }
+    }
+    if (coldPhases || threadPhases)
+    {
+        load("the cold probes");
+        say("cold probes: a different texture count gives the same shaders a root signature the driver has not compiled for");
+        std::vector<const Row*> picks;
+        for (const auto& row : sweep)
+            if (row.spec.id.ends_with("v0p0"))
+                picks.push_back(&row);
+        std::ranges::sort(picks, std::ranges::greater{}, [](const Row* row)
+                          {
+                              return row->spec.vs->size();
+                          });
+        const auto withTextures = [](const Row* row, UINT textures)
+        {
+            auto spec           = row->spec;
+            spec.state.textures = textures;
+            return spec;
+        };
+        const std::size_t stride = std::max<std::size_t>(1, picks.size() / 10);
+        if (coldPhases)
+        {
+            say("  root signature dependence (ms: base texture count, again, then 14, 15, 16, 14 again):");
+            for (std::size_t index = 0; index < picks.size(); index += stride)
+            {
+                const auto* row  = picks[index];
+                std::string line = std::format("  {} vs {} B ps {} B: base tex {}", row->spec.id, row->spec.vs->size(), row->spec.ps->size(), row->spec.state.textures);
+                line += std::format(" {:.1f} {:.1f} |", device.Create(row->spec), device.Create(row->spec));
+                for (const UINT textures : { 14U, 15U, 16U, 14U })
+                    line += std::format(" {:.1f}", device.Create(withTextures(row, textures)));
+                say(line);
+            }
+
+            say("  cold shaders and state: base state first, then variants of the state, one fresh root signature per shader pair (ms):");
+            Stats coldFirst, coldLater;
+            for (std::size_t index = 0, count = 0; index < picks.size() && count < 6; index += stride, ++count)
+            {
+                const auto  spec = withTextures(picks[index], 20 + UINT(count));
+                std::string line = std::format("  {} vs {} B", spec.id, spec.vs->size());
+                const auto  a    = device.Create(spec);
+                coldFirst.add(a);
+                line += std::format(" base {:.1f}", a);
+                const char* names[5] = { "blend alpha", "depth off", "target 10:10:10:2", "1 sample", "cull none" };
+                for (int variant = 0; variant < 5; ++variant)
+                {
+                    auto  changed = spec;
+                    auto& s       = changed.state;
+                    if (variant == 0)
+                        for (auto& t : s.blend.RenderTarget)
+                            t.BlendEnable = TRUE, t.SrcBlend = D3D12_BLEND_SRC_ALPHA, t.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                    if (variant == 1)
+                        s.depth.DepthEnable = FALSE, s.dsv = DXGI_FORMAT_UNKNOWN;
+                    if (variant == 2)
+                        for (auto& f : s.rtv)
+                            f = DXGI_FORMAT_R10G10B10A2_UNORM;
+                    if (variant == 3)
+                        s.samples = 1, s.sampleMask = 1;
+                    if (variant == 4)
+                        s.raster.CullMode = D3D12_CULL_MODE_NONE;
+                    const auto ms = device.Create(changed);
+                    coldLater.add(ms);
+                    line += std::format(" | {} {:.1f}", names[variant], ms);
+                }
+                say(line);
+            }
+            say("  base state, cold shaders: " + coldFirst.text());
+            say("  state variants after it: " + coldLater.text());
+            say("  variant first, then base state (fresh root signature per pair):");
+            Stats variantFirst, baseAfter;
+            for (std::size_t index = stride / 2, count = 0; index < picks.size() && count < 6; index += stride, ++count)
+            {
+                auto spec                       = withTextures(picks[index], 30 - UINT(count));
+                auto changed                    = spec;
+                changed.state.depth.DepthEnable = FALSE;
+                changed.state.dsv               = DXGI_FORMAT_UNKNOWN;
+                const auto a                    = device.Create(changed);
+                const auto b                    = device.Create(spec);
+                variantFirst.add(a);
+                baseAfter.add(b);
+                say(std::format("  {} variant {:.1f} then base {:.1f}", spec.id, a, b));
+            }
+            say("  variant first: " + variantFirst.text());
+            say("  base after: " + baseAfter.text());
+
+            say("  pairs of variants never created together (each shader seen before alone):");
+            Stats combos;
+            for (const auto& [key, variants] : variantBytes)
+            {
+                if (variants.first.size() < 4 || variants.second.size() < 3)
+                    continue;
+                const Row* row = nullptr;
+                for (const auto& candidate : sweep)
+                    if (candidate.source + ":" + candidate.vsStage + ":" + candidate.psStage == key)
+                    {
+                        row = &candidate;
+                        break;
+                    }
+                for (const auto [v, p] : { std::pair{ 2, 1 }, std::pair{ 3, 2 } })
+                {
+                    auto spec    = row->spec;
+                    spec.vs      = variants.first[v];
+                    spec.ps      = variants.second[p];
+                    const auto a = device.Create(spec);
+                    combos.add(a);
+                    say(std::format("  {} v{} p{}: {:.1f}", key, v, p, a));
+                }
+            }
+            say("  new combinations: " + combos.text());
+        }
+        say("  cold thread scaling: 16 shader pairs, each configuration on its own fresh root signature:");
+        std::vector<const Row*> threadPicks;
+        for (std::size_t index = 0; index < picks.size() && threadPicks.size() < 16; ++index)
+            threadPicks.push_back(picks[index]);
+        double serial   = 0;
+        UINT   textures = environment("REREVVED_PIPELINE_TEXBASE").empty() ? 14 : UINT(std::stoi(environment("REREVVED_PIPELINE_TEXBASE")));
+        for (const unsigned threads : { 1U, 2U, 4U, 8U, 1U })
+        {
+            std::vector<pc::Spec> specs;
+            for (const auto* row : threadPicks)
+                specs.push_back(withTextures(row, textures));
+            ++textures;
+            std::vector<const pc::Spec*> pointers;
+            for (const auto& spec : specs)
+                pointers.push_back(&spec);
+            load("this thread configuration");
+            unsigned            failures  = 0;
+            const auto          cpuBefore = processCpuMs();
+            std::vector<double> each;
+            const auto          wall = pc::CreateAll(device, pointers, threads, &each, failures);
+            const auto          cpu  = processCpuMs() - cpuBefore;
+            Stats               stats;
+            for (const auto value : each)
+                stats.add(value);
+            if (!serial)
+                serial = wall;
+            say(std::format("  {} thread(s): wall {:.0f} ms, process CPU {:.0f} ms, speedup over the first serial run {:.2f}, failures {}; per pipeline {}", threads, wall, cpu, serial / wall, failures, stats.text()));
+        }
+    }
+    return 0;
+}
+
+} // namespace pipelinecost
+
+// The live "draw build" scope (app.cpp native build timing around config.build) offline:
+// the composed families of the pack registry, over guest memory images of the harvested
+// frames, read through the caches and readers the game holds.
+namespace livecost
+{
+
+using Clock = std::chrono::steady_clock;
+
+std::uint64_t since(Clock::time_point start)
+{
+    return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+}
+
+std::uint64_t between(Clock::time_point a, Clock::time_point b)
+{
+    return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+}
+
+// Guest memory with logarithmic lookups: FakeMemory scans every region per read.
+class Memory
+{
+public:
+    using Buffer = std::shared_ptr<std::vector<std::uint8_t>>;
+    using Key    = std::pair<bool, std::uint64_t>;
+
+    std::size_t conflicts = 0, overlapped = 0;
+
+    void Add(std::uint64_t address, bool physical, std::vector<std::uint8_t> bytes)
+    {
+        Add(address, physical, std::make_shared<std::vector<std::uint8_t>>(std::move(bytes)));
+    }
+
+    // The larger of two regions at one address stays; one that overlaps another is kept aside.
+    void Add(std::uint64_t address, bool physical, Buffer bytes)
+    {
+        if (bytes->empty())
+            return;
+        const Key key{ physical, address };
+        if (const auto at = regions.find(key); at != regions.end())
+        {
+            auto& held = at->second;
+            conflicts += held->size() == bytes->size() && held->size() <= 8192 && *held != *bytes;
+            if (held->size() >= bytes->size())
+                return;
+            if (!Overlaps(address, bytes->size(), physical))
+            {
+                held = std::move(bytes);
+                return;
+            }
+        }
+        else if (!Overlaps(address, bytes->size(), physical))
+        {
+            regions.emplace(key, std::move(bytes));
+            return;
+        }
+        ++overlapped;
+        aside.push_back({ address, physical, std::move(bytes) });
+    }
+
+    // Whether [address, address + size) meets a region other than one starting at address.
+    bool Overlaps(std::uint64_t address, std::uint64_t size, bool physical) const
+    {
+        const Key  key{ physical, address };
+        const auto next = regions.upper_bound(key);
+        if (next != regions.end() && next->first.first == physical && next->first.second < address + size)
+            return true;
+        auto previous = regions.lower_bound(key);
+        if (previous == regions.begin())
+            return false;
+        --previous;
+        return previous->first.first == physical && previous->first.second + previous->second->size() > address;
+    }
+
+    std::span<const std::uint8_t> View(std::uint64_t address, std::uint64_t size, bool physical) const
+    {
+        auto at = regions.upper_bound(Key{ physical, address });
+        if (at != regions.begin())
+        {
+            --at;
+            if (at->first.first == physical && address - at->first.second + size <= at->second->size())
+                return std::span<const std::uint8_t>(*at->second).subspan(address - at->first.second, size);
+        }
+        for (const auto& region : aside)
+            if (region.physical == physical && address >= region.address && address - region.address + size <= region.bytes->size())
+                return std::span<const std::uint8_t>(*region.bytes).subspan(address - region.address, size);
+        return {};
+    }
+
+    GuestBytes Read(std::uint64_t address, std::uint64_t size, bool physical) const
+    {
+        const auto view = View(address, size, physical);
+        return view.size() == size ? GuestBytes(std::vector<std::uint8_t>(view.begin(), view.end())) : GuestBytes{};
+    }
+
+private:
+    struct Aside
+    {
+        std::uint64_t address;
+        bool          physical;
+        Buffer        bytes;
+    };
+
+    std::map<Key, Buffer> regions;
+    std::vector<Aside>    aside;
+};
+
+constexpr std::uint32_t kSwizzleTable = 0x82091394, kFormatTable = 0x820913A8, kShadowBytes = 0x3500;
+
+struct Draw
+{
+    NativeDrawSubmission                             submission;
+    std::shared_ptr<const std::vector<std::uint8_t>> state;
+    Memory::Buffer                                   shadow;
+    bool                                             colour = false, keep = true;
+    std::string                                      name;
+    // SceneDrawCoarseIdentity of the draw, and its vertex stream's address and content hash.
+    std::uint64_t coarse = 0, streamHash = 0;
+    std::uint32_t streamAddress = 0;
+};
+
+// The harvested frames as guest memory and the submissions that draw from it.
+struct Frames
+{
+    Memory                             memory;
+    std::vector<std::vector<Draw>>     frames;
+    std::vector<std::string>           signatures;
+    std::vector<std::int64_t>          numbers;
+    std::map<std::string, std::size_t> skipped, callers;
+    std::size_t                        harvested = 0;
+};
+
+// What the draws need from storage that more than one draw names: the largest extent
+// seen of each texture, stream and index object.
+// What a vertex shader object holds, placed once storage for its code is known.
+struct VertexJob
+{
+    CorpusVertexIdentity            identity;
+    std::vector<ShaderLiteralRange> ranges;
+};
+
+struct Extents
+{
+    struct IndexObject
+    {
+        std::uint32_t             flags = 0;
+        std::vector<std::uint8_t> bytes;
+    };
+
+    std::map<std::uint32_t, IndexObject>               indices;
+    std::map<std::uint32_t, std::vector<std::uint8_t>> streams;
+    std::map<std::uint32_t, std::uint32_t>             textures;
+    std::map<std::uint32_t, VertexJob>                 vertices;
+};
+
+// The offset from `base` that the guest's physical alias maps to `physical`, if one exists.
+std::optional<std::uint32_t> offsetTo(std::uint32_t base, std::uint32_t physical)
+{
+    for (std::uint64_t high = base & 0xE0000000ULL; high <= 0xE0000000ULL; high += 0x20000000ULL)
+    {
+        for (const std::uint64_t skew : { 0ULL, 0x1000ULL })
+        {
+            const auto raw = high + (physical & 0x1FFFFFFFULL) - skew;
+            if (raw >= base && raw <= UINT32_MAX && GuestPhysicalAddress(static_cast<std::uint32_t>(raw)) == physical)
+                return static_cast<std::uint32_t>(raw - base);
+        }
+    }
+    return std::nullopt;
+}
+
+// The next free physical range of `size` bytes at or after `cursor`, below the 512 MiB
+// physical space the guest's alias keeps whole.
+std::optional<std::uint64_t> allocate(const Memory& memory, std::uint64_t& cursor, std::uint64_t size)
+{
+    size = (size + 0xFFF) & ~std::uint64_t(0xFFF);
+    for (auto at = (cursor + 0xFFF) & ~std::uint64_t(0xFFF); at + size <= 0x1FFFF000ULL; at += 0x1000)
+        if (!memory.Overlaps(at, size, true))
+        {
+            cursor = at + size;
+            return at;
+        }
+    return std::nullopt;
+}
+
+// guestImage with a code base of its own: shaders whose code offsets are equal do not share storage.
+bool vertexImage(Memory& memory, std::uint64_t& cursor, std::uint32_t vertex, const VertexJob& job)
+{
+    const auto&             identity          = job.identity;
+    constexpr std::uint32_t kMetadataRelative = 0x100, kTableRelative = 0x2000;
+    const auto              offset = word(identity.vertexMetadata, 0);
+    const auto              target = allocate(memory, cursor, identity.vertexCode.size());
+    if (!target || *target < offset)
+        return false;
+    const auto                base = static_cast<std::uint32_t>(*target - offset);
+    std::vector<std::uint8_t> header(912);
+    std::ranges::copy(identity.fetchTemplates, header.begin() + 68);
+    put(header, 32, base);
+    put(header, 892, kTableRelative);
+    put(header, 896, kMetadataRelative);
+    std::vector<ShaderLiteralRange> relative;
+    for (const auto& range : job.ranges)
+    {
+        const auto at = offsetTo(base, range.physical);
+        if (!at)
+            return false;
+        relative.push_back({ range.firstFloat4, range.dwordCount, *at });
+    }
+    memory.Add(vertex, false, header);
+    memory.Add(std::uint64_t(vertex) + 872 + kMetadataRelative, false, identity.vertexMetadata);
+    memory.Add(*target, true, identity.vertexCode);
+    if (const auto table = definitionTable(identity.definitions, relative); !table.empty())
+        memory.Add(std::uint64_t(vertex) + 872 + kTableRelative, false, table);
+    return true;
+}
+
+// The shader objects, declaration and shared storage one draw reads, at the addresses its
+// device shadow names (kept from the harvest where it names one). False names why not.
+bool place(Memory& memory, Extents& extents, const Assembled& assembled, const IndexedBufferDrawInputs& source, std::vector<std::uint8_t>& state, std::string& why)
+{
+    const auto bound = [&](std::size_t offset, std::uint32_t fallback)
+    {
+        auto value = word(state, offset);
+        if (!value && fallback)
+        {
+            value = fallback;
+            put(state, offset, value);
+        }
+        return value;
+    };
+    if (state.size() != kShadowBytes)
+    {
+        why = "device shadow size";
+        return false;
+    }
+    const auto vertex      = bound(0x3198, source.vertexObject);
+    const auto pixel       = source.pixelObject ? bound(0x3194, source.pixelObject) : 0U;
+    const auto declaration = bound(0x2E2C, source.declarationAddress);
+    const auto indexObject = word(state, 0x3094);
+    put(state, 0x3194, pixel);
+    if (!vertex || !declaration || !indexObject || (source.pixelObject && !pixel))
+    {
+        why = "shadow names no shader, declaration or index object";
+        return false;
+    }
+    const std::size_t width = source.indexFormat ? 4 : 2;
+    if (source.indexBytes.size() != std::size_t(source.indexCount) * width || source.streamBytes.empty())
+    {
+        why = "index or stream bytes";
+        return false;
+    }
+    const std::uint32_t fetch0 = word(state, 0x778), fetch1 = word(state, 0x77C);
+    const auto          streamSize = std::size_t((fetch1 >> 2) & 0xFFFFFF) * 4;
+    if ((fetch0 & 3) != 3 || !streamSize)
+    {
+        why = "vertex fetch 95";
+        return false;
+    }
+    const auto& identity = assembled.identity;
+    if (!identity.definitionsRead || identity.vertexMetadata.size() < 36 || identity.vertexCode.empty())
+    {
+        why = "vertex object";
+        return false;
+    }
+    if (!extents.vertices.contains(vertex))
+        extents.vertices.emplace(vertex, VertexJob{ identity, source.vertexLiteralRanges });
+    std::size_t next = 0;
+    for (const auto& range : source.vertexLiteralRanges)
+    {
+        std::vector<std::uint8_t> values;
+        for (std::uint32_t k = 0; k < range.dwordCount && next < source.vertexLiteralRegisters.size(); ++k)
+            appendWord(values, source.vertexLiteralRegisters[next++].second);
+        memory.Add(range.physical, true, std::move(values));
+    }
+    if (pixel)
+    {
+        auto header = bytesOf(source.pixelHeader);
+        if (header.size() != 68 || assembled.inputs.pixelMetadata.size() < 32)
+        {
+            why = "pixel header";
+            return false;
+        }
+        const auto                base     = word(header, 24);
+        const auto                metadata = bytesOf(assembled.inputs.pixelMetadata);
+        std::vector<std::uint8_t> table;
+        if (!source.pixelLiteralRanges.empty())
+        {
+            std::vector<std::uint8_t> records;
+            for (const auto& range : source.pixelLiteralRanges)
+            {
+                const auto offset = offsetTo(base, range.physical);
+                if (!offset)
+                {
+                    why = "pixel literal base";
+                    return false;
+                }
+                appendWord(records, std::uint32_t(range.firstFloat4) << 16 | range.dwordCount);
+                appendWord(records, *offset);
+            }
+            table.assign(16, 0);
+            appendWord(table, static_cast<std::uint32_t>(records.size()));
+            table.insert(table.end(), records.begin(), records.end());
+        }
+        const std::uint32_t relative = table.empty() ? 0 : 0x2000;
+        put(header, 60, relative);
+        memory.Add(pixel, false, header);
+        memory.Add(std::uint64_t(pixel) + 40 + word(header, 64), false, metadata);
+        if (!table.empty())
+            memory.Add(std::uint64_t(pixel) + 40 + relative, false, table);
+        const std::uint64_t raw = std::uint64_t(base) + word(metadata, 0);
+        memory.Add((raw & 0x1FFFFFFEULL) + (((raw >> 20) + 512) & 0x1000), true, bytesOf(source.pixelCode));
+        std::size_t next = 0;
+        for (const auto& range : source.pixelLiteralRanges)
+        {
+            std::vector<std::uint8_t> values;
+            for (std::uint32_t k = 0; k < range.dwordCount && next < source.pixelLiteralRegisters.size(); ++k)
+                appendWord(values, source.pixelLiteralRegisters[next++].second);
+            memory.Add(range.physical, true, std::move(values));
+        }
+    }
+    std::vector<std::uint8_t> declared = bytesOf(source.declarationHeader);
+    declared.insert(declared.end(), source.declaration.begin(), source.declaration.end());
+    memory.Add(declaration, false, std::move(declared));
+
+    auto& index              = extents.indices[indexObject];
+    index.flags              = std::uint32_t(source.indexFormat) << 31 | std::uint32_t(source.indexEndian) << 29;
+    const std::size_t offset = std::size_t(source.startIndex) * width;
+    if (index.bytes.size() < offset + source.indexBytes.size())
+        index.bytes.resize(offset + source.indexBytes.size());
+    std::ranges::copy(source.indexBytes, index.bytes.begin() + std::ptrdiff_t(offset));
+    auto& stream = extents.streams[fetch0 & ~3U];
+    if (stream.size() < streamSize)
+    {
+        stream = bytesOf(source.streamBytes[0]);
+        stream.resize(streamSize);
+    }
+    for (const auto& ranges : source.textureRanges)
+        for (const auto& range : { ranges.base, ranges.mips })
+            if (range.size)
+                extents.textures[range.address] = std::max(extents.textures[range.address], std::uint32_t(range.size));
+    return true;
+}
+
+void load(Frames& out, const NativeCorpusPack& pack, const std::filesystem::path& world, const std::filesystem::path& capture, const std::string& frames)
+{
+    const auto tables = harvest::fetchTables(capture);
+    auto&      memory = out.memory;
+    memory.Add(kSwizzleTable, false, tables.first);
+    memory.Add(kFormatTable, false, tables.second);
+    Extents extents;
+
+    struct Pending
+    {
+        std::size_t frame, slot;
+        Assembled   assembled;
+    };
+
+    std::vector<Pending>                    pending;
+    std::map<std::uint32_t, Memory::Buffer> shadows;
+    std::uint64_t                           sequence = 0;
+    for (std::size_t begin = 0; begin < frames.size();)
+    {
+        const auto end       = std::min(frames.find(';', begin), frames.size());
+        const auto signature = frames.substr(begin, end - begin);
+        begin                = end + 1;
+        const auto  frame    = toml::parse_file((world / "frames" / signature / "frame.toml").string());
+        const auto* events   = frame["events"].as_array();
+        REQUIRE(events != nullptr);
+        auto& draws = out.frames.emplace_back();
+        out.signatures.emplace_back(signature);
+        out.numbers.push_back(frame["frame"].value_or<std::int64_t>(-1));
+        for (const auto& node : *events)
+        {
+            const auto event = toml::node_view<const toml::node>(node);
+            const auto pair  = event["pair"].value_or(std::string());
+            if (event["kind"].value_or(std::string()) != "draw" || pair.empty() || !std::filesystem::exists(world / pair / "record.toml"))
+                continue;
+            ++out.harvested;
+            const auto                   name   = std::format("{} draw {}", signature, event["index"].value_or<std::int64_t>(-1));
+            auto                         source = harvest::frameDrawInputs(world, event, pair, tables, name);
+            std::array<std::uint32_t, 8> r{};
+            for (std::size_t i = 0; i < r.size(); ++i)
+                r[i] = harvest::address(event["arguments_r3_r10"][i]);
+            const auto caller = source.arguments.caller;
+            ++out.callers[std::format("{:08X}", caller)];
+            if (caller == kParticleDrawCaller)
+            {
+                ++out.skipped["particle draw (IndexedUpLowerer needs a commit; not driven)"];
+                continue;
+            }
+            Assembled   assembled;
+            std::string why;
+            if (!assemble(pack, source, assembled, why))
+            {
+                ++out.skipped["not assembled: " + why];
+                continue;
+            }
+            std::vector<std::uint8_t> state(source.state.begin(), source.state.end());
+            if (!place(memory, extents, assembled, source, state, why))
+            {
+                ++out.skipped["no image: " + why];
+                continue;
+            }
+            auto& shadow = shadows[r[0]];
+            if (!shadow)
+            {
+                shadow = std::make_shared<std::vector<std::uint8_t>>(kShadowBytes);
+                memory.Add(r[0], false, shadow);
+            }
+            Draw draw;
+            draw.name                     = name;
+            draw.colour                   = source.pixelObject != 0;
+            draw.coarse                   = SceneDrawCoarseIdentity(assembled.inputs);
+            draw.streamAddress            = word(state, 0x778) & ~3U;
+            draw.streamHash               = std::hash<std::string_view>{}(std::string_view(reinterpret_cast<const char*>(source.streamBytes[0].data()), source.streamBytes[0].size()));
+            draw.shadow                   = shadow;
+            draw.state                    = std::make_shared<const std::vector<std::uint8_t>>(std::move(state));
+            draw.submission.sequence      = ++sequence;
+            draw.submission.frame         = out.frames.size();
+            draw.submission.operationMark = sequence;
+            draw.submission.hook          = NativeDrawHook::IndexedBuffer;
+            draw.submission.caller        = caller;
+            draw.submission.stack         = 0x7018F930;
+            draw.submission.arguments     = r;
+            draw.submission.vertexShader  = word(*draw.state, 0x3198);
+            draw.submission.pixelShader   = word(*draw.state, 0x3194);
+            draw.submission.declaration   = word(*draw.state, 0x2E2C);
+            draw.submission.stateRead     = true;
+            draw.submission.thread        = std::this_thread::get_id();
+            draws.push_back(std::move(draw));
+            pending.push_back({ out.frames.size() - 1, draws.size() - 1, std::move(assembled) });
+        }
+    }
+    std::map<std::pair<std::size_t, std::uint8_t>, Memory::Buffer> fills;
+    for (const auto& [address, size] : extents.textures)
+    {
+        const auto seed = static_cast<std::uint8_t>((address >> 12) * 0x9E3779B1U >> 24);
+        auto&      fill = fills[{ size, seed }];
+        if (!fill)
+            fill = std::make_shared<std::vector<std::uint8_t>>(size, seed);
+        memory.Add(address, true, fill);
+    }
+    for (auto& [address, bytes] : extents.streams)
+        memory.Add(address, true, std::move(bytes));
+    std::uint64_t cursor = 0x00100000;
+    for (const auto& [vertex, job] : extents.vertices)
+        if (!vertexImage(memory, cursor, vertex, job))
+            ++out.skipped["vertex storage unplaced"];
+    for (auto& [object, index] : extents.indices)
+    {
+        const auto size = std::uint64_t(index.bytes.size());
+        const auto at   = allocate(memory, cursor, size);
+        if (!at)
+        {
+            ++out.skipped["index storage unplaced"];
+            continue;
+        }
+        std::vector<std::uint8_t> header(32);
+        put(header, 0, index.flags);
+        put(header, 24, static_cast<std::uint32_t>(*at));
+        put(header, 28, static_cast<std::uint32_t>(size));
+        memory.Add(object, false, header);
+        memory.Add(*at, true, std::move(index.bytes));
+    }
+    // A draw is kept when the vertex identity reads back from the image as the harvest holds it.
+    const ReadMemory read = [&memory](std::uint64_t address, std::uint64_t size, bool physical)
+    {
+        return memory.Read(address, size, physical);
+    };
+    for (auto& item : pending)
+    {
+        auto&                   draw   = out.frames[item.frame][item.slot];
+        IndexedBufferDrawInputs inputs = item.assembled.inputs;
+        inputs.arguments.graphics      = draw.submission.arguments[0];
+        inputs.vertexObject            = draw.submission.vertexShader;
+        inputs.pixelObject             = draw.submission.pixelShader;
+        CorpusVertexIdentity again;
+        std::string          why;
+        const bool           readable = ReadCorpusVertexIdentity(inputs.arguments.graphics, NativeDrawObjectSnapshot(read, inputs), again, why);
+        if (readable && sameIdentity(again, item.assembled.identity))
+            continue;
+        draw.keep = false;
+        ++out.skipped[readable ? "no image: identity differs" : "no image: identity unreadable " + why];
+    }
+    for (auto& draws : out.frames)
+        std::erase_if(draws, [](const Draw& draw)
+                      {
+                          return !draw.keep;
+                      });
+}
+
+// What the live read path does around a guest read, as the game's developer timing does
+// (app.cpp: the Timed record of its readBytes).
+struct ReadSink
+{
+    std::atomic<std::uint64_t> reads{ 0 }, nanoseconds{ 0 }, lock{ 0 }, view{ 0 }, bytes{ 0 }, images{ 0 }, flushes{ 0 }, surfaces{ 0 };
+};
+
+struct ReadCounts
+{
+    std::uint64_t virtualReads = 0, physicalReads = 0, bytes = 0, views = 0, resourceBinds = 0;
+};
+
+// The game's read path over `memory`: its assembler's resolved reads and view, the resource
+// mirrors, the shader read cache and every family the registry lists, composed.
+class Live
+{
+public:
+    Live(Frames& source, std::shared_ptr<const NativeCorpusPack> pack, bool timedReads)
+    : frames(source)
+    , timed(timedReads)
+    , shaderCache(std::make_shared<GuestShaderReadCache>())
+    {
+        GuestResourceMirrors::Config mirrorConfig;
+        mirrorConfig.watch = [](std::uint32_t, std::uint32_t)
+        {
+            return true;
+        };
+        mirrors = std::make_shared<GuestResourceMirrors>(std::move(mirrorConfig));
+        NativeFrameAssemblerConfig config;
+        config.completion         = &completion;
+        config.resolveGraph       = true;
+        config.eagerGraphSegments = true;
+        config.surfaces           = std::make_shared<ResolveSurfaceRegistry>();
+        config.timing             = timed;
+        config.watchMirror        = [](std::uint32_t, std::uint32_t)
+        {
+            return true;
+        };
+        surfaces             = config.surfaces;
+        assembler            = std::make_unique<NativeFrameAssembler>(std::move(config));
+        read                 = ReadMemory([this](std::uint64_t address, std::uint64_t size, bool physical)
+                                          {
+                              return bytes(address, size, physical);
+                                          });
+        read.view            = MakeResolvedGuestView([this]() -> const NativeFrameAssembler*
+                                                     {
+                                              return assembler.get();
+                                                     },
+                                                     [this](std::uint64_t address, std::uint64_t size, bool physical)
+                                                     {
+                                              ++counts.views;
+                                              return frames.memory.View(address, size, physical);
+                                                     });
+        read.shaderCache     = shaderCache;
+        read.resolvedTexture = [this](const std::array<std::uint32_t, 6>& fetch, std::uint64_t opMark, NativeResolvedTextureMiss& miss) -> std::optional<NativeResolvedTexture>
+        {
+            return assembler->ResolvedTexture(fetch, opMark, miss);
+        };
+        read.mirroredResource = [this](const GuestResourceRead& request)
+        {
+            ++counts.resourceBinds;
+            return bind(request);
+        };
+        for (const auto& registration : NativeDrawFamilyRegistry())
+        {
+            NativeDrawFamily family;
+            std::string      summary, error;
+            const bool       admitted = registration.admitPack && registration.admitPack(pack, read, family, summary, error);
+            UNSCOPED_INFO(std::format("{} family admits from the pack: {}", registration.name, error));
+            REQUIRE(admitted);
+            // The registry's own composition, as admission from the registry states it.
+            if (const auto* scene = family.target<SceneCorpusFamily>())
+                scene->Vouch(families.size());
+            families.push_back(std::move(family));
+            names.emplace_back(registration.name);
+        }
+        composed = ComposeNativeDrawFamilies(families);
+    }
+
+    Live(const Live&)            = delete;
+    Live& operator=(const Live&) = delete;
+
+    // The device shadow of a draw, written as the guest would before it.
+    void Shadow(const Draw& draw) const
+    {
+        std::memcpy(draw.shadow->data(), draw.state->data(), kShadowBytes);
+    }
+
+    Frames&                                 frames;
+    bool                                    timed;
+    ReadCounts                              counts;
+    ReadSink                                sink;
+    ReadMemory                              read;
+    std::vector<NativeDrawFamily>           families;
+    std::vector<std::string>                names;
+    NativeFrameDrawBuilder                  composed;
+    std::shared_ptr<GuestResourceMirrors>   mirrors;
+    std::shared_ptr<GuestShaderReadCache>   shaderCache;
+    std::shared_ptr<ResolveSurfaceRegistry> surfaces;
+    FakeCompletion                          completion;
+    std::unique_ptr<NativeFrameAssembler>   assembler;
+
+private:
+    GuestBytes bytes(std::uint64_t address, std::uint64_t size, bool physical)
+    {
+        counts.bytes += size;
+        if (!physical || address > UINT32_MAX || size > UINT32_MAX)
+        {
+            ++counts.virtualReads;
+            return frames.memory.Read(address, size, physical);
+        }
+        ++counts.physicalReads;
+        const auto                              started = timed ? Clock::now() : Clock::time_point{};
+        std::uint64_t                           viewed  = 0;
+        NativeFrameAssembler::ReadResolvedTrace trace;
+        GuestBytes                              result;
+        std::string                             failure;
+        const auto                              viewing = [&]
+        {
+            if (!timed)
+                return frames.memory.View(address, size, physical);
+            const auto before = Clock::now();
+            const auto view   = frames.memory.View(address, size, physical);
+            viewed += since(before);
+            return view;
+        };
+        if (!assembler->ReadResolved(static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(size), viewing, result, failure, timed ? &trace : nullptr))
+            return GuestBytes{};
+        if (timed)
+        {
+            const auto elapsed = since(started);
+            const auto entry   = surfaces->Overlapping(address, address + size);
+            sink.reads.fetch_add(1, std::memory_order_relaxed);
+            sink.nanoseconds.fetch_add(elapsed, std::memory_order_relaxed);
+            sink.lock.fetch_add(trace.lockNanoseconds, std::memory_order_relaxed);
+            sink.view.fetch_add(viewed, std::memory_order_relaxed);
+            sink.bytes.fetch_add(size, std::memory_order_relaxed);
+            sink.images.fetch_add(trace.overlapped, std::memory_order_relaxed);
+            sink.flushes.fetch_add(trace.flushed, std::memory_order_relaxed);
+            sink.surfaces.fetch_add(entry.has_value(), std::memory_order_relaxed);
+        }
+        return result;
+    }
+
+    // A mirror registers where a bind misses; an index buffer registers its whole storage.
+    std::optional<GuestBytes> bind(const GuestResourceRead& request)
+    {
+        const auto range = [this](std::uint32_t address, std::uint32_t size)
+        {
+            return bytes(address, size, true);
+        };
+        if (auto found = mirrors->Bind(request, range))
+            return found;
+        GuestResourceRegistration registration;
+        registration.kind  = request.kind;
+        registration.words = request.words;
+        switch (request.kind)
+        {
+            case GuestResourceKind::Texture:
+            {
+                NativeTextureMemoryRanges ranges;
+                std::string               error;
+                if (!GetNativeTextureMemoryRanges(request.words, ranges, error))
+                    return std::nullopt;
+                registration.ranges = { GuestResourceRange{ ranges.base.address, ranges.base.size }, GuestResourceRange{ ranges.mips.address, ranges.mips.size } };
+                break;
+            }
+            case GuestResourceKind::VertexBuffer:
+                registration.ranges[0] = { request.words[0] & ~3U, ((request.words[1] >> 2) & 0xFFFFFFU) * 4 };
+                break;
+            case GuestResourceKind::IndexBuffer:
+                registration.ranges[0] = { GuestPhysicalAddress(request.words[0]), request.words[1] };
+                break;
+            default:
+                return std::nullopt;
+        }
+        registration.header = request.header ? request.header : 0x80000000U + nextHeader++;
+        mirrors->Register(registration, true);
+        return mirrors->Bind(request, range);
+    }
+
+    std::uint32_t nextHeader = 1;
+};
+
+enum Kind : std::size_t
+{
+    Colour,
+    Depth,
+    Other,
+    KindCount
+};
+
+constexpr std::array<const char*, KindCount> kKindNames{ "colour built", "depth-only built", "other (refused, or built by another family)" };
+
+struct Acc
+{
+    std::uint64_t n = 0, ns = 0;
+
+    void add(std::uint64_t spent)
+    {
+        ++n;
+        ns += spent;
+    }
+
+    double us() const
+    {
+        return n ? double(ns) / 1e3 / double(n) : 0.0;
+    }
+};
+
+struct WholeResult
+{
+    std::array<Acc, KindCount>         first, warm;
+    std::map<std::string, std::size_t> refusals;
+};
+
+// Every draw of every frame through the composed families, frames in order, as the build
+// scope times them; `passes` repeats of the frames, the first one cold.
+WholeResult runWhole(Live& live, int passes)
+{
+    WholeResult                         result;
+    std::vector<NativeDrawReplayRecipe> kept;
+    std::string                         detail;
+    for (int pass = 0; pass < passes; ++pass)
+        for (auto& draws : live.frames.frames)
+        {
+            kept.reserve(draws.size());
+            for (const auto& draw : draws)
+            {
+                live.Shadow(draw);
+                NativeDrawReplayRecipe slot;
+                auto                   submission = draw.submission;
+                submission.frame += std::uint64_t(pass) * (live.frames.frames.size() + 1);
+                const auto started = Clock::now();
+                const bool built   = live.composed(submission, slot, detail);
+                const auto spent   = since(started);
+                const auto kind    = built ? (draw.colour ? Colour : Depth) : Other;
+                (pass ? result.warm : result.first)[kind].add(spent);
+                if (!built && !pass)
+                    ++result.refusals[detail.empty() ? "no family claims it" : detail.substr(0, detail.find(':'))];
+                kept.push_back(std::move(slot));
+            }
+            kept.clear();
+        }
+    return result;
+}
+
+enum Stage : std::size_t
+{
+    Earlier,
+    InputRead,
+    DepthDigest,
+    IdentityRead,
+    Build,
+    Deliver,
+    Recycle,
+    Total,
+    StageCount
+};
+
+constexpr std::array<const char*, StageCount> kStageNames{ "earlier families (panel..movie, not claimed)", "input read (ReadIndexedBufferDrawInputs)", "  of it: depth-only digest (identity read + MakeNativeCorpusDraw)", "identity read (ReadCorpusVertexIdentity)", "build (BuildSceneCorpusDraw)", "deliver (recipe moved into the draw)", "recycle (ReturnDrawInputs)", "all stages" };
+
+// The scene family's reader and builder closures of MakeSceneCorpusDrawFamily, step by step, with
+// their own caches.
+class Replica
+{
+public:
+    Replica(Live& live, std::shared_ptr<const NativeCorpusPack> pack)
+    : live(live)
+    , pack(std::move(pack))
+    , manifest(*this->pack->FindFamily("scene"))
+    , shaders(SceneCorpusPixelShaders(*this->pack, manifest))
+    , build(std::shared_ptr<const SceneDrawCatalog>{})
+    {
+        for (const auto& id : manifest.stages)
+            if (const auto* stage = this->pack->FindStage(id); stage && !stage->pixel)
+                depthOnly.push_back(stage->wordDigest);
+        digest = [this](const IndexedBufferDrawInputs& inputs, std::uint32_t) -> std::string
+        {
+            const auto           started = Clock::now();
+            CorpusVertexIdentity identity;
+            std::string          error;
+            NativeCorpusDraw     draw;
+            const bool           resolved = ReadCorpusVertexIdentity(inputs.arguments.graphics, NativeDrawObjectSnapshot(this->live.read, inputs), identity, error) && MakeNativeCorpusDraw(*this->pack, inputs, identity, draw, error) && !draw.pixel() && draw.vertex();
+            digestNanoseconds += since(started);
+            return resolved ? std::string(draw.vertex()->wordDigest) : std::string();
+        };
+    }
+
+    // The family's result for a submission; `spent` receives each stage's nanoseconds.
+    NativeDrawFamilyResult Run(const NativeDrawSubmission& submission, NativeDrawReplayRecipe& draw, std::string& detail, std::array<std::uint64_t, StageCount>& spent)
+    {
+        IndexedBufferDrawInputs inputs;
+        digestNanoseconds  = 0;
+        const auto start   = Clock::now();
+        const bool read    = ReadIndexedBufferDrawInputs(submission, live.read, shaders, inputs, detail, IndexedBufferForm::Scene, depthOnly, digest, true);
+        const auto done    = Clock::now();
+        spent[InputRead]   = between(start, done);
+        spent[DepthDigest] = digestNanoseconds;
+        if (!read)
+        {
+            ReturnDrawInputs(std::move(inputs));
+            spent[Recycle] = since(done);
+            return detail.empty() ? NativeDrawFamilyResult::NotMine : NativeDrawFamilyResult::Refused;
+        }
+        const auto           snapshot = NativeDrawObjectSnapshot(live.read, inputs);
+        CorpusVertexIdentity identity;
+        const bool           known      = ReadCorpusVertexIdentity(inputs.arguments.graphics, snapshot, identity, detail);
+        const auto           identified = Clock::now();
+        spent[IdentityRead]             = between(done, identified);
+        NativeDrawFamilyResult result   = NativeDrawFamilyResult::Refused;
+        Clock::time_point      built    = identified;
+        NativeDrawReplayRecipe recipe;
+        if (known)
+        {
+            const bool ok = BuildSceneCorpusDraw(inputs, identity, *pack, manifest, recipe, detail, &textures, &build);
+            built         = Clock::now();
+            if (!ok && detail.empty())
+                detail = "scene_recipe_rejected";
+            if (ok)
+            {
+                std::destroy_at(&draw);
+                std::construct_at(&draw, std::move(recipe));
+                result = NativeDrawFamilyResult::Built;
+            }
+        }
+        const auto delivered = Clock::now();
+        spent[Build]         = between(identified, built);
+        spent[Deliver]       = between(built, delivered);
+        ReturnDrawInputs(std::move(inputs));
+        spent[Recycle] = since(delivered);
+        return result;
+    }
+
+    Live&                                   live;
+    std::shared_ptr<const NativeCorpusPack> pack;
+    NativeCorpusFamily                      manifest;
+    std::vector<IndexedBufferPixelShader>   shaders;
+    std::vector<std::string_view>           depthOnly;
+    PatchedVertexDigest                     digest;
+    LeaderTextureCache                      textures;
+    SceneBuildCache                         build;
+    std::uint64_t                           digestNanoseconds = 0;
+};
+
+struct FamilyTally
+{
+    Acc           calls;
+    std::uint64_t notMine = 0, built = 0, refused = 0;
+};
+
+struct SplitResult
+{
+    // By kind: draws and each stage's nanoseconds, warm passes only.
+    std::array<std::array<Acc, StageCount>, KindCount> warm;
+    std::array<Acc, KindCount>                         first;
+    std::vector<FamilyTally>                           families;
+    std::array<std::size_t, 2>                         memoHits{};
+    std::array<Acc, 2>                                 buildByMemo; // warm colour builds: miss, hit
+};
+
+// The same frames with the earlier families called one by one, then the scene family as
+// the replica's steps.
+SplitResult runSplit(Live& live, Replica& replica, int passes)
+{
+    SplitResult result;
+    result.families.resize(live.families.size());
+    const auto count = [](FamilyTally& tally, NativeDrawFamilyResult outcome, std::uint64_t took)
+    {
+        tally.calls.add(took);
+        ++(outcome == NativeDrawFamilyResult::NotMine ? tally.notMine : outcome == NativeDrawFamilyResult::Built ? tally.built
+                                                                                                                 : tally.refused);
+    };
+    const auto                          scene = live.families.size() - 1;
+    std::vector<NativeDrawReplayRecipe> kept;
+    std::string                         detail;
+    for (int pass = 0; pass < passes; ++pass)
+        for (auto& draws : live.frames.frames)
+        {
+            kept.reserve(draws.size());
+            for (const auto& draw : draws)
+            {
+                live.Shadow(draw);
+                NativeDrawReplayRecipe                slot;
+                std::array<std::uint64_t, StageCount> spent{};
+                detail.clear();
+                auto result_ = NativeDrawFamilyResult::NotMine;
+                bool claimed = false;
+                for (std::size_t i = 0; i < scene && !claimed; ++i)
+                {
+                    const auto started = Clock::now();
+                    result_            = live.families[i](draw.submission, slot, detail);
+                    const auto took    = since(started);
+                    if (pass)
+                        count(result.families[i], result_, took);
+                    if (result_ == NativeDrawFamilyResult::NotMine)
+                        spent[Earlier] += took;
+                    else
+                        claimed = true;
+                }
+                std::uint64_t memoBefore = 0;
+                if (!claimed)
+                {
+                    memoBefore         = replica.build.DrawMemoCounters().hits;
+                    const auto started = Clock::now();
+                    result_            = replica.Run(draw.submission, slot, detail, spent);
+                    if (pass)
+                        count(result.families[scene], result_, since(started));
+                }
+                spent[Total] = spent[Earlier] + spent[InputRead] + spent[IdentityRead] + spent[Build] + spent[Deliver] + spent[Recycle];
+                if (claimed)
+                    spent[Total] = spent[Earlier];
+                const bool built = result_ == NativeDrawFamilyResult::Built;
+                const auto kind  = built && !claimed ? (draw.colour ? Colour : Depth) : Other;
+                if (pass)
+                {
+                    for (std::size_t stage = 0; stage < StageCount; ++stage)
+                        result.warm[kind][stage].add(spent[stage]);
+                    if (built && !claimed && draw.colour)
+                        result.buildByMemo[replica.build.DrawMemoCounters().hits > memoBefore].add(spent[Build]);
+                }
+                else
+                    result.first[kind].add(spent[Total]);
+                kept.push_back(std::move(slot));
+            }
+            kept.clear();
+        }
+    return result;
+}
+
+// The scene family `live` composed, which holds the fast table.
+const SceneCorpusFamily* sceneFamilyOf(Live& live)
+{
+    for (const auto& family : live.families)
+        if (const auto* scene = family.target<SceneCorpusFamily>())
+            return scene;
+    return nullptr;
+}
+
+// The shadow ranges the key names, as the word sweep and the exclusion test walk them.
+constexpr std::array<std::pair<std::size_t, std::size_t>, 2> kSweptRanges{ { { 0x40, 0x780 }, { 0x2580, 0x3500 } } };
+
+// XORs one big-endian shadow word with `pattern`.
+void xorWord(std::vector<std::uint8_t>& shadow, std::size_t offset, std::uint32_t pattern)
+{
+    for (std::size_t k = 0; k < 4; ++k)
+        shadow[offset + k] ^= static_cast<std::uint8_t>(pattern >> (24 - 8 * k));
+}
+
+// What one composed build of a draw came to: built or refused, the detail, and the
+// full recipe by size and hash.
+struct Outcome
+{
+    bool          built = false;
+    std::string   detail;
+    std::uint64_t size = 0, hash = 0;
+
+    bool operator==(const Outcome&) const = default;
+};
+
+Outcome outcomeOf(Live& live, const Draw& draw)
+{
+    Outcome                outcome;
+    NativeDrawReplayRecipe slot;
+    try
+    {
+        outcome.built = live.composed(draw.submission, slot, outcome.detail);
+        if (outcome.built)
+        {
+            const auto bytes = fullRecipeBytes(slot);
+            outcome.size     = bytes.size();
+            outcome.hash     = XXH3_64bits(bytes.data(), bytes.size());
+        }
+    }
+    catch (const std::exception& error)
+    {
+        outcome.detail = std::string("throw: ") + error.what();
+    }
+    return outcome;
+}
+
+// Word sensitivity: for each 4-byte word of the shadow's keyed ranges, each pattern XORed into
+// it for every driven draw (every Nth with REREVVED_COST_SENSITIVITY_STRIDE, from the
+// REREVVED_COST_SENSITIVITY_FIRST'th), the whole slow composed path with the memo and fast
+// table off, and whether the outcome differs from the unperturbed one. A word that differs for
+// no draw is unread only for the draws driven.
+void sensitivity(Frames& scene, const std::shared_ptr<const NativeCorpusPack>& pack, const std::filesystem::path& outDirectory, const std::function<void(const std::string&)>& say)
+{
+    const auto number = [](const char* name, std::size_t fallback)
+    {
+        const auto value = environment(name);
+        return value.empty() ? fallback : static_cast<std::size_t>(std::stoull(value));
+    };
+    const std::size_t                      stride = std::max<std::size_t>(1, number("REREVVED_COST_SENSITIVITY_STRIDE", 1));
+    const std::size_t                      first  = number("REREVVED_COST_SENSITIVITY_FIRST", 0) % stride;
+    constexpr std::array<std::uint32_t, 2> patterns{ 0xFFFFFFFFU, 0x00010001U };
+
+    struct Tally
+    {
+        std::array<std::uint64_t, 2> pattern{};
+        std::uint64_t                any = 0, colour = 0, toRefused = 0, toBuilt = 0;
+    };
+
+    std::map<std::size_t, Tally> words;
+    // REREVVED_COST_SENSITIVITY_RANGES: "begin-end,..." in hex, in place of the default ranges.
+    std::vector<std::pair<std::size_t, std::size_t>> swept(kSweptRanges.begin(), kSweptRanges.end());
+    if (const auto text = environment("REREVVED_COST_SENSITIVITY_RANGES"); !text.empty())
+    {
+        swept.clear();
+        std::size_t at = 0;
+        while (at < text.size())
+        {
+            const auto comma = std::min(text.find(',', at), text.size());
+            const auto dash  = text.find('-', at);
+            REQUIRE((dash != std::string::npos && dash < comma));
+            swept.emplace_back(std::stoull(text.substr(at, dash - at), nullptr, 16), std::stoull(text.substr(dash + 1, comma - dash - 1), nullptr, 16));
+            at = comma + 1;
+        }
+    }
+    for (const auto [begin, end] : swept)
+        for (std::size_t offset = begin; offset < end; offset += 4)
+            words[offset];
+    SetSceneCorpusDrawMemo(false, 0, false, false, 0);
+    std::unique_ptr<Live> live;
+    std::size_t           index = 0, sampled = 0, sinceFresh = 0, colourDraws = 0, builtDraws = 0;
+    const auto            started = Clock::now();
+    for (const auto& frame : scene.frames)
+        for (const auto& draw : frame)
+        {
+            if (index++ % stride != first)
+                continue;
+            // A fresh read path now and then: perturbed addresses register mirrors that no draw names.
+            if (!live || sinceFresh++ == 48)
+            {
+                live       = std::make_unique<Live>(scene, pack, false);
+                sinceFresh = 1;
+            }
+            live->Shadow(draw);
+            const auto base = outcomeOf(*live, draw);
+            ++sampled;
+            colourDraws += draw.colour;
+            builtDraws += base.built;
+            auto& shadow = *draw.shadow;
+            for (auto& [offset, tally] : words)
+            {
+                bool any = false, toRefused = false, toBuilt = false;
+                for (std::size_t p = 0; p < patterns.size(); ++p)
+                {
+                    xorWord(shadow, offset, patterns[p]);
+                    const auto changed = outcomeOf(*live, draw);
+                    xorWord(shadow, offset, patterns[p]);
+                    if (changed != base)
+                    {
+                        ++tally.pattern[p];
+                        any       = true;
+                        toRefused = toRefused || (base.built && !changed.built);
+                        toBuilt   = toBuilt || (!base.built && changed.built);
+                    }
+                }
+                tally.any += any;
+                tally.colour += any && draw.colour;
+                tally.toRefused += toRefused;
+                tally.toBuilt += toBuilt;
+            }
+            if (sampled % 100 == 0)
+                say(std::format("  sensitivity: {} draws of {} done, {:.0f} s", sampled, index, double(since(started)) / 1e9));
+        }
+    SetSceneCorpusDrawMemo(true, 0);
+    // One line per word: offset, draws sampled, affected by pattern 0, by pattern 1, by either,
+    // colour draws affected, built draws turned refused, refused draws turned built.
+    std::ofstream raw(outDirectory.empty() ? std::filesystem::path("sensitivity-raw.txt") : outDirectory / "sensitivity-raw.txt");
+    raw << std::format("stride {} first {} sampled {} colour {} built {}\n", stride, first, sampled, colourDraws, builtDraws);
+    std::size_t sensitive = 0;
+    for (const auto& [offset, tally] : words)
+    {
+        raw << std::format("{:#06x} {} {} {} {} {} {} {}\n", offset, sampled, tally.pattern[0], tally.pattern[1], tally.any, tally.colour, tally.toRefused, tally.toBuilt);
+        sensitive += tally.any != 0;
+    }
+    say(std::format("Word sensitivity: {} draws sampled (stride {}, first {}), {} of {} words changed an outcome for some draw", sampled, stride, first, sensitive, words.size()));
+}
+
+// What the families decided for a draw, in the composition's order: the family that did not
+// decline it, its verdict and the recipe's bytes.
+struct Decision
+{
+    std::size_t               family = ~std::size_t(0);
+    bool                      built  = false;
+    std::string               detail;
+    std::vector<std::uint8_t> bytes;
+
+    bool operator==(const Decision&) const = default;
+};
+
+Decision decide(Live& live, const Draw& draw)
+{
+    Decision decision;
+    for (std::size_t i = 0; i < live.families.size(); ++i)
+    {
+        NativeDrawReplayRecipe recipe;
+        std::string            detail;
+        NativeDrawFamilyResult result = NativeDrawFamilyResult::NotMine;
+        try
+        {
+            result = live.families[i](draw.submission, recipe, detail);
+        }
+        catch (const std::exception& error)
+        {
+            decision.family = i;
+            decision.detail = std::string("throw: ") + error.what();
+            return decision;
+        }
+        if (result == NativeDrawFamilyResult::NotMine)
+            continue;
+        decision.family = i;
+        decision.built  = result == NativeDrawFamilyResult::Built;
+        decision.detail = detail;
+        if (decision.built)
+            decision.bytes = fullRecipeBytes(recipe);
+        return decision;
+    }
+    return decision;
+}
+
+// The read set of a scene colour draw is complete: every harvested draw the scene family decides
+// is built again with all the words outside its read set (but the refreshed ones, whose values
+// are part of a recipe) changed at once, under two patterns, and must give the same verdict, detail
+// and recipe bytes. Each word of the read set is also changed alone, for every Nth such draw, to
+// report how many of them change the result.
+void readSetCompleteness(Frames& scene, const std::shared_ptr<const NativeCorpusPack>& pack, const std::function<void(const std::string&)>& say)
+{
+    const auto number = [](const char* name, std::size_t fallback)
+    {
+        const auto value = environment(name);
+        return value.empty() ? fallback : static_cast<std::size_t>(std::stoull(value));
+    };
+    const std::size_t                      stride = std::max<std::size_t>(1, number("REREVVED_COST_READSET_STRIDE", 16));
+    constexpr std::array<std::uint32_t, 2> kPatterns{ 0xA5A5A5A5U, 0x5A5A5A5AU };
+    SetSceneCorpusDrawMemo(false, 0, false, false, 0);
+    Live        live(scene, pack, false);
+    std::size_t sceneIndex = live.families.size();
+    for (std::size_t i = 0; i < live.families.size(); ++i)
+        if (live.families[i].target<SceneCorpusFamily>())
+            sceneIndex = i;
+    REQUIRE(sceneIndex < live.families.size());
+
+    std::size_t                        draws = 0, colour = 0, builtColour = 0, wholeShadow = 0, sampled = 0, unreadPerturbed = 0;
+    std::array<std::size_t, 2>         differs{}, refusedDiffers{};
+    std::vector<std::size_t>           sizes;
+    std::vector<ShadowReadSet>         builtReads;
+    std::map<std::size_t, std::size_t> formerlyRead;
+    std::vector<std::uint64_t>         changedBy(kShadowWords, 0), sampledOf(kShadowWords, 0);
+    std::size_t                        sampledDraws = 0;
+    const auto                         started      = Clock::now();
+    for (const auto& frame : scene.frames)
+        for (const auto& draw : frame)
+        {
+            ++draws;
+            live.Shadow(draw);
+            ShadowReadSet reads;
+            Decision      base;
+            {
+                ShadowReadScope scope(true);
+                base  = decide(live, draw);
+                reads = scope.Reads();
+            }
+            if (base.family != sceneIndex || !draw.colour)
+                continue;
+            ++colour;
+            builtColour += base.built;
+            wholeShadow += reads.Whole();
+            if (base.built)
+            {
+                sizes.push_back(reads.Count());
+                builtReads.push_back(reads);
+                for (const auto& range : kExpectedUnreadWords)
+                    for (std::size_t offset = range.begin; offset < range.end; offset += 4)
+                        if (reads.Has(offset))
+                            ++formerlyRead[offset];
+            }
+            for (std::size_t p = 0; p < kPatterns.size(); ++p)
+            {
+                live.Shadow(draw);
+                auto& shadow = *draw.shadow;
+                for (std::size_t offset = 0; offset < kShadowBytes; offset += 4)
+                    if (!reads.Has(offset) && !ShadowRefreshedWord(offset))
+                    {
+                        xorWord(shadow, offset, kPatterns[p]);
+                        unreadPerturbed += p == 0;
+                    }
+                ShadowReadScope scope(true);
+                const auto      changed = decide(live, draw);
+                if (changed != base)
+                {
+                    ++(base.built ? differs : refusedDiffers)[p];
+                    say(std::format("  {} {} differs with pattern {:#x} on the words outside its read set", draw.name, base.built ? "built draw" : "refused draw", kPatterns[p]));
+                }
+            }
+            if (base.built && colour % stride == 0)
+            {
+                ++sampledDraws;
+                for (std::size_t offset = 0; offset < kShadowBytes; offset += 4)
+                {
+                    if (!reads.Has(offset))
+                        continue;
+                    live.Shadow(draw);
+                    xorWord(*draw.shadow, offset, 0xFFFFFFFFU);
+                    ShadowReadScope scope(true);
+                    const auto      changed = decide(live, draw);
+                    ++sampledOf[offset / 4];
+                    changedBy[offset / 4] += changed != base;
+                }
+            }
+        }
+    live.Shadow(scene.frames.front().front());
+    SetSceneCorpusDrawMemo(true, 0);
+    std::ranges::sort(sizes);
+    std::size_t neverChanges = 0, changes = 0;
+    for (std::size_t w = 0; w < kShadowWords; ++w)
+        if (sampledOf[w])
+            (changedBy[w] ? changes : neverChanges) += 1;
+    say(std::format("Read-set completeness: {} draws, {} scene colour draws ({} built), {} that read the whole shadow, {:.0f} s", draws, colour, builtColour, wholeShadow, double(since(started)) / 1e9));
+    if (!sizes.empty())
+        say(std::format("  read-set size of the built draws, in words: min {}, median {}, max {} (of {})", sizes.front(), sizes[sizes.size() / 2], sizes.back(), kShadowWords));
+    say(std::format("  words outside the read set changed, all at once ({} per draw, refreshed words left alone): pattern {:#x} differs for {} built draws ({} refused), pattern {:#x} for {} ({} refused)", unreadPerturbed / std::max<std::size_t>(1, colour), kPatterns[0], differs[0], refusedDiffers[0], kPatterns[1], differs[1], refusedDiffers[1]));
+    // The tracking cost of a slow-path draw: a covering scope with a nested one, every word of a
+    // real read set marked one by one, and the merges when the scopes close.
+    {
+        constexpr std::size_t                   kRounds = 200;
+        std::size_t                             sink    = 0;
+        std::vector<std::vector<std::uint32_t>> offsets;
+        for (const auto& set : builtReads)
+        {
+            auto& list = offsets.emplace_back();
+            for (std::size_t offset = 0; offset < kShadowBytes; offset += 4)
+                if (set.Has(offset))
+                    list.push_back(static_cast<std::uint32_t>(offset));
+        }
+        const auto begin = Clock::now();
+        for (std::size_t round = 0; round < kRounds; ++round)
+            for (const auto& list : offsets)
+            {
+                ShadowReadScope outer(true);
+                {
+                    ShadowReadScope inner;
+                    for (const auto offset : list)
+                        inner.Reads().MarkWord(offset);
+                }
+                sink += outer.Reads().Count();
+            }
+        const auto draws = kRounds * std::max<std::size_t>(1, builtReads.size());
+        say(std::format("  tracking cost per built draw (marks of its words, scope open and merge; {} sink): {:.3f} us", sink, double(since(begin)) / 1e3 / double(draws)));
+    }
+    say(std::format("  read words changed one at a time on {} sampled built draws (every {}th): {} words changed the result for some draw, {} never did", sampledDraws, stride, changes, neverChanges));
+    std::string former;
+    for (const auto& [offset, count] : formerlyRead)
+        former += std::format(" {:#x}x{}", offset, count);
+    say(std::format("  words the removed exclusion list held out that a built draw reads:{}", former.empty() ? " none" : former));
+    UNSCOPED_INFO("a draw gives the same result whatever the words it did not read hold");
+    REQUIRE((builtColour > 0 && differs[0] == 0 && differs[1] == 0));
+}
+
+int run(const std::filesystem::path& world, const std::filesystem::path& packDirectory, const std::filesystem::path& capture, const std::string& frames, int iterations, const std::filesystem::path& outDirectory)
+{
+    std::ofstream logFile;
+    if (!outDirectory.empty())
+    {
+        std::filesystem::create_directories(outDirectory);
+        logFile.open(outDirectory / "live-cost.txt");
+    }
+    const auto say = [&](const std::string& line)
+    {
+        std::cout << line << '\n';
+        if (logFile)
+            logFile << line << '\n';
+    };
+
+    auto                    pack = std::make_shared<NativeCorpusPack>();
+    std::string             error;
+    NativeCorpusPackOptions options;
+    options.prepareVertex = &PrepareCorpusVertexStage;
+    UNSCOPED_INFO(std::string("the pack loads: ") + error);
+    REQUIRE(LoadNativeCorpusPack(packDirectory, *pack, error, options));
+    UNSCOPED_INFO("the pack holds the scene family");
+    REQUIRE(pack->FindFamily("scene") != nullptr);
+
+    Frames     scene;
+    const auto loadStart = Clock::now();
+    load(scene, *pack, world, capture, frames);
+    std::size_t driven = 0;
+    for (const auto& draws : scene.frames)
+        driven += draws.size();
+    say(std::format("Live-cost: {} frame draws of {} frames, {} driven through the families, image built in {:.1f} s ({} regions overlapped, {} content conflicts)", scene.harvested, scene.frames.size(), driven, double(since(loadStart)) / 1e9, scene.memory.overlapped, scene.memory.conflicts));
+    for (const auto& [reason, count] : scene.skipped)
+        say(std::format("  not driven: {} x{}", reason, count));
+    {
+        std::string callers;
+        for (const auto& [caller, count] : scene.callers)
+            callers += std::format(" {}x{}", caller, count);
+        say("  draws by caller:" + callers);
+    }
+    REQUIRE(driven != 0);
+    const int passes = iterations + 1;
+
+    // REREVVED_COST_SENSITIVITY=1 runs the word sensitivity sweep alone.
+    if (environment("REREVVED_COST_SENSITIVITY") == "1")
+    {
+        sensitivity(scene, pack, outDirectory, say);
+        return 0;
+    }
+    // REREVVED_COST_READSET=1 runs the read-set completeness check alone.
+    if (environment("REREVVED_COST_READSET") == "1")
+    {
+        readSetCompleteness(scene, pack, say);
+        return 0;
+    }
+
+    {
+        say("Harvest evidence (frame counters are the harvest's own):");
+        bool consecutive = scene.frames.size() > 1;
+        for (std::size_t f = 0; f < scene.frames.size(); ++f)
+        {
+            std::size_t colour = 0;
+            for (const auto& draw : scene.frames[f])
+                colour += draw.colour;
+            say(std::format("  frame {} signature {} counter {}: {} driven draws, {} colour", f, scene.signatures[f], scene.numbers[f], scene.frames[f].size(), colour));
+            if (f)
+                consecutive = consecutive && scene.numbers[f] == scene.numbers[f - 1] + 1;
+        }
+        say(std::format("  the frames are {}consecutive frames of one scene", consecutive ? "" : "not "));
+        std::set<std::uint64_t>                                                  coarse;
+        std::map<std::uint32_t, std::set<std::pair<std::size_t, std::uint64_t>>> streams;
+        for (std::size_t f = 0; f < scene.frames.size(); ++f)
+        {
+            std::set<std::uint64_t> previous, now;
+            if (f)
+                for (const auto& draw : scene.frames[f - 1])
+                    if (draw.colour)
+                        previous.insert(draw.coarse);
+            std::size_t colour = 0, inPrevious = 0, inAny = 0, streamSame = 0, streamChanged = 0, streamNew = 0;
+            for (const auto& draw : scene.frames[f])
+            {
+                if (!draw.colour)
+                    continue;
+                ++colour;
+                inPrevious += previous.contains(draw.coarse);
+                inAny += coarse.contains(draw.coarse);
+                now.insert(draw.coarse);
+                const auto seen = streams.find(draw.streamAddress);
+                if (seen == streams.end())
+                    ++streamNew;
+                else if (std::ranges::any_of(seen->second, [&](const auto& held)
+                                             {
+                                                 return held.second == draw.streamHash;
+                                             }))
+                    ++streamSame;
+                else
+                    ++streamChanged;
+            }
+            for (const auto& draw : scene.frames[f])
+                if (draw.colour)
+                    streams[draw.streamAddress].insert({ f, draw.streamHash });
+            coarse.insert(now.begin(), now.end());
+            say(std::format("  frame {}: {} colour draws; coarse identity found in the previous frame {}, in any earlier frame {}; vertex stream address new {}, seen with equal bytes {}, seen with other bytes {}", f, colour, inPrevious, inAny, streamNew, streamSame, streamChanged));
+        }
+    }
+
+    const auto total = [](const std::array<Acc, KindCount>& accs)
+    {
+        Acc all;
+        for (const auto& acc : accs)
+        {
+            all.n += acc.n;
+            all.ns += acc.ns;
+        }
+        return all;
+    };
+    const auto table = [&](const std::string& title, const WholeResult& result)
+    {
+        say(std::format("{}: us per draw, first pass | warm passes ({} of them):", title, iterations));
+        for (std::size_t kind = 0; kind < KindCount; ++kind)
+            say(std::format("  {:<46} {:6} per pass   first {:8.2f}   warm {:8.2f}", kKindNames[kind], result.warm[kind].n / std::max(1, iterations), result.first[kind].us(), result.warm[kind].us()));
+        const auto first = total(result.first), warm = total(result.warm);
+        say(std::format("  {:<46} {:6} per pass   first {:8.2f}   warm {:8.2f}", "all draws", warm.n / std::max(1, iterations), first.us(), warm.us()));
+    };
+
+    // The composed path over fresh caches; `timedReads` adds the developer build's per-read
+    // timing, `memo` the scene family's draw memo.
+    std::map<std::string, double> warm;
+    std::map<std::string, double> colourWarm;
+    const auto                    whole = [&](const std::string& name, bool timedReads, bool memo, bool detail, bool fast = true, bool keepFirst = false)
+    {
+        SetSceneCorpusDrawMemo(memo, 0, false, fast, 0, keepFirst);
+        TakeVertexShaderIdentityCounts();
+        Live       live(scene, pack, timedReads);
+        const auto result   = runWhole(live, passes);
+        const auto counters = SceneCorpusDrawMemoCounters();
+        const auto repeats  = SceneCorpusDrawFastCounters();
+        SetSceneCorpusDrawMemo(true, 0);
+        const std::string title = std::format("Whole path, {} reads, memo {}, fast table {}, {}", timedReads ? "developer-timed" : "production-style", memo ? "on" : "off", memo && fast ? "on" : "off", name) + (keepFirst ? ", templates kept at the first miss" : "");
+        table(title, result);
+        say(std::format("  scene draw memo: {} hits, {} misses, {} stores, {} first sightings, {} evictions, {} disqualified", counters.hits, counters.misses, counters.stores, counters.firstSightings, counters.evictions, counters.disqualified));
+        say(std::format("  fast table: {} lookups, {} hits; misses: {} no entry, {} key bytes, {} stamp, {} shader epoch, {} frame change, {} slot pattern, {} facts, {} ineligible; {} revalidated in place; {} entries", repeats.lookups, repeats.hits, repeats.noEntry, repeats.keyBytes, repeats.stamp, repeats.shaderEpoch, repeats.frameChange, repeats.slotPattern, repeats.facts, repeats.ineligible, repeats.revalidated, repeats.entries));
+        const auto key  = std::format("{}/{}{}{}", timedReads ? "timed" : "plain", memo ? "on" : "off", memo && !fast ? "-nofast" : "", keepFirst ? "-keep" : "");
+        warm[key]       = total(result.warm).us();
+        colourWarm[key] = result.warm[Colour].us();
+        if (!detail)
+            return;
+        const auto draws  = double(total(result.first).n + total(result.warm).n);
+        const auto shader = live.shaderCache->TakeCounts();
+        const auto ident  = TakeVertexShaderIdentityCounts();
+        say(std::format("  reads per draw: {:.2f} physical, {:.2f} virtual, {:.1f} views, {:.1f} resource binds, {:.0f} bytes copied", double(live.counts.physicalReads) / draws, double(live.counts.virtualReads) / draws, double(live.counts.views) / draws, double(live.counts.resourceBinds) / draws, double(live.counts.bytes) / draws));
+        say(std::format("  shader read cache {} hits, {} stale, {} misses; vertex identity memo {} hits, {} misses, {} patches, {} guest bytes read", shader.hits, shader.stale, shader.misses, ident.hits, ident.misses, ident.patches, ident.guestBytes));
+        say("  resource mirrors:" + FormatGuestResourceMirrorCounts(live.mirrors->TakeCounts()));
+        std::string refused;
+        for (const auto& [reason, count] : result.refusals)
+            refused += std::format(" {} x{};", reason, count);
+        say("  draws not built on the first pass:" + refused);
+    };
+    // REREVVED_COST_FAST_ONLY=1 runs the fast table's phases alone.
+    const bool fastOnly = environment("REREVVED_COST_FAST_ONLY") == "1";
+    if (!fastOnly)
+    {
+        whole("run 1", false, true, true);
+        whole("run 1", true, true, false);
+        whole("run 2", false, true, false);
+        whole("run 2", true, true, false);
+        whole("run 1", false, false, false);
+        whole("run 1", true, false, false);
+        whole("run 1", false, true, false, false);
+        whole("run 1", true, true, false, false);
+        whole("run 1", false, true, false, true, true);
+        whole("run 1", false, true, false, false, true);
+    }
+
+    const auto split = [&](bool memo)
+    {
+        Live    live(scene, pack, false);
+        Replica replica(live, pack);
+        replica.build.SetDrawMemo(memo);
+        const auto result = runSplit(live, replica, passes);
+        say(std::format("Warm path by stage, memo {} (the scene family's own steps, earlier families called one by one), us per draw, {} passes:", memo ? "on" : "off", iterations));
+        say(std::format("  {:<64} {:>14} {:>14} {:>14}", "", "colour built", "depth-only", "other"));
+        say(std::format("  {:<64} {:>14} {:>14} {:>14}", "draws per pass", result.warm[Colour][Total].n / std::max(1, iterations), result.warm[Depth][Total].n / std::max(1, iterations), result.warm[Other][Total].n / std::max(1, iterations)));
+        for (std::size_t stage = 0; stage < StageCount; ++stage)
+            say(std::format("  {:<64} {:14.2f} {:14.2f} {:14.2f}", kStageNames[stage], result.warm[Colour][stage].us(), result.warm[Depth][stage].us(), result.warm[Other][stage].us()));
+        say(std::format("  {:<64} {:14.2f} {:14.2f} {:14.2f}", "first pass, all stages", result.first[Colour].us(), result.first[Depth].us(), result.first[Other].us()));
+        if (memo)
+        {
+            say("Families, warm passes (calls, not-mine, built, refused, us per call):");
+            for (std::size_t i = 0; i < live.families.size(); ++i)
+            {
+                const auto& tally = result.families[i];
+                say(std::format("  {:<20} {:7} {:7} {:7} {:7} {:8.2f}", live.names[i], tally.calls.n, tally.notMine, tally.built, tally.refused, tally.calls.us()));
+            }
+        }
+        const auto all = total({ result.warm[Colour][Total], result.warm[Depth][Total], result.warm[Other][Total] });
+        say(std::format("  stage total over all warm draws, memo {}: {:.2f} us", memo ? "on" : "off", all.us()));
+    };
+    if (!fastOnly)
+    {
+        split(true);
+        split(false);
+    }
+
+    // Every draw as a new frame would meet it: the frame counter advances per pass.
+    const auto submissionAt = [&](const Live& live, const Draw& draw, int pass)
+    {
+        auto submission = draw.submission;
+        submission.frame += std::uint64_t(pass) * (live.frames.frames.size() + 1);
+        return submission;
+    };
+    const auto describe = [](const SceneDrawFastCounters& counters)
+    {
+        return std::format("lookups {}, hits {}; misses: no entry {}, key bytes {}, stamp {}, shader epoch {}, frame change {}, slot pattern {}, facts {}, ineligible {}; verified {}, mismatches {}; {} entries; {} frames seen, {} hook advances; {} bucket overflows", counters.lookups, counters.hits, counters.noEntry, counters.keyBytes, counters.stamp, counters.shaderEpoch, counters.frameChange, counters.slotPattern, counters.facts, counters.ineligible, counters.verified, counters.mismatches, counters.entries, counters.framesSeen, counters.hookAdvances, counters.bucketOverflows);
+    };
+
+    // The second run changes, in every draw and pass, the words no build reads and user clip plane 0.
+    for (const bool vary : { false, true })
+    {
+        say(vary ? "Fast table differential with the unread words and plane 0 changed in every pass: every hit is also built through the families and compared:"
+                 : "Fast table differential, production-style reads: every hit is also built through the families and compared:");
+        SetSceneCorpusDrawMemo(true, 0, false, true, 1);
+        Live        live(scene, pack, false);
+        const auto* family = sceneFamilyOf(live);
+        REQUIRE(family != nullptr);
+        std::string                         detail;
+        std::vector<NativeDrawReplayRecipe> kept;
+        auto                                before     = family->Counters();
+        auto                                memoBefore = SceneCorpusDrawMemoCounters();
+        std::uint64_t                       warmColour = 0, warmHits = 0;
+        for (int pass = 0; pass < passes; ++pass)
+        {
+            std::size_t colour = 0;
+            for (const auto& draws : live.frames.frames)
+            {
+                kept.reserve(draws.size());
+                for (const auto& draw : draws)
+                {
+                    live.Shadow(draw);
+                    if (vary)
+                    {
+                        auto& shadow = *draw.shadow;
+                        for (const auto& range : kExpectedUnreadWords)
+                            for (std::size_t i = range.begin; i < range.end; ++i)
+                                shadow[i] ^= static_cast<std::uint8_t>(0x5B * (pass + 1) + 0x11 * (i % 4));
+                        for (std::size_t i = kSceneClipPlaneWords.begin; i < kSceneClipPlaneWords.end; ++i)
+                            shadow[i] ^= static_cast<std::uint8_t>(0x35 * (pass + 1) + i % 4);
+                    }
+                    NativeDrawReplayRecipe slot;
+                    const bool             built = live.composed(submissionAt(live, draw, pass), slot, detail);
+                    colour += built && draw.colour;
+                    kept.push_back(std::move(slot));
+                }
+                kept.clear();
+            }
+            const auto after = family->Counters();
+            say(std::format("  pass {}: {} colour draws built, {} fast hits ({:.1f}%), {} verified, {} mismatches; misses: no entry {}, key bytes {}, stamp {}, shader epoch {}, frame change {}, slot pattern {}, facts {}, ineligible {}", pass, colour, after.hits - before.hits, colour ? 100.0 * double(after.hits - before.hits) / double(colour) : 0.0, after.verified - before.verified, after.mismatches - before.mismatches, after.noEntry - before.noEntry, after.keyBytes - before.keyBytes, after.stamp - before.stamp, after.shaderEpoch - before.shaderEpoch, after.frameChange - before.frameChange, after.slotPattern - before.slotPattern, after.facts - before.facts, after.ineligible - before.ineligible));
+            // A draw is filed at its second miss and first served in the third pass.
+            if (pass > 1)
+            {
+                warmColour += colour;
+                warmHits += after.hits - before.hits;
+            }
+            before               = after;
+            const auto memoAfter = SceneCorpusDrawMemoCounters();
+            say(std::format("    draw memo: {} hits, {} misses, {} stores, {} evictions", memoAfter.hits - memoBefore.hits, memoAfter.misses - memoBefore.misses, memoAfter.stores - memoBefore.stores, memoAfter.evictions - memoBefore.evictions));
+            memoBefore = memoAfter;
+        }
+        const auto counters = family->Counters();
+        say("  total: " + describe(counters));
+        for (const auto& cause : counters.causes)
+            say("  mismatch cause: " + cause);
+        UNSCOPED_INFO("the fast table served every verified hit as the families build it");
+        REQUIRE((counters.mismatches == 0 && counters.verified == counters.hits));
+        // A table that serves nothing proves nothing.
+        say(std::format("  warm passes: {} of {} colour draws were fast hits", warmHits, warmColour));
+        UNSCOPED_INFO("the warm passes are served from the fast table");
+        REQUIRE((passes > 2 && warmHits > 0 && warmHits * 10 > warmColour * 9));
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+
+    {
+        say("Perturbation: the recipe of the slow path with the words no build reads changed, memo and fast table off, every harvested draw:");
+        SetSceneCorpusDrawMemo(false, 0, false, false, 0);
+        Live        live(scene, pack, false);
+        std::string detail;
+        const auto  build = [&](const Draw& draw, std::uint32_t pattern)
+        {
+            live.Shadow(draw);
+            auto& shadow = *draw.shadow;
+            for (const auto& range : kExpectedUnreadWords)
+                for (std::size_t i = range.begin; i < range.end; ++i)
+                    shadow[i] ^= static_cast<std::uint8_t>(pattern >> (8 * (i % 4)));
+            NativeDrawReplayRecipe slot;
+            const bool             built = live.composed(draw.submission, slot, detail);
+            return std::tuple{ built, detail, built ? fullRecipeBytes(slot) : std::vector<std::uint8_t>() };
+        };
+        std::size_t draws = 0, builtDraws = 0, differ = 0;
+        for (const auto& frame : live.frames.frames)
+            for (const auto& draw : frame)
+            {
+                const auto base = build(draw, 0);
+                ++draws;
+                builtDraws += std::get<0>(base);
+                for (const std::uint32_t pattern : { 0xA5A5A5A5U, 0xFFFFFFFFU, 0x00000001U })
+                    if (build(draw, pattern) != base)
+                    {
+                        ++differ;
+                        say(std::format("  {} differs with pattern {:#x}", draw.name, pattern));
+                    }
+            }
+        say(std::format("  {} draws ({} built), 3 patterns each: {} differ", draws, builtDraws, differ));
+        UNSCOPED_INFO("a change to the words no build reads changes no recipe");
+        REQUIRE(differ == 0);
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+
+    {
+        say("Fast table misses classified (the classify option on), production-style reads, one fresh frame counter per pass:");
+        SetSceneCorpusDrawMemo(true, 0, true, true, 0);
+        Live        live(scene, pack, false);
+        const auto* family = sceneFamilyOf(live);
+        REQUIRE(family != nullptr);
+        std::string                         detail;
+        std::vector<NativeDrawReplayRecipe> kept;
+        for (int pass = 0; pass < passes; ++pass)
+            for (const auto& draws : live.frames.frames)
+            {
+                kept.reserve(draws.size());
+                for (const auto& draw : draws)
+                {
+                    live.Shadow(draw);
+                    NativeDrawReplayRecipe slot;
+                    live.composed(submissionAt(live, draw, pass), slot, detail);
+                    kept.push_back(std::move(slot));
+                }
+                kept.clear();
+            }
+        const auto counters = family->Counters();
+        say("  total: " + describe(counters));
+        say("  words that differed from the newest entry of their hash: " + (counters.keyWords.empty() ? std::string("none") : counters.keyWords.substr(0, 1200)));
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+
+    {
+        say("Fast hit stage split, production-style reads, warm passes (one fresh frame counter per pass):");
+        SetSceneCorpusDrawMemo(true, 0, false, true, 0);
+        Live        live(scene, pack, false);
+        const auto* family = sceneFamilyOf(live);
+        REQUIRE(family != nullptr);
+        std::string                         detail;
+        std::vector<NativeDrawReplayRecipe> kept;
+        SceneDrawFastStages                 stages;
+        std::uint64_t                       hits = 0, hitNanoseconds = 0, colourDraws = 0, colourNanoseconds = 0, timedHits = 0, timedNanoseconds = 0;
+        for (int pass = 0; pass < 2 * passes; ++pass)
+        {
+            // The first passes fill the table and time hits without laps; the last ones time them with laps.
+            const bool timedStages = pass > passes;
+            if (pass == passes + 1)
+                family->TimeFastStages(&stages);
+            for (const auto& draws : live.frames.frames)
+            {
+                kept.reserve(draws.size());
+                for (const auto& draw : draws)
+                {
+                    live.Shadow(draw);
+                    NativeDrawReplayRecipe slot;
+                    const auto             submission = submissionAt(live, draw, pass);
+                    const auto             hitsBefore = pass ? family->Counters().hits : 0;
+                    const auto             started    = Clock::now();
+                    const bool             built      = live.composed(submission, slot, detail);
+                    const auto             spent      = since(started);
+                    if (pass > 1 && built && draw.colour)
+                    {
+                        const bool hit = family->Counters().hits > hitsBefore;
+                        if (pass < passes)
+                        {
+                            ++colourDraws;
+                            colourNanoseconds += spent;
+                            hits += hit;
+                            hitNanoseconds += hit ? spent : 0;
+                        }
+                        else if (timedStages && hit)
+                        {
+                            ++timedHits;
+                            timedNanoseconds += spent;
+                        }
+                    }
+                    kept.push_back(std::move(slot));
+                }
+                kept.clear();
+            }
+        }
+        family->TimeFastStages(nullptr);
+        const auto per = [](std::uint64_t nanoseconds, std::uint64_t count)
+        {
+            return count ? double(nanoseconds) / 1e3 / double(count) : 0.0;
+        };
+        say(std::format("  warm colour draws {}, fast hits {}: {:.2f} us per fast-hit draw, {:.2f} us per warm colour draw (composed call; the counters are read outside the timing)", colourDraws, hits, per(hitNanoseconds, hits), per(colourNanoseconds, colourDraws)));
+        const auto stageTotal = stages.key + stages.checks + stages.slots + stages.serve + stages.finish;
+        say(std::format("  with stage laps on: {} hits, {:.2f} us per hit in the composed call, {:.2f} us inside ServeRepeat:", timedHits, per(timedNanoseconds, timedHits), per(stageTotal, stages.hits)));
+        for (const auto& [name, nanoseconds] : { std::pair<const char*, std::uint64_t>{ "key (views, hash, key compare)", stages.key }, { "checks (stamps, epoch, c0.x)", stages.checks }, { "resolved queries", stages.slots }, { "template recipe (serveTemplate)", stages.serve }, { "hand-over, sweep", stages.finish } })
+            say(std::format("    {:<34} {:7.3f} us", name, per(nanoseconds, stages.hits)));
+        say(std::format("    {:<34} {:7.3f} us", "compose, lock, options, laps", per(timedNanoseconds, timedHits) - per(stageTotal, stages.hits)));
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+
+    if (!fastOnly)
+        for (const auto* reads : { "plain", "timed" })
+            say(std::format("Warm colour draw, {} reads: {:.2f} us with the fast table on, {:.2f} us with it off (memo on both)", reads, colourWarm[std::format("{}/on", reads)], colourWarm[std::format("{}/on-nofast", reads)]));
+
+    if (!fastOnly)
+    {
+        say("Miss classifier, production-style reads, memo on, pass 0 frame by frame (each frame compares with the templates earlier frames stored), then the warm passes:");
+        SetSceneCorpusDrawMemo(true, 0, true, false, 0);
+        Live                                live(scene, pack, false);
+        std::vector<NativeDrawReplayRecipe> kept;
+        std::string                         detail;
+        SceneDrawMissReport                 cold;
+        const auto                          addReport = [&](const SceneDrawMissReport& other)
+        {
+            cold.classified += other.classified;
+            cold.nanoseconds += other.nanoseconds;
+            cold.compared += other.compared;
+            cold.notServed += other.notServed;
+            cold.noCoarse += other.noCoarse;
+            cold.identical += other.identical;
+            if (cold.reasons.size() < other.reasons.size())
+                cold.reasons.resize(other.reasons.size());
+            for (std::size_t i = 0; i < other.reasons.size(); ++i)
+            {
+                cold.reasons[i].name = other.reasons[i].name;
+                cold.reasons[i].count += other.reasons[i].count;
+                cold.reasons[i].alone += other.reasons[i].alone;
+            }
+            const auto add = [](std::vector<std::uint64_t>& into, const std::vector<std::uint64_t>& from)
+            {
+                if (into.size() < from.size())
+                    into.resize(from.size());
+                for (std::size_t i = 0; i < from.size(); ++i)
+                    into[i] += from[i];
+            };
+            add(cold.stateLowWords, other.stateLowWords);
+            add(cold.stateHighWords, other.stateHighWords);
+        };
+        auto before = SceneCorpusDrawMemoCounters();
+        for (int pass = 0; pass < passes; ++pass)
+        {
+            for (std::size_t f = 0; f < live.frames.frames.size(); ++f)
+            {
+                kept.reserve(live.frames.frames[f].size());
+                for (const auto& draw : live.frames.frames[f])
+                {
+                    live.Shadow(draw);
+                    NativeDrawReplayRecipe slot;
+                    live.composed(draw.submission, slot, detail);
+                    kept.push_back(std::move(slot));
+                }
+                kept.clear();
+                if (pass)
+                    continue;
+                const auto after  = SceneCorpusDrawMemoCounters();
+                const auto report = SceneCorpusDrawMissReport(true);
+                say(std::format("  pass 0 frame {} (counter {}): memo {} hits, {} misses, {} stores, {} disqualified", f, live.frames.numbers[f], after.hits - before.hits, after.misses - before.misses, after.stores - before.stores, after.disqualified - before.disqualified));
+                say(report.Format());
+                if (f)
+                    addReport(report);
+                before = after;
+            }
+        }
+        say("  pass 0, frames 1..3 together:");
+        say(cold.Format());
+        const auto after = SceneCorpusDrawMemoCounters();
+        say(std::format("  warm passes ({}): memo {} hits, {} misses, {} stores, {} evictions", iterations, after.hits - before.hits, after.misses - before.misses, after.stores - before.stores, after.evictions - before.evictions));
+        say(SceneCorpusDrawMissReport(true).Format());
+        SetSceneCorpusDrawMemo(true, 0);
+    }
+
+    if (!fastOnly)
+        for (const auto* reads : { "plain", "timed" })
+            say(std::format("At the live memo miss rate of one third, {} reads: {:.2f} us per draw (two thirds memo on, one third memo off, caches warm)", reads, warm[std::format("{}/on", reads)] * 2.0 / 3.0 + warm[std::format("{}/off", reads)] / 3.0));
+    return 0;
+}
+
+} // namespace livecost
+
+} // namespace blackdiff
+
+#if REREVVED_DEVELOPER
+namespace framereplay
+{
+
+// Runs of consecutive GFx, label and particle draws that could share one draw call, counted
+// only; nothing is merged. Selected by REREVVED_FRAME_RUNS.
+namespace runs
+{
+
+constexpr std::size_t kClasses              = 3;
+constexpr const char* kClassNames[kClasses] = { "GFx", "label", "particle" };
+
+bool sameSampler(const NativeDrawReplaySampler& a, const NativeDrawReplaySampler& b)
+{
+    return a.minLinear == b.minLinear && a.magLinear == b.magLinear && a.mipLinear == b.mipLinear && a.anisotropy == b.anisotropy && a.address == b.address && a.border == b.border && a.minLod == b.minLod && a.maxLod == b.maxLod && a.mipBias == b.mipBias;
+}
+
+bool sameTexture(const NativeDrawReplayTexture& a, const NativeDrawReplayTexture& b)
+{
+    if (a.frameTextureId || b.frameTextureId)
+        return a.frameTextureId == b.frameTextureId && a.swizzle == b.swizzle;
+    if (a.swizzle != b.swizzle)
+        return false;
+    if (a.textureVersion && a.textureVersion == b.textureVersion)
+        return true;
+    if (a.width != b.width || a.height != b.height || a.format != b.format || a.mipLevels != b.mipLevels || a.dimension != b.dimension)
+        return false;
+    const auto payload = [](const NativeDrawReplayTexture& t)
+    {
+        return t.textureVersion ? std::span<const std::uint8_t>(*t.textureVersion->Payload()) : t.payloadBytes();
+    };
+    const auto left = payload(a), right = payload(b);
+    return left.size() == right.size() && (left.data() == right.data() || !std::memcmp(left.data(), right.data(), left.size()));
+}
+
+bool sameTextures(const NativeDrawReplayRecipe& a, const NativeDrawReplayRecipe& b)
+{
+    if (a.textureMask != b.textureMask || !sameSampler(a.sampler, b.sampler) || a.samplers.size() != b.samplers.size())
+        return false;
+    for (std::size_t i = 0; i < a.samplers.size(); ++i)
+        if (!sameSampler(a.samplers[i], b.samplers[i]))
+            return false;
+    for (std::size_t slot = 0; slot < a.textures.size(); ++slot)
+        if ((a.textureMask >> slot & 1) && !sameTexture(a.textures[slot], b.textures[slot]))
+            return false;
+    return true;
+}
+
+bool sameState(const NativeDrawReplayRecipe& a, const NativeDrawReplayRecipe& b)
+{
+    const auto face = [](const NativeDrawReplayStencilState::Face& x, const NativeDrawReplayStencilState::Face& y)
+    {
+        return x.compare == y.compare && x.fail == y.fail && x.depthFail == y.depthFail && x.pass == y.pass;
+    };
+    if (a.extraTargetCount != b.extraTargetCount)
+        return false;
+    for (std::size_t i = 0; i < a.extraTargetCount && i < a.extraTargets.size(); ++i)
+        if (!(a.extraTargets[i] == b.extraTargets[i]))
+            return false;
+    return a.vertexShaderHash == b.vertexShaderHash && a.pixelShaderHash == b.pixelShaderHash && a.blend == b.blend && a.targetFormat == b.targetFormat && a.maskUnboundTargets == b.maskUnboundTargets &&
+           a.depthOnly == b.depthOnly && a.userClipPlane == b.userClipPlane && a.sampleCount == b.sampleCount && a.sampleMask == b.sampleMask && a.width == b.width && a.height == b.height &&
+           a.vertexStrideBytes == b.vertexStrideBytes && a.vertexAttributeCount == b.vertexAttributeCount && a.depth.enabled == b.depth.enabled && a.depth.writeEnabled == b.depth.writeEnabled &&
+           a.depth.compare == b.depth.compare && a.depth.initialClear == b.depth.initialClear && a.rasterizer.cull == b.rasterizer.cull && a.rasterizer.frontCounterClockwise == b.rasterizer.frontCounterClockwise &&
+           a.rasterizer.depthClip == b.rasterizer.depthClip && a.stencil.enabled == b.stencil.enabled && a.stencil.reference == b.stencil.reference && a.stencil.readMask == b.stencil.readMask &&
+           a.stencil.writeMask == b.stencil.writeMask && face(a.stencil.front, b.stencil.front) && face(a.stencil.back, b.stencil.back) && a.viewport.x == b.viewport.x && a.viewport.y == b.viewport.y &&
+           a.viewport.width == b.viewport.width && a.viewport.height == b.viewport.height && a.viewport.minDepth == b.viewport.minDepth && a.viewport.maxDepth == b.viewport.maxDepth &&
+           a.scissor.left == b.scissor.left && a.scissor.top == b.scissor.top && a.scissor.right == b.scissor.right && a.scissor.bottom == b.scissor.bottom;
+}
+
+// Key 1 joins on textures, state and all 256 vertex constant registers; key 2 also on the pixel and shared
+// constants; key 3 on textures and state alone, as if every draw's transform were baked into its vertices.
+struct Pair
+{
+    bool textures = false, state = false, vertexConstants = false, otherConstants = false;
+
+    bool joins(int key) const
+    {
+        return textures && state && (key == 2 || (vertexConstants && (key == 0 || otherConstants)));
+    }
+};
+
+struct Tally
+{
+    std::uint64_t                                         draws = 0, pairs = 0;
+    std::array<std::uint64_t, 3>                          runs{};
+    std::array<std::map<std::uint64_t, std::uint64_t>, 3> lengths;
+    std::uint64_t                                         textureDiffers = 0, stateDiffers = 0, vertexConstantDiffers = 0, otherConstantDiffers = 0;
+    std::uint64_t                                         onlyTexture = 0, onlyState = 0, onlyVertexConstants = 0, particleCallers = 0;
+    // Vertex constant register -> pairs where it differs and the rest of key 1 is equal.
+    std::map<std::uint32_t, std::uint64_t> registers;
+
+    void add(const Tally& o)
+    {
+        draws += o.draws;
+        pairs += o.pairs;
+        for (int k = 0; k < 3; ++k)
+        {
+            runs[k] += o.runs[k];
+            for (const auto& [length, count] : o.lengths[k])
+                lengths[k][length] += count;
+        }
+        textureDiffers += o.textureDiffers;
+        stateDiffers += o.stateDiffers;
+        vertexConstantDiffers += o.vertexConstantDiffers;
+        otherConstantDiffers += o.otherConstantDiffers;
+        onlyTexture += o.onlyTexture;
+        onlyState += o.onlyState;
+        onlyVertexConstants += o.onlyVertexConstants;
+        particleCallers += o.particleCallers;
+        for (const auto& [reg, count] : o.registers)
+            registers[reg] += count;
+    }
+};
+
+struct FrameRuns
+{
+    std::array<Tally, kClasses> classes;
+    std::uint64_t               otherDraws = 0;
+};
+
+std::string histogram(const std::map<std::uint64_t, std::uint64_t>& lengths)
+{
+    constexpr std::pair<std::uint64_t, std::uint64_t> bins[] = { { 1, 1 }, { 2, 2 }, { 3, 3 }, { 4, 4 }, { 5, 8 }, { 9, 16 }, { 17, 32 }, { 33, 64 }, { 65, ~std::uint64_t(0) } };
+    std::string                                       out;
+    for (const auto& [low, high] : bins)
+    {
+        std::uint64_t runs = 0;
+        for (const auto& [length, count] : lengths)
+            if (length >= low && length <= high)
+                runs += count;
+        if (runs)
+            out += std::format(" {}{}:{}", low, low == high ? "" : high == ~std::uint64_t(0) ? "+"
+                                                                                             : std::format("-{}", high),
+                               runs);
+    }
+    return out.empty() ? " none" : out;
+}
+
+std::string summary(const std::string& label, const Tally& t)
+{
+    return std::format("{}: draws {}; runs (= draws left if each run were one draw) key 1 {}, key 2 {}, key 3 {}\n    run lengths, key 1 (length:runs):{}\n    run lengths, key 2:{}\n    run lengths, key 3:{}\n", label, t.draws, t.runs[0], t.runs[1], t.runs[2], histogram(t.lengths[0]), histogram(t.lengths[1]), histogram(t.lengths[2]));
+}
+
+std::string report(const CaptureFiles& files, const ReplayOptions& base)
+{
+    const auto  registry = NativeDrawFamilyRegistry();
+    std::size_t gfx = kNoFamily, label = kNoFamily, scene = kNoFamily;
+    for (std::size_t i = 0; i < registry.size(); ++i)
+    {
+        gfx   = registry[i].name == "GFx" ? i : gfx;
+        label = registry[i].name == "label" ? i : label;
+        scene = registry[i].directory == "scene" ? i : scene;
+    }
+    std::map<std::uint64_t, FrameRuns> frames;
+
+    struct Open
+    {
+        std::uint64_t                frame = ~std::uint64_t(0);
+        int                          cls   = -1;
+        NativeDrawReplayRecipe       recipe;
+        std::array<std::uint64_t, 3> length{};
+    } open;
+
+    const auto close = [&]()
+    {
+        if (open.cls >= 0)
+            for (int k = 0; k < 3; ++k)
+            {
+                ++frames[open.frame].classes[open.cls].runs[k];
+                ++frames[open.frame].classes[open.cls].lengths[k][open.length[k]];
+            }
+        open.cls    = -1;
+        open.length = {};
+    };
+    ReplayOptions options = base;
+    options.name          = "runs";
+    options.memo          = true;
+    options.fast          = true;
+    options.observe       = [&](std::uint64_t frame, std::size_t family, const NativeDrawSubmission& submission, const NativeDrawReplayRecipe& recipe)
+    {
+        if (frame != open.frame)
+        {
+            close();
+            open.frame = frame;
+        }
+        auto&     now = frames[frame];
+        const int cls = family == gfx ? 0 : family == label                                                      ? 1
+                                        : family == scene && submission.hook == NativeDrawHook::IndexedUpLowerer ? 2
+                                                                                                                 : -1;
+        if (cls < 0)
+        {
+            ++now.otherDraws;
+            close();
+            return;
+        }
+        auto& tally = now.classes[cls];
+        ++tally.draws;
+        tally.particleCallers += cls == 2 && submission.caller == kParticleDrawCaller;
+        if (open.cls == cls)
+        {
+            Pair pair;
+            pair.textures        = sameTextures(open.recipe, recipe);
+            pair.state           = sameState(open.recipe, recipe);
+            pair.vertexConstants = open.recipe.vertexConstants == recipe.vertexConstants;
+            pair.otherConstants  = open.recipe.pixelConstants == recipe.pixelConstants && open.recipe.sharedConstants == recipe.sharedConstants;
+            ++tally.pairs;
+            tally.textureDiffers += !pair.textures;
+            tally.stateDiffers += !pair.state;
+            tally.vertexConstantDiffers += !pair.vertexConstants;
+            tally.otherConstantDiffers += !pair.otherConstants;
+            tally.onlyTexture += !pair.textures && pair.state && pair.vertexConstants;
+            tally.onlyState += pair.textures && !pair.state && pair.vertexConstants;
+            if (pair.textures && pair.state && !pair.vertexConstants)
+            {
+                ++tally.onlyVertexConstants;
+                const auto& a = open.recipe.vertexConstants;
+                const auto& b = recipe.vertexConstants;
+                for (std::size_t row = 0; row * 16 < std::min(a.size(), b.size()); ++row)
+                    if (std::memcmp(a.data() + row * 16, b.data() + row * 16, 16))
+                        ++tally.registers[std::uint32_t(row)];
+            }
+            for (int k = 0; k < 3; ++k)
+            {
+                if (pair.joins(k))
+                    ++open.length[k];
+                else
+                {
+                    ++tally.runs[k];
+                    ++tally.lengths[k][open.length[k]];
+                    open.length[k] = 1;
+                }
+            }
+        }
+        else
+        {
+            close();
+            open.length = { 1, 1, 1 };
+        }
+        open.cls    = cls;
+        open.frame  = frame;
+        open.recipe = recipe;
+    };
+    const auto replayed = ReplayFrameCapture(files, options);
+    close();
+    std::ostringstream out;
+    out << "== runs of consecutive draws that share textures, state and vertex constants ==\n";
+    for (const auto& failure : replayed.failures)
+        out << "FAILED " << failure << "\n";
+    std::array<Tally, kClasses> total, steady;
+    std::uint64_t               otherDraws = 0;
+    for (const auto& set : replayed.sets)
+    {
+        out << std::format("set {} (from frame {}, {} frames)\n", set.index, set.frame, set.frames.size());
+        for (std::size_t i = 0; i < set.frames.size(); ++i)
+        {
+            const auto& frame = frames[set.frames[i].frame];
+            std::string row   = std::format("  frame {}{}:", set.frames[i].frame, i ? "" : " (first of the set)");
+            for (std::size_t c = 0; c < kClasses; ++c)
+            {
+                const auto& t = frame.classes[c];
+                row += std::format(" {} {} draws in {}/{}/{} runs (keys 1/2/3);", kClassNames[c], t.draws, t.runs[0], t.runs[1], t.runs[2]);
+                total[c].add(t);
+                if (i)
+                    steady[c].add(t);
+            }
+            otherDraws += frame.otherDraws;
+            out << row << std::format(" other built draws {}\n", frame.otherDraws);
+        }
+    }
+    out << std::format("built draws outside the three classes, all frames: {}\n", otherDraws);
+    const auto emit = [&](const char* title, const std::array<Tally, kClasses>& tallies)
+    {
+        Tally all;
+        for (std::size_t c = 0; c < kClasses; ++c)
+        {
+            out << summary(std::format("{}, {}", title, kClassNames[c]), tallies[c]);
+            all.add(tallies[c]);
+        }
+        out << summary(std::format("{}, all three", title), all);
+    };
+    emit("every frame", total);
+    emit("frames after the first of each set", steady);
+    out << "why adjacent same-class draws did not join, every frame (counted independently; 'only' means the other key parts were equal):\n";
+    for (std::size_t c = 0; c < kClasses; ++c)
+    {
+        const auto& t = total[c];
+        out << std::format("  {}: pairs {}, textures differ {}, state differs {}, vertex constants differ {}, pixel or shared constants differ {}; only textures {}, only state {}, only vertex constants {}; draws with caller 0x82510BFC {}\n", kClassNames[c], t.pairs, t.textureDiffers, t.stateDiffers, t.vertexConstantDiffers, t.otherConstantDiffers, t.onlyTexture, t.onlyState, t.onlyVertexConstants, t.particleCallers);
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> rows;
+        for (const auto& [reg, count] : t.registers)
+            rows.emplace_back(count, reg);
+        std::ranges::sort(rows, std::greater<>());
+        std::string registers;
+        for (std::size_t i = 0; i < rows.size() && i < 8; ++i)
+            registers += std::format(" c{}:{}", rows[i].second, rows[i].first);
+        if (!registers.empty())
+            out << "    registers that differ when only vertex constants do (register:pairs):" << registers << "\n";
+    }
+    return out.str();
+}
+
+} // namespace runs
+
+// Replays a capture through the pack's families in each configuration and prints the report.
+int run(const std::filesystem::path& captureDirectory, const std::filesystem::path& packDirectory, const std::filesystem::path& outDirectory)
+{
+    std::ofstream logFile;
+    if (!outDirectory.empty())
+    {
+        std::filesystem::create_directories(outDirectory);
+        logFile.open(outDirectory / "frame-replay.txt");
+    }
+    const auto say = [&](const std::string& line)
+    {
+        std::cout << line << '\n';
+        if (logFile)
+            logFile << line << '\n';
+    };
+
+    auto                    pack = std::make_shared<NativeCorpusPack>();
+    std::string             error;
+    NativeCorpusPackOptions options;
+    options.prepareVertex = &PrepareCorpusVertexStage;
+    UNSCOPED_INFO(std::string("the pack loads: ") + error);
+    REQUIRE(LoadNativeCorpusPack(packDirectory, *pack, error, options));
+
+    CaptureFiles files;
+    UNSCOPED_INFO("the capture loads: " + error);
+    REQUIRE(CaptureFiles::Load(captureDirectory, files, error));
+    for (const auto& [key, value] : files.header)
+        if (key.starts_with("note.") || key == "frames_per_set" || key == "sets" || key == "budget_bytes")
+            say(std::format("capture {}: {}", key, value));
+    say(std::format("capture holds {} sets", files.sets.size()));
+    REQUIRE(!files.sets.empty());
+    // A recipe digest depends on the shader bytes, so only the capture's own pack can reproduce it.
+    if (const auto named = files.header.find("note.shader_pack_digest"); named != files.header.end())
+    {
+        say(std::format("pack digest {} (capture names {})", pack->identity().packDigest, named->second));
+        UNSCOPED_INFO("the pack's digest equals the one the capture names");
+        REQUIRE(pack->identity().packDigest == named->second);
+    }
+
+    // The registry's own composition over a replay's reads, as the game admits it.
+    const auto compose = [&](const ReadMemory& read, std::string& composeError) -> NativeFrameDrawBuilder
+    {
+        std::vector<NativeDrawFamily> families;
+        const auto                    ui = MakeUiDrawFastTable(read);
+        for (const auto& registration : NativeDrawFamilyRegistry())
+        {
+            NativeDrawFamily family;
+            std::string      summary;
+            const bool       uiFamily = IsUiDrawFamilyDirectory(registration.directory);
+            if (!registration.admitPack || !registration.admitPack(pack, uiFamily ? ui->Read() : read, family, summary, composeError))
+            {
+                composeError = std::string(registration.name) + ": " + composeError;
+                return {};
+            }
+            if (uiFamily)
+                family = MakeUiDrawFastFamily(ui, std::move(family), registration.name);
+            if (const auto* scene = family.target<SceneCorpusFamily>())
+                scene->Vouch(families.size());
+            families.push_back(std::move(family));
+        }
+        return ComposeNativeDrawFamilies(families);
+    };
+
+    if (!environment("REREVVED_FRAME_RUNS").empty())
+    {
+        ReplayOptions replay;
+        replay.compose = compose;
+        say(runs::report(files, replay));
+        SetSceneCorpusDrawMemo(true, 0);
+        return 0;
+    }
+
+    struct Configuration
+    {
+        std::string   name;
+        bool          memo, fast, classify;
+        std::uint32_t verify;
+        bool          attribute = false, stages = false, warm = false;
+    };
+
+    std::uint64_t failures = 0, mismatches = 0, errors = 0;
+    for (const auto& configuration : { Configuration{ "memo off, fast table off", false, false, false, 0 }, Configuration{ "memo only", true, false, false, 0 }, Configuration{ "memo and fast table", true, true, false, 0 }, Configuration{ "memo and fast table, draws attributed to classes", true, true, false, 0, true }, Configuration{ "memo and fast table, hit stages timed", true, true, false, 0, false, true }, Configuration{ "memo and fast table, shadow warmed", true, true, false, 0, false, false, true }, Configuration{ "memo and fast table, draws attributed to classes, shadow warmed", true, true, false, 0, true, false, true }, Configuration{ "memo and fast table, hit stages timed, shadow warmed", true, true, false, 0, false, true, true }, Configuration{ "memo and fast table, misses classified", true, true, true, 0 }, Configuration{ "memo and fast table, every hit verified", true, true, false, 1 } })
+    {
+        ReplayOptions replay;
+        replay.name          = configuration.name;
+        replay.compose       = compose;
+        replay.memo          = configuration.memo;
+        replay.fast          = configuration.fast;
+        replay.classify      = configuration.classify;
+        replay.memoVerify    = configuration.verify;
+        replay.fastVerify    = configuration.verify;
+        replay.keepFirstMiss = false;
+        replay.attribute     = configuration.attribute;
+        replay.stages        = configuration.stages;
+        replay.warmShadow    = configuration.warm;
+        const auto result    = ReplayFrameCapture(files, replay);
+        say(FormatReplay(files, result));
+        failures += result.failures.size();
+        for (const auto& set : result.sets)
+        {
+            errors += set.errors.Total();
+            for (const auto& frame : set.frames)
+                mismatches += frame.mismatches + frame.fast.mismatches + frame.memo.mismatches + frame.ui.mismatches;
+        }
+    }
+    // Records the first set again through a live capture, to time what recording adds to a replay.
+    if (const auto recordDirectory = environment("REREVVED_FRAME_RECORD"); !recordDirectory.empty())
+    {
+        const auto elapsed = [](auto since)
+        {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
+        };
+        ReplayOptions plain;
+        plain.name    = "record baseline";
+        plain.compose = compose;
+        plain.memo    = false;
+        plain.fast    = false;
+        plain.sets    = { files.sets[0].index };
+        auto started  = std::chrono::steady_clock::now();
+        (void)ReplayFrameCapture(files, plain);
+        const double plainSeconds = elapsed(started);
+
+        FrameCaptureOptions record;
+        record.directory = recordDirectory;
+        record.frames    = std::uint32_t(files.sets[0].frames.size() - 1);
+        record.sets      = 1;
+        record.minDraws  = 1;
+        record.spacing   = std::chrono::milliseconds(0);
+        std::string openError;
+        const auto  capture = FrameCapture::Open(record, openError);
+        UNSCOPED_INFO("the recording capture opens: " + openError);
+        REQUIRE(capture);
+        ReplayOptions recorded = plain;
+        recorded.name          = "record";
+        recorded.wrapReads     = [&](ReadMemory read)
+        {
+            return capture->WrapReads(std::move(read));
+        };
+        recorded.wrapBuild = [&](NativeFrameDrawBuilder build)
+        {
+            return capture->WrapBuild(std::move(build));
+        };
+        started                    = std::chrono::steady_clock::now();
+        const auto   replayed      = ReplayFrameCapture(files, recorded);
+        const double replaySeconds = elapsed(started);
+        started                    = std::chrono::steady_clock::now();
+        capture->Close();
+        const double closeSeconds = elapsed(started);
+        const auto   counts       = capture->Counts();
+        const double frames       = std::max<double>(1, counts.frames);
+        const auto   ms           = [&](std::uint64_t ns)
+        {
+            return double(ns) / 1e6;
+        };
+        say(std::format("recording: {} frames, {} draws, {} blobs ({} bytes), {} bytes written", counts.frames, counts.draws, counts.blobs, counts.blobBytes, counts.bytes));
+        say(std::format("recording: replay alone {:.3f} s, replay while recording {:.3f} s plus close {:.3f} s, so {:.3f} s per recorded frame", plainSeconds, replaySeconds, closeSeconds, (replaySeconds + closeSeconds - plainSeconds) / frames));
+        say(std::format("recording ms per frame: builds through the capture {:.1f}, inner builds {:.1f}, read records {:.1f}, recipe digest {:.1f}, hashing {:.1f} ({} bytes), blob writes {:.1f}, event encode {:.1f}, event writes {:.1f}, record framing {:.1f}",
+                        ms(counts.buildNs) / frames,
+                        ms(counts.innerNs) / frames,
+                        ms(counts.noteNs) / frames,
+                        ms(counts.digestNs) / frames,
+                        ms(counts.hashNs) / frames,
+                        counts.hashedBytes,
+                        ms(counts.blobWriteNs) / frames,
+                        ms(counts.encodeNs) / frames,
+                        ms(counts.eventWriteNs) / frames,
+                        ms(counts.pushNs) / frames));
+        for (const auto& set : replayed.sets)
+            for (const auto& frame : set.frames)
+                mismatches += frame.mismatches;
+        failures += replayed.failures.size();
+        CaptureFiles again;
+        UNSCOPED_INFO("the recorded capture loads: " + openError);
+        REQUIRE(CaptureFiles::Load(recordDirectory, again, openError));
+        say(std::format("recorded capture: {} sets, {} draws in the first, dropped {} draws and {} bytes", again.sets.size(), again.sets.empty() ? 0 : again.sets[0].draws.size(), again.droppedDraws, again.droppedBytes));
+        ReplayOptions check = plain;
+        check.name          = "recorded capture replay";
+        check.sets.clear();
+        const auto verified = ReplayFrameCapture(again, check);
+        for (const auto& set : verified.sets)
+        {
+            errors += set.errors.Total();
+            for (const auto& frame : set.frames)
+                mismatches += frame.mismatches;
+        }
+        failures += verified.failures.size();
+        say(FormatReplay(again, verified));
+    }
+    SetSceneCorpusDrawMemo(true, 0);
+    say(std::format("replay failures {}, outcome and verify mismatches {}, replay errors {}", failures, mismatches, errors));
+    UNSCOPED_INFO("every configuration composed");
+    REQUIRE(failures == 0);
+    UNSCOPED_INFO("every replayed draw and every verified hit equals the capture");
+    REQUIRE(mismatches == 0);
+    return 0;
+}
+
+} // namespace framereplay
+#endif
+
 } // namespace
+
+// The scene draws of harvested world frames built through the catalog route and
+// the pack route, their recipes compared and, with a native renderer, rendered.
+TEST_CASE("scene_draw_adapter_black", "[.][renderer-research][scene-draw-adapter][native_gpu][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    const auto                     world = environment("REREVVED_BLACK_WORLD"), catalog = environment("REREVVED_BLACK_CATALOG"), pack = environment("REREVVED_BLACK_PACK"), capture = environment("REREVVED_LEADER_CAPTURE"), frames = environment("REREVVED_BLACK_FRAMES");
+    if (world.empty() || catalog.empty() || pack.empty() || capture.empty() || frames.empty())
+    {
+        SKIP("Set REREVVED_BLACK_WORLD, REREVVED_BLACK_CATALOG, REREVVED_BLACK_PACK, REREVVED_LEADER_CAPTURE and REREVVED_BLACK_FRAMES (signatures separated by ;) to compare the two routes; REREVVED_BLACK_OUT names a folder for the log");
+    }
+    blackdiff::run(world, catalog, pack, capture, frames, environment("REREVVED_BLACK_PAIRS"), environment("REREVVED_BLACK_OUT"));
+}
+
+// First-use pipeline creation cost of the pack route's real draws and of the pack's pairs.
+TEST_CASE("scene_draw_adapter_pipeline_cost", "[.][renderer-research][scene-draw-adapter][native_gpu][timeout-3000]")
+{
+    rerevved::tests::ScopedLogging logging;
+    const auto                     world = environment("REREVVED_BLACK_WORLD"), pack = environment("REREVVED_BLACK_PACK"), capture = environment("REREVVED_LEADER_CAPTURE"), frames = environment("REREVVED_BLACK_FRAMES"), out = environment("REREVVED_PIPELINE_OUT");
+    if (world.empty() || pack.empty() || capture.empty() || frames.empty() || out.empty() || environment("REREVVED_TEST_NATIVE_D3D12") != "1")
+    {
+        SKIP("Set REREVVED_BLACK_WORLD, REREVVED_BLACK_PACK, REREVVED_LEADER_CAPTURE, REREVVED_BLACK_FRAMES, REREVVED_PIPELINE_OUT and REREVVED_TEST_NATIVE_D3D12=1 to time pipeline creation");
+    }
+    blackdiff::pipelinecost::run(world, pack, capture, frames, out);
+}
+
+// The pack route's per-draw build cost by step over harvested world frames.
+TEST_CASE("scene_draw_adapter_pack_cost", "[.][renderer-research][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    const auto                     world = environment("REREVVED_BLACK_WORLD"), pack = environment("REREVVED_BLACK_PACK"), capture = environment("REREVVED_LEADER_CAPTURE"), frames = environment("REREVVED_BLACK_FRAMES");
+    if (world.empty() || pack.empty() || capture.empty() || frames.empty())
+    {
+        SKIP("Set REREVVED_BLACK_WORLD, REREVVED_BLACK_PACK, REREVVED_LEADER_CAPTURE and REREVVED_BLACK_FRAMES to time the pack route; REREVVED_BLACK_OUT names a folder for the log");
+    }
+    const auto iterations = environment("REREVVED_COST_ITERATIONS");
+    blackdiff::packCost(world, pack, environment("REREVVED_BLACK_CATALOG"), capture, frames, iterations.empty() ? 5 : std::stoi(iterations), environment("REREVVED_BLACK_OUT"));
+}
+
+TEST_CASE("scene_draw_adapter_live_cost", "[.][renderer-research][scene-draw-adapter][timeout-600]")
+{
+    rerevved::tests::ScopedLogging logging;
+    const auto                     world = environment("REREVVED_BLACK_WORLD"), pack = environment("REREVVED_BLACK_PACK"), capture = environment("REREVVED_LEADER_CAPTURE"), frames = environment("REREVVED_BLACK_FRAMES");
+    if (world.empty() || pack.empty() || capture.empty() || frames.empty())
+    {
+        SKIP("Set REREVVED_BLACK_WORLD, REREVVED_BLACK_PACK, REREVVED_LEADER_CAPTURE and REREVVED_BLACK_FRAMES to time the live build path; REREVVED_BLACK_OUT names a folder for the log");
+    }
+    const auto iterations = environment("REREVVED_COST_ITERATIONS");
+    blackdiff::livecost::run(world, pack, capture, frames, iterations.empty() ? 5 : std::stoi(iterations), environment("REREVVED_BLACK_OUT"));
+}
 
 // The draw-cost benchmark over the harvest v3 world frame; only unset inputs skip.
 void bench(const std::string& signature, int iterations, std::size_t segments, bool fresh)
@@ -6494,6 +21917,339 @@ TEST_CASE("scene_draw_adapter", "[ctest][scene-draw-adapter][timeout-300]")
     rerevved::tests::ScopedLogging logging;
     unit();
 }
+
+TEST_CASE("scene_draw_adapter_corpus", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::corpus();
+}
+
+TEST_CASE("scene_draw_memo_life", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packDrawMemoLife();
+}
+
+TEST_CASE("scene_draw_memo_boundary", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packDrawMemoBoundary();
+}
+
+TEST_CASE("scene_draw_particle_plan", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticlePlan();
+    synthetic::packParticlePlanSameFrame();
+}
+
+TEST_CASE("scene_draw_particle_journal", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleJournal();
+}
+
+TEST_CASE("scene_draw_particle_query", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleQuery();
+}
+
+TEST_CASE("scene_draw_particle_report", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleReport();
+}
+
+TEST_CASE("scene_draw_particle_query_write", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleQueryShaderWrite();
+}
+
+TEST_CASE("scene_draw_particle_index_copy", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleIndexRewrite();
+}
+
+TEST_CASE("scene_draw_particle_frozen_answers", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::particleFrozenAnswers();
+}
+
+TEST_CASE("scene_draw_particle_reference_moved", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleReferenceMoved();
+}
+
+TEST_CASE("scene_draw_particle_version", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::particleVersionOwnership();
+}
+
+TEST_CASE("scene_draw_particle_deferred", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleDeferredUnvouched();
+}
+
+TEST_CASE("scene_draw_particle_query_fallback", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleQueryFallback();
+}
+
+TEST_CASE("scene_draw_particle_shader_order", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleShaderOrder();
+}
+
+TEST_CASE("scene_draw_particle_lock_order", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleLockOrder();
+}
+
+TEST_CASE("scene_draw_particle_busy", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleBusy();
+}
+
+TEST_CASE("scene_draw_particle_shared_record", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleSharedRecord();
+}
+
+TEST_CASE("scene_draw_particle_memo_boundary", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleMemoBoundary();
+}
+
+TEST_CASE("scene_draw_particle_compare_template", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleCompareTemplate();
+}
+
+TEST_CASE("scene_draw_particle_pending", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticlePending();
+}
+
+TEST_CASE("scene_draw_particle_verify_cadence", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleVerifyCadence();
+}
+
+TEST_CASE("scene_draw_particle_memo_cadence", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleMemoCadence();
+}
+
+TEST_CASE("scene_draw_particle_fast_isolation", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleFastIsolation();
+}
+
+TEST_CASE("scene_draw_particle_unbounded", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleUnbounded();
+}
+
+TEST_CASE("scene_draw_particle_miss_sightings", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleMissSightings();
+}
+
+TEST_CASE("scene_draw_particle_uncommitted", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleUncommitted();
+}
+
+TEST_CASE("scene_draw_particle_serve_boundary", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleServeBoundary();
+}
+
+TEST_CASE("scene_draw_particle_sweep_count", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleSweepCount();
+}
+
+TEST_CASE("scene_draw_particle_texture_written_before", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packParticleTextureWrittenBefore();
+}
+
+TEST_CASE("frame_capture_repeat_primes", "[ctest][frame-capture][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::repeatPrimes();
+}
+
+TEST_CASE("scene_draw_repeat_identity", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packIdentifyRepeat();
+}
+
+TEST_CASE("scene_draw_repeat_dispatch", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packRepeatThroughDispatcher();
+}
+
+TEST_CASE("scene_draw_lane_serve", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneServe();
+}
+
+TEST_CASE("scene_draw_lane_declines", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneDeclines();
+}
+
+TEST_CASE("scene_draw_lane_renew", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneRenew();
+    synthetic::packSceneLaneRenewLiteral();
+}
+
+TEST_CASE("scene_draw_lane_listed_memo", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packLaneListedMemo();
+    synthetic::packSceneLaneListedMemo();
+}
+
+TEST_CASE("scene_draw_lane_successor_prefetch", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneSuccessorPrefetch();
+}
+
+TEST_CASE("scene_draw_lane_epoch", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneEpoch();
+}
+
+TEST_CASE("scene_draw_lane_epoch_slotless", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneSlotless();
+}
+
+// The query's plain function belongs to the function it was installed with: a copy keeps both, and any other
+// function assigned to the query, as a wrapper does, leaves no way past it.
+TEST_CASE("scene_draw_lane_direct_query", "[ctest][scene-draw-adapter][timeout-60]")
+{
+    using namespace synthetic;
+    const auto                         wiring = std::make_shared<FastWiring>();
+    FakeMemory                         memory;
+    auto                               read = fastReaderFor(memory, wiring);
+    NativeResolvedTextureMiss          miss{};
+    const std::array<std::uint32_t, 6> fetch{};
+    UNSCOPED_INFO("the reader installs its plain function");
+    REQUIRE((read.resolvedTexture && read.resolvedTexture.HasDirect()));
+    (void)read.resolvedTexture(fetch, 0, miss);
+    (void)read.resolvedTexture.CallDirect(fetch, 0, miss);
+    UNSCOPED_INFO("both ways ask the same query, and only one is the plain function");
+    REQUIRE((wiring->resolves == 2 && wiring->direct == 1));
+
+    const auto copy = read;
+    UNSCOPED_INFO("a copy of the reader keeps the function and its plain one");
+    REQUIRE((copy.resolvedTexture && copy.resolvedTexture.HasDirect()));
+
+    auto     wrapped        = read;
+    unsigned wrappedCalls   = 0;
+    wrapped.resolvedTexture = [&, inner = read.resolvedTexture](const std::array<std::uint32_t, 6>& words, std::uint64_t mark, NativeResolvedTextureMiss& reason)
+    {
+        ++wrappedCalls;
+        return inner(words, mark, reason);
+    };
+    UNSCOPED_INFO("a function assigned over it leaves no plain function to call past the wrapper");
+    REQUIRE((wrapped.resolvedTexture && !wrapped.resolvedTexture.HasDirect()));
+    (void)wrapped.resolvedTexture(fetch, 0, miss);
+    REQUIRE(wrappedCalls == 1);
+    UNSCOPED_INFO("the wrapper's copy of the original keeps its own");
+    REQUIRE(read.resolvedTexture.HasDirect());
+
+    wrapped.resolvedTexture = nullptr;
+    UNSCOPED_INFO("an emptied query has neither");
+    REQUIRE((!wrapped.resolvedTexture && !wrapped.resolvedTexture.HasDirect()));
+}
+
+TEST_CASE("scene_draw_lane_recheck", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneRecheck();
+}
+
+TEST_CASE("scene_draw_lane_hook", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneHook();
+}
+
+TEST_CASE("scene_draw_shadow_race_owners", "[ctest][scene-draw-adapter][timeout-60]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packShadowRaceOwners();
+}
+
+TEST_CASE("scene_draw_lane_bench", "[.][bench][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::benchSceneLane();
+}
+
+TEST_CASE("scene_draw_lane_entry", "[ctest][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::packSceneLaneEntry();
+}
+
+#if REREVVED_DEVELOPER
+TEST_CASE("frame_capture_round_trip", "[ctest][frame-capture][scene-draw-adapter][timeout-300]")
+{
+    rerevved::tests::ScopedLogging logging;
+    synthetic::frameCaptureRoundTrip();
+}
+
+// A capture of consecutive live frames (native_frame_capture) replayed through the pack's families.
+TEST_CASE("frame_capture_replay", "[.][renderer-research][scene-draw-adapter][timeout-3000]")
+{
+    rerevved::tests::ScopedLogging logging;
+    const auto                     capture = environment("REREVVED_FRAME_CAPTURE"), pack = environment("REREVVED_BLACK_PACK");
+    if (capture.empty() || pack.empty())
+    {
+        SKIP("Set REREVVED_FRAME_CAPTURE (a capture folder) and REREVVED_BLACK_PACK to replay a capture; REREVVED_BLACK_OUT names a folder for the log");
+    }
+    framereplay::run(capture, pack, environment("REREVVED_BLACK_OUT"));
+}
+#endif
 
 TEST_CASE("scene_draw_adapter_harvest", "[.][renderer-research][scene-draw-adapter][timeout-300]")
 {

@@ -1142,5 +1142,593 @@ class AssembleModsTests(unittest.TestCase):
             self.assertNotIn(b"\r", data.replace(b"\r\n", b""))
 
 
+WINDOWS_INVENTORY = (
+    "LICENSE.txt",
+    "ONLINE.txt",
+    "README.txt",
+    "asset-overrides/default_asset_order.txt",
+    "asset-overrides/rerevved-logo/asset-pack.toml",
+    "asset-overrides/rerevved-logo/assets/file-data/GFX_MainMenu_logo.dds",
+    "button-icons/xelu-light/0.dds",
+    "button-icons/xelu-light/1.dds",
+    "button-icons/xelu-light/2.dds",
+    "button-icons/xelu-light/3.dds",
+    "button-icons/xelu-light/4.dds",
+    "button-icons/xelu-light/5.dds",
+    "button-icons/xelu-light/6.dds",
+    "button-icons/xelu-light/7.dds",
+    "button-icons/xelu-light/8.dds",
+    "button-icons/xelu-light/9.dds",
+    "button-icons/xelu-light/A.dds",
+    "button-icons/xelu-light/Alt.dds",
+    "button-icons/xelu-light/B.dds",
+    "button-icons/xelu-light/Backspace.dds",
+    "button-icons/xelu-light/Backtick.dds",
+    "button-icons/xelu-light/C.dds",
+    "button-icons/xelu-light/CapsLock.dds",
+    "button-icons/xelu-light/Control.dds",
+    "button-icons/xelu-light/D.dds",
+    "button-icons/xelu-light/Delete.dds",
+    "button-icons/xelu-light/Down.dds",
+    "button-icons/xelu-light/E.dds",
+    "button-icons/xelu-light/End.dds",
+    "button-icons/xelu-light/Escape.dds",
+    "button-icons/xelu-light/F.dds",
+    "button-icons/xelu-light/F1.dds",
+    "button-icons/xelu-light/F10.dds",
+    "button-icons/xelu-light/F11.dds",
+    "button-icons/xelu-light/F12.dds",
+    "button-icons/xelu-light/F2.dds",
+    "button-icons/xelu-light/F3.dds",
+    "button-icons/xelu-light/F4.dds",
+    "button-icons/xelu-light/F5.dds",
+    "button-icons/xelu-light/F6.dds",
+    "button-icons/xelu-light/F7.dds",
+    "button-icons/xelu-light/F8.dds",
+    "button-icons/xelu-light/F9.dds",
+    "button-icons/xelu-light/G.dds",
+    "button-icons/xelu-light/H.dds",
+    "button-icons/xelu-light/Home.dds",
+    "button-icons/xelu-light/I.dds",
+    "button-icons/xelu-light/Insert.dds",
+    "button-icons/xelu-light/J.dds",
+    "button-icons/xelu-light/K.dds",
+    "button-icons/xelu-light/L.dds",
+    "button-icons/xelu-light/LBracket.dds",
+    "button-icons/xelu-light/LMB.dds",
+    "button-icons/xelu-light/Left.dds",
+    "button-icons/xelu-light/M.dds",
+    "button-icons/xelu-light/MMB.dds",
+    "button-icons/xelu-light/Minus.dds",
+    "button-icons/xelu-light/N.dds",
+    "button-icons/xelu-light/NumLock.dds",
+    "button-icons/xelu-light/O.dds",
+    "button-icons/xelu-light/P.dds",
+    "button-icons/xelu-light/PageDown.dds",
+    "button-icons/xelu-light/PageUp.dds",
+    "button-icons/xelu-light/Plus.dds",
+    "button-icons/xelu-light/PrintScreen.dds",
+    "button-icons/xelu-light/Q.dds",
+    "button-icons/xelu-light/Quote.dds",
+    "button-icons/xelu-light/R.dds",
+    "button-icons/xelu-light/RBracket.dds",
+    "button-icons/xelu-light/RMB.dds",
+    "button-icons/xelu-light/Return.dds",
+    "button-icons/xelu-light/Right.dds",
+    "button-icons/xelu-light/S.dds",
+    "button-icons/xelu-light/Semicolon.dds",
+    "button-icons/xelu-light/Shift.dds",
+    "button-icons/xelu-light/Slash.dds",
+    "button-icons/xelu-light/Space.dds",
+    "button-icons/xelu-light/T.dds",
+    "button-icons/xelu-light/Tab.dds",
+    "button-icons/xelu-light/U.dds",
+    "button-icons/xelu-light/Up.dds",
+    "button-icons/xelu-light/V.dds",
+    "button-icons/xelu-light/W.dds",
+    "button-icons/xelu-light/X.dds",
+    "button-icons/xelu-light/Y.dds",
+    "button-icons/xelu-light/Z.dds",
+    "dlc/README.txt",
+    "gamecontrollerdb.txt",
+    "host-manual.cmd",
+    "host-online.cmd",
+    "host-online.ps1",
+    "licenses/REXGLUE-LICENSE.txt",
+    "licenses/sdl-gamecontrollerdb-LICENSE",
+    "licenses/xelu-prompts-PROVENANCE.md",
+    "licenses/xelu-prompts-Readme.txt",
+    "maps/rerevved-climates/asset-pack.toml",
+    "maps/rerevved-climates/assets/map-pack/dlc.fpk",
+    "maps/rerevved-inland-water/asset-pack.toml",
+    "maps/rerevved-inland-water/assets/map-pack/dlc.fpk",
+    "maps/rerevved-islands/asset-pack.toml",
+    "maps/rerevved-islands/assets/map-pack/dlc.fpk",
+    "maps/rerevved-landmasses/asset-pack.toml",
+    "maps/rerevved-landmasses/assets/map-pack/dlc.fpk",
+    "maps/rerevved-matchups/asset-pack.toml",
+    "maps/rerevved-matchups/assets/map-pack/dlc.fpk",
+    "maps/rerevved-real-world/asset-pack.toml",
+    "maps/rerevved-real-world/assets/map-pack/dlc.fpk",
+    "mods/air-upgrades/content/dlc.fpk",
+    "mods/air-upgrades/main.lua",
+    "mods/air-upgrades/mod.toml",
+    "mods/cataphracts-defense/main.lua",
+    "mods/cataphracts-defense/mod.toml",
+    "mods/chinese-archer-attack/main.lua",
+    "mods/chinese-archer-attack/mod.toml",
+    "mods/chinese-library-gold/main.lua",
+    "mods/chinese-library-gold/mod.toml",
+    "mods/crossbow-archers/main.lua",
+    "mods/crossbow-archers/mod.toml",
+    "mods/founding-militia/main.lua",
+    "mods/founding-militia/mod.toml",
+    "mods/hills-production/main.lua",
+    "mods/hills-production/mod.toml",
+    "mods/hoplite-loyalty/main.lua",
+    "mods/hoplite-loyalty/mod.toml",
+    "mods/jaguar-woodsman/main.lua",
+    "mods/jaguar-woodsman/mod.toml",
+    "mods/keshik-movement/main.lua",
+    "mods/keshik-movement/mod.toml",
+    "mods/mongol-horseback/main.lua",
+    "mods/mongol-horseback/mod.toml",
+    "mods/naval-warfare/content/dlc.fpk",
+    "mods/naval-warfare/main.lua",
+    "mods/naval-warfare/mod.toml",
+    "mods/stonehenge-religion/main.lua",
+    "mods/stonehenge-religion/mod.toml",
+    "recomplauncher.json",
+    "rerevved-release.json",
+    "rerevved.exe",
+    "rexglue.exe",
+    "rexgpu-xenos.dll",
+    "rexruntime.dll",
+)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def native_pack_contents():
+    """A synthetic pack in the loader's layout as {relative path: bytes}; no retail bytes."""
+    code, dxil, spirv = b"\0" * 12, b"dxil", b"spv"
+    digest = "ab" * 32
+    stage = (
+        f'schema_version = 1\nid = "stage-1"\nstage = "vs"\n'
+        f'word_sha256 = "{digest}"\ncode_sha256 = "{sha(code)}"\n'
+        f'container_sha256 = "{digest}"\ntranslation_sha256 = "{digest}"\n\n'
+        f'[[variants]]\ndxil = "{sha(dxil)}"\nspirv = "{sha(spirv)}"\n'
+    )
+    manifest = (
+        "schema_version = 1\ncontrol_abi_version = 1\nmetadata_schema_version = 1\n"
+        f'corpus_sha256 = "{digest}"\nstages = ["stage-1"]\nfamilies = ["scene"]\n\n'
+        f'[toolchain]\nadapter_sha256 = "{digest}"\ncompiler = "test"\n'
+    )
+    return {
+        "pack.toml": manifest.encode("ascii"),
+        "stages/stage-1/stage.toml": stage.encode("ascii"),
+        f"objects/{sha(code)}.ucode.be.bin": code,
+        f"objects/{sha(dxil)}.dxil": dxil,
+        f"objects/{sha(spirv)}.spv": spirv,
+        "scene/family.toml": b'schema_version = 1\nfamily = "scene"\ncontract = "x"\n',
+    }
+
+
+def write_native_pack(root, contents=None):
+    for relative, data in (contents or native_pack_contents()).items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return root
+
+
+def make_junction(link, target):
+    """Create a Windows junction, or skip the calling test."""
+    if sys.platform != "win32":
+        raise unittest.SkipTest("junctions are Windows-only")
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True
+    )
+    if result.returncode:
+        raise unittest.SkipTest("cannot create a junction")
+
+
+class NativeVariantTests(unittest.TestCase):
+    run_package = PackageTests.run_package
+    make_build = PackageTests.make_build
+
+    def setUp(self):
+        # Keep every case independent of a launcher lock in the checkout.
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        patch = mock.patch.object(
+            package, "LAUNCHER_LOCK", Path(scratch.name) / "rerevved-launcher.lock.json"
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_native(self, root, *extra, build=None):
+        return self.run_package(
+            build or self.make_build(root),
+            root / "output",
+            "--variant",
+            "native",
+            "--native-shader-pack",
+            str(write_native_pack(root / "pack")),
+            *extra,
+        )
+
+    def native_argv(self, root, build, pack=None, platform="windows", *extra):
+        mods, maps = write_mods(root / "mods"), write_maps(root / "maps")
+        return [
+            "package.py",
+            "--platform",
+            platform,
+            "--build-dir",
+            str(build),
+            "--out-dir",
+            str(root / "output"),
+            "--mods-dir",
+            str(mods),
+            "--maps-dir",
+            str(maps),
+            "--variant",
+            "native",
+            "--native-shader-pack",
+            str(pack or write_native_pack(root / "pack")),
+            *extra,
+        ]
+
+    def package_native(self, root, build=None, pack=None):
+        """Run main with the gate open, over a build tree that lacks the plugin."""
+        if build is None:
+            build = self.make_build(root)
+            (build / "rexgpu-xenos.dll").unlink()
+        with mock.patch.object(
+            package, "native_player_selection_accepted", return_value=True
+        ):
+            with mock.patch.object(sys, "argv", self.native_argv(root, build, pack)):
+                with mock.patch("builtins.print"):
+                    package.main()
+        return (
+            root
+            / "output"
+            / f"rerevved-v{package.read_version()}-windows-x64-native.zip"
+        )
+
+    def test_native_variant_refuses_until_the_app_accepts_a_player_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.run_native(root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("non-developer native renderer selection", result.stderr)
+            self.assertIn("src/app.cpp", result.stderr)
+            self.assertFalse((root / "output").exists())
+
+    def test_native_variant_does_not_weaken_the_developer_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = self.make_build(root)
+            (build / "rexgpu-xenos.dll").unlink()
+            (build / "CMakeCache.txt").write_text(
+                "REREVVED_DEVELOPER:BOOL=ON\n", encoding="ascii"
+            )
+            with self.assertRaisesRegex(SystemExit, "developer build"):
+                self.package_native(root, build=build)
+            self.assertFalse((root / "output").exists())
+
+    def test_native_archive_has_no_plugin_and_ships_the_pack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive_path = self.package_native(root)
+            self.assertEqual(check(archive_path, "windows", "native"), [])
+            with zipfile.ZipFile(archive_path) as archive:
+                names = {n.split("/", 1)[1] for n in archive.namelist()}
+            self.assertNotIn("rexgpu-xenos.dll", names)
+            self.assertIn("rexruntime.dll", names)
+            self.assertIn("native-shaders/pack.toml", names)
+            self.assertIn("native-shaders/scene/family.toml", names)
+            self.assertTrue(check(archive_path, "windows"))
+
+    def test_plugin_in_the_build_directory_is_an_error(self):
+        for name in (
+            "rexgpu-xenos.dll",
+            "REXGPU-XENOS.DLL",
+            "rexgpu-xenos.dll.",
+            "sub/rexgpu-xenos.dll",
+            "a/b/c/RexGpu-Xenos.Dll",
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                build = self.make_build(root)
+                (build / "rexgpu-xenos.dll").unlink()
+                (build / name).parent.mkdir(parents=True, exist_ok=True)
+                (build / name).write_bytes(b"x")
+                with self.assertRaisesRegex(SystemExit, "holds the Xenos plugin"):
+                    self.package_native(root, build=build)
+                self.assertFalse((root / "output").exists())
+
+    def test_link_in_the_build_input_is_an_error_not_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "rexgpu-xenos.dll").write_bytes(b"x")
+            build = self.make_build(root)
+            (build / "rexgpu-xenos.dll").unlink()
+            make_junction(build / "linked", outside)
+            with self.assertRaisesRegex(SystemExit, "link or special entry"):
+                package.reject_plugin_input(build)
+
+    def test_the_staged_copy_is_checked(self):
+        real_copy = package.copy_native_pack
+
+        def corrupting_copy(pack, destination):
+            real_copy(pack, destination)
+            (destination / "scene" / "family.toml").write_bytes(b"")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(package, "copy_native_pack", corrupting_copy):
+                with self.assertRaisesRegex(SystemExit, "empty file"):
+                    self.package_native(root)
+
+    def test_staging_copies_exactly_the_validated_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pack = write_native_pack(root / "pack")
+            package.copy_native_pack(pack, root / "staged")
+            staged = {
+                p.relative_to(root / "staged").as_posix(): p.read_bytes()
+                for p in (root / "staged").rglob("*")
+                if p.is_file()
+            }
+            self.assertEqual(staged, native_pack_contents())
+
+    def test_pack_inside_or_around_the_output_is_refused_first(self):
+        for layout in ("pack-inside-out", "out-inside-pack", "same"):
+            with self.subTest(layout), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                build = self.make_build(root)
+                (build / "rexgpu-xenos.dll").unlink()
+                if layout == "pack-inside-out":
+                    out = root / "output"
+                    pack = write_native_pack(out / "pkg" / "mine")
+                elif layout == "out-inside-pack":
+                    pack = write_native_pack(root / "pack")
+                    out = pack / "output"
+                else:
+                    pack = write_native_pack(root / "output")
+                    out = pack
+                marker = pack / "pack.toml"
+                before = marker.read_bytes()
+                with mock.patch.object(
+                    package, "native_player_selection_accepted", return_value=True
+                ):
+                    argv = self.native_argv(root, build, pack)
+                    argv[argv.index("--out-dir") + 1] = str(out)
+                    with mock.patch.object(sys, "argv", argv):
+                        with self.assertRaisesRegex(SystemExit, "overlaps the output"):
+                            package.main()
+                self.assertEqual(marker.read_bytes(), before)
+                self.assertFalse(
+                    (
+                        out
+                        / "pkg"
+                        / f"rerevved-v{package.read_version()}-windows-x64-native"
+                    ).exists()
+                )
+
+    def test_native_pack_is_validated(self):
+        def drop(relative):
+            return lambda pack: (pack / relative).unlink()
+
+        def write(relative, data):
+            return lambda pack: (pack / relative).write_bytes(data)
+
+        object_name = next(n for n in native_pack_contents() if n.endswith(".dxil"))
+        mutations = {
+            "unlisted file": write("notes.txt", b"x"),
+            "mismatched object": write(object_name, b"other"),
+            "empty object": write(object_name, b""),
+            "empty family": write("scene/family.toml", b""),
+            "no manifest": drop("pack.toml"),
+            "invalid manifest": write("pack.toml", b"not toml ["),
+            "non-UTF-8 manifest": write("pack.toml", b"a = '\xff'\n"),
+            "oversized metadata": write(
+                "scene/family.toml", b"#" * (package.PACK_METADATA_BOUND + 1)
+            ),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pack = write_native_pack(root / "pack")
+                mutate(pack)
+                with self.assertRaises(SystemExit):
+                    self.package_native(root, pack=pack)
+                self.assertFalse((root / "output").exists())
+
+    def test_manifest_content_beyond_the_contract_is_the_loaders_check(self):
+        contents = native_pack_contents()
+        contents["pack.toml"] = "# caf\u00e9\nunrelated = 1\n".encode("utf-8")
+        contents["scene/family.toml"] = b"anything = [1]\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pack = write_native_pack(root / "pack", contents)
+            archive = self.package_native(root, pack=pack)
+            self.assertEqual(check(archive, "windows", "native"), [])
+
+    def test_oversized_object_is_rejected_in_bounded_reads(self):
+        big = b"\0" * (package.PACK_OBJECT_BOUND + 1)
+        contents = native_pack_contents()
+        contents[f"objects/{sha(big)}.dxil"] = big
+        with tempfile.TemporaryDirectory() as directory:
+            pack = write_native_pack(Path(directory), contents)
+            with self.assertRaisesRegex(SystemExit, "over the size bound"):
+                package.check_native_pack(pack)
+        read = []
+
+        class Stream:
+            def read(self, size):
+                read.append(size)
+                return b"x" * size
+
+        self.assertEqual(
+            package.pack_file_problem("scene/family.toml", Stream()),
+            "over the size bound: scene/family.toml",
+        )
+        self.assertLessEqual(max(read), 65536)
+        self.assertEqual(sum(read), package.PACK_METADATA_BOUND + 1)
+
+    def test_pack_ids_follow_the_loader_and_windows_rules(self):
+        for name in ("stage-1", "a", "0f", "a.b_c-d", "x" * 64):
+            self.assertTrue(package.valid_pack_id(name), name)
+        for name in (
+            "",
+            ".",
+            "..",
+            "a..b",
+            "a.",
+            "stages.",
+            "-a",
+            "_a",
+            "A",
+            "x" * 65,
+            "con",
+            "nul",
+            "com1",
+            "lpt9",
+            "aux.txt",
+        ):
+            self.assertFalse(package.valid_pack_id(name), name)
+        for family in (
+            "objects/family.toml",
+            "stages/family.toml",
+            "scene/family.toml",
+        ):
+            self.assertTrue(package.native_pack_member_ok(family, "file"), family)
+        self.assertFalse(package.native_pack_member_ok("stages./family.toml", "file"))
+        self.assertFalse(package.native_pack_member_ok("stages.", "dir"))
+        self.assertFalse(package.native_pack_member_ok("stages/../stage.toml", "file"))
+
+    def test_pack_directory_links_are_rejected_without_entering_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "family.toml").write_bytes(b"x")
+            pack = write_native_pack(root / "pack")
+            make_junction(pack / "linked", outside)
+            with self.assertRaisesRegex(SystemExit, "link or special entry"):
+                package.check_native_pack(pack)
+            self.assertEqual(
+                [e for e in package.walk_entries(pack) if e[0].startswith("linked")],
+                [("linked", "other", False)],
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real = write_native_pack(root / "real")
+            make_junction(root / "pack", real)
+            with self.assertRaisesRegex(SystemExit, "not a directory"):
+                package.check_native_pack(root / "pack")
+
+    def test_native_variant_flags_are_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = self.make_build(root, "linux")
+            result = self.run_package(
+                build,
+                root / "output",
+                "--variant",
+                "native",
+                "--native-shader-pack",
+                str(write_native_pack(root / "pack")),
+                platform="linux",
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("supports Windows x64 only", result.stderr)
+            result = self.run_package(
+                build,
+                root / "output",
+                "--native-shader-pack",
+                str(root / "pack"),
+                platform="linux",
+            )
+            self.assertIn("requires --variant native", result.stderr)
+            (root / "windows").mkdir()
+            windows = self.make_build(root / "windows")
+            result = self.run_package(
+                windows,
+                root / "output",
+                "--variant",
+                "native",
+            )
+            self.assertIn("requires --native-shader-pack", result.stderr)
+            result = self.run_package(
+                windows,
+                root / "output",
+                "--variant",
+                "native",
+                "--native-shader-pack",
+                str(root / "pack"),
+                "--arch",
+                "arm64",
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("supports Windows x64 only", result.stderr)
+
+    def test_default_variant_is_unchanged(self):
+        self.assertEqual(
+            package.binaries("windows"),
+            ["rerevved.exe", "rexruntime.dll", "rexgpu-xenos.dll"],
+        )
+        self.assertEqual(
+            package.binaries("linux"),
+            ["rerevved", "librexruntime.so", "librexgpu-xenos.so"],
+        )
+        self.assertEqual(
+            package.binaries("macos"),
+            [
+                "rerevved",
+                "librexruntime.dylib",
+                "librexgpu-xenos.dylib",
+                "libTracyClient.dylib",
+                "vulkan/lib/libvulkan.1.dylib",
+                "vulkan/lib/libMoltenVK.dylib",
+            ],
+        )
+        directories, files = package.expected_entries("windows")
+        self.assertIn("rexgpu-xenos.dll", files)
+        self.assertNotIn("native-shaders", directories)
+        self.assertEqual(sorted(files), sorted(WINDOWS_INVENTORY))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = self.make_build(root)
+            result = self.run_package(build, root / "output")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                [p.name for p in (root / "output").glob("*.zip")],
+                [f"rerevved-v{package.read_version()}-windows-x64.zip"],
+            )
+            self.assertIn("packaged:", result.stdout)
+            self.assertFalse(any((root / "output").glob("*native*")))
+            archive = next((root / "output").glob("rerevved-v*-windows-x64.zip"))
+            self.assertEqual(check(archive, "windows"), [])
+            # The default variant keeps accepting a plugin in the build tree.
+            (root / "dev").mkdir()
+            developer = self.make_build(root / "dev")
+            (developer / "CMakeCache.txt").write_text(
+                "REREVVED_DEVELOPER:BOOL=ON\n", encoding="ascii"
+            )
+            result = self.run_package(developer, root / "output2")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(
+                "is a developer build (REREVVED_DEVELOPER=ON); package a release build",
+                result.stderr,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

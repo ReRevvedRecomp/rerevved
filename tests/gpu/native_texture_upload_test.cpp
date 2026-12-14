@@ -1,4 +1,5 @@
 #include "gpu/d3d12/native_texture_upload.h"
+#include "gpu/guest_d3d/guest_memory.h"
 #include "manual_cases.hpp"
 #include "native_prepared_bc3_matrix_forms.h"
 #include "native_prepared_dxt_matrix_forms.h"
@@ -19,6 +20,13 @@
 #include <catch2/catch_test_macros.hpp>
 #include <rex/graphics/pipeline/texture/conversion.h>
 #include <rex/graphics/pipeline/texture/util.h>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace rerevved::gpu;
 
@@ -832,6 +840,197 @@ void capturedFrameDescriptors(const std::filesystem::path& directory)
     std::cout << "native full texture descriptors checked: " << checked.size() << '\n';
 }
 
+// native_texture_fast_untile writes the SDK untile's bytes for every tiled
+// form it serves, and its verify mode compares the two without serving.
+void fastUntileMatchesSdk()
+{
+    struct Form
+    {
+        std::uint32_t format, endian, width, height, maxMip;
+        bool          packed, cube = false;
+    };
+
+    // One, four, eight and sixteen-byte blocks; every swap but k16in32, whose
+    // SDK form the direct untile leaves to the SDK.
+    std::vector<Form> forms;
+    for (const std::uint32_t format : { 2U, 6U, 18U, 19U, 20U, 22U, 31U, 32U, 36U, 54U })
+        for (const std::uint32_t endian : { 0U, 1U, 2U })
+        {
+            if (format == 2 && endian)
+                continue;
+            forms.push_back({ format, endian, 256, 128, 0, false });
+            forms.push_back({ format, endian, 100, 60, 3, false });
+            forms.push_back({ format, endian, 64, 64, 6, true });
+            // Cube faces, and packed tails that start at the base level.
+            forms.push_back({ format, endian, 32, 32, 5, true, true });
+            forms.push_back({ format, endian, 16, 16, 4, true });
+            forms.push_back({ format, endian, 16, 16, 4, true, true });
+            forms.push_back({ format, endian, 8, 8, 3, true });
+        }
+    std::uint32_t state = 0x12345678;
+    const auto    fill  = [&](std::vector<std::uint8_t>& bytes)
+    {
+        for (auto& byte : bytes)
+        {
+            state = state * 1664525U + 1013904223U;
+            byte  = static_cast<std::uint8_t>(state >> 24);
+        }
+    };
+    const auto decode = [](bool fast, std::uint32_t verify, const NativeTextureFetch& descriptor, const std::vector<std::uint8_t>& base, const std::vector<std::uint8_t>& mips)
+    {
+        SetNativeTextureFastUntile(fast, verify);
+        NativeDrawReplayTexture texture;
+        std::string             error;
+        UNSCOPED_INFO(error);
+        REQUIRE(DecodeNativeTextureVersioned(descriptor, base, mips, texture, error));
+        SetNativeTextureFastUntile(false, 0);
+        return std::vector<std::uint8_t>(texture.payloadBytes().begin(), texture.payloadBytes().end());
+    };
+    const auto  before   = NativeTextureUntileCountsSnapshot();
+    std::size_t oneLevel = 0, cubes = 0, baseTails = 0;
+    for (const auto& form : forms)
+    {
+        auto descriptor = fetch(form.format, form.endian, form.width, form.height, true);
+        descriptor[0]   = (descriptor[0] & ~(0x1FFU << 22U)) | (((form.width + 31) / 32) << 22U);
+        if (form.packed)
+            descriptor[5] |= 0x800U;
+        if (form.maxMip)
+            setMipRange(descriptor, 0x400U, form.maxMip);
+        if (form.cube)
+        {
+            setCube(descriptor);
+            ++cubes;
+        }
+        if (form.packed && guestMipInfo(descriptor).layout.packed_level == 0)
+            ++baseTails;
+        NativeTextureMemoryRanges ranges;
+        std::string               error;
+        UNSCOPED_INFO(error);
+        REQUIRE(GetNativeTextureMemoryRanges(descriptor, ranges, error));
+        std::vector<std::uint8_t> base(ranges.base.size), mips(ranges.mips.size);
+        fill(base);
+        fill(mips);
+        const auto sdk = decode(false, 0, descriptor, base, mips);
+        UNSCOPED_INFO(std::format("format {} endian {} {}x{} mips {}", form.format, form.endian, form.width, form.height, form.maxMip));
+        REQUIRE(decode(true, 0, descriptor, base, mips) == sdk);
+        REQUIRE(decode(false, 1, descriptor, base, mips) == sdk);
+        REQUIRE(decode(true, 1, descriptor, base, mips) == sdk);
+        // The one-level decode untiles through the same path, for the forms it takes.
+        if (!form.maxMip)
+        {
+            const auto one = [&](bool fast)
+            {
+                SetNativeTextureFastUntile(fast, 0);
+                NativeDrawReplayTexture texture;
+                const bool              decoded = DecodeNativeTexture(descriptor, base, texture, error);
+                SetNativeTextureFastUntile(false, 0);
+                return std::pair{ decoded, texture.bytes };
+            };
+            const auto sdkOne = one(false);
+            if (sdkOne.first)
+            {
+                ++oneLevel;
+                REQUIRE(one(true) == sdkOne);
+            }
+        }
+    }
+    const auto after = NativeTextureUntileCountsSnapshot();
+    UNSCOPED_INFO("the direct untile served, verify ran both ways, and nothing differed");
+    REQUIRE((after.fast > before.fast && after.verified > before.verified && after.mismatches == before.mismatches));
+    UNSCOPED_INFO("some one-level decodes were compared");
+    REQUIRE(oneLevel > 0);
+    UNSCOPED_INFO("cube faces and base-level packed tails were compared");
+    REQUIRE((cubes > 0 && baseTails > 0));
+}
+
+#if defined(_WIN32)
+// Guest bytes that end against a no-access page, so a read past them faults.
+struct GuardedSource
+{
+    explicit GuardedSource(std::size_t size)
+    : size(size)
+    , pages((size + 4095) / 4096)
+    {
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, (pages + 1) * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        REQUIRE(base != nullptr);
+        DWORD old = 0;
+        REQUIRE(VirtualProtect(base + pages * 4096, 4096, PAGE_NOACCESS, &old) != 0);
+    }
+
+    ~GuardedSource()
+    {
+        VirtualFree(base, 0, MEM_RELEASE);
+    }
+
+    std::span<std::uint8_t> bytes() const
+    {
+        return { base + pages * 4096 - size, size };
+    }
+
+    std::size_t   size = 0, pages = 0;
+    std::uint8_t* base = nullptr;
+};
+#endif
+
+// k16in32 rotates the 16-bit halves of each 32-bit word. Linear and tiled,
+// one-level and full decodes read only the declared source.
+void k16in32StaysInBounds()
+{
+#if defined(_WIN32)
+    for (const bool tiled : { false, true })
+    {
+        const auto                descriptor = fetch(6, 3, 32, 32, tiled);
+        NativeTextureMemoryRange  range;
+        NativeTextureMemoryRanges ranges;
+        std::string               error;
+        UNSCOPED_INFO(error);
+        REQUIRE((GetNativeTextureMemoryRange(descriptor, range, error) && GetNativeTextureMemoryRanges(descriptor, ranges, error)));
+        REQUIRE((ranges.base.size == range.size && ranges.mips.size == 0));
+        GuardedSource guarded(range.size);
+        const auto    source = guarded.bytes();
+        for (std::size_t i = 0; i < source.size(); ++i)
+            source[i] = static_cast<std::uint8_t>(i * 7 + 3);
+        NativeDrawReplayTexture plain;
+        UNSCOPED_INFO(error);
+        REQUIRE(DecodeNativeTexture(fetch(6, 0, 32, 32, tiled), source, plain, error));
+        auto expected = plain.bytes;
+        for (std::size_t i = 0; i + 4 <= expected.size(); i += 4)
+        {
+            std::swap(expected[i], expected[i + 2]);
+            std::swap(expected[i + 1], expected[i + 3]);
+        }
+
+        struct Context
+        {
+            const NativeTextureFetch*     descriptor;
+            std::span<const std::uint8_t> source;
+            bool                          one, decoded;
+            std::vector<std::uint8_t>     bytes;
+        };
+
+        for (const bool one : { true, false })
+        {
+            Context    context{ &descriptor, source, one, false, {} };
+            const bool ran = rerevved::gpu::guest_d3d::GuestGuardedCall(
+                [](void* raw, const void*)
+                {
+                    auto&                   c = *static_cast<Context*>(raw);
+                    NativeDrawReplayTexture texture;
+                    std::string             error;
+                    c.decoded = c.one ? DecodeNativeTexture(*c.descriptor, c.source, texture, error)
+                                      : DecodeNativeTexture(*c.descriptor, c.source, {}, texture, error);
+                    c.bytes   = texture.bytes;
+                },
+                &context,
+                source.data());
+            UNSCOPED_INFO(std::format("{} {} k16in32 decode", tiled ? "tiled" : "linear", one ? "one-level" : "full"));
+            REQUIRE(ran);
+            REQUIRE((context.decoded && context.bytes == expected));
+        }
+    }
+#endif
+}
+
 void rejectedInputs()
 {
     NativeTextureMemoryRange range;
@@ -930,6 +1129,8 @@ TEST_CASE("native_texture_upload", "[ctest][native-texture-upload]")
     signedFloatFetches();
     creationWriterForms();
     tiledWriterBcForms();
+    fastUntileMatchesSdk();
+    k16in32StaysInBounds();
     fullRejectedInputs();
     rejectedInputs();
 }
