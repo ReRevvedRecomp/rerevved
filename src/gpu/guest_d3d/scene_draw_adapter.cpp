@@ -930,9 +930,12 @@ std::uint64_t contentDigest(std::vector<std::uint8_t> key, const HeldSpans& held
     return XXH3_64bits(key.data(), key.size());
 }
 
-std::span<const std::uint8_t> asBytes(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& records)
+using LiteralRegister = std::pair<std::uint32_t, std::uint32_t>;
+
+std::span<const std::uint8_t> asBytes(const std::vector<LiteralRegister>& records)
 {
-    static_assert(sizeof(records[0]) == 8 && std::has_unique_object_representations_v<std::pair<std::uint32_t, std::uint32_t>>);
+    // The key needs two adjacent words even when std::pair has nontrivial assignment.
+    static_assert(std::is_standard_layout_v<LiteralRegister> && sizeof(LiteralRegister) == 2 * sizeof(std::uint32_t));
     return { reinterpret_cast<const std::uint8_t*>(records.data()), records.size() * sizeof(records[0]) };
 }
 
