@@ -5,6 +5,7 @@
 // pipeline whose first draw describes another.
 
 #include "gpu/d3d12/native_render_frame.h"
+#include "gpu/native_texture_footprint.h"
 #include "gpu/plume/native_pipeline_precache.h"
 #include "gpu/plume/native_plume_copy_recorder.h"
 #include "gpu/plume/native_plume_frame_resources.h"
@@ -1225,8 +1226,6 @@ TEST_CASE("native_pipeline_precache_render_gpu", "[ctest][native-pipeline-precac
         keys.push_back(KeyOf(entries.back()));
     }
 
-    auto readback = device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(std::uint64_t(kSize) * kSize * 4));
-    REQUIRE(readback);
     std::uint64_t     fenceValue = 0;
     NativeTextureDesc colorDesc;
     colorDesc.width         = kSize;
@@ -1235,6 +1234,16 @@ TEST_CASE("native_pipeline_precache_render_gpu", "[ctest][native-pipeline-precac
     colorDesc.usage         = kNativeTextureColorTarget | kNativeTextureCopySource;
     colorDesc.initialUse    = NativeTextureInitialUse::ColorTarget;
     colorDesc.hasClearColor = true;
+
+    // A 16-pixel row needs padding on devices without unrestricted copy pitch.
+    std::vector<NativeTextureFootprint> footprints;
+    std::uint64_t                       readbackBytes = 0;
+    REQUIRE(NativeTextureFootprints(colorDesc, 0, 1, 0, footprints, readbackBytes) == nullptr);
+    const auto& layout = footprints.front().layout;
+    REQUIRE(layout.rowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0);
+    auto readback = device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(readbackBytes));
+    REQUIRE(readback);
+
     // Draws key's pipeline over a fresh target and returns the texels that are not index's color.
     const auto render = [&](std::uint32_t index, bool& adoptedHit)
     {
@@ -1267,7 +1276,7 @@ TEST_CASE("native_pipeline_precache_render_gpu", "[ctest][native-pipeline-precac
         recorder.SetPipeline(draw);
         recorder.Draw(draw);
         copies.TransitionTexture({ target.texture.get() }, NativeTextureUse::ColorTarget, NativeTextureUse::CopySource);
-        copies.CopyTextureToBuffer({ { target.texture.get() }, { readback.get() }, { 0, kSize, kSize, 1, kSize * 4, NativeTextureFormat::Rgba8 }, 0, 0, 0 });
+        copies.CopyTextureToBuffer({ { target.texture.get() }, { readback.get() }, layout, 0, 0, 0 });
         recorder.End();
         auto        fence = device->createCommandFence();
         const auto* list  = recorder.List();
@@ -1279,8 +1288,12 @@ TEST_CASE("native_pipeline_precache_render_gpu", "[ctest][native-pipeline-precac
         REQUIRE(texels);
         const auto  expected = color(index);
         std::size_t wrong    = 0;
-        for (std::uint32_t texel = 0; texel < kSize * kSize; ++texel)
-            wrong += std::memcmp(texels + texel * 4, expected.data(), 4) != 0;
+        for (std::size_t y = 0; y < kSize; ++y)
+        {
+            const auto* row = texels + layout.offset + y * layout.rowPitch;
+            for (std::size_t x = 0; x < kSize; ++x)
+                wrong += std::memcmp(row + x * expected.size(), expected.data(), expected.size()) != 0;
+        }
         readback->unmap();
         REQUIRE(resources.ReturnTexture(colorDesc, target.texture, fenceValue));
         resources.Reclaim(fenceValue);
