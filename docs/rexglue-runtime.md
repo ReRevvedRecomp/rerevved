@@ -3041,6 +3041,17 @@ title hooks the resync start `sub_82D8FCC8` and skips it, logging `Resync guard:
 when `sub_82D8AB00` no longer finds the target player in the game. Resyncs for players
 still in the game run unchanged.
 
+## Mesh buffer reuse
+
+The `mesh_buffer_reuse` setting defaults to `true` and applies to both
+renderers. It covers the meshes the game simulates as fur, which in the retail
+content is the Mongol leader's fur. The game rebuilds the vertex and index
+buffers of such a mesh for every shell pass of a frame, although the fur
+changes once per frame. With the setting on, the buffers built after a fur
+update serve the remaining passes. With it off, the game rebuilds them for
+every pass. The title logs one `Mesh buffer reuse: packed=64 reused=<count>`
+line at the 64th rebuild of a session.
+
 ## Xenos return counter
 
 `xenos_frame_counter` defaults to `false` and is read at startup. With

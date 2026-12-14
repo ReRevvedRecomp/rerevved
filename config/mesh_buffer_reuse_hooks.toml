@@ -1,0 +1,12 @@
+# r3 is the fur object on entry to its update.
+[[midasm_hook]]
+address = 0x82E10C74
+name = "RecordFurMeshUpdate"
+registers = ["r3"]
+
+# r19 is the shader declaration, r22 the vertex data, r31 the buffer set; the target is the uploader's static-data return.
+[[midasm_hook]]
+address = 0x8250D2F0
+name = "ReuseMeshBuffers"
+registers = ["r19", "r22", "r31"]
+jump_address_on_true = 0x8250D5C0

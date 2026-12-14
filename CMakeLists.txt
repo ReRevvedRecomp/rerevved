@@ -122,6 +122,8 @@ set(REREVVED_SOURCES
     src/rerevved_hooks.cpp
     src/xenos_frame_counter.cpp
     src/xenos_frame_counter.h
+    src/mesh_buffer_reuse.h
+    src/mesh_buffer_reuse_hooks.cpp
     src/game_content.cpp
     src/release_id.cpp
     src/release_id.h
