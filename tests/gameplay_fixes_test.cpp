@@ -66,6 +66,7 @@ void ProjectAlwaysAtWarOnLoad();
 void RefuseContactChoice(PPCRegister& choice, PPCRegister& p, PPCRegister& q);
 bool RefuseRelationRequest(PPCRegister& p, PPCRegister& q, PPCRegister& value);
 bool RefuseDeliveredRelation(PPCRegister& p, PPCRegister& q, PPCRegister& value);
+void CaptureGrowthThresholdBaseline(PPCRegister& baseline);
 REX_EXTERN(sub_82CF0CB0);
 REX_EXTERN(sub_82E25EA8);
 
@@ -835,6 +836,8 @@ TEST_CASE("bonus_lookup_hook_changes_only_its_result", "[ctest][gameplay-fixes]"
                                     guest.r9.u64  = 0x00000000000000BBull;
                                     guest.r31.u64 = 0x00000000000000CCull;
                                 });
+        if (call.returnAddress == gf::kGrowthThresholdReturn)
+            CaptureGrowthThresholdBaseline(ctx.r31);
         sub_82CF0CB0(ctx, nullptr);
         CHECK(gi::ImportCallCount(kBonusLookup) == before + 1);
         CHECK(ctx.r3.u64 == call.expected);
