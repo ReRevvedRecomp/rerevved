@@ -103,6 +103,8 @@ constexpr std::optional<GuestApiEntry> FindGuestApiEntry(std::uint32_t address) 
     return std::nullopt;
 }
 
+#if REREVVED_DEVELOPER
+
 using GuestApiCounts = std::array<std::uint64_t, kGuestApiRoleCount>;
 
 extern std::atomic<bool>                           guestApiCensusEnabled;
@@ -189,5 +191,7 @@ template <std::uint32_t Address>
     else
         return GuestApiUncounted{};
 }
+
+#endif
 
 } // namespace rerevved::gpu::guest_d3d

@@ -541,6 +541,8 @@ bool StoreBeginTilingState(IRingStubMemory& memory, std::uint32_t g);
 
 bool StoreBeginTilingRecord(IRingStubMemory& memory, std::uint32_t g, std::uint32_t record);
 
+#endif
+
 // Guest address views and the backing each maps to: the SDK's map_info table (rerevved-sdk
 // src/system/xmemory.cpp, as at the pinned commit). Two addresses name the same bytes exactly when
 // their keys are equal. The last 0x1000 bytes of the 0xE view would map past the physical backing and have no key.
@@ -576,6 +578,8 @@ constexpr bool GuestKeysOverlap(std::uint64_t a, std::uint64_t alen, std::uint64
 {
     return a < b + blen && b < a + alen;
 }
+
+#if REREVVED_DEVELOPER
 
 namespace worker_layout
 {

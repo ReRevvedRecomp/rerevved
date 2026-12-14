@@ -35,8 +35,10 @@ using rex::system::IDetachedVideoDelegate;
 struct AdapterRecord
 {
     std::uint32_t observed = 0, notedStubbed = 0, notedOriginal = 0;
+#if REREVVED_DEVELOPER
     // The replacement-call depth the hook showed when it reported.
     std::int64_t depthAtNote = -1;
+#endif
 };
 
 AdapterRecord adapter;
@@ -60,7 +62,9 @@ void NoteRingStub(RingStub stub, bool stubbed, std::uint32_t, std::string_view) 
 {
     if (stub != RingStub::Present)
         return;
+#if REREVVED_DEVELOPER
     adapter.depthAtNote = SnapshotHookDepths().depth[static_cast<std::size_t>(HookFamily::PresentReplace)];
+#endif
     ++(stubbed ? adapter.notedStubbed : adapter.notedOriginal);
 }
 
@@ -679,9 +683,11 @@ void testInactive()
     CHECK(onlyOutcome(active, PresentOutcome::RefusedRuntime));
     UNSCOPED_INFO("the missing runtime reports one Original and no observation");
     CHECK((adapter.observed == 0 && adapter.notedOriginal == 1 && adapter.notedStubbed == 0));
+#if REREVVED_DEVELOPER
     UNSCOPED_INFO("the replacement call is counted while it reports, and not after it returns");
     CHECK(adapter.depthAtNote == 1);
     CHECK(SnapshotHookDepths().total == 0);
+#endif
 }
 
 using CaseTable = std::array<std::pair<const char*, void (*)()>, 10>;
