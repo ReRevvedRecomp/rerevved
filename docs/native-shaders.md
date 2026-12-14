@@ -34,7 +34,7 @@ DXC maps `SV_ClipDistance0` to the Vulkan `ClipDistance` built-in, so the
 generation metadata then lists `shaderClipDistance` among the device features
 the consuming Vulkan device must enable.
 
-A scene catalog, which `--native_draw_scene_shaders` names, may hold several
+A scene catalog may hold several
 entries for one pixel shader: one per vertex shader it pairs with and one per
 specialization. The runtime selects an entry by the patched vertex word digest,
 the alpha test state, the sample count and the program words. Its
@@ -60,6 +60,70 @@ and `generation.json` record. SPIR-V and dual output require standalone
 `tools.dxc` and `tools.spirv_val`, each specified as a `file` and `sha256`,
 alongside the existing pinned tools. Wrapper compilers cannot be mixed with
 standalone DXC.
+
+## Native shader pack
+
+A native guest boot loads one shader pack from `native-shaders/` beside
+`rerevved.exe`: the folder that holds `pack.toml`. `native_present_fixture`
+loads a presentation catalog instead and no pack. The pack supplies the eight
+draw families `panel`, `label`, `gfx`, `mesh`, `menu`, `leader`, `movie` and
+`scene`, each from `<family>/family.toml` and the stage manifests it names.
+Every family must load. Direct3D 12 reads the DXIL objects and Vulkan the
+SPIR-V objects of the same pack, so both graphics APIs trust the same pinned
+digests: the corpus, the adapter, the compiler and the pack. The values are
+`kPublishedShaderPack*` in `src/gpu/guest_d3d/native_draw_families.h`, and
+`kNativeDualPackPin` in `src/gpu/native_shader_pack_pins.h` equals them.
+
+`--renderer=native` refuses to start when the pack does not load, does not
+carry the pinned identity, lacks a family manifest, or when a family refuses
+its admission. The message names the pack folder and the reason, such as
+`corpus_pack_identity` or `shader_format_missing: <stage id>`. A family
+admission error also names the family.
+
+The pack's bytes derive from the retail shaders, so they stay out of this
+repository, CI artifacts and packages. A Windows developer build stages the
+pack beside the executable when CMake finds it; set
+`REREVVED_NATIVE_SHADER_PACK` to the directory that holds `pack.toml`. Without
+a pack CMake warns and the native renderer refuses to start. For the runtime
+side of renderer, executor and API selection, see
+[Renderer selection and shader requirements](rexglue-runtime.md#renderer-selection-and-shader-requirements).
+
+### SPIR-V variants in the pack
+
+`assemble-native-shader-pack.py` takes the corpus, output, adapter and DXC
+directory arguments. `--output-format dual --spirv-val <file>` adds a SPIR-V
+module beside the DXIL one for every stage variant. Both formats write the
+microcode object, the stage manifests and the DXIL objects; the default
+`--output-format dxil` writes no SPIR-V. A variant entry in a dual pack carries
+`dxil` and `spirv`, each the SHA-256 of an object (`objects/<sha256>.dxil` and
+`objects/<sha256>.spv`). `--output-format dual` and `--spirv-val` go together.
+
+Each variant compiles with the pinned DXC and the options of [SPIR-V
+compilation](#catalog-schema-2). `--spirv-val` needs exactly one
+of `--spirv-val-sha256 <digest>` (the validator must hash to it) and
+`--allow-unvalidated-spirv-val`. The report's `spirv_validator` holds the
+validator's digest and its reported version, and `spirv_validated` is true only
+for a digest-pinned validator; promotion refuses a dual pack whose report says
+false.
+
+`build-native-shaders.py` checks the translated source before applying two
+SPIR-V transformations, and refuses a construct it cannot edit safely:
+
+- The world-Z product reorder (vertex) takes the known block with its operand
+  register free. It applies only when `r3.x`, which it assigns a different
+  value, is dead afterwards: the block is outside loops and switches, and
+  `r3.x` is either not mentioned afterwards or its first later mention
+  overwrites it on every path. A live `r3.x` is refused as
+  `spirv_world_z_live`, a repeated block as `spirv_world_z_repeated`, and the
+  product in another form as `spirv_world_z_unrecognized`.
+- The face input is declared `bool` wherever the translation names
+  `SV_IsFrontFace`; any other form is refused as `spirv_face_input_unrecognized`.
+
+A failed variant prevents publication: the stage is not written and the
+assembler gates fail. The assembler and promotion checks verify the referenced
+objects against their digests. The report adds `spirv_variants` and
+`spirv_variants_by_kind` to its counts. The pack digest of a dual pack differs
+from the DXIL pack's because the stage manifests differ.
 
 ## Dual output
 
