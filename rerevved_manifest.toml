@@ -12,6 +12,7 @@ includes = [
     "config/unit_sale_hooks.toml",
     "config/asset_hooks.toml",
     "config/graphics_compat_hooks.toml",
+    "config/mesh_buffer_reuse_hooks.toml",
     "config/display_aspect_hooks.toml",
     "config/unit_rules_hooks.toml",
     "config/naval_city_attack_hooks.toml",

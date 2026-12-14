@@ -152,6 +152,7 @@ add_executable(rerevved_tests
     src/unit_production_cost_rules.cpp
     src/unit_production_cost_rules_hooks.cpp
     src/xenos_frame_counter.cpp
+    src/mesh_buffer_reuse_hooks.cpp
 
     tests/advisor_popups_test.cpp
     tests/ai_civilizations_test.cpp
@@ -255,6 +256,7 @@ add_executable(rerevved_tests
     tests/unit_movement_rules_test.cpp
     tests/unit_production_cost_rules_test.cpp
     tests/xenos_frame_counter_test.cpp
+    tests/mesh_buffer_reuse_test.cpp
 )
 target_include_directories(rerevved_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/api
