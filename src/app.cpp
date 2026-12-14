@@ -427,9 +427,9 @@ REXCVAR_DEFINE_INT32(native_draw_worker_spin_us, 50, "ReRevved", "renderer=nativ
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(native_draw_drain_stats, false, "ReRevved", "Bring-up only for renderer=native with a draw worker: count each drain of the worker by call site (the jobs outstanding and the worker's state at entry, the wait by how it ended) and time each job the worker runs; the drain_ fields are on the Native draw sequencer line and the final GPU draw drain stats line")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#if REREVVED_DEVELOPER
 REXCVAR_DEFINE_BOOL(native_drain_census, false, "ReRevved", "Diagnostic only for renderer=native with native_frame_timing in a developer build: counts the guest events before which a reader of deferred draw records would wait for that reader (locks, unlocks, destroys, physical frees, shader fetch patches, guest store faults on armed watches, overlapping mirror registrations, shader epoch moves, device resets, runs of non-indexed-buffer draws) and the draw worker jobs outstanding at each, with the projected reader wait and its bounds; logged as a Native drain census line after each Native frame timing line; read only at startup")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-#if REREVVED_DEVELOPER
 REXCVAR_DEFINE_STRING(native_guest_adapter_output, "", "ReRevved", "Fresh directory under out for the label adapter capture, armed at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(native_route_trace, "", "ReRevved", "Fresh directory under out/diagnostics for cold-boot guest entry and caller counts")
@@ -1465,6 +1465,15 @@ void App::OnPostLoadXexImage()
                                                });
 }
 
+bool App::overlaysReady() const
+{
+#if defined(_WIN32)
+    return !nativeOverlays || nativeOverlays->Ready();
+#else
+    return true;
+#endif
+}
+
 void App::OnPostSetup()
 {
     rex::ReXApp::OnPostSetup();
@@ -1473,17 +1482,13 @@ void App::OnPostSetup()
     {
         input->SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
         // An overlay that cannot be drawn never closes, so it must not capture the pad or guest input.
-        const auto overlaysDrawn = [this]
-        {
-            return !nativeOverlays || nativeOverlays->Ready();
-        };
-        input->SetActiveCallback([this, overlaysDrawn]
+        input->SetActiveCallback([this]
                                  {
-                                     return !(overlaysDrawn() && IsOverlayInputCaptured());
+                                     return !(overlaysReady() && IsOverlayInputCaptured());
                                  });
-        input->SetGamepadCaptureCallback([this, overlaysDrawn]
+        input->SetGamepadCaptureCallback([this]
                                          {
-                                             return overlaysDrawn() && imgui_drawer() && imgui_drawer()->WantsGamepad();
+                                             return overlaysReady() && imgui_drawer() && imgui_drawer()->WantsGamepad();
                                          });
     }
     ApplySceneDrawMemoFlags(false);
@@ -1796,9 +1801,7 @@ std::uint64_t App::openOptionsPage()
     }
     auto* drawer = imgui_drawer();
     auto  host   = rerevved::native_settings::Host();
-    if (!drawer || !host || !host->layout)
-        return 0;
-    if (nativeOverlays && !nativeOverlays->Ready())
+    if (!drawer || !host || !host->layout || !overlaysReady())
         return 0;
     rerevved::OptionsPageEnv env;
     env.host     = std::move(*host);
@@ -3981,9 +3984,11 @@ bool App::installNativeDraws()
 
     dispatch.sequencerSpinMicroseconds = static_cast<std::uint32_t>(std::clamp<std::int32_t>(REXCVAR_GET(native_draw_worker_spin_us), 0, 1000));
     dispatch.drainStats                = REXCVAR_GET(native_draw_drain_stats);
-    dispatch.drainCensus               = REXCVAR_GET(native_drain_census) && REXCVAR_GET(native_frame_timing);
+#if REREVVED_DEVELOPER
+    dispatch.drainCensus = REXCVAR_GET(native_drain_census) && REXCVAR_GET(native_frame_timing);
     if (dispatch.drainCensus)
         gpu::guest_d3d::EnableDrainCensus(true);
+#endif
 
     gpu::guest_d3d::SetNativeDrawPageProofHosts(REXCVAR_GET(native_guest_page_proof_hosts));
     dispatch.devicePin             = REXCVAR_GET(native_guest_device_pin);

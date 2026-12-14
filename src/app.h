@@ -128,6 +128,7 @@ private:
     void                                  recordPresentationDrain(bool drained);
     std::optional<gpu::OperationDeadline> sharedCloseDeadline() const;
 
+    bool          overlaysReady() const;
     std::uint64_t openOptionsPage();
     void          resetOptionsPage();
     void          releaseOptionsPage();
