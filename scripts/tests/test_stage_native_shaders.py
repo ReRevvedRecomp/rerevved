@@ -21,7 +21,7 @@ def digest(data: bytes) -> str:
 class StageNativeShadersTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.source = self.root / "source"
         self.destination = self.root / "destination"
         self.source.mkdir()
