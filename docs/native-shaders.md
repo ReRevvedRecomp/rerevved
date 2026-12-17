@@ -80,9 +80,8 @@ its admission. The message names the pack folder and the reason, such as
 `corpus_pack_identity` or `shader_format_missing: <stage id>`. A family
 admission error also names the family.
 
-The pack's bytes derive from the retail shaders, so they stay out of this
-repository, CI artifacts and packages. A Windows developer build stages the
-pack beside the executable when CMake finds it; set
+Keep the pack out of the source repository. A local Windows build stages
+the pack beside the executable when CMake finds it. Set
 `REREVVED_NATIVE_SHADER_PACK` to the directory that holds `pack.toml`. Without
 a pack CMake warns and the native renderer refuses to start. For the runtime
 side of renderer, executor and API selection, see

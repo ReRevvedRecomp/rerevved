@@ -1058,11 +1058,9 @@ add_custom_command(TARGET rerevved POST_BUILD
         "$<TARGET_FILE_DIR:rerevved>/gamecontrollerdb.txt"
     COMMENT "Staging SDL controller mappings"
     VERBATIM)
-if(REREVVED_DEVELOPER AND WIN32)
-    # Translated from retail shaders, so the pack stays in the private asset
-    # checkout and only a developer build stages it. The native route refuses
-    # to start without it.
-    set(REREVVED_NATIVE_SHADER_PACK "" CACHE PATH "Translated native shaders staged beside the developer executable")
+if(WIN32)
+    # Xenos works without the translated pack. Native validates it at startup.
+    set(REREVVED_NATIVE_SHADER_PACK "" CACHE PATH "Translated native shaders staged beside the executable")
     set(_rerevved_shader_pack "${REREVVED_NATIVE_SHADER_PACK}")
     if(_rerevved_shader_pack AND NOT EXISTS "${_rerevved_shader_pack}/pack.toml")
         message(FATAL_ERROR "REREVVED_NATIVE_SHADER_PACK has no pack.toml: ${_rerevved_shader_pack}")

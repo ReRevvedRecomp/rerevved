@@ -11,10 +11,18 @@ REXCVAR_DEFINE_STRING(renderer, "xenos", "ReRevved", "Renderer backend: xenos or
     .allowed({ "xenos", "native" })
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-namespace
+TEST_CASE("player_renderer_opt_in", "[ctest][renderer-backend]")
 {
-
-} // namespace
+    using namespace rerevved::gpu;
+    CHECK(LatchPlayerRendererBackend("xenos", true) == RendererBackend::Xenos);
+#if defined(_WIN32)
+    CHECK(LatchPlayerRendererBackend("native", true) == RendererBackend::Native);
+#else
+    CHECK(LatchPlayerRendererBackend("native", true) == RendererBackend::Xenos);
+#endif
+    CHECK(LatchPlayerRendererBackend("native", false) == RendererBackend::Xenos);
+    CHECK(SelectedRendererBackend() == RendererBackend::Xenos);
+}
 
 TEST_CASE("renderer_backend", "[ctest][renderer-backend]")
 {

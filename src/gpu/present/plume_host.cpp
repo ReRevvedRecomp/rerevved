@@ -1115,6 +1115,12 @@ std::unique_ptr<PlumeHost> PlumeHost::Create(const Config& config, std::string& 
     {
         return nullptr;
     }
+    const auto& adapter = impl.device->getDescription();
+    REXLOG_INFO("Native graphics: api={} adapter={} driver_version={} dedicated_video_bytes={}",
+                api == PlumeApi::Vulkan ? "vulkan" : "d3d12",
+                adapter.name,
+                adapter.driverVersion,
+                adapter.dedicatedVideoMemory);
     if (!windowValid(window))
     {
 #if defined(_WIN32)

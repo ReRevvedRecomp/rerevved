@@ -159,7 +159,10 @@ Multiplayer loads use the original game's behavior, whatever the save recorded.
 
 ## Display and audio
 
-ReRevved renders with Xenos. **Render Resolution** defaults to 1280x720, the
+ReRevved uses Xenos by default. Windows builds with the native shader pack
+also offer [experimental native rendering](#experimental-native-rendering).
+
+**Render Resolution** defaults to 1280x720, the
 fastest choice. **Auto** chooses at startup the largest multiple of 1280x720
 that fits your window or fullscreen monitor, for example 1280x720 on a 1080p
 display or 2560x1440 on a 1440p display. You can also choose 2560x1440 or
@@ -261,6 +264,25 @@ To reopen the selector, exit ReRevved, back up `rerevved.toml`, then remove its
 `game_data_root` entry. The next launch asks for content again. Do not delete
 your saves or the whole data folder to change the content path.
 
+## Experimental native rendering
+
+On Windows, open **Play > Launch Options** and select **Native Rendering
+(Experimental)** to try Direct3D 12 through Plume. You may see missing
+graphics or stutters. The launcher starts with Xenos each time you open it.
+If native rendering fails to start, leave the option off to play with Xenos.
+Changing the renderer requires restarting the game.
+
+The first time you see a scene, the game may pause while it builds graphics
+pipelines. On a clean exit, it saves new pipeline keys in
+`native-pipeline-keys.bin` in your cache folder. On later native launches,
+it uses matching keys to prepare pipelines in the background. This works
+with detailed logging on or off.
+
+With the default Info log level, native rendering records a summary every
+ten seconds. **Detailed Native Logging** adds draw counts and frame assembly
+times and shortens the interval to one second. See
+[reporting native rendering issues](support.md#reporting-native-rendering-issues).
+
 ## Launch options
 
 Every setting in `rerevved.toml` except the `[log.levels]` table can also be
@@ -276,6 +298,8 @@ given on the command line as `--<name>=<value>`. These are the ones launchers an
 | `--skip_intro_movie=true` | Skip the legal screens and the opening movie |
 | `--log_level=<level>` | `trace`, `debug`, `info` (the default), `warn`, `error`, `critical` or `off` |
 | `--log_file=<path>` | Write the log to this file |
+| `--renderer=native` | Try experimental native rendering on Windows with the shader pack installed |
+| `--native_diagnostics=true` | With `--renderer=native`, record detailed performance at log level Info, Debug or Trace |
 | `--live_invite=<code>` | Join a hosted Player Match game, as Discord Join does |
 
 ## Logs

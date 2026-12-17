@@ -1,5 +1,6 @@
 #include "gpu/present/native_app_drain.h"
 #include "gpu/present/native_app_route.h"
+#include "gpu/present/native_performance.h"
 #include "gpu/present/offer_gate.h"
 #include <map>
 #include <variant>
@@ -7,6 +8,73 @@
 #include <catch2/catch_test_macros.hpp>
 
 using namespace rerevved::gpu;
+
+TEST_CASE("native_performance", "[ctest][native-app-route]")
+{
+    using namespace std::chrono_literals;
+    const NativePerformance::Time   origin{};
+    NativePerformance               summary(false), detailed(true);
+    guest_d3d::NativeAssembledFrame swap;
+    swap.status                   = guest_d3d::NativeFrameStatus::Partial;
+    swap.coverage.attempted       = 5;
+    swap.coverage.admitted        = 2;
+    swap.coverage.skipped[0]      = 1;
+    swap.coverage.rejected.back() = 2;
+
+    for (auto* log : { &summary, &detailed })
+    {
+        log->Swap(origin, swap, 4ms);
+        PresentResult present;
+        present.outcome = PresentOutcome::Presented;
+        log->Present(origin, present);
+        present.frameId = 1;
+        log->Present(origin + 950ms, present);
+        present.repeat = true;
+        log->Present(origin + 960ms, present);
+        present.repeat  = false;
+        present.frameId = 2;
+        present.outcome = PresentOutcome::Occluded;
+        log->Present(origin + 970ms, present);
+        CHECK_FALSE(log->Take(origin + 999ms));
+    }
+    CHECK_FALSE(summary.Take(origin + 1s));
+    const auto first = detailed.Take(origin + 1s);
+    REQUIRE(first);
+    CHECK(first->shown == 1);
+    CHECK(first->intervals == 0);
+    CHECK(first->partial == 1);
+    CHECK(first->attempted == 5);
+    CHECK(first->admitted == 2);
+    CHECK(first->skipped == 1);
+    CHECK(first->rejected == 2);
+    CHECK(first->assembly == 4ms);
+
+    PresentResult next;
+    next.outcome = PresentOutcome::Presented;
+    next.frameId = 2;
+    detailed.Present(origin + 1020ms, next);
+    swap.status   = guest_d3d::NativeFrameStatus::Failed;
+    swap.coverage = {};
+    detailed.Swap(origin + 1030ms, swap, 1ms);
+    const auto tail = detailed.Take(origin + 1040ms, true);
+    REQUIRE(tail);
+    CHECK(tail->shown == 1);
+    CHECK(tail->longestFrame == 70ms);
+    CHECK(tail->intervals == 1);
+    CHECK(tail->over33ms == 1);
+    CHECK(tail->longestSwap == 1030ms);
+    CHECK(tail->failed == 1);
+    CHECK(tail->partial == 0);
+    CHECK(tail->attempted == 0);
+    CHECK_FALSE(detailed.Take(origin + 1050ms, true));
+
+    const auto normal = summary.Take(origin + 10s);
+    REQUIRE(normal);
+    CHECK(normal->shown == 1);
+    CHECK(normal->swaps == 1);
+    CHECK(normal->attempted == 0);
+    CHECK(normal->assembly == 0ms);
+}
 
 struct Flags
 {
