@@ -13,9 +13,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from package import (  # noqa: E402
     BINARIES,
     FORBIDDEN_SUFFIXES,
+    INVENTORY_VARIANTS,
     NATIVE_PACK_DIR,
     NATIVE_PLATFORMS,
-    VARIANTS,
     check_macos_linkage,
     expected_entries,
     is_link,
@@ -81,7 +81,7 @@ def pack_content_problems(path, root, files, is_directory):
         )
 
 
-def check(path, platform, variant="xenos", launcher=None):
+def check(path, platform, variant="xenos", launcher=None, *, native_pack=False):
     """Return a list of problems with the archive at path.
 
     The native variant also accepts an extracted directory, which is checked as
@@ -89,6 +89,8 @@ def check(path, platform, variant="xenos", launcher=None):
     must carry the pinned launcher; by default it follows the title's launcher
     lock.
     """
+    if native_pack and (platform not in NATIVE_PLATFORMS or variant != "xenos"):
+        return ["--with-native-shaders requires the normal Windows archive"]
     if launcher is None:
         launcher = launcher_locked()
     if variant == "native" and platform not in NATIVE_PLATFORMS:
@@ -113,7 +115,7 @@ def check(path, platform, variant="xenos", launcher=None):
         problems.append(f"unexpected archive name: {path.name}")
     entries = directory_entries(path) if is_directory else archive_entries(path)
     root = path.name.removesuffix(".zip").removesuffix(".tar.gz")
-    directories, files = expected_entries(platform, variant, launcher)
+    directories, files = expected_entries(platform, variant, launcher, native_pack)
     seen = {}
     executables = set()
     for name, kind, executable in entries:
@@ -154,10 +156,11 @@ def check(path, platform, variant="xenos", launcher=None):
         if pathlib.PurePosixPath(relative).suffix.lower() in FORBIDDEN_SUFFIXES:
             problems.append(f"forbidden suffix: {relative}")
     if variant == "native":
-        # The pack is loader-defined and variable; only its manifest is fixed.
         plugins = {n for n in seen_files if is_plugin_name(n)}
         problems += [f"xenos plugin in native package: {n}" for n in sorted(plugins)]
         seen_files -= plugins
+    if variant == "native" or native_pack:
+        # Only the pack manifest has a fixed name across shader revisions.
         prefix = f"{NATIVE_PACK_DIR}/"
         pack_files = {n for n in seen_files if n.startswith(prefix) and n not in files}
         valid = {
@@ -198,19 +201,26 @@ def check(path, platform, variant="xenos", launcher=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=pathlib.Path)
-    parser.add_argument("--variant", choices=VARIANTS, default="xenos")
+    parser.add_argument("--variant", choices=INVENTORY_VARIANTS, default="xenos")
     parser.add_argument(
         "--platform", choices=("windows", "linux", "macos"), required=True
     )
     parser.add_argument(
         "--macos-root", type=pathlib.Path, help="extracted macOS bundle"
     )
+    parser.add_argument(
+        "--with-native-shaders",
+        action="store_true",
+        help="require the native shader pack alongside Xenos on Windows",
+    )
     args = parser.parse_args(argv)
     if args.macos_root is not None and args.platform != "macos":
         parser.error("--macos-root requires --platform macos")
     if args.variant == "native" and args.platform not in NATIVE_PLATFORMS:
         parser.error("--variant native supports Windows only")
-    problems = check(args.archive, args.platform, args.variant)
+    problems = check(
+        args.archive, args.platform, args.variant, native_pack=args.with_native_shaders
+    )
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
     if problems:

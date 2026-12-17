@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -64,11 +65,15 @@ struct CorpusVertexStage
     std::vector<std::uint32_t>              interpolators;
     std::vector<std::vector<std::uint32_t>> linkageLists;
     CorpusVertexDefinitions                 definitions;
+    std::string                             guestCodeDigest; // Only for stages awaiting the game's original shader.
 };
 
 class PreparedCorpusVertexStage
 {
 public:
+    // The source is published once and lives as long as this pack.
+    const PreparedCorpusVertexStage* active() const noexcept;
+
     bool prepared() const noexcept
     {
         return prepared_;
@@ -107,6 +112,11 @@ public:
 private:
     friend bool PrepareCorpusVertexStage(const CorpusVertexStage&, PreparedCorpusVertexStage&, std::string&);
 
+    friend bool BindGuestVertexShader(std::uint32_t, const ReadMemory&, std::span<const PreparedCorpusVertexStage>, std::string&);
+    bool        bind(std::span<const std::uint8_t> code, std::string& error) const;
+
+    struct Binding;
+    std::shared_ptr<Binding>   binding_;
     bool                       prepared_ = false;
     CorpusVertexStage          manifest_;
     std::vector<std::uint8_t>  metadata_, fetchTemplates_, siteKinds_;
@@ -114,6 +124,9 @@ private:
 };
 
 bool PrepareCorpusVertexStage(const CorpusVertexStage& manifest, PreparedCorpusVertexStage& prepared, std::string& error);
+
+// CreateVertexShader passes an unpatched container in r3.
+bool BindGuestVertexShader(std::uint32_t address, const ReadMemory& read, std::span<const PreparedCorpusVertexStage> corpus, std::string& error);
 
 // Destination swizzle component of a vertex fetch; the encoding follows
 // reblue-XenosRecomp XenosRecomp/shader_code.h:186 FetchDestinationSwizzle.

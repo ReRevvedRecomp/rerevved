@@ -47,7 +47,8 @@ XENOS_PLUGIN = {
     "macos": "librexgpu-xenos.dylib",
 }
 
-VARIANTS = ("xenos", "native")
+VARIANTS = ("xenos",)
+INVENTORY_VARIANTS = ("xenos", "native")
 NATIVE_PLATFORMS = ("windows",)
 NATIVE_PACK_DIR = "native-shaders"
 NATIVE_PACK_MANIFEST = "pack.toml"
@@ -57,7 +58,15 @@ NATIVE_PACK_MANIFEST = "pack.toml"
 PACK_METADATA_BOUND = 1024 * 1024
 PACK_OBJECT_BOUND = 4 * 1024 * 1024
 _PACK_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-_PACK_OBJECT = re.compile(r"[0-9a-f]{64}\.(?:ucode\.be\.bin|dxil|spv)")
+_PACK_OBJECT = re.compile(r"[0-9a-f]{64}\.(?:dxil|spv)")
+_PACK_OBJECT_SIGNATURES = {
+    ".dxil": ("DXIL", b"DXBC"),
+    ".spv": ("SPIR-V", b"\x03\x02\x23\x07"),
+}
+_PACK_SIGNATURE_SIZE = max(
+    len(expected) for _, expected in _PACK_OBJECT_SIGNATURES.values()
+)
+_GIT_LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
 _WINDOWS_RESERVED = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])")
 
 FORBIDDEN_SUFFIXES = {".xex", ".xexp", ".iso", ".sve", ".log", ".trace"}
@@ -133,6 +142,8 @@ def launcher_locked():
 
 
 def binaries(platform, variant="xenos"):
+    if variant not in INVENTORY_VARIANTS:
+        raise ValueError(f"unknown variant: {variant}")
     if variant == "native":
         return [b for b in BINARIES[platform] if b != XENOS_PLUGIN[platform]]
     return BINARIES[platform]
@@ -163,6 +174,12 @@ def is_pack_object(relative):
     )
 
 
+def is_pack_manifest(relative):
+    return relative == NATIVE_PACK_MANIFEST or relative.endswith(
+        ("/stage.toml", "/family.toml")
+    )
+
+
 def native_pack_member_ok(relative, kind):
     """The layout rule: pack.toml, stage.toml per stage id, objects by digest, family.toml per name.
 
@@ -186,14 +203,15 @@ def native_pack_member_ok(relative, kind):
 
 
 def pack_file_problem(name, stream):
-    """Stream one pack file: non-empty, within its bound, objects hash to their name.
+    """Stream one pack file: bounded, hashed, and in the approved format.
 
-    pack.toml is the only file kept in memory; it must parse as UTF-8 TOML.
+    Pack manifests must parse as UTF-8 TOML; objects are checked by signature.
     """
     object_file = is_pack_object(name)
     limit = PACK_OBJECT_BOUND if object_file else PACK_METADATA_BOUND
     hasher, size = hashlib.sha256(), 0
-    kept = [] if name == NATIVE_PACK_MANIFEST else None
+    signature = b""
+    kept = [] if is_pack_manifest(name) else None
     while True:
         chunk = stream.read(min(65536, limit + 1 - size))
         if not chunk:
@@ -203,15 +221,24 @@ def pack_file_problem(name, stream):
             return f"over the size bound: {name}"
         if object_file:
             hasher.update(chunk)
+            signature += chunk[: _PACK_SIGNATURE_SIZE - len(signature)]
         if kept is not None:
             kept.append(chunk)
     if not size:
         return f"empty file: {name}"
     if object_file and hasher.hexdigest() != name.split("/")[1].split(".")[0]:
         return f"object does not match its SHA-256: {name}"
+    if object_file:
+        extension = "." + name.rsplit(".", 1)[1]
+        label, expected = _PACK_OBJECT_SIGNATURES[extension]
+        if not signature.startswith(expected):
+            return f"object has invalid {label} signature: {name}"
     if kept is not None:
+        data = b"".join(kept)
+        if data.lstrip().startswith(_GIT_LFS_POINTER):
+            return f"Git LFS pointer: {name}"
         try:
-            tomllib.loads(b"".join(kept).decode("utf-8"))
+            tomllib.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, tomllib.TOMLDecodeError):
             return f"invalid TOML: {name}"
     return None
@@ -260,17 +287,21 @@ def walk_entries(root):
     return entries
 
 
-def expected_entries(platform, variant="xenos", launcher=False):
+def expected_entries(platform, variant="xenos", launcher=False, native_pack=False):
     """Return the (directories, files) an archive holds, relative to its root.
 
-    The native variant lists only the manifest of its variable-size
-    native-shaders tree; native_pack_member_ok vets the rest. launcher says
-    whether a Windows archive carries the pinned launcher.
+    native_pack adds the manifest of the variable-size native-shaders tree;
+    native_pack_member_ok vets the rest. launcher says whether a Windows
+    archive carries the pinned launcher.
     """
-    if variant not in VARIANTS:
+    if variant not in INVENTORY_VARIANTS:
         raise ValueError(f"unknown variant: {variant}")
     if variant == "native" and platform not in NATIVE_PLATFORMS:
         raise ValueError(f"the native variant does not support {platform}")
+    if native_pack and variant != "xenos":
+        raise ValueError("the native shader pack requires the normal package")
+    if native_pack and platform not in NATIVE_PLATFORMS:
+        raise ValueError("the native shader pack is Windows-only")
     files = set(binaries(platform, variant))
     files |= {"README.txt", "LICENSE.txt", "licenses/REXGLUE-LICENSE.txt"}
     if platform == "windows":
@@ -296,7 +327,7 @@ def expected_entries(platform, variant="xenos", launcher=False):
         files |= {f"maps/{map_id}/{name}" for name in MAP_FILES}
     files.add(DLC_README)
     files |= {RELEASE_MANIFEST, LAUNCHER_MANIFEST}
-    if variant == "native":
+    if variant == "native" or native_pack:
         files.add(f"{NATIVE_PACK_DIR}/{NATIVE_PACK_MANIFEST}")
     directories = {"game"}
     for name in files:
@@ -314,7 +345,7 @@ def read_version():
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     default_platform = {
         "win32": "windows",
         "darwin": "macos",
@@ -362,22 +393,19 @@ def parse_args():
         "--variant",
         choices=VARIANTS,
         default="xenos",
-        help="native is opt-in: no Xenos plugin, ships the native shader pack",
+        help="retained for local compatibility; all packages retain Xenos",
     )
     parser.add_argument(
         "--native-shader-pack",
         type=pathlib.Path,
-        help="published native shader pack directory (--variant native)",
+        help="approved native shader pack directory for Windows x64",
     )
     args = parser.parse_args()
-    if args.variant == "native":
-        if args.platform not in NATIVE_PLATFORMS or args.arch not in (None, "x64"):
-            parser.error("--variant native supports Windows x64 only")
-        if args.native_shader_pack is None:
-            parser.error("--variant native requires --native-shader-pack")
-    elif args.native_shader_pack is not None:
-        parser.error("--native-shader-pack requires --variant native")
     args.arch = args.arch or ("arm64" if args.platform == "macos" else "x64")
+    if args.native_shader_pack is not None and (
+        args.platform not in NATIVE_PLATFORMS or args.arch != "x64"
+    ):
+        parser.error("--native-shader-pack supports Windows x64 only")
     if args.platform == "macos" and args.arch != "arm64":
         parser.error("macOS packages support arm64 only")
     if args.platform == "macos" and args.macos_licenses is None:
@@ -452,25 +480,6 @@ def reject_developer_build(build_dir):
         raise SystemExit(
             f"error: {build_dir} is a developer build (REREVVED_DEVELOPER=ON); "
             "package a release build"
-        )
-
-
-def native_player_selection_accepted(build_dir):
-    """Whether a player build can select the native renderer without the Xenos plugin.
-
-    src/app.cpp honors renderer=native only when REREVVED_DEVELOPER is on and
-    ignores it otherwise, so no packageable build qualifies yet. Change this
-    one function when the app accepts a non-developer native selection.
-    """
-    return False
-
-
-def require_native_player_build(build_dir):
-    if not native_player_selection_accepted(build_dir):
-        raise SystemExit(
-            "error: --variant native needs an accepted non-developer native "
-            "renderer selection in src/app.cpp; the app selects native only in "
-            f"developer builds, which this packager rejects ({build_dir})"
         )
 
 
@@ -607,19 +616,6 @@ def reject_native_pack_overlap(pack_dir, out_dir):
         raise SystemExit(
             f"error: --native-shader-pack overlaps the output directory: {pack_dir}"
         )
-
-
-def reject_plugin_input(build_dir):
-    """A native package input must hold no Xenos plugin and no link at any depth."""
-    for name, kind, _ in walk_entries(build_dir) if build_dir.is_dir() else ():
-        if is_plugin_name(name):
-            raise SystemExit(
-                f"error: native variant input holds the Xenos plugin: {build_dir / name}"
-            )
-        if kind == "other":
-            raise SystemExit(
-                f"error: link or special entry in native variant input: {build_dir / name}"
-            )
 
 
 def macos_tool(*command):
@@ -811,22 +807,15 @@ def release_files(stage):
 def main():
     args = parse_args()
     version = read_version()
-    native = args.variant == "native"
-    if native:
-        require_native_player_build(args.build_dir)
     reject_developer_build(args.build_dir)
-    if native:
-        reject_plugin_input(args.build_dir)
-    name = f"rerevved-v{version}-{args.platform}-{args.arch}" + (
-        "-native" if native else ""
-    )
+    name = f"rerevved-v{version}-{args.platform}-{args.arch}"
     online = args.platform == "windows"
     if online:
         rexglue = find_rexglue(args.build_dir, args.sdk_bin)
     check_launcher(args)
     check_mods(args.mods_dir)
     check_maps(args.maps_dir)
-    if native:
+    if args.native_shader_pack is not None:
         check_native_pack(args.native_shader_pack)
         reject_native_pack_overlap(args.native_shader_pack, args.out_dir)
 
@@ -836,7 +825,7 @@ def main():
     stage.mkdir(parents=True)
 
     missing = []
-    for binary in binaries(args.platform, args.variant):
+    for binary in binaries(args.platform):
         source = args.build_dir / binary
         if not source.is_file():
             missing.append(str(source))
@@ -890,7 +879,7 @@ def main():
         shutil.copy2(source, destination)
         prepare_macos_runtime(stage)
 
-    if native:
+    if args.native_shader_pack is not None:
         copy_native_pack(args.native_shader_pack, stage / NATIVE_PACK_DIR)
         check_native_pack(stage / NATIVE_PACK_DIR)
 

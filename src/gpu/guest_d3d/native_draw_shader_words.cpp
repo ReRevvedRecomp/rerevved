@@ -6,10 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
+
+#include <rex/crypto/sha256.h>
 
 namespace rerevved::gpu::guest_d3d
 {
@@ -138,10 +142,10 @@ bool metadataMatches(const PreparedCorpusVertexStage& stage, const CorpusVertexI
     for (std::size_t i = 0; i < m.fetchRecords.size(); ++i)
         if (be(in.fetchRecords, i * 4) != m.fetchRecords[i])
             return false;
-    return std::ranges::equal(in.fetchTemplates, stage.fetchTemplates());
+    return m.definitions == in.definitions;
 }
 
-// Fetch sites are not compared: replay rewrites them from the templates, which metadataMatches already requires
+// Fetch sites are not compared: replay rewrites them from the templates, which the resolver already requires
 // to be the candidate's original fetch words. That rests on the guest evidence's premise that the patched code
 // never aliases the templates at +68; it is not proven independently.
 bool sitesMatch(const PreparedCorpusVertexStage& stage, std::span<const std::uint8_t> live)
@@ -238,6 +242,86 @@ void replay(const PreparedCorpusVertexStage& stage, const SolidDrawInputs& in, s
 
 } // namespace
 
+// Draw workers only read fully validated stages. The pack owns the binding,
+// so a second creation of the same shader never replaces storage under a draw.
+struct PreparedCorpusVertexStage::Binding
+{
+    std::mutex                mutex;
+    std::atomic<bool>         ready{ false };
+    PreparedCorpusVertexStage stage;
+};
+
+const PreparedCorpusVertexStage* PreparedCorpusVertexStage::active() const noexcept
+{
+    if (!binding_)
+        return prepared_ ? this : nullptr;
+    return binding_->ready.load(std::memory_order_acquire) ? &binding_->stage : nullptr;
+}
+
+bool PreparedCorpusVertexStage::bind(std::span<const std::uint8_t> code, std::string& error) const
+{
+    if (!binding_ || code.size() != manifest_.header[1])
+        return false;
+    const std::lock_guard lock(binding_->mutex);
+    if (binding_->ready.load(std::memory_order_relaxed))
+        return std::ranges::equal(code, binding_->stage.manifest().code);
+    auto stage = manifest_;
+    stage.guestCodeDigest.clear();
+    stage.code.assign(code.begin(), code.end());
+    if (!PrepareCorpusVertexStage(stage, binding_->stage, error))
+        return false;
+    binding_->ready.store(true, std::memory_order_release);
+    return true;
+}
+
+bool BindGuestVertexShader(std::uint32_t address, const ReadMemory& read, std::span<const PreparedCorpusVertexStage> corpus, std::string& error)
+{
+    error.clear();
+    try
+    {
+        constexpr std::uint64_t end         = 1ULL << 32;
+        constexpr std::uint64_t headerBytes = kHeaderWords * 4;
+        const auto              load        = [&](std::uint64_t offset, std::uint64_t size)
+        {
+            require(address && address + offset + size <= end, "guest_vertex_container_extent");
+            auto bytes = read(address + offset, size, false);
+            require(bytes.size() == size, "guest_vertex_container_unreadable");
+            return bytes;
+        };
+        // Xenos container sizes and offsets are big endian. Its stage metadata
+        // locates the code relative to the start of the physical section.
+        const auto header = load(0, headerBytes);
+        require(be(header, 0) == 0x102A1101, "guest_vertex_container_type");
+        const std::uint64_t virtualSize = be(header, 4), physicalSize = be(header, 8), metadata = be(header, 24);
+        require(address + virtualSize + physicalSize <= end && metadata >= headerBytes && metadata + headerBytes <= virtualSize, "guest_vertex_container_extent");
+        const auto          stageHeader = load(metadata, 8);
+        const std::uint64_t offset = be(stageHeader, 0), size = be(stageHeader, 4);
+        require(offset % 4 == 0 && size && size % 12 == 0 && size <= kMaxStageBytes && offset + size <= physicalSize, "guest_vertex_code_extent");
+        const auto code    = load(virtualSize + offset, size);
+        const auto digest  = rex::crypto::sha256(std::string_view(reinterpret_cast<const char*>(code.data()), code.size()));
+        bool       matched = false;
+        for (const auto& stage : corpus)
+        {
+            if (stage.manifest().guestCodeDigest != digest)
+                continue;
+            if (!stage.bind(code, error))
+            {
+                if (error.empty())
+                    error = "guest_vertex_code_mismatch";
+                return false;
+            }
+            matched = true;
+        }
+        require(matched, "guest_vertex_shader_unknown");
+        return true;
+    }
+    catch (const std::exception& ex)
+    {
+        error = ex.what();
+        return false;
+    }
+}
+
 bool PrepareCorpusVertexStage(const CorpusVertexStage& manifest, PreparedCorpusVertexStage& prepared, std::string& error)
 {
     prepared = {};
@@ -245,14 +329,22 @@ bool PrepareCorpusVertexStage(const CorpusVertexStage& manifest, PreparedCorpusV
     try
     {
         PreparedCorpusVertexStage result;
-        result.manifest_  = manifest;
-        const auto& stage = result.manifest_;
-        const auto& code  = stage.code;
-        const auto  slots = code.size() / 12;
-        require(!code.empty() && code.size() % 12 == 0 && code.size() <= kMaxStageBytes, "corpus_stage_code_extent");
-        require(IndexedBufferMicrocodeWordDigest(code) == stage.wordDigest, "corpus_stage_digest");
+        result.manifest_     = manifest;
+        const auto& stage    = result.manifest_;
+        const auto& code     = stage.code;
+        const bool  deferred = !stage.guestCodeDigest.empty();
+        const auto  size     = deferred ? stage.header[1] : code.size();
+        const auto  slots    = size / 12;
+        require(size && size % 12 == 0 && size <= kMaxStageBytes, "corpus_stage_code_extent");
+        if (deferred)
+        {
+            require(code.empty(), "corpus_stage_code_source");
+            result.binding_ = std::make_shared<PreparedCorpusVertexStage::Binding>();
+        }
+        else
+            require(IndexedBufferMicrocodeWordDigest(code) == stage.wordDigest, "corpus_stage_digest");
         const auto interpolatorCount = (stage.header[5] >> 5) & 31;
-        require(stage.header[1] == code.size() && stage.interpolators.size() == interpolatorCount && stage.linkageLists.size() == interpolatorCount, "corpus_stage_header");
+        require(stage.header[1] == size && stage.interpolators.size() == interpolatorCount && stage.linkageLists.size() == interpolatorCount, "corpus_stage_header");
         require(stage.fetchRecords.size() == stage.header[7] && stage.header[7] <= 32 && stage.fieldWords.size() == stage.header[6] && stage.header[6] <= 4096, "corpus_stage_header");
         const auto instructions = instructionKinds(code);
         auto&      kinds        = result.siteKinds_;
@@ -261,9 +353,11 @@ bool PrepareCorpusVertexStage(const CorpusVertexStage& manifest, PreparedCorpusV
         {
             const auto slot = record & 0xFFF;
             require(slot < slots && kinds[slot] == 0, "corpus_stage_fetch_slot");
-            require(instructions[slot] == 2, "corpus_stage_fetch_site_kind");
+            require(deferred || instructions[slot] == 2, "corpus_stage_fetch_site_kind");
             kinds[slot] = 1;
             result.fetchSlots_.push_back(slot);
+            if (deferred)
+                continue;
             const auto original = slotBytes(code, slot);
             result.fetchTemplates_.insert(result.fetchTemplates_.end(), original.begin(), original.end());
         }
@@ -283,7 +377,7 @@ bool PrepareCorpusVertexStage(const CorpusVertexStage& manifest, PreparedCorpusV
                 flat[first + j] = list[j];
                 const auto slot = list[j] & 0xFFF;
                 require(kinds[slot] != 1, "corpus_stage_patch_sites_overlap");
-                require(instructions[slot] == 1 && (be(code, slot * 12) >> 15 & 1), "corpus_stage_linkage_site_kind");
+                require(deferred || (instructions[slot] == 1 && (be(code, slot * 12) >> 15 & 1)), "corpus_stage_linkage_site_kind");
                 if (!kinds[slot])
                 {
                     kinds[slot] = 2;
@@ -590,14 +684,24 @@ bool ResolveCorpusVertexShader(const SolidDrawInputs& inputs, const CorpusVertex
         if (!identity.definitionsRead)
             return refuse("vertex_definitions_unread");
         std::vector<std::size_t> survivors;
-        bool                     identified = false;
+        // Promotion rejects stages indistinguishable after linkage. Binding
+        // another stage can satisfy a pending draw, never invalidate a match.
+        bool identified = false, pending = false;
         for (std::size_t i = 0; i < corpus.size(); ++i)
         {
-            const auto& stage = corpus[i];
-            if (!stage.prepared())
+            const auto& record = corpus[i];
+            if (!record.prepared())
                 return refuse("corpus_stage_unprepared");
-            const auto& m = stage.manifest();
-            if (m.code.size() != live.size() || !metadataMatches(stage, identity) || !(m.definitions == identity.definitions))
+            if (record.manifest().header[1] != live.size() || !metadataMatches(record, identity))
+                continue;
+            const auto* bound = record.active();
+            if (!bound)
+            {
+                pending = true;
+                continue;
+            }
+            const auto& stage = *bound;
+            if (!std::ranges::equal(identity.fetchTemplates, stage.fetchTemplates()))
                 continue;
             identified = true;
             if (sitesMatch(stage, live))
@@ -610,8 +714,9 @@ bool ResolveCorpusVertexShader(const SolidDrawInputs& inputs, const CorpusVertex
             return refuse("ambiguous_candidates");
         }
         if (survivors.empty())
-            return refuse(identified ? "mutation_outside_patch_site" : "no_corpus_candidate");
-        const auto& stage         = corpus[survivors.front()];
+            return refuse(pending ? "guest_vertex_shader_pending" : identified ? "mutation_outside_patch_site"
+                                                                               : "no_corpus_candidate");
+        const auto& stage         = *corpus[survivors.front()].active();
         const auto& m             = stage.manifest();
         resolution.match          = std::ranges::equal(live, m.code) ? CorpusVertexMatch::ExactOriginal : CorpusVertexMatch::Reconstructed;
         resolution.candidate      = survivors.front();

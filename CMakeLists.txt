@@ -1072,11 +1072,25 @@ if(WIN32)
         endif()
     endforeach()
     if(_rerevved_shader_pack)
-        add_custom_target(rerevved_native_shaders
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${_rerevved_shader_pack}" "$<TARGET_FILE_DIR:rerevved>/native-shaders"
-            COMMENT "Staging native shaders"
-            VERBATIM)
+        cmake_path(ABSOLUTE_PATH _rerevved_shader_pack
+            BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        if(REREVVED_DEVELOPER)
+            add_custom_target(rerevved_native_shaders
+                COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${_rerevved_shader_pack}" "$<TARGET_FILE_DIR:rerevved>/native-shaders"
+                COMMENT "Staging native shaders for developer tools"
+                VERBATIM)
+        else()
+            add_custom_target(rerevved_native_shaders
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/stage_native_shaders.py"
+                    "${_rerevved_shader_pack}"
+                    "$<TARGET_FILE_DIR:rerevved>/native-shaders"
+                    --allow-existing
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/stage_native_shaders.py"
+                COMMENT "Staging translated native shaders"
+                VERBATIM)
+        endif()
         add_dependencies(rerevved rerevved_native_shaders)
     else()
         message(WARNING "No native shader pack found; renderer=native will refuse to start. Set REREVVED_NATIVE_SHADER_PACK.")

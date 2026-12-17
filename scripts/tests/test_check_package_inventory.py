@@ -1,5 +1,6 @@
 """Archive inventory checker tests."""
 
+import hashlib
 import io
 import os
 import subprocess
@@ -451,6 +452,45 @@ class NativeInventoryTests(unittest.TestCase):
                     problems,
                 )
 
+    def test_native_pack_rejects_injected_original_microcode(self) -> None:
+        for as_directory in (False, True):
+            with self.subTest(directory=as_directory):
+                problems = self.run_native(
+                    extra=[f"native-shaders/objects/{'ab' * 32}.ucode.be.bin"],
+                    as_directory=as_directory,
+                )
+                self.assertEqual(
+                    problems,
+                    [
+                        "unexpected file: "
+                        f"native-shaders/objects/{'ab' * 32}.ucode.be.bin"
+                    ],
+                )
+
+    def test_native_pack_object_signatures_are_required(self) -> None:
+        for extension, label, invalid in (
+            ("dxil", "DXIL", b"not dxil"),
+            ("spv", "SPIR-V", b"not spirv"),
+        ):
+            with self.subTest(extension=extension):
+                original = next(
+                    name
+                    for name in native_pack_contents()
+                    if name.endswith(f".{extension}")
+                )
+                replacement = (
+                    f"objects/{hashlib.sha256(invalid).hexdigest()}.{extension}"
+                )
+                problems = self.run_native(
+                    drop=[PACK + original], replace={replacement: invalid}
+                )
+                self.assertEqual(
+                    problems,
+                    [
+                        f"native-shaders: object has invalid {label} signature: {replacement}"
+                    ],
+                )
+
     def test_object_bytes_must_match_their_name(self) -> None:
         name = next(n for n in native_pack_contents() if n.endswith(".dxil"))
         for as_directory in (False, True):
@@ -459,14 +499,26 @@ class NativeInventoryTests(unittest.TestCase):
                 [f"native-shaders: object does not match its SHA-256: {name}"],
             )
 
-    def test_pack_manifest_must_parse_as_utf8_toml(self) -> None:
-        for data in (b"not toml [", b"a = '\xff'\n"):
-            self.assertEqual(
-                self.run_native(replace={"pack.toml": data}),
-                ["native-shaders: invalid TOML: pack.toml"],
-            )
-        for data in ("# caf\u00e9\nx = 1\n".encode("utf-8"), b"x = 1\n"):
-            self.assertEqual(self.run_native(replace={"pack.toml": data}), [])
+    def test_pack_manifests_reject_binary_and_lfs_content(self) -> None:
+        lfs = (
+            b"version https://git-lfs.github.com/spec/v1\n"
+            b"oid sha256:" + b"0" * 64 + b"\nsize 12\n"
+        )
+        for name in (
+            "pack.toml",
+            "stages/stage-1/stage.toml",
+            "scene/family.toml",
+        ):
+            for data, reason in (
+                (b"\0" * 12, "invalid TOML"),
+                (lfs, "Git LFS pointer"),
+            ):
+                with self.subTest(name=name, reason=reason):
+                    expected = f"native-shaders: {reason}: {name}"
+                    self.assertEqual(self.run_native(replace={name: data}), [expected])
+            for data in ("# caf\u00e9\nx = 1\n".encode("utf-8"), b"x = 1\n"):
+                with self.subTest(name=name, data=data):
+                    self.assertEqual(self.run_native(replace={name: data}), [])
 
     def test_family_named_like_a_pack_directory_is_a_family_path(self) -> None:
         for name in ("objects/family.toml", "stages/family.toml"):
@@ -609,6 +661,22 @@ class NativeInventoryTests(unittest.TestCase):
             self.assertIn(
                 "error: unexpected archive name: rerevved-v1.0.0-windows-x64.zip",
                 result.stderr,
+            )
+
+    def test_combined_inventory_needs_both_the_pack_and_xenos(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / archive_name("windows")
+            directories, files = expected_entries("windows")
+            write_zip(path, files, (), directories)
+            self.assertIn(
+                "missing file: native-shaders/pack.toml",
+                check(path, "windows", native_pack=True),
+            )
+            directories, files = expected_entries("windows", "native")
+            write_zip(path, files, (), directories)
+            self.assertIn(
+                "missing file: rexgpu-xenos.dll",
+                check(path, "windows", native_pack=True),
             )
 
     def test_default_archive_rejects_native_pack_and_name(self) -> None:

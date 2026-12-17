@@ -4,6 +4,7 @@
 #include "resource_mirror_hooks.h"
 
 #include "clear_consume.h"
+#include "native_draw_families.h"
 #include "native_draw_hook.h"
 #include "original_census.h"
 #include "owned_state_hooks.h"
@@ -25,7 +26,9 @@
         [[maybe_unused]] const auto ownedState = rerevved::gpu::guest_d3d::ObserveOwnedState<0x##address>(ctx);         \
         [[maybe_unused]] const auto setPredicationCall =                                                                \
             rerevved::gpu::guest_d3d::ObserveSetPredicationCall<0x##address>(ctx);                                      \
-        [[maybe_unused]] const auto guestApiCall   = rerevved::gpu::guest_d3d::CountGuestApiCall<0x##address>();        \
+        [[maybe_unused]] const auto guestApiCall = rerevved::gpu::guest_d3d::CountGuestApiCall<0x##address>();          \
+        if constexpr (0x##address == 0x826945E8)                                                                        \
+            rerevved::gpu::guest_d3d::ObserveGuestVertexShader(ctx.r3.u32);                                             \
         [[maybe_unused]] const auto resourceMirror = rerevved::gpu::guest_d3d::ObserveResourceMirror<0x##address>(ctx); \
         rerevved::gpu::guest_d3d::ObserveDrainCensusEntry<0x##address>(ctx);                                            \
         rerevved::gpu::completion::ObserveGuestProgress<0x##address>(ctx);                                              \

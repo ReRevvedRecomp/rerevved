@@ -885,22 +885,29 @@ void loadStageRecord(const std::filesystem::path&          root,
         refuse("corpus_pack_schema: " + id);
     if (stringAt(table, "id", id) != id)
         refuse("corpus_pack_id: " + id + ": id differs from its directory");
-    stage.id                = id;
-    stage.pixel             = kind == "ps";
-    stage.wordDigest        = digestAt(table, "word_sha256", id);
-    stage.containerDigest   = digestAt(table, "container_sha256", id);
-    stage.translationDigest = digestAt(table, "translation_sha256", id);
-    const auto code         = objects.read(digestAt(table, "code_sha256", id), ".ucode.be.bin", id);
-    if (code->size() % 12 != 0 || bigEndianWordDigest(*code) != stage.wordDigest)
-        refuse("corpus_pack_object: " + id + ": the microcode does not match word_sha256");
+    stage.id                                = id;
+    stage.pixel                             = kind == "ps";
+    stage.wordDigest                        = digestAt(table, "word_sha256", id);
+    stage.containerDigest                   = digestAt(table, "container_sha256", id);
+    stage.translationDigest                 = digestAt(table, "translation_sha256", id);
+    const auto                   codeDigest = digestAt(table, "code_sha256", id);
+    guest_d3d::CorpusVertexStage vertex;
+    if (options.source == NativeShaderSource::OfflinePack)
+    {
+        const auto code = objects.read(codeDigest, ".ucode.be.bin", id);
+        if (code->size() % 12 != 0 || bigEndianWordDigest(*code) != stage.wordDigest)
+            refuse("corpus_pack_object: " + id + ": the microcode does not match word_sha256");
+        if (!stage.pixel)
+            vertex.code = *code;
+    }
+    else
+        vertex.guestCodeDigest = codeDigest;
     parseRequirements(tableAt(table, "requirements", id), stage.pixel, stage.requirements, id);
     parseVariants(table, stage, options, objects);
     if (stage.pixel)
         return;
-    guest_d3d::CorpusVertexStage vertex;
     vertex.id         = id;
     vertex.wordDigest = stage.wordDigest;
-    vertex.code       = *code;
     parseReconstruction(tableAt(table, "reconstruction", id), vertex, id);
     std::string reason;
     if (!options.prepareVertex(vertex, prepared, reason))
@@ -970,6 +977,8 @@ bool LoadNativeCorpusPack(const std::filesystem::path&   directory,
 
     try
     {
+        if (options.source == NativeShaderSource::Guest && options.expected.packDigest.empty())
+            refuse("corpus_pack_identity_unpinned: guest shader lookup requires a pinned manifest");
         if (!options.prepareVertex)
             refuse("corpus_pack_options: a vertex preparer is required");
         const auto  root = std::filesystem::canonical(directory);

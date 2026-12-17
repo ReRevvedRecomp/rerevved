@@ -2887,8 +2887,9 @@ bool App::createNativeFrames()
     const gpu::NativeCorpusPackIdentity          trusted{ std::string(pin.corpus), std::string(pin.adapter), std::string(pin.compiler), std::string(pin.pack) };
     std::vector<std::string>                     summaries;
     std::shared_ptr<const gpu::NativeCorpusPack> loadedPack;
-    if (!guest::AdmitNativeDrawFamiliesFromPack(packRoot, read, gpu::SelectedNativeShaderFormat(), trusted, families, summaries, error, guest::NativeDrawFamilyRegistry(), &loadedPack))
+    if (!guest::AdmitNativeDrawFamiliesFromPack(packRoot, read, gpu::SelectedNativeShaderFormat(), trusted, families, summaries, error, guest::NativeDrawFamilyRegistry(), &loadedPack, gpu::NativeShaderSource::Guest))
         return refuse(fmt::format("{} is not a usable native shader pack: {}", packRoot.string(), error));
+    guest::PublishGuestShaderPack(loadedPack);
 #if defined(_WIN32)
     auto precacheOptions = PipelinePrecacheOptions();
     if (nativePresentation && gpu::SelectedNativeExecutor() == gpu::NativeExecutor::Plume && (precacheOptions.build || precacheOptions.record))
@@ -4172,6 +4173,7 @@ bool App::installNativeDraws()
 
 bool App::removeNativeDraws()
 {
+    gpu::guest_d3d::PublishGuestShaderPack({});
     // Before the dispatcher goes, so no new root takes the lane's parts.
     const bool laneOn = gpu::guest_d3d::SceneLaneEnabled();
     if (nativeDraws)

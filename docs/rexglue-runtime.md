@@ -8192,6 +8192,8 @@ identity, the required families, the SPIR-V variants and the CMake variable
 that stages the pack are in [Native shader pack](native-shaders.md#native-shader-pack).
 `native_present_fixture` loads a presentation catalog and no pack.
 
+The game supplies original shader instructions at runtime. The vertex
+creation hook prepares matching stages before the game patches them.
 Every draw family requires its pinned shader form from the pack: DXIL on
 Direct3D 12, SPIR-V on Vulkan. A family whose stage or variant lacks the
 required form refuses admission by name, for example

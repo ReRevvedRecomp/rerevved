@@ -35,11 +35,12 @@ renderer work uses `native-rendering` with pull requests into `develop`.
 
 2. Assemble the bundled mods and map packs from a `rerevved-mods` checkout at
    the commit in [`rerevved-mods.lock.json`](../rerevved-mods.lock.json), then
+   [stage the translated pack](#checking-a-native-windows-layout) and
    create the release archive:
 
    ```powershell
    python .\scripts\assemble_mods.py --mods-checkout ..\rerevved-mods
-   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps
+   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --native-shader-pack <staged-pack>
    ```
 
    When [Pin the launcher](#pin-the-launcher) applies, that is, when
@@ -50,7 +51,7 @@ renderer work uses `native-rendering` with pull requests into `develop`.
    its repository) and add them to the command:
 
    ```powershell
-   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --launcher-exe <download>\rerevved-launcher.exe --launcher-licenses <download>\rerevved-launcher-licenses.txt
+   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --native-shader-pack <staged-pack> --launcher-exe <download>\rerevved-launcher.exe --launcher-licenses <download>\rerevved-launcher-licenses.txt
    ```
 
    Without a lock, omit both options. They are refused.
@@ -117,10 +118,26 @@ Packaging also writes three JSON files, all ASCII:
 
 ### Checking a native Windows layout
 
-`package.py` packages only Xenos player builds. `--variant native` always exits
-at the player-build gate: `native_player_selection_accepted` in
-`scripts/package.py` returns false because `src/app.cpp` selects the native
-renderer only in developer builds, which the packager rejects.
+Windows releases include `rexgpu-xenos.dll` and a translated pack for the
+[experimental option](configuration.md#experimental-native-rendering).
+Use a launcher release that supports the option. CI requires the pack for
+releases. Ordinary CI builds can produce a Xenos-only archive when the
+pack is absent.
+
+Run `python scripts/stage_native_shaders.py <pack> <staged-pack>` with a
+fresh destination outside the packaging output directory. The script copies
+the manifests and the translated objects they reference. The offline
+`.ucode.be.bin` files and assembly receipts stay out of the archive.
+Supply the staged path explicitly to `package.py`. The pack beside the
+build executable is never included automatically. For a staged pack under
+`out/build`, pass `--out-dir out/candidate` to keep the two paths separate.
+
+Run `python scripts/check_package_inventory.py --platform windows
+--with-native-shaders <archive>` to require both Xenos and the shader pack.
+Without this flag the standard inventory check rejects a pack. Test the
+default launch, the experimental option and log export on Windows.
+
+### Checking a native-only layout
 
 `check_package_inventory.py --platform windows --variant native
 <archive-or-extracted-directory>` validates an existing Windows x64 native
@@ -133,14 +150,15 @@ case, trailing dots or spaces, or directory. The check covers the pack
 contract only:
 
 - Layout: `pack.toml`, `stages/<id>/stage.toml`,
-  `objects/<sha256>.{ucode.be.bin,dxil,spv}` and `<name>/family.toml`. Ids and
+  `objects/<sha256>.{dxil,spv}` and `<name>/family.toml`. Ids and
   names follow the loader's id rule (lowercase letters, digits, `.`, `_`, `-`;
   at most 64 characters; no `..`) and also exclude a trailing dot and the
   Windows device names, which Windows cannot extract faithfully.
   `objects/family.toml` and `stages/family.toml` are family paths.
 - Every file is non-empty and within the loader's size limit (1 MiB metadata,
-  4 MiB objects). Every object's bytes hash to its file name. `pack.toml` is
-  present and parses as UTF-8 TOML.
+  4 MiB objects). Objects must match their SHA-256 file names and the DXBC
+  or SPIR-V signature for their extension. All manifests must parse as
+  UTF-8 TOML, including the required `pack.toml`.
 
 The game validates pack identity, shader manifests and references at startup,
 so a layout that passes the script can still be refused there.
@@ -186,7 +204,7 @@ packages never include it.
 For a local Windows package with a lock, pass the matching launcher files:
 
 ```powershell
-python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --launcher-exe <path>\rerevved-launcher.exe --launcher-licenses <path>\rerevved-launcher-licenses.txt
+python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --native-shader-pack <staged-pack> --launcher-exe <path>\rerevved-launcher.exe --launcher-licenses <path>\rerevved-launcher-licenses.txt
 ```
 
 The launcher's **Check Network** runs `rexglue.exe online-probe`, so the SDK

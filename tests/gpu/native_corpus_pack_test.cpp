@@ -514,9 +514,20 @@ TEST_CASE("native_corpus_pack", "[ctest][native-corpus-pack]")
         UNSCOPED_INFO("a pack missing registered families is refused");
         REQUIRE((!gd::LoadNativeShaderPack(partialPack.root, refused, error, NativeShaderFormat::Dxil, partialPins) && !refused &&
                  error.find("corpus_pack_family:") != std::string::npos && error.find("is missing") != std::string::npos));
+        // The player only needs the translations and the pinned manifests.
+        for (const auto& digest : { pack.vertexCodeDigest, pack.pixelCodeDigest })
+            REQUIRE(std::filesystem::remove(pack.root / "objects" / (digest + ".ucode.be.bin")));
+        for (const auto format : { NativeShaderFormat::Dxil, NativeShaderFormat::Spirv })
+        {
+            REQUIRE(gd::LoadNativeShaderPack(pack.root, loaded, error, format, pinned, NativeShaderSource::Guest));
+            REQUIRE(loaded->PreparedVertexStages().size() == 1);
+            CHECK_FALSE(loaded->PreparedVertexStages().front().active());
+            CHECK(loaded->FindPixelStage(pack.pixelWordDigest) != nullptr);
+        }
+        REQUIRE_FALSE(gd::LoadNativeShaderPack(pack.root, refused, error, NativeShaderFormat::Dxil, pinned));
         pinned.packDigest = std::string(64, '0');
         UNSCOPED_INFO("a pack that is not the pinned build is refused");
-        REQUIRE((!gd::LoadNativeShaderPack(pack.root, refused, error, NativeShaderFormat::Dxil, pinned) && !refused && error.find("corpus_pack_identity") != std::string::npos));
+        REQUIRE((!gd::LoadNativeShaderPack(pack.root, refused, error, NativeShaderFormat::Dxil, pinned, NativeShaderSource::Guest) && !refused && error.find("corpus_pack_identity") != std::string::npos));
     }
     {
         // Startup's admission: one pack load, then every registered family from it.
