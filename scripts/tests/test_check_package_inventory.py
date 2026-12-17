@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -37,7 +38,7 @@ def write_zip(path, files, extra, directories):
             archive.writestr(f"{root}/{name}/", "")
 
 
-def write_tar(path, files, extra, directories, mode=0o755):
+def write_tar(path, files, extra, directories, mode=0o755, launcher_mode=0o755):
     root = path.name.removesuffix(".tar.gz")
     with tarfile.open(path, "w:gz") as archive:
         for name in [""] + sorted(directories):
@@ -47,7 +48,13 @@ def write_tar(path, files, extra, directories, mode=0o755):
         for name in sorted(files) + list(extra):
             info = tarfile.TarInfo(f"{root}/{name}")
             info.size = 1
-            info.mode = mode if name == "rerevved" else 0o644
+            info.mode = (
+                mode
+                if name == "rerevved"
+                else launcher_mode
+                if name == "rerevved-launcher"
+                else 0o644
+            )
             archive.addfile(info, io.BytesIO(b"x"))
 
 
@@ -63,7 +70,19 @@ class InventoryTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         if self.pinned:
-            self.lock.write_text("{}", encoding="ascii")
+            self.lock.write_text(
+                json.dumps(
+                    {
+                        "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+                        "version": "1.2.3",
+                        "sha256": "ab" * 32,
+                        "licenses_sha256": "cd" * 32,
+                        "linux_sha256": "ef" * 32,
+                        "macos_sha256": "12" * 32,
+                    }
+                ),
+                encoding="ascii",
+            )
 
     def run_case(
         self,
@@ -72,6 +91,7 @@ class InventoryTests(unittest.TestCase):
         extra=(),
         without_directories=(),
         mode=0o755,
+        launcher_mode=0o755,
         launcher=None,
     ):
         if launcher is None:
@@ -83,7 +103,14 @@ class InventoryTests(unittest.TestCase):
             if platform == "windows":
                 write_zip(path, files - set(drop), extra, directories)
             else:
-                write_tar(path, files - set(drop), extra, directories, mode)
+                write_tar(
+                    path,
+                    files - set(drop),
+                    extra,
+                    directories,
+                    mode,
+                    launcher_mode,
+                )
             return check(path, platform, launcher=launcher)
 
     def test_exact_inventory_passes(self) -> None:
@@ -100,8 +127,9 @@ class InventoryTests(unittest.TestCase):
         )
         for platform in ("linux", "macos"):
             self.assertEqual(
-                expected_entries(platform, launcher=True),
-                expected_entries(platform),
+                expected_entries(platform, launcher=True)[1]
+                - expected_entries(platform)[1],
+                {"rerevved-launcher", "licenses/rerevved-launcher-licenses.txt"},
             )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / archive_name("windows")
@@ -133,11 +161,45 @@ class InventoryTests(unittest.TestCase):
                     "unexpected file: rerevved-launcher.exe",
                 ],
             )
-            self.lock.write_text("{}", encoding="ascii")
+            self.lock.write_text(
+                json.dumps(
+                    {
+                        "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+                        "version": "1.2.3",
+                        "sha256": "ab" * 32,
+                        "licenses_sha256": "cd" * 32,
+                    }
+                ),
+                encoding="ascii",
+            )
             self.assertEqual(check(path, "windows"), [])
             self.assertEqual(main(["--platform", "windows", str(path)]), 0)
             write_zip(path, files - {"rerevved-launcher.exe"}, (), directories)
             self.assertEqual(main(["--platform", "windows", str(path)]), 1)
+
+    def test_default_reports_a_malformed_platform_hash(self) -> None:
+        self.lock.write_text(
+            json.dumps(
+                {
+                    "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+                    "version": "1.2.3",
+                    "sha256": "ab" * 32,
+                    "licenses_sha256": "cd" * 32,
+                    "linux_sha256": "bad",
+                }
+            ),
+            encoding="ascii",
+        )
+        directories, files = expected_entries("linux")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / archive_name("linux")
+            write_tar(path, files, (), directories)
+            self.assertEqual(
+                check(path, "linux"),
+                [
+                    "invalid launcher lock: Launcher lock linux_sha256 is not 64 lowercase hex digits"
+                ],
+            )
 
     def test_windows_only_files_are_not_expected_on_linux(self) -> None:
         self.assertEqual(
@@ -166,6 +228,10 @@ class InventoryTests(unittest.TestCase):
     def test_linux_executable_bit_is_required(self) -> None:
         self.assertEqual(
             self.run_case("linux", mode=0o644), ["rerevved has no executable mode bit"]
+        )
+        self.assertEqual(
+            self.run_case("linux", launcher=True, launcher_mode=0o644),
+            ["rerevved-launcher has no executable mode bit"],
         )
 
     def test_macos_runtime_files_and_executable_mode_are_required(self) -> None:

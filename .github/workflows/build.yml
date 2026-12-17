@@ -302,46 +302,17 @@ jobs:
           & 'out/build/win-amd64-release/rerevved_tests.exe' 'native_pack_startup'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Read launcher lock
-        id: launcher-lock
-        shell: pwsh
-        run: |
-          if (-not (Test-Path -LiteralPath rerevved-launcher.lock.json)) {
-            'present=false' >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-          $lock = Get-Content -LiteralPath rerevved-launcher.lock.json -Raw | ConvertFrom-Json
-          if (($lock.repository -isnot [string]) -or ($lock.repository -cne 'https://github.com/ReRevvedRecomp/rerevved-launcher')) { throw 'Invalid rerevved-launcher lock repository' }
-          # SemVer 2.0 without build metadata (+...): the version becomes a tag and URL.
-          if (($lock.version -isnot [string]) -or ($lock.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?\z')) { throw 'Invalid rerevved-launcher lock version' }
-          if (($lock.sha256 -isnot [string]) -or ($lock.sha256 -cnotmatch '^[0-9a-f]{64}\z')) { throw 'Invalid rerevved-launcher lock sha256' }
-          if (($lock.licenses_sha256 -isnot [string]) -or ($lock.licenses_sha256 -cnotmatch '^[0-9a-f]{64}\z')) { throw 'Invalid rerevved-launcher lock licenses_sha256' }
-          'present=true' >> $env:GITHUB_OUTPUT
-          "version=$($lock.version)" >> $env:GITHUB_OUTPUT
-
-      # package.py checks both downloaded files against the locked SHA-256 values.
-      - name: Download launcher
+      # package.py remains the byte/hash authority for the downloaded files.
+      - name: Fetch launcher
         id: launcher
-        if: steps.launcher-lock.outputs.present == 'true'
         shell: pwsh
-        env:
-          LAUNCHER_VERSION: ${{ steps.launcher-lock.outputs.version }}
         run: |
-          $directory = Join-Path $env:RUNNER_TEMP 'launcher'
-          New-Item -ItemType Directory -Force -Path $directory | Out-Null
-          $path = Join-Path $directory 'rerevved-launcher.exe'
-          $uri = "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/v$env:LAUNCHER_VERSION/rerevved-launcher.exe"
-          Invoke-WebRequest -Uri $uri -OutFile $path -ErrorAction Stop
-          "path=$path" >> $env:GITHUB_OUTPUT
-          $licenses = Join-Path $directory 'rerevved-launcher-licenses.txt'
-          $uri = "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/v$env:LAUNCHER_VERSION/rerevved-launcher-licenses.txt"
-          Invoke-WebRequest -Uri $uri -OutFile $licenses -ErrorAction Stop
-          "licenses=$licenses" >> $env:GITHUB_OUTPUT
+          python scripts/fetch_launcher.py --platform windows --output-dir "$env:RUNNER_TEMP/launcher" --github-output "$env:GITHUB_OUTPUT"
 
       - name: Package archive
         shell: pwsh
         env:
-          LAUNCHER_EXE: ${{ steps.launcher.outputs.path }}
+          LAUNCHER_EXE: ${{ steps.launcher.outputs.binary }}
           LAUNCHER_LICENSES: ${{ steps.launcher.outputs.licenses }}
         run: |
           $packageArgs = @('--platform', 'windows', '--arch', 'x64', '--mods-dir', 'out/bundled-mods', '--maps-dir', 'out/bundled-maps')
@@ -595,9 +566,23 @@ jobs:
       - name: Run tests
         run: ctest --test-dir out/build/linux-amd64-release -C Release -j 2 --output-on-failure
 
+      - name: Fetch Linux launcher
+        id: launcher-linux
+        shell: pwsh
+        run: |
+          python scripts/fetch_launcher.py --platform linux --output-dir "$env:RUNNER_TEMP/launcher-linux" --github-output "$env:GITHUB_OUTPUT"
+
       - name: Package archive
         shell: bash
-        run: python scripts/package.py --platform linux --arch x64 --mods-dir out/bundled-mods --maps-dir out/bundled-maps
+        env:
+          LAUNCHER_BINARY: ${{ steps.launcher-linux.outputs.binary }}
+          LAUNCHER_LICENSES: ${{ steps.launcher-linux.outputs.licenses }}
+        run: |
+          package_args=(--platform linux --arch x64 --mods-dir out/bundled-mods --maps-dir out/bundled-maps)
+          if [[ -n "$LAUNCHER_BINARY" ]]; then
+            package_args+=(--launcher-binary "$LAUNCHER_BINARY" --launcher-licenses "$LAUNCHER_LICENSES")
+          fi
+          python scripts/package.py "${package_args[@]}"
 
       - name: Validate archive allowlist
         shell: bash
@@ -898,11 +883,24 @@ jobs:
               --output "$notices/$destination"
           done
 
+      - name: Fetch macOS launcher
+        id: launcher-macos
+        shell: pwsh
+        run: |
+          python scripts/fetch_launcher.py --platform macos --output-dir "$env:RUNNER_TEMP/launcher-macos" --github-output "$env:GITHUB_OUTPUT"
+
       - name: Package archive
         shell: bash
+        env:
+          LAUNCHER_BINARY: ${{ steps.launcher-macos.outputs.binary }}
+          LAUNCHER_LICENSES: ${{ steps.launcher-macos.outputs.licenses }}
         run: |
-          python scripts/package.py --platform macos --arch arm64 \
-            --mods-dir out/bundled-mods --maps-dir out/bundled-maps --macos-licenses "$RUNNER_TEMP/macos-licenses"
+          package_args=(--platform macos --arch arm64 \
+            --mods-dir out/bundled-mods --maps-dir out/bundled-maps --macos-licenses "$RUNNER_TEMP/macos-licenses")
+          if [[ -n "$LAUNCHER_BINARY" ]]; then
+            package_args+=(--launcher-binary "$LAUNCHER_BINARY" --launcher-licenses "$LAUNCHER_LICENSES")
+          fi
+          python scripts/package.py "${package_args[@]}"
 
       - name: Validate archive contents, dependencies and signatures
         shell: bash

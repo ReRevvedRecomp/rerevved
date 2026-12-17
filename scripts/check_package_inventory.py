@@ -10,6 +10,7 @@ import tarfile
 import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import package as package_module  # noqa: E402
 from package import (  # noqa: E402
     BINARIES,
     FORBIDDEN_SUFFIXES,
@@ -20,9 +21,11 @@ from package import (  # noqa: E402
     expected_entries,
     is_link,
     is_plugin_name,
-    launcher_locked,
+    launcher_files,
+    launcher_hash_key,
     native_pack_content_problems,
     native_pack_member_ok,
+    read_launcher_lock,
     walk_entries,
 )
 
@@ -92,7 +95,10 @@ def check(path, platform, variant="xenos", launcher=None, *, native_pack=False):
     if native_pack and (platform not in NATIVE_PLATFORMS or variant != "xenos"):
         return ["--with-native-shaders requires the normal Windows archive"]
     if launcher is None:
-        launcher = launcher_locked()
+        lock, lock_problems = read_launcher_lock(package_module.LAUNCHER_LOCK)
+        if lock_problems:
+            return [f"invalid launcher lock: {problem}" for problem in lock_problems]
+        launcher = lock is not None and launcher_hash_key(platform) in lock
     if variant == "native" and platform not in NATIVE_PLATFORMS:
         return [f"the native variant does not support {platform}"]
     problems = []
@@ -195,6 +201,12 @@ def check(path, platform, variant="xenos", launcher=None, *, native_pack=False):
     executable = BINARIES[platform][0]
     if platform in ("linux", "macos") and f"{root}/{executable}" not in executables:
         problems.append(f"{executable} has no executable mode bit")
+    if launcher and platform in ("linux", "macos"):
+        launcher_binary = next(
+            name for name, _ in launcher_files(platform) if name == "rerevved-launcher"
+        )
+        if f"{root}/{launcher_binary}" not in executables:
+            problems.append(f"{launcher_binary} has no executable mode bit")
     return problems
 
 

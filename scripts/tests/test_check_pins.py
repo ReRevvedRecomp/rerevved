@@ -114,6 +114,22 @@ class LauncherLockTests(unittest.TestCase):
             lock = {**self.GOOD, "version": version}
             self.assertEqual(check_pins.validate_launcher_lock(lock), [], version)
 
+    def test_optional_platform_hashes_are_backward_compatible(self) -> None:
+        lock = {
+            **self.GOOD,
+            "linux_sha256": "ef" * 32,
+            "macos_sha256": "12" * 32,
+        }
+        self.assertEqual(check_pins.validate_launcher_lock(lock), [])
+        for key in ("linux_sha256", "macos_sha256"):
+            with self.subTest(key=key):
+                self.assertTrue(check_pins.validate_launcher_lock({**lock, key: "bad"}))
+        self.assertTrue(
+            check_pins.validate_launcher_lock(
+                {**self.GOOD, "android_sha256": "ab" * 32}
+            )
+        )
+
     def test_launcher_lock_problems(self) -> None:
         for change in (
             {"repository": "https://github.com/someone/rerevved-launcher"},

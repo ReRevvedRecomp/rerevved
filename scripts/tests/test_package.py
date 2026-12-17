@@ -566,6 +566,30 @@ class PackageTests(unittest.TestCase):
             str(root / "rerevved-launcher-licenses.txt"),
         ]
 
+    def flat_launcher(self, root, platform, payload=b"flat launcher bytes"):
+        asset = {
+            "linux": "rerevved-launcher-linux-x64",
+            "macos": "rerevved-launcher-macos-arm64",
+        }[platform]
+        binary = root / asset
+        binary.write_bytes(payload)
+        licenses = root / "rerevved-launcher-licenses.txt"
+        licenses.write_bytes(b"launcher licenses")
+        lock = {
+            "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+            "version": "1.2.3",
+            "sha256": "ab" * 32,
+            "licenses_sha256": hashlib.sha256(b"launcher licenses").hexdigest(),
+            f"{platform}_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        options = [
+            "--launcher-binary",
+            str(binary),
+            "--launcher-licenses",
+            str(licenses),
+        ]
+        return binary, lock, options
+
     def test_no_launcher_lock_ships_no_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -582,6 +606,51 @@ class PackageTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(check(archive_path, "windows", launcher=False), [])
+
+    def test_flat_linux_launcher_is_shipped_with_fixture_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary, lock, options = self.flat_launcher(root, "linux")
+            self.make_build(root, "linux")
+            (root / "build" / "rerevved").chmod(0o755)
+            code, _, err = self.package_with_lock(
+                root, lock, *options, platform="linux"
+            )
+            self.assertEqual(code, 0, err)
+            archive_path = next((root / "output").glob("*.tar.gz"))
+            members = check_release_manifests(
+                self,
+                archive_path,
+                root / "output/rerevved-release-linux-x64.json",
+                "linux-x64",
+            )
+            self.assertEqual(members["rerevved-launcher"], binary.read_bytes())
+            self.assertEqual(check(archive_path, "linux", launcher=True), [])
+            with tarfile.open(archive_path) as archive:
+                launcher = archive.getmember(
+                    archive_path.name.removesuffix(".tar.gz") + "/rerevved-launcher"
+                )
+                self.assertTrue(launcher.mode & 0o111)
+
+    def test_flat_launcher_requires_a_platform_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "rerevved-launcher-linux-x64"
+            binary.write_bytes(b"flat launcher bytes")
+            licenses = root / "rerevved-launcher-licenses.txt"
+            licenses.write_bytes(b"launcher licenses")
+            lock = self.launcher_lock(root)[1]
+            code, _, err = self.package_with_lock(
+                root,
+                lock,
+                "--launcher-binary",
+                str(binary),
+                "--launcher-licenses",
+                str(licenses),
+                platform="linux",
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("linux_sha256", err)
 
     def test_launcher_option_is_refused_without_a_lock(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -750,14 +819,14 @@ class PackageTests(unittest.TestCase):
             _, lock = self.launcher_lock(root)
             code, out, err = self.package_with_lock(root, lock, platform="linux")
             self.assertEqual(code, 0, err)
-            self.assertNotIn("rerevved-launcher", out)
+            self.assertIn("no linux_sha256", out)
             archive_path = next((root / "output").glob("*.tar.gz"))
             with tarfile.open(archive_path) as archive:
                 self.assertFalse(
                     [
                         m.name
                         for m in archive.getmembers()
-                        if m.name.endswith("rerevved-launcher.exe")
+                        if m.name.endswith("rerevved-launcher")
                     ]
                 )
 
@@ -884,16 +953,27 @@ class MacOSPackageTests(unittest.TestCase):
         notices.mkdir()
         for filename in package.MACOS_LICENSES:
             (notices / filename).write_text(filename, encoding="ascii")
-        # A lock pins the Windows launcher only; a macOS package ignores it.
         lock_path = root / "rerevved-launcher.lock.json"
+        launcher_options = []
         if pinned:
+            binary = root / "rerevved-launcher-macos-arm64"
+            binary.write_bytes(b"flat launcher bytes")
+            launcher_licenses = root / "rerevved-launcher-licenses.txt"
+            launcher_licenses.write_bytes(b"launcher licenses")
             lock = {
                 "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
                 "version": "1.2.3",
                 "sha256": "0" * 64,
-                "licenses_sha256": "0" * 64,
+                "licenses_sha256": hashlib.sha256(b"launcher licenses").hexdigest(),
+                "macos_sha256": hashlib.sha256(b"flat launcher bytes").hexdigest(),
             }
             lock_path.write_text(json.dumps(lock), encoding="ascii")
+            launcher_options = [
+                "--launcher-binary",
+                str(binary),
+                "--launcher-licenses",
+                str(launcher_licenses),
+            ]
         argv = [
             "package.py",
             "--platform",
@@ -908,6 +988,7 @@ class MacOSPackageTests(unittest.TestCase):
             str(write_maps(root / "maps")),
             "--macos-licenses",
             str(notices),
+            *launcher_options,
         ]
         with (
             mock.patch.object(package, "LAUNCHER_LOCK", lock_path),
@@ -925,11 +1006,16 @@ class MacOSPackageTests(unittest.TestCase):
             output / "rerevved-release-macos-arm64.json",
             "macos-arm64",
         )
-        self.assertEqual(set(members), package.expected_entries("macos")[1])
+        self.assertEqual(
+            set(members), package.expected_entries("macos", launcher=pinned)[1]
+        )
         self.assertIn(b"not notarized", members["README.txt"])
         for filename in package.MACOS_LICENSES:
             self.assertEqual(members["licenses/" + filename], filename.encode("ascii"))
-        self.assertNotIn("rerevved-launcher.exe", members)
+        if pinned:
+            self.assertEqual(members["rerevved-launcher"], b"flat launcher bytes")
+        else:
+            self.assertNotIn("rerevved-launcher", members)
 
     def test_relocation_precedes_signing_and_executable_is_signed_last(self):
         with tempfile.TemporaryDirectory() as directory:

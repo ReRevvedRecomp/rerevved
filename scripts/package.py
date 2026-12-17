@@ -15,7 +15,7 @@ import tomllib
 import zipfile
 
 from build_keyboard_icons import KEYS as KEYBOARD_ICON_KEYS
-from check_pins import read_launcher_lock
+from check_pins import LAUNCHER_PLATFORM_HASHES, read_launcher_lock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -121,6 +121,7 @@ DLC_README = "dlc/README.txt"
 
 LAUNCHER_LOCK = REPO / "rerevved-launcher.lock.json"
 LAUNCHER_EXE = "rerevved-launcher.exe"
+LAUNCHER_BINARY = "rerevved-launcher"
 LAUNCHER_LICENSES = "licenses/rerevved-launcher-licenses.txt"
 LAUNCHER_FILES = ((LAUNCHER_EXE, "sha256"), (LAUNCHER_LICENSES, "licenses_sha256"))
 
@@ -136,9 +137,18 @@ RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{ver
 RELEASE_NOTES = REPO / "docs" / "release-notes"
 
 
-def launcher_locked():
-    """Return whether the title pins a launcher release."""
-    return LAUNCHER_LOCK.is_file()
+def launcher_hash_key(platform):
+    """Return the lock hash key for a platform's launcher asset."""
+    return "sha256" if platform == "windows" else LAUNCHER_PLATFORM_HASHES[platform]
+
+
+def launcher_files(platform):
+    """Return (archive path, lock hash key) pairs for a platform launcher."""
+    binary = LAUNCHER_EXE if platform == "windows" else LAUNCHER_BINARY
+    return (
+        (binary, launcher_hash_key(platform)),
+        (LAUNCHER_LICENSES, "licenses_sha256"),
+    )
 
 
 def binaries(platform, variant="xenos"):
@@ -313,7 +323,9 @@ def expected_entries(platform, variant="xenos", launcher=False, native_pack=Fals
             "host-manual.cmd",
         }
         if launcher:
-            files |= {LAUNCHER_EXE, LAUNCHER_LICENSES}
+            files |= {name for name, _ in launcher_files(platform)}
+    elif launcher:
+        files |= {name for name, _ in launcher_files(platform)}
     if platform == "macos":
         files |= {MACOS_ICD, *(f"licenses/{name}" for name in MACOS_LICENSES)}
     files |= {f"asset-overrides/{name}" for name in BUNDLED_ASSET_FILES}
@@ -373,6 +385,11 @@ def parse_args():
         help="rerevved-launcher.exe of the release pinned in rerevved-launcher.lock.json",
     )
     parser.add_argument(
+        "--launcher-binary",
+        type=pathlib.Path,
+        help="flat rerevved-launcher asset of the pinned launcher release",
+    )
+    parser.add_argument(
         "--launcher-licenses",
         type=pathlib.Path,
         help="rerevved-launcher-licenses.txt of the same launcher release",
@@ -415,20 +432,38 @@ def parse_args():
     args.launcher_lock, problems = read_launcher_lock(LAUNCHER_LOCK)
     if problems:
         parser.error("; ".join(problems))
-    given = (args.launcher_exe, args.launcher_licenses)
+    if args.launcher_exe is not None and args.launcher_binary is not None:
+        parser.error("--launcher-exe and --launcher-binary are mutually exclusive")
+    if args.platform == "windows" and args.launcher_binary is not None:
+        parser.error("--launcher-binary applies to Linux and macOS packages only")
+    if args.platform != "windows" and args.launcher_exe is not None:
+        parser.error("--launcher-exe applies to Windows packages only")
+    launcher_source = args.launcher_exe or args.launcher_binary
+    given = (launcher_source, args.launcher_licenses)
     if any(path is not None for path in given):
-        if args.platform != "windows":
-            parser.error("the launcher options apply to Windows packages only")
         if args.launcher_lock is None:
             parser.error(
                 "the launcher options need a launcher pinned in rerevved-launcher.lock.json"
             )
         if None in given:
-            parser.error("--launcher-exe and --launcher-licenses go together")
+            parser.error("the launcher binary and --launcher-licenses go together")
+        if launcher_hash_key(args.platform) not in args.launcher_lock:
+            parser.error(
+                f"the launcher lock has no {launcher_hash_key(args.platform)} for {args.platform}"
+            )
     elif args.platform == "windows" and args.launcher_lock is not None:
         parser.error(
             "Windows packages require --launcher-exe and --launcher-licenses: "
             "a launcher is pinned"
+        )
+    elif (
+        args.platform != "windows"
+        and args.launcher_lock is not None
+        and launcher_hash_key(args.platform) in args.launcher_lock
+    ):
+        parser.error(
+            f"{args.platform} packages require --launcher-binary and "
+            "--launcher-licenses: a launcher is pinned"
         )
     return args
 
@@ -731,15 +766,24 @@ def sha256_of(path):
 
 def check_launcher(args):
     """Require the launcher to match the lock, or say that none ships."""
-    if args.platform != "windows":
-        return
-    if args.launcher_lock is None:
-        print(f"no {LAUNCHER_LOCK.name}: packaging without {LAUNCHER_EXE}")
+    source = args.launcher_exe or args.launcher_binary
+    if source is None:
+        name = LAUNCHER_EXE if args.platform == "windows" else LAUNCHER_BINARY
+        if args.launcher_lock is None:
+            print(f"no {LAUNCHER_LOCK.name}: packaging without {name}")
+        elif launcher_hash_key(args.platform) not in args.launcher_lock:
+            print(
+                f"no {launcher_hash_key(args.platform)} in {LAUNCHER_LOCK.name}: "
+                f"packaging without {LAUNCHER_BINARY}"
+            )
         return
     for option, path, (name, key) in zip(
-        ("--launcher-exe", "--launcher-licenses"),
-        (args.launcher_exe, args.launcher_licenses),
-        LAUNCHER_FILES,
+        (
+            "--launcher-exe" if args.platform == "windows" else "--launcher-binary",
+            "--launcher-licenses",
+        ),
+        (source, args.launcher_licenses),
+        launcher_files(args.platform),
     ):
         if not path.is_file():
             raise SystemExit(f"error: {option} is not a file: {path}")
@@ -755,9 +799,9 @@ def require_locked_hash(path, lock, name, key):
         )
 
 
-def check_launcher_entry(files, lock):
+def check_launcher_entry(files, lock, platform="windows"):
     """The manifest lists the launcher files exactly when pinned, with the locked hashes."""
-    for name, key in LAUNCHER_FILES:
+    for name, key in launcher_files(platform):
         entries = [entry for entry in files if entry["path"] == name]
         if lock is None:
             if entries:
@@ -853,6 +897,15 @@ def main():
             require_locked_hash(
                 stage / LAUNCHER_EXE, args.launcher_lock, LAUNCHER_EXE, "sha256"
             )
+    elif args.launcher_binary is not None:
+        shutil.copy2(args.launcher_binary, stage / LAUNCHER_BINARY)
+        (stage / LAUNCHER_BINARY).chmod(0o755)
+        require_locked_hash(
+            stage / LAUNCHER_BINARY,
+            args.launcher_lock,
+            LAUNCHER_BINARY,
+            launcher_hash_key(args.platform),
+        )
     shutil.copy2(REPO / "LICENSE", stage / "LICENSE.txt")
 
     licenses = stage / "licenses"
@@ -933,7 +986,13 @@ def main():
 
     write_json(stage / LAUNCHER_MANIFEST, LAUNCHER_PROFILE)
     files = release_files(stage)
-    check_launcher_entry(files, args.launcher_lock if online else None)
+    launcher_lock = None
+    if (
+        args.launcher_lock is not None
+        and launcher_hash_key(args.platform) in args.launcher_lock
+    ):
+        launcher_lock = args.launcher_lock
+    check_launcher_entry(files, launcher_lock, args.platform)
     manifest = {
         "schema": 1,
         "version": version,
@@ -955,8 +1014,15 @@ def main():
                     archive.write(path, relative)
     else:
         archive_path = args.out_dir / f"{name}.tar.gz"
+
+        def executable_filter(info):
+            relative = info.name.removeprefix(name + "/")
+            if relative in {binaries(args.platform)[0], LAUNCHER_BINARY}:
+                info.mode = 0o755
+            return info
+
         with tarfile.open(archive_path, "w:gz") as archive:
-            archive.add(stage, arcname=name)
+            archive.add(stage, arcname=name, filter=executable_filter)
 
     asset = {key: value for key, value in manifest.items() if key != "files"}
     asset["archive"] = {
