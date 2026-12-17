@@ -71,9 +71,13 @@ class RenderDocJournalJoinTests(unittest.TestCase):
             {"id": 4, "kind": "copy", "marker": "copy"},
             {"id": 5, "kind": "swap", "marker": "swap"},
         ]
-        with patch.dict(
-            os.environ,
-            {"RENDERDOC_EXPECTED_MARKERS_JSON": json.dumps({"events": events})},
+        with patch.object(
+            os,
+            "environ",
+            {
+                **os.environ,
+                "RENDERDOC_EXPECTED_MARKERS_JSON": json.dumps({"events": events}),
+            },
         ):
             selected = report._marker_input()
         self.assertEqual(
