@@ -3,7 +3,7 @@
 // admitting from parts prepared once per entry (AdmitLeanNativeDrawReplayRecipe, the idea of AdmitHitLean).
 //
 // Three paths run over the same hits in alternating blocks:
-//   today   draw = entry recipe; constant files (held copy when the words are equal, else a refresh from the shadow);
+//   today   copy the entry recipe and refresh its constant files from the shadow, then call
 //           TryAdmitNativeDrawReplayRecipe (validation, key, bindings, forecast, a move into the admission).
 //   lean    the same edit on the lean copy of the entry's recipe from prepared parts; admissions equal today's field by field.
 //   shared  lean over a source whose owned geometry and shader vectors were made shared payloads once; its admission
@@ -27,7 +27,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -87,12 +86,6 @@ std::vector<std::uint8_t> constantBytes(std::span<const std::uint8_t> shadow)
     std::vector<std::uint8_t> bytes(shadow.begin() + kConstantBegin, shadow.begin() + kConstantEnd);
     bytes.insert(bytes.end(), shadow.begin() + kPlaneBegin, shadow.begin() + kPlaneEnd);
     return bytes;
-}
-
-bool constantsEqual(const std::vector<std::uint8_t>& held, std::span<const std::uint8_t> shadow) noexcept
-{
-    return std::memcmp(held.data(), shadow.data() + kConstantBegin, kConstantEnd - kConstantBegin) == 0 &&
-           std::memcmp(held.data() + (kConstantEnd - kConstantBegin), shadow.data() + kPlaneBegin, kPlaneEnd - kPlaneBegin) == 0;
 }
 
 std::vector<std::uint8_t> randomShadow(std::uint32_t seed)
@@ -220,13 +213,12 @@ Collected collectUiHits(const Loaded& loaded, std::size_t warm)
     return out;
 }
 
-// One UI table entry as the bench holds it: the recipe without constant files, the files and words it was made from,
-// the parts prepared once, and the same recipe with its owned payloads shared.
+// The entry recipe omits the constant files. Prepare both its original
+// representation and a variant that shares the owned payloads.
 struct Entry
 {
     std::shared_ptr<const NativeDrawReplayRecipe>   source, shared;
     std::unique_ptr<const NativeDrawReplayPrepared> prepared, preparedShared;
-    std::vector<std::uint8_t>                       held, vertexFile, pixelFile;
     std::string                                     detail;
     Sizes                                           sizes;
 };
@@ -259,31 +251,27 @@ std::shared_ptr<const NativeDrawReplayRecipe> shareOwned(const NativeDrawReplayR
     return copy;
 }
 
-// Makes the entry as UiDrawFastTable::Finish does: the recipe refreshed from the recording shadow, its full-size
-// constant files kept apart, and the first admission the prepared parts come from. False with `why` when it cannot.
+// Use a synthetic recording shadow for each captured recipe. The first
+// admission supplies the prepared parts for the other two paths.
 bool makeEntry(const NativeDrawReplayRecipe& built, std::span<const std::uint8_t> recording, Entry& entry, std::string& why)
 {
     try
     {
         auto source = std::make_shared<NativeDrawReplayRecipe>(built);
         RefreshNativeRecipeConstants(recording, *source);
-        entry.vertexFile = std::move(source->vertexConstants);
-        entry.pixelFile  = std::move(source->pixelConstants);
-        source->vertexConstants.clear();
-        source->pixelConstants.clear();
-        if (entry.vertexFile.size() != kNativeConstantFileBytes || entry.pixelFile.size() != kNativeConstantFileBytes)
+        if (source->vertexConstants.size() != kNativeConstantFileBytes || source->pixelConstants.size() != kNativeConstantFileBytes)
         {
             why = "constant files are not full size";
             return false;
         }
-        entry.held         = constantBytes(recording);
+        std::vector<std::uint8_t>().swap(source->vertexConstants);
+        std::vector<std::uint8_t>().swap(source->pixelConstants);
         entry.detail       = kDetail;
         entry.sizes        = sizesOf(*source);
         const auto prepare = [&](const std::shared_ptr<const NativeDrawReplayRecipe>& from, std::unique_ptr<const NativeDrawReplayPrepared>& prepared) -> bool
         {
             NativeDrawReplayRecipe first = *from;
-            first.vertexConstants        = entry.vertexFile;
-            first.pixelConstants         = entry.pixelFile;
+            RefreshNativeRecipeConstants(recording, first);
             std::shared_ptr<const NativeDrawReplayAdmission> admission;
             std::string                                      error;
             if (!TryAdmitNativeDrawReplayRecipe(first, admission, error, false))
@@ -316,17 +304,8 @@ bool makeEntry(const NativeDrawReplayRecipe& built, std::span<const std::uint8_t
 bool admitToday(const Entry& entry, std::span<const std::uint8_t> shadow, std::shared_ptr<const NativeDrawReplayAdmission>& admission, std::string& detail, std::string& error)
 {
     NativeDrawReplayRecipe draw;
-    draw                 = *entry.source;
-    const bool unchanged = constantsEqual(entry.held, shadow);
-    if (unchanged)
-    {
-        draw.vertexConstants = TakeNativeConstantFile();
-        draw.pixelConstants  = TakeNativeConstantFile();
-        std::memcpy(draw.vertexConstants.data(), entry.vertexFile.data(), kNativeConstantFileBytes);
-        std::memcpy(draw.pixelConstants.data(), entry.pixelFile.data(), kNativeConstantFileBytes);
-    }
-    else
-        RefreshNativeRecipeConstants(shadow, draw);
+    draw = *entry.source;
+    RefreshNativeRecipeConstants(shadow, draw);
     detail = entry.detail;
     return TryAdmitNativeDrawReplayRecipe(draw, admission, error, false);
 }
@@ -334,18 +313,9 @@ bool admitToday(const Entry& entry, std::span<const std::uint8_t> shadow, std::s
 // The same edit, applied to the lean copy of the prepared source.
 bool admitLean(const Entry& entry, const NativeDrawReplayPrepared& prepared, std::span<const std::uint8_t> shadow, std::shared_ptr<const NativeDrawReplayAdmission>& admission, std::string& detail)
 {
-    const bool unchanged = constantsEqual(entry.held, shadow);
-    const auto edit      = [&](NativeDrawReplayRecipe& recipe)
+    const auto edit = [&](NativeDrawReplayRecipe& recipe)
     {
-        if (unchanged)
-        {
-            recipe.vertexConstants = TakeNativeConstantFile();
-            recipe.pixelConstants  = TakeNativeConstantFile();
-            std::memcpy(recipe.vertexConstants.data(), entry.vertexFile.data(), kNativeConstantFileBytes);
-            std::memcpy(recipe.pixelConstants.data(), entry.pixelFile.data(), kNativeConstantFileBytes);
-        }
-        else
-            RefreshNativeRecipeConstants(shadow, recipe);
+        RefreshNativeRecipeConstants(shadow, recipe);
     };
     detail = entry.detail;
     return AdmitLeanNativeDrawReplayRecipe(prepared, edit, admission);
@@ -360,9 +330,9 @@ enum class Path
 
 enum class Mode
 {
-    Changed, // every hit's constants differ from the entry's: a refresh from the shadow
+    Changed, // every hit's constants differ from the recording
     Mixed,   // 29 of 100 hits have the entry's constants (the share a live run reused), the rest differ
-    Equal,   // every hit has the entry's constants: the held files are copied
+    Equal,   // every hit has the recording's constants
 };
 
 const char* modeName(Mode mode)
@@ -498,7 +468,7 @@ TEST_CASE("ui_admit_bench", "[.][renderer-research][ui-admit-bench][timeout-900]
 
     const auto recording = randomShadow(0x51A7E001);
     const auto hit       = randomShadow(0x51A7E002);
-    REQUIRE(!constantsEqual(constantBytes(recording), hit));
+    REQUIRE(constantBytes(recording) != constantBytes(hit));
     const Shadows shadows{ recording, hit };
 
     std::ostringstream report;
