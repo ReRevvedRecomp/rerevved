@@ -260,6 +260,7 @@ uint32_t PatchLeaderThumbnailMovie(std::span<uint8_t> movie) noexcept;
 // so a custom portrait sits where the fallback one does. The guest asks for
 // LDR_Lrg_<text>.dds.
 uint32_t PatchLeaderPortraitMovie(std::span<uint8_t> movie) noexcept;
+uint32_t PatchLobbyPortraitMovie(std::span<uint8_t> movie) noexcept;
 
 // Random keeps 17 until the selection movie is patched.
 void UseSelectionMovieCopy(PPCRegister& movieName);

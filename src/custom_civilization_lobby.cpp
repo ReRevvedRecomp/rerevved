@@ -28,7 +28,7 @@ uint32_t PatchStagingMovie(std::span<uint8_t> bytes)
 {
     // Both the retail and expanded lobby can be the first movie loaded.
     // A second pass over the same bytes must preserve the successful patch.
-    const auto changed = custom_civilization_probe::PatchLeaderPortraitMovie(bytes);
+    const auto changed = custom_civilization_probe::PatchLobbyPortraitMovie(bytes);
     if (changed != 0)
         SetStagingMoviePatched(true);
     return changed;
