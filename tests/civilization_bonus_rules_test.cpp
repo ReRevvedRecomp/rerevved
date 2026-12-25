@@ -35,7 +35,7 @@ using rex::system::ModScriptPublishResult;
 using rex::system::ModScriptStage;
 using rex::system::ModScriptValue;
 
-const std::filesystem::path kCanada = std::filesystem::path(REREVVED_CUSTOM_CIVILIZATIONS_DIR) / "canada";
+const std::filesystem::path kCanada = std::filesystem::path(REREVVED_BUNDLED_MODS_DIR) / "canada";
 
 const std::vector<std::string> kKinds = {
     "civilization_starting_building",
@@ -47,6 +47,8 @@ const std::vector<std::string> kKinds = {
 
 ModScriptValue shippedRules()
 {
+    if (!std::filesystem::is_directory(kCanada.parent_path()))
+        SKIP("Assemble the bundled mods before checking Canada");
     auto result = rex::system::RunModScriptFile(kCanada, "rules.lua");
     UNSCOPED_INFO(result.error.message);
     REQUIRE(result.ok);
@@ -195,8 +197,9 @@ const std::array<KindCase, 5>& kindCases()
 TEST_CASE("civilization_bonus_shipped_package_manifest", "[ctest][civilization-bonus-rules]")
 {
     const auto host    = rerevved::CreateModScriptRulesHost();
-    const auto catalog = rex::system::DiscoverModCatalog(std::filesystem::path(REREVVED_CUSTOM_CIVILIZATIONS_DIR), "1.0.0", rex::system::kModPluginAbiVersion, host->contracts());
-    REQUIRE(catalog.packages.size() == 1);
+    const auto catalog = rex::system::DiscoverModCatalog(std::filesystem::path(REREVVED_BUNDLED_MODS_DIR), "1.0.0", rex::system::kModPluginAbiVersion, host->contracts());
+    if (!std::filesystem::is_directory(kCanada.parent_path()))
+        SKIP("Assemble the bundled mods before checking Canada");
     const auto* package = catalog.Find("canada");
     REQUIRE(package);
     for (const auto& diagnostic : package->diagnostics)

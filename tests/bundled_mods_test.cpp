@@ -51,8 +51,9 @@ struct ExpectedMod
 };
 
 // scripts/package.py BUNDLED_MODS in catalog order, sorted by folder name.
-const std::array<ExpectedMod, 13> expectedMods = { {
+const std::array<ExpectedMod, 14> expectedMods = { {
     { "air-upgrades", { "naval_air_rank", "naval_air_upgrade" }, 7 },
+    { "canada", { "civilization_starting_building", "civilization_terrain_yield", "civilization_building_cost", "civilization_unit_scalar", "civilization_technology" }, 5 },
     { "cataphracts-defense", { "unique_unit_scalar", "nation_select_text" }, 2 },
     { "chinese-archer-attack", { "era_unit_ability", "nation_select_text" }, 2 },
     { "chinese-library-gold", { "building_yield" }, 1 },
@@ -173,7 +174,7 @@ TEST_CASE("bundled_mods", "[ctest][bundled-mods]")
         UNSCOPED_INFO("package diagnostics: " << diagnosticText(package->diagnostics));
         REQUIRE((package->status == ModPackageStatus::kReady && package->diagnostics.empty()));
         UNSCOPED_INFO("manifest payload");
-        REQUIRE((package->payload_kind == ModPayloadKind::kLua && package->entry == "main.lua" &&
+        REQUIRE((package->payload_kind == ModPayloadKind::kLua && package->entry == (expected.id == "canada" ? "rules.lua" : "main.lua") &&
                  package->api == "rerevved.rules" && package->api_version == 1));
         UNSCOPED_INFO("required domains in manifest order");
         REQUIRE(package->required_domains == expected.domains);

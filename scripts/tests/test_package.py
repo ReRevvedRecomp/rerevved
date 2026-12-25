@@ -74,19 +74,29 @@ NORMAL_FILES = (
 def write_mods(root, kind="lua"):
     """Write the bundled Lua packages as scripts/assemble_mods.py produces them."""
     for package_id in BUNDLED_MODS:
-        package = root / package_id
-        package.mkdir(parents=True)
-        (package / "mod.toml").write_text(
+        folder = root / package_id
+        folder.mkdir(parents=True)
+        entry = "rules.lua" if package_id == "canada" else "main.lua"
+        content = ""
+        if package_id == "canada":
+            content = (
+                '[content]\nkind = "civilization"\ndefinition = "civilization.toml"\n'
+            )
+            for name in package.mod_files(package_id):
+                path = folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+        (folder / "mod.toml").write_text(
             "manifest_version = 2\n\n[mod]\n"
             f'id = "{package_id}"\nname = "{package_id}"\nversion = "1.0"\n\n'
-            f'[payload]\nkind = "{kind}"\nentry = "main.lua"\n'
-            'api = "rerevved.rules"\napi_version = 1\n',
+            f'[payload]\nkind = "{kind}"\nentry = "{entry}"\n'
+            'api = "rerevved.rules"\napi_version = 1\n' + content,
             encoding="ascii",
         )
-        (package / "main.lua").write_text("return {}\n", encoding="ascii")
+        (folder / entry).write_text("return {}\n", encoding="ascii")
         if package_id in MODS_WITH_ASSETS:
-            (package / "content").mkdir()
-            (package / "content" / "dlc.fpk").write_bytes(b"fpk")
+            (folder / "content").mkdir()
+            (folder / "content" / "dlc.fpk").write_bytes(b"fpk")
     return root
 
 
@@ -844,7 +854,11 @@ class PackageTests(unittest.TestCase):
 
     def test_bundled_mods_are_validated(self):
         with_assets = MODS_WITH_ASSETS[0]
-        first = next(mod for mod in BUNDLED_MODS if mod not in MODS_WITH_ASSETS)
+        first = next(
+            mod
+            for mod in BUNDLED_MODS
+            if "main.lua" in package.mod_files(mod) and mod not in MODS_WITH_ASSETS
+        )
         exact = "must contain exactly the bundled mods"
         unexpected = "unexpected entry in bundled mod"
         cases = {
@@ -870,6 +884,10 @@ class PackageTests(unittest.TestCase):
             "bytecode": (
                 lambda mods: (mods / first / "main.lua").write_bytes(b"\x1bLuaU"),
                 "main.lua is not text",
+            ),
+            "missing-voice": (
+                lambda mods: (mods / "canada/voice/can92vox600.mp3").unlink(),
+                "lacks voice/can92vox600.mp3",
             ),
             "no-script": (
                 lambda mods: (mods / first / "main.lua").unlink(),
@@ -1339,6 +1357,36 @@ WINDOWS_INVENTORY = (
     "mods/air-upgrades/content/dlc.fpk",
     "mods/air-upgrades/main.lua",
     "mods/air-upgrades/mod.toml",
+    "mods/canada/achievement_win.dds",
+    "mods/canada/civilization.toml",
+    "mods/canada/content/dlc.fpk",
+    "mods/canada/icon.dds",
+    "mods/canada/leader.dds",
+    "mods/canada/leader_large.dds",
+    "mods/canada/mod.toml",
+    "mods/canada/music.mp3",
+    "mods/canada/music_short.mp3",
+    "mods/canada/rules.lua",
+    "mods/canada/voice/can92vox1.mp3",
+    "mods/canada/voice/can92vox10.mp3",
+    "mods/canada/voice/can92vox100.mp3",
+    "mods/canada/voice/can92vox1000.mp3",
+    "mods/canada/voice/can92vox1010.mp3",
+    "mods/canada/voice/can92vox1100.mp3",
+    "mods/canada/voice/can92vox1110.mp3",
+    "mods/canada/voice/can92vox120.mp3",
+    "mods/canada/voice/can92vox1200.mp3",
+    "mods/canada/voice/can92vox1220.mp3",
+    "mods/canada/voice/can92vox20.mp3",
+    "mods/canada/voice/can92vox500.mp3",
+    "mods/canada/voice/can92vox510.mp3",
+    "mods/canada/voice/can92vox600.mp3",
+    "mods/canada/voice/can92vox700.mp3",
+    "mods/canada/voice/can92vox710.mp3",
+    "mods/canada/voice/can92vox800.mp3",
+    "mods/canada/voice/can92vox810.mp3",
+    "mods/canada/voice/can92vox900.mp3",
+    "mods/canada/voice/can92vox910.mp3",
     "mods/cataphracts-defense/main.lua",
     "mods/cataphracts-defense/mod.toml",
     "mods/chinese-archer-attack/main.lua",
