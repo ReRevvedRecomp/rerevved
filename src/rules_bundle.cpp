@@ -1,5 +1,6 @@
 #include "rules_bundle.h"
 #include "building_effect_rules_registry.h"
+#include "custom_civilization_probe.h"
 #include "nation_select_text_registry.h"
 #include "terrain_yield_rules_registry.h"
 #include "unique_era_abilities_registry.h"
@@ -11,7 +12,9 @@
 #include "wonder_effect_rules_registry.h"
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <new>
+#include <span>
 #include <tuple>
 #include <type_traits>
 
@@ -249,6 +252,17 @@ struct Registry<building_veteran::Rule>
     static constexpr auto    commit        = building_veteran::CommitCandidate;
 };
 
+template <>
+struct Registry<civilization_bonus::Rule>
+{
+    static constexpr Domain  domain        = Domain::CivilizationBonusRule;
+    static constexpr int32_t internalError = civilization_bonus::kInternalError;
+    static constexpr auto    normalize     = civilization_bonus::NormalizeRequest;
+    static constexpr auto    lock          = civilization_bonus::AcquirePublicationLock;
+    static constexpr auto    build         = civilization_bonus::BuildCandidate;
+    static constexpr auto    commit        = civilization_bonus::CommitCandidate;
+};
+
 template <typename T>
 struct Stage
 {
@@ -407,6 +421,48 @@ bool containsToken(const Token (&table)[N], std::string_view value) noexcept
     return mapToken(value, table, mapped);
 }
 
+namespace probe                     = custom_civilization_probe;
+constexpr Token bonusEras[]         = { { "ancient", probe::kEraAncient }, { "medieval", probe::kEraMedieval }, { "industrial", probe::kEraIndustrial }, { "modern", probe::kEraModern } };
+constexpr Token bonusBuildings[]    = { { "temple", probe::kBuildingTemple }, { "market", probe::kBuildingMarket } };
+constexpr Token bonusTerrains[]     = { { "plains", probe::kTerrainPlains }, { "forest", probe::kTerrainForest } };
+constexpr Token bonusComponents[]   = { { "production", civilization_bonus::kComponentProduction }, { "food", civilization_bonus::kComponentFood } };
+constexpr Token bonusOperations[]   = { { "add", civilization_bonus::kOperationAdd } };
+constexpr Token bonusUnits[]        = { { "riflemen", probe::kUnitRiflemen } };
+constexpr Token bonusProperties[]   = { { "defense", civilization_bonus::kPropertyDefense }, { "attack", civilization_bonus::kPropertyAttack } };
+constexpr Token bonusTechnologies[] = { { "railroad", probe::kTechnologyRailroad } };
+
+static_assert(civilization_bonus::kComponentFood == TERRAIN_YIELD_FOOD);
+static_assert(civilization_bonus::kComponentProduction == TERRAIN_YIELD_PRODUCTION);
+static_assert(civilization_bonus::kOperationAdd == TERRAIN_YIELD_ADD);
+
+constexpr std::string_view bonusKinds[] = { "civilization_starting_building", "civilization_terrain_yield", "civilization_building_cost", "civilization_unit_scalar", "civilization_technology" };
+
+bool isBonusKind(std::string_view kind) noexcept
+{
+    return std::find(std::begin(bonusKinds), std::end(bonusKinds), kind) != std::end(bonusKinds);
+}
+
+std::span<const Token> bonusTokens(std::string_view field) noexcept
+{
+    if (field == "unlock_era")
+        return bonusEras;
+    if (field == "building")
+        return bonusBuildings;
+    if (field == "terrain")
+        return bonusTerrains;
+    if (field == "component")
+        return bonusComponents;
+    if (field == "operation")
+        return bonusOperations;
+    if (field == "unit")
+        return bonusUnits;
+    if (field == "property")
+        return bonusProperties;
+    if (field == "technology")
+        return bonusTechnologies;
+    return {};
+}
+
 struct ParameterMapping
 {
     std::string_view                     kind;
@@ -478,8 +534,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, naval attacks, shore attacks, unit stealth, then naval and air rank, then naval and air upgrades, then unit bodies, then building veteran.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<shore_ship_attack::Rule>, Stage<unit_stealth::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, shore attacks, unit stealth, then naval and air rank, then naval and air upgrades, then unit bodies, building veteran, and civilization bonuses.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<shore_ship_attack::Rule>, Stage<unit_stealth::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>, Stage<civilization_bonus::Rule>> stages;
 
     bool committed = false;
 
@@ -756,6 +812,62 @@ int32_t BuildBuildingVeteranRule(RuleIdentity ids, std::string_view building, st
     return building_veteran::NormalizeRequest(&rule, out);
 }
 
+int32_t BuildCivilizationBonusRule(RuleIdentity ids, std::string_view kind, BonusSelectors selectors, int32_t value, civilization_bonus::Rule& out) noexcept
+{
+    using civilization_bonus::Kind;
+    civilization_bonus::Rule rule{};
+    const auto               empty = [](auto... fields)
+    {
+        return (fields.empty() && ...);
+    };
+    bool valid = initialize(ids, rule) && civilization_bonus::IsPackageId(selectors.civilization) &&
+                 copyString(selectors.civilization, rule.civilization);
+    if (valid && kind == bonusKinds[0])
+    {
+        rule.kind = Kind::StartingBuilding;
+        valid     = value == 0 && empty(selectors.unlockEra, selectors.terrain, selectors.component, selectors.operation, selectors.unit, selectors.property, selectors.technology) &&
+                    mapToken(selectors.building, bonusBuildings, rule.target);
+    }
+    else if (valid && kind == bonusKinds[1])
+    {
+        rule.kind  = Kind::TerrainYield;
+        rule.value = value;
+        valid      = empty(selectors.building, selectors.unit, selectors.property, selectors.technology) &&
+                     mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.terrain, bonusTerrains, rule.target) &&
+                     mapToken(selectors.component, bonusComponents, rule.attribute) && mapToken(selectors.operation, bonusOperations, rule.operation);
+    }
+    else if (valid && kind == bonusKinds[2])
+    {
+        rule.kind  = Kind::BuildingCost;
+        rule.value = value;
+        valid      = empty(selectors.terrain, selectors.component, selectors.operation, selectors.unit, selectors.property, selectors.technology) &&
+                     mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.building, bonusBuildings, rule.target);
+    }
+    else if (valid && kind == bonusKinds[3])
+    {
+        rule.kind  = Kind::UnitScalar;
+        rule.value = value;
+        valid      = empty(selectors.building, selectors.terrain, selectors.component, selectors.technology) &&
+                     mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.unit, bonusUnits, rule.target) &&
+                     mapToken(selectors.property, bonusProperties, rule.attribute) && mapToken(selectors.operation, bonusOperations, rule.operation);
+    }
+    else if (valid && kind == bonusKinds[4])
+    {
+        rule.kind = Kind::Technology;
+        valid     = value == 0 && empty(selectors.building, selectors.terrain, selectors.component, selectors.operation, selectors.unit, selectors.property) &&
+                    mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.technology, bonusTechnologies, rule.target);
+    }
+    else
+    {
+        valid = false;
+    }
+    if (!valid)
+    {
+        return civilization_bonus::kInvalidArgument;
+    }
+    return civilization_bonus::NormalizeRequest(&rule, out);
+}
+
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept
 {
     if (kind == "building_veteran")
@@ -783,6 +895,16 @@ bool IsContractToken(std::string_view kind, std::string_view field, std::string_
         if (field == "effect")
             return containsToken(upgradeEffects, value);
         return field == "against" && containsToken(upgradeTargets, value);
+    }
+    if (isBonusKind(kind))
+    {
+        if (field == "civilization")
+            return civilization_bonus::IsPackageId(value);
+        const auto tokens = bonusTokens(field);
+        return std::any_of(tokens.begin(), tokens.end(), [&](const Token& token)
+                           {
+                               return token.name == value;
+                           });
     }
     bool parameterField = false;
     for (const auto& mapping : parameterMappings)
@@ -913,6 +1035,11 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             list(upgradeEffects);
         else if (field == "against")
             list(upgradeTargets);
+    }
+    if (isBonusKind(kind))
+    {
+        for (const auto& token : bonusTokens(field))
+            append(token.name);
         return values;
     }
     for (const auto& mapping : parameterMappings)

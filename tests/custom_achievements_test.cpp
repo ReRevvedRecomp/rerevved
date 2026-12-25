@@ -641,7 +641,7 @@ TEST_CASE("custom_achievement_barbarian_defeats_continue_after_reload", "[ctest]
     CHECK(store.recordDefeat() == achievements::AwardResult::Unlocked);
 }
 
-TEST_CASE("custom_achievement_metadata_of_all_thirty_two", "[ctest][custom-achievements]")
+TEST_CASE("custom_achievement_metadata_of_all_thirty_three", "[ctest][custom-achievements]")
 {
     struct Row
     {
@@ -684,6 +684,7 @@ TEST_CASE("custom_achievement_metadata_of_all_thirty_two", "[ctest][custom-achie
         { 0x1001E, "The Bay Harbor Butcher", 50, 24 },
         { 0x1001F, "Morte Eterna", 50, 35 },
         { 0x10020, "Eternal War", 30, 13 },
+        { 0x10021, "We the North", 15, 21 },
     };
     const auto all = achievements::AllAchievements();
     REQUIRE(all.size() == std::size(rows));
@@ -695,21 +696,103 @@ TEST_CASE("custom_achievement_metadata_of_all_thirty_two", "[ctest][custom-achie
         CHECK(all[i].label == rows[i].label);
         CHECK(all[i].gamerscore == rows[i].score);
         CHECK(all[i].image_id == rows[i].image);
-        CHECK(all[i].unachieved_description == all[i].description);
+        if (all[i].id == achievements::kWeTheNorthId)
+        {
+            CHECK(all[i].unachieved_description == "Win as a Canadian civilization.");
+        }
+        else
+        {
+            CHECK(all[i].unachieved_description == all[i].description);
+        }
         CHECK_FALSE(all[i].description.empty());
         CHECK(all[i].flags == 0);
-        CHECK(all[i].icon_path.starts_with("fpk:"));
+        CHECK((all[i].icon_path.starts_with("fpk:") || all[i].icon_path.starts_with("civ:")));
         CHECK(std::string_view(achievements::AchievementName(rows[i].id)) == rows[i].label);
         total += all[i].gamerscore;
     }
-    CHECK(total == 1645);
+    CHECK(total == 1660);
     CHECK(all[3].icon_path == "fpk:pedia.FPK/gov_fundamentalism.dds");
+    CHECK(all.back().description == "You have won as a Canadian civilization!");
+    CHECK(all.back().icon_path == "civ:canada/achievement_win.dds");
     CHECK(std::string_view(achievements::AchievementName(0x1FFFF)) == "unknown");
     CHECK(achievements::ConcentratedPowerOfWill().label == all[0].label);
     CHECK(achievements::OneToRule().label == all[1].label);
     CHECK(achievements::TheirRageIsWithinYourControl().label == all[2].label);
     CHECK(all[8].description == "Win a Technology Victory on or before 100 BC.");
     CHECK(all[13].description == "Win a Game of the Week on Week 36428.");
+}
+
+TEST_CASE("custom_achievement_we_the_north_requires_a_human_canada_win", "[ctest][custom-achievements]")
+{
+    auto context                = tracked();
+    context.humanPlayer         = true;
+    context.civilizationPackage = "canada";
+    CHECK_FALSE(achievements::QualifiesWeTheNorth(context));
+    context.civilizationWinAchievement = true;
+    CHECK(achievements::QualifiesWeTheNorth(context));
+
+    context.humanPlayer = false;
+    CHECK_FALSE(achievements::QualifiesWeTheNorth(context));
+    context.humanPlayer         = true;
+    context.civilizationPackage = "canada-alt";
+    CHECK_FALSE(achievements::QualifiesWeTheNorth(context));
+    context.civilizationPackage = "canada";
+    context.networkGame         = true;
+    CHECK_FALSE(achievements::QualifiesWeTheNorth(context));
+    context.networkGame = false;
+
+    const auto info = achievements::WeTheNorth();
+    CHECK(info.id == achievements::kWeTheNorthId);
+    CHECK(info.label == "We the North");
+    CHECK(info.description == "You have won as a Canadian civilization!");
+    CHECK(info.unachieved_description == "Win as a Canadian civilization.");
+    CHECK(info.gamerscore == 15);
+    CHECK(info.icon_path == "civ:canada/achievement_win.dds");
+
+    auto absent = context;
+    absent.civilizationPackage.clear();
+    const auto absentDecisions = achievements::AwardVictory(
+        absent,
+        [](uint32_t)
+        {
+            return false;
+        },
+        [](uint32_t)
+        {
+            return true;
+        });
+    REQUIRE(absentDecisions.size() == 27);
+    CHECK_FALSE(absentDecisions.back().qualifies);
+    CHECK(absentDecisions.back().result == achievements::AwardResult::NotQualified);
+
+    rex::system::AchievementManager manager;
+    for (const auto& achievement : achievements::AllAchievements())
+        REQUIRE(manager.RegisterAchievement(achievement));
+    const auto award = [&manager, &context]
+    {
+        return achievements::AwardVictory(
+            context,
+            [&manager](uint32_t id)
+            {
+                return manager.IsUnlocked(id);
+            },
+            [&manager](uint32_t id)
+            {
+                return manager.UnlockAchievement(id, rex::system::AchievementNotification::kShow) ==
+                       rex::system::AchievementUnlockResult::kUnlocked;
+            });
+    };
+    const auto first = award();
+    REQUIRE(first.size() == 27);
+    CHECK(first.back().id == achievements::kWeTheNorthId);
+    CHECK(first.back().qualifies);
+    CHECK(first.back().result == achievements::AwardResult::Unlocked);
+    CHECK(manager.IsUnlocked(achievements::kWeTheNorthId));
+    context.civilizationPackage.clear();
+    context.civilizationWinAchievement = false;
+    const auto second                  = award();
+    CHECK(second.back().result == achievements::AwardResult::NotQualified);
+    CHECK(manager.IsUnlocked(achievements::kWeTheNorthId));
 }
 
 TEST_CASE("custom_achievement_handicap_tiers", "[ctest][custom-achievements]")
@@ -1279,7 +1362,7 @@ TEST_CASE("custom_achievement_victory_evaluates_every_predicate", "[ctest][custo
             });
     };
     const auto first = award();
-    CHECK(first.size() == 26);
+    CHECK(first.size() == 27);
     CHECK(unlocked == expected);
     CHECK(unlockCalls == static_cast<int>(expected.size()));
     uint32_t previous = 0;

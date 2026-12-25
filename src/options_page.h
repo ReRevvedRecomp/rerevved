@@ -129,8 +129,8 @@ private:
     bool   stepTab(int direction);
     void   selectTab(size_t tab);
     void   releaseWheel();
-    // Section 0 is Gameplay (the mod packages), 1 is Visuals (the asset packs); the Maps tab has one list.
-    static constexpr size_t           kModsSections = 2;
+    // Mods sections are Civilizations, Units, Gameplay and Visuals; the Maps tab has one list.
+    static constexpr size_t           kModsSections = 4;
     mods_list::Model&                 sectionModel(size_t section);
     const mods_list::Model&           sectionModel(size_t section) const;
     size_t                            focusedSection() const;
@@ -173,6 +173,7 @@ private:
     void                       refreshMaps();
     void                       rescanMaps();
     void                       refreshSection(size_t section);
+    std::vector<std::string>   stagedContentOrder() const;
     std::string                modsTabText(title_text::Id packages, title_text::Id assets, title_text::Id maps) const;
     std::filesystem::path      mapsProfileRoot() const;
     void                       activateMod();
@@ -225,6 +226,10 @@ private:
     mods_list::Model                 mods_;
     mods_list::Model                 assets_;
     mods_list::Model                 maps_;
+    mods_list::Model                 civilizations_;
+    mods_list::Model                 units_;
+    uint64_t                         civilizationsValidatedRevision_ = ~uint64_t{ 0 };
+    uint64_t                         unitsValidatedRevision_         = ~uint64_t{ 0 };
     rex::system::AssetOverlayCatalog mapsCatalog_;
     int                              mapsFrame_             = -1;
     uint64_t                         mapsValidatedRevision_ = ~uint64_t{ 0 };

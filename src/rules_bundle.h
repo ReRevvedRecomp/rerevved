@@ -2,6 +2,7 @@
 
 #include "building_veteran_rules.h"
 #include "city_founding_unit_rules.h"
+#include "civilization_bonus_rules.h"
 #include "crossbow_archer_unit.h"
 #include "naval_air_rank_rules.h"
 #include "naval_air_upgrade_rules.h"
@@ -33,7 +34,7 @@
 namespace rerevved::rules_bundle
 {
 
-using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule, naval_city_attack::Rule, shore_ship_attack::Rule, unit_stealth::Rule, naval_air_rank::Rule, naval_air_upgrade::Rule, unit_body_names::Rule, crossbow_archer_unit::Rule, building_veteran::Rule>;
+using NativeRequest = std::variant<TerrainYieldRule, UnitCombatRule, UniqueUnitScalarRule, UnitMovementRule, UnitEffectRule, UnitProductionCostRule, EraAbilityReplacement, NationSelectTextRule, BuildingEffectRuleV2, WonderEffectRuleV2, city_founding_unit::Rule, naval_city_attack::Rule, shore_ship_attack::Rule, unit_stealth::Rule, naval_air_rank::Rule, naval_air_upgrade::Rule, unit_body_names::Rule, crossbow_archer_unit::Rule, building_veteran::Rule, civilization_bonus::Rule>;
 
 struct IndexedRequest
 {
@@ -65,7 +66,8 @@ enum class Domain
     NavalAirUpgradeRule,
     UnitBodyRule,
     CrossbowArcherUnitRule,
-    BuildingVeteranRule
+    BuildingVeteranRule,
+    CivilizationBonusRule
 };
 
 struct PublishResult
@@ -135,6 +137,19 @@ struct UpgradeFields
     int32_t          amount;
 };
 
+struct BonusSelectors
+{
+    std::string_view civilization;
+    std::string_view unlockEra;
+    std::string_view building;
+    std::string_view terrain;
+    std::string_view component;
+    std::string_view operation;
+    std::string_view unit;
+    std::string_view property;
+    std::string_view technology;
+};
+
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept;
 
 struct RuleParameter
@@ -167,5 +182,7 @@ int32_t BuildNavalAirUpgradeRule(RuleIdentity ids, const UpgradeFields& fields, 
 int32_t BuildUnitBodyRule(RuleIdentity ids, std::string_view identity, std::string_view body, unit_body_names::Rule& out) noexcept;
 int32_t BuildCrossbowArcherUnitRule(RuleIdentity ids, int32_t attack, int32_t defense, int32_t production, std::string_view body, crossbow_archer_unit::Rule& out) noexcept;
 int32_t BuildBuildingVeteranRule(RuleIdentity ids, std::string_view building, std::string_view unitClass, building_veteran::Rule& out) noexcept;
+// `value` is zero for kinds that have neither a value nor a percentage delta.
+int32_t BuildCivilizationBonusRule(RuleIdentity ids, std::string_view kind, BonusSelectors selectors, int32_t value, civilization_bonus::Rule& out) noexcept;
 
 } // namespace rerevved::rules_bundle

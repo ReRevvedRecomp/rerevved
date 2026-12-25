@@ -25,6 +25,9 @@ private:
 // The host's countdown needs every player ready, so a refused press keeps that game from starting.
 std::optional<host_settings::LobbyWarning> ReadyRefusal(const rex::session_data::Status& status, LocalProvider local);
 
+// `post` only announces a refusal; its failure never lifts it.
+bool RefuseReady(const rex::session_data::Status& status, LocalProvider local, Poster post);
+
 // The SDK's session data has no arrival callback, so a background poll watches it.
 void Start();
 void Stop();

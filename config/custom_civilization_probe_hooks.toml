@@ -1,0 +1,513 @@
+# Probe hooks for a single local human or an AI player as a custom civilization,
+# ID 17 to 19. Every hook but the name table counts leaves registers and memory
+# alone unless a definition is loaded or a custom ID was already assigned.
+
+# Name table loader capacities in sub_82CFD210. r5 = record count: 257 to 320,
+# then 17 to 20 twice, then the unit name table, 8 records per civilization,
+# 128 to 160.
+[[midasm_hook]]
+address = 0x82CFD2B8
+name = "CivProbeNameCount82CFD2B8"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x82CFD33C
+name = "CivProbeNameCount82CFD33C"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x82CFD368
+name = "CivProbeNameCount82CFD368"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x82CFD310
+name = "CivProbeUnitNameCount"
+registers = ["r5"]
+
+# sub_82D217C8, before displaced li r29,0: the human civilizations are chosen
+# and the AI loop starts here.
+[[midasm_hook]]
+address = 0x82D22CA4
+name = "CivLobbySetup"
+
+# sub_82D217C8, AI civilization draw. r9 = candidate for player r29, r10 =
+# generator state just drawn.
+[[midasm_hook]]
+address = 0x82D22EC8
+name = "CivProbeAssignAi"
+registers = ["r29", "r9", "r10"]
+
+# Alias IDs 17 to 19 to the English row at each direct read of a 16-row table.
+# The era table sites read rows of their own in guest memory instead.
+
+# Table 0x82F773E8, 2-byte rows, register = civilization * 2. Sites in
+# sub_82DBACE0, sub_82E1BA58, sub_82E1C640, sub_82E22588, sub_82E22788,
+# sub_82E227A8 and sub_82E24908.
+[[midasm_hook]]
+address = 0x82DBAD60
+name = "CivProbeAlias82DBAD60"
+registers = ["r22"]
+
+[[midasm_hook]]
+address = 0x82DBB144
+name = "CivProbeAlias82DBB144"
+registers = ["r22"]
+
+[[midasm_hook]]
+address = 0x82E1BC20
+name = "CivProbeAlias82E1BC20"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x82E1C694
+name = "CivProbeAlias82E1C694"
+registers = ["r9"]
+
+[[midasm_hook]]
+address = 0x82E225C4
+name = "CivProbeAlias82E225C4"
+registers = ["r9"]
+
+[[midasm_hook]]
+address = 0x82E22798
+name = "CivProbeAlias82E22798"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x82E2284C
+name = "CivProbeAlias82E2284C"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x82E24BAC
+name = "CivProbeAlias82E24BAC"
+registers = ["r4"]
+
+# Tables 0x82F792F0, 0x82F7A348 and 0x82F7A3D0 have 4-byte rows; the register is
+# civilization * 4. Sites in sub_82D581C0, sub_82D95A30, sub_82DBACE0 and
+# sub_82DA1B60.
+[[midasm_hook]]
+address = 0x82D5A1F0
+name = "CivProbeAlias82D5A1F0"
+registers = ["r11"]
+
+[[midasm_hook]]
+address = 0x82D5A2D4
+name = "CivProbeAlias82D5A2D4"
+registers = ["r11"]
+
+[[midasm_hook]]
+address = 0x82D5A3E0
+name = "CivProbeAlias82D5A3E0"
+registers = ["r9"]
+
+[[midasm_hook]]
+address = 0x82D95BAC
+name = "CivProbeAlias82D95BAC"
+registers = ["r8"]
+
+[[midasm_hook]]
+address = 0x82DBAFD4
+name = "CivProbeAlias82DBAFD4"
+registers = ["r7"]
+
+[[midasm_hook]]
+address = 0x82DBB098
+name = "CivProbeAlias82DBB098"
+registers = ["r8"]
+
+[[midasm_hook]]
+address = 0x82DBB1C0
+name = "CivProbeAlias82DBB1C0"
+registers = ["r6"]
+
+[[midasm_hook]]
+address = 0x82DA1BC4
+name = "CivProbeAlias82DA1BC4"
+registers = ["r10"]
+
+# Era table 0x82F6F950 has 16-byte rows. The register is a cell byte offset,
+# except civilization * 16 at 0x82DAB6D4, 0x82DE93B8 to 0x82DE96B4 and
+# 0x82E14AA4. Sites in sub_82CC75B8, sub_82CF0CB0, sub_82D1EAB0, sub_82D72DD0,
+# sub_82DAB548, sub_82DE1A78, sub_82DE1E48, sub_82DE9200 and sub_82E14A28.
+[[midasm_hook]]
+address = 0x82CC824C
+name = "CivProbeAlias82CC824C"
+registers = ["r6"]
+
+[[midasm_hook]]
+address = 0x82CC8320
+name = "CivProbeAlias82CC8320"
+registers = ["r7"]
+
+[[midasm_hook]]
+address = 0x82CC8398
+name = "CivProbeAlias82CC8398"
+registers = ["r7"]
+
+[[midasm_hook]]
+address = 0x82CC8428
+name = "CivProbeAlias82CC8428"
+registers = ["r8"]
+
+[[midasm_hook]]
+address = 0x82CC8480
+name = "CivProbeAlias82CC8480"
+registers = ["r7"]
+
+[[midasm_hook]]
+address = 0x82CF0CF8
+name = "CivProbeAlias82CF0CF8"
+registers = ["r9"]
+
+[[midasm_hook]]
+address = 0x82CF0D68
+name = "CivProbeAlias82CF0D68"
+registers = ["r4"]
+
+[[midasm_hook]]
+address = 0x82D21448
+name = "CivProbeAlias82D21448"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x82D73110
+name = "CivProbeAlias82D73110"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x82DAB6D4
+name = "CivProbeAlias82DAB6D4"
+registers = ["r11"]
+
+[[midasm_hook]]
+address = 0x82DE1CD8
+name = "CivProbeAlias82DE1CD8"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x82DE227C
+name = "CivProbeAlias82DE227C"
+registers = ["r8"]
+
+[[midasm_hook]]
+address = 0x82DE93B8
+name = "CivProbeAlias82DE93B8"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x82DE93FC
+name = "CivProbeAlias82DE93FC"
+registers = ["r6"]
+
+[[midasm_hook]]
+address = 0x82DE9440
+name = "CivProbeAlias82DE9440"
+registers = ["r9"]
+
+[[midasm_hook]]
+address = 0x82DE9470
+name = "CivProbeAlias82DE9470"
+registers = ["r5"]
+
+[[midasm_hook]]
+address = 0x82DE9540
+name = "CivProbeAlias82DE9540"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x82DE9584
+name = "CivProbeAlias82DE9584"
+registers = ["r6"]
+
+[[midasm_hook]]
+address = 0x82DE95B4
+name = "CivProbeAlias82DE95B4"
+registers = ["r11"]
+
+[[midasm_hook]]
+address = 0x82DE9684
+name = "CivProbeAlias82DE9684"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x82DE96B4
+name = "CivProbeAlias82DE96B4"
+registers = ["r6"]
+
+[[midasm_hook]]
+address = 0x82E14AA4
+name = "CivProbeAlias82E14AA4"
+registers = ["r11"]
+
+# sub_82D7FE40, settler model name switch. r11 = civilization.
+[[midasm_hook]]
+address = 0x82D7FF00
+name = "CivProbeAlias82D7FF00"
+registers = ["r11"]
+
+# Art stand-ins: IDs 17 to 19 are shown as the American civilization (7).
+
+# sub_82DF4808, diplomacy panel. r5 = civilization.
+[[midasm_hook]]
+address = 0x82DF49E8
+name = "CivProbeDiplomacyPanel"
+registers = ["r5"]
+
+# sub_82E87B28, resource load by name. r30 = the copied name.
+[[midasm_hook]]
+address = 0x82E87B3C
+name = "CivProbeRedirectPortrait"
+registers = ["r30"]
+
+# sub_82CF8868, before mr r31,r5: a civilization with a leader figure writes its stem to the string r5.
+[[midasm_hook]]
+address = 0x82CF8878
+name = "CivProbeLeaderStem"
+registers = ["r4", "r5"]
+
+# sub_82CF8868, leader stem switch. r4 = civilization.
+[[midasm_hook]]
+address = 0x82CF887C
+name = "CivProbeStandIn82CF887C"
+registers = ["r4"]
+
+# sub_82E5B538, symbol texture. r3 = civilization.
+[[midasm_hook]]
+address = 0x82E5B744
+name = "CivProbeStandIn82E5B744"
+registers = ["r3"]
+
+# sub_82D81E38, leader greeting music event. r29 = civilization.
+[[midasm_hook]]
+address = 0x82D81F08
+name = "CivProbeStandIn82D81F08"
+registers = ["r29"]
+
+# The greeting music hooks act only for a custom ID with music.
+# sub_82D81E38, event name complete after the _SHORT append. 80(r1) points to
+# the name's characters.
+[[midasm_hook]]
+address = 0x82D82058
+name = "CivProbeGreetingEvent"
+registers = ["r1"]
+
+# sub_82D32D38, XML load. r4 = NUL-terminated text, r30 = requested file name.
+[[midasm_hook]]
+address = 0x82D32DCC
+name = "CivProbeAudioXml"
+registers = ["r30", "r4"]
+
+# sub_82E80120, file existence probe. r3 = file name.
+[[midasm_hook]]
+address = 0x82E8012C
+name = "CivProbeGreetingFileExists"
+registers = ["r3"]
+
+# sub_82D31828, file-stream open, at a label reached when the caller passed
+# r5 = 0, as sub_82D421A0 does. r4 = file name.
+[[midasm_hook]]
+address = 0x82D31974
+name = "CivProbeGreetingFileOpen"
+registers = ["r4"]
+
+# sub_82D41658, load job done. r31 = job: name +4, buffer +8, length +56,
+# state +60.
+[[midasm_hook]]
+address = 0x82D41690
+name = "CivProbeGreetingBytes"
+registers = ["r31"]
+
+# sub_82D9A320, unit variant table 0x82135BB0. r11 = civilization.
+[[midasm_hook]]
+address = 0x82D9A34C
+name = "CivProbeStandIn82D9A34C"
+registers = ["r11"]
+
+# Win history guard in sub_82D052C8. For a civilization of 16 or more each
+# hook branches past a native write that would index a 16-civilization table.
+# The register is the civilization. The writes are the achievement call
+# (ordinal civilization + 10), the win count, the defeated-civilization record
+# and the victory record bit.
+[[midasm_hook]]
+address = 0x82D05340
+name = "CivProbeSkipWinHistory82D05340"
+registers = ["r11"]
+jump_address_on_true = 0x82D0534C
+
+[[midasm_hook]]
+address = 0x82D0536C
+name = "CivProbeSkipWinHistory82D0536C"
+registers = ["r6"]
+jump_address_on_true = 0x82D0537C
+
+[[midasm_hook]]
+address = 0x82D05440
+name = "CivProbeSkipWinHistory82D05440"
+registers = ["r8"]
+jump_address_on_true = 0x82D05458
+
+[[midasm_hook]]
+address = 0x82D05770
+name = "CivProbeSkipWinHistory82D05770"
+registers = ["r10"]
+jump_address_on_true = 0x82D05788
+
+# sub_82D78648, selection screen refresh, before the numOptions send.
+# f1 = row count.
+[[midasm_hook]]
+address = 0x82D786B0
+name = "CivProbeSelectCount"
+registers = ["f1"]
+
+# sub_82D76658, selection accept. r3 = visible row. 0x82D767E0 is the owner call.
+[[midasm_hook]]
+address = 0x82D76680
+name = "CivProbeSelectAccept"
+registers = ["r3", "r4"]
+jump_address_on_true = 0x82D767E0
+
+# sub_82D76658, the human's Random draw, reached by every candidate not taken.
+# r4 = candidate, r31 = screen, r8 = generator state just drawn, r3 = its draw
+# counter.
+[[midasm_hook]]
+address = 0x82D767D8
+name = "CivProbeSelectRandom"
+registers = ["r4", "r31", "r8", "r3"]
+jump_address_on_true = 0x82D767E0
+
+# sub_82D76D00, selection cursor. r3 = visible row.
+[[midasm_hook]]
+address = 0x82D76E50
+name = "CivProbeSelectCursor"
+registers = ["r3"]
+
+# sub_82D76D00 fades the previous row's figure only below row 16. r11 = that row.
+[[midasm_hook]]
+address = 0x82D76E60
+name = "CivProbeFigureRow"
+registers = ["r11"]
+jump_address_on_true = 0x82D76E68
+
+# sub_82D78B18, selection screen constructor. r11 = rows, Random included.
+[[midasm_hook]]
+address = 0x82D78F24
+name = "CivProbeSelectRows"
+registers = ["r11"]
+
+# sub_82D77050, selection screen leader figure. r31 = row. The skipped list
+# holds the retail civilizations Random may draw.
+[[midasm_hook]]
+address = 0x82D77098
+name = "CivProbeFigureRow"
+registers = ["r31"]
+jump_address_on_true = 0x82D770C8
+
+# r4 = civilization for the leader stem, r31 = row.
+[[midasm_hook]]
+address = 0x82D770EC
+name = "CivProbeFigureCivilization"
+registers = ["r4", "r31"]
+
+# Bonuses of the custom IDs. The numbers come from the Lua rules of the package.
+
+# sub_82CF1AF0, tile production. r10 = terrain, r30 = player or -1,
+# r31 = production.
+[[midasm_hook]]
+address = 0x82CF1BFC
+name = "CivProbeTerrainProduction"
+registers = ["r10", "r30", "r31"]
+
+# sub_82CF1CE8, tile food. r10 = terrain, r29 = player or -1, r30 = food. The
+# TraceTerrainBonuses hook of terrain_hooks.toml sits on 0x82CF1DEC, so it sees
+# the total before this one.
+[[midasm_hook]]
+address = 0x82CF1DF0
+name = "CivProbeTerrainFood"
+registers = ["r10", "r29", "r30"]
+
+# sub_82CF1278, building cost. r27 = building index, r29 = city byte offset,
+# r30 = city base, r31 = cost.
+[[midasm_hook]]
+address = 0x82CF1330
+name = "CivProbeBuildingCost"
+registers = ["r27", "r29", "r30", "r31"]
+
+# sub_82CF21A0, unit defense. r29 = player, r30 = unit type, r3 = defense.
+[[midasm_hook]]
+address = 0x82CF2224
+name = "CivProbeUnitDefense"
+registers = ["r29", "r30", "r3"]
+
+# sub_82CF2230, unit attack. r28 = player, r29 = unit type, r27 = attack before
+# later additions.
+[[midasm_hook]]
+address = 0x82CF2270
+name = "CivProbeUnitAttack"
+registers = ["r28", "r29", "r27"]
+
+# sub_82D1EAB0, era technology grant. r26 = player, r29 + r23 = context word
+# address.
+[[midasm_hook]]
+address = 0x82D210C0
+name = "CivProbeGrantTechnologies"
+registers = ["r26", "r29", "r23"]
+
+# sub_82D18D88, city creation. r16 = city slot, r17 = city base, r19 = city
+# byte offset, r20 = owner.
+[[midasm_hook]]
+address = 0x82D19D24
+name = "CivProbeStartingBuildings"
+registers = ["r16", "r17", "r19", "r20"]
+
+# Multiplayer lobby (GFX_StagingScreen). The leader cycles, sub_82E4C538 next
+# and sub_82E4C5D0 previous, end in a call of sub_82E4C260 that sends r4 as the
+# new choice. r3 = the choice before the move, returned by sub_82DAD818 for the
+# lookup key in r31; r4 = the guest's pick.
+[[midasm_hook]]
+address = 0x82E4C5C0
+name = "CivLobbyNextChoice"
+registers = ["r3", "r4"]
+
+[[midasm_hook]]
+address = 0x82E4C658
+name = "CivLobbyPreviousChoice"
+registers = ["r3", "r4"]
+
+# sub_82D735B8, a lobby row. r3 = cell holding the characters pointer, the
+# row's civilization is stored at 148(r1).
+[[midasm_hook]]
+address = 0x82D73634
+name = "CivLobbyRowText"
+registers = ["r1", "r3"]
+
+# sub_82D72DD0, the lobby description in its first mode. r4 = civilization, r5 =
+# string for the starting bonus text.
+[[midasm_hook]]
+address = 0x82D72E30
+name = "CivLobbyDescription"
+registers = ["r4", "r5"]
+jump_address_on_true = 0x82D73160
+
+# Message handlers. r31 = message. sub_82D91720, the lobby choice (kind 1): +52
+# is the choice, +32 the member key.
+[[midasm_hook]]
+address = 0x82D91738
+name = "CivLobbyGuardChoice"
+registers = ["r31"]
+
+# sub_82D91AB0, the setup store: +56 is the civilization.
+[[midasm_hook]]
+address = 0x82D91AC0
+name = "CivLobbyGuardSetupChoice"
+registers = ["r31"]
+
+# sub_82D7ED10 maps a lobby choice below 0 to a pool of every retail leader; the
+# setup call for the local player (return 0x82D21F10) sends the result to every
+# peer. After the pick: r30 = pick, r28 = player, r31 = first pool word,
+# r11 = pool size, f1 = the generator draw, r1 = frame.
+[[midasm_hook]]
+address = 0x82D7EE48
+name = "CivLobbyRandomChoice"
+registers = ["r1", "r30", "r28", "r31", "r11", "f1"]

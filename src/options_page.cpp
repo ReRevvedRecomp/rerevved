@@ -34,6 +34,8 @@
 #include <rex/ui/style.h>
 
 #include "button_icons.h"
+#include "content_tab.h"
+#include "custom_civilization_probe.h"
 #include "game_language.h"
 #include "gameplay_session_settings.h"
 #include "keybind_capture.h"
@@ -679,7 +681,11 @@ void OptionsPage::refreshModsLock()
     auto* kernel  = REX_KERNEL_STATE();
     auto* runtime = kernel ? kernel->emulator() : nullptr;
     if (runtime)
+    {
         mods_.SetLock(runtime->mod_loadout_lock_reason());
+        civilizations_.SetLock(runtime->mod_loadout_lock_reason());
+        units_.SetLock(runtime->mod_loadout_lock_reason());
+    }
 }
 
 size_t OptionsPage::tabCount() const
@@ -774,17 +780,37 @@ void OptionsPage::releaseWheel()
 
 mods_list::Model& OptionsPage::sectionModel(size_t section)
 {
-    return section == 1 ? assets_ : mods_;
+    switch (section)
+    {
+        case 0:
+            return civilizations_;
+        case 1:
+            return units_;
+        case 2:
+            return mods_;
+        default:
+            return assets_;
+    }
 }
 
 const mods_list::Model& OptionsPage::sectionModel(size_t section) const
 {
-    return section == 1 ? assets_ : mods_;
+    switch (section)
+    {
+        case 0:
+            return civilizations_;
+        case 1:
+            return units_;
+        case 2:
+            return mods_;
+        default:
+            return assets_;
+    }
 }
 
 std::array<size_t, OptionsPage::kModsSections> OptionsPage::modsSectionSizes() const
 {
-    return { mods_.Rows().size(), assets_.Rows().size() };
+    return { civilizations_.Rows().size(), units_.Rows().size(), mods_.Rows().size(), assets_.Rows().size() };
 }
 
 // A grab or question belongs to its own section and keeps the focus; otherwise the section moves off an empty one.
@@ -802,12 +828,16 @@ size_t OptionsPage::focusedSection() const
 
 mods_list::Model& OptionsPage::activeModel()
 {
-    return modsTab_ == maps_tab::kMapsTab ? maps_ : sectionModel(focusedSection());
+    if (modsTab_ == maps_tab::kMapsTab)
+        return maps_;
+    return sectionModel(focusedSection());
 }
 
 const mods_list::Model& OptionsPage::activeModel() const
 {
-    return modsTab_ == maps_tab::kMapsTab ? maps_ : sectionModel(focusedSection());
+    if (modsTab_ == maps_tab::kMapsTab)
+        return maps_;
+    return sectionModel(focusedSection());
 }
 
 // Keeps the remembered section equal to the one acted on, so a refresh cannot move the highlight's owner.
@@ -819,9 +849,9 @@ void OptionsPage::settleFocus()
 // One list across the sections: the highlight crosses a section end into the next non-empty section.
 void OptionsPage::moveModsFocus(int direction)
 {
-    if (modsTab_ == maps_tab::kMapsTab)
+    if (modsTab_ != maps_tab::kPackagesTab)
     {
-        maps_.Move(direction);
+        activeModel().Move(direction);
         return;
     }
     const size_t section = focusedSection();
@@ -835,12 +865,13 @@ void OptionsPage::moveModsFocus(int direction)
 
 bool OptionsPage::tabCanApply() const
 {
-    if (modsTab_ == maps_tab::kMapsTab)
-        return maps_.CanApply();
+    if (modsTab_ != maps_tab::kPackagesTab)
+        return activeModel().CanApply();
+    const bool modsDirty = civilizations_.Dirty() || units_.Dirty() || mods_.Dirty() || assets_.Dirty();
     for (size_t section = 0; section < kModsSections; ++section)
     {
         const auto& model = sectionModel(section);
-        if (model.CanApply() && mods_sections::SaveVisits(model.Dirty(), model.LiveApply(), mods_.Dirty() || assets_.Dirty()))
+        if (model.CanApply() && mods_sections::SaveVisits(model.Dirty(), model.LiveApply(), modsDirty))
             return true;
     }
     return false;
@@ -850,23 +881,27 @@ std::string OptionsPage::modsTabText(title_text::Id packages, title_text::Id ass
 {
     if (modsTab_ == maps_tab::kMapsTab)
         return pageText(maps);
-    return pageText(focusedSection() == 1 ? assets : packages);
+    return pageText(focusedSection() == 3 ? assets : packages);
 }
 
 bool OptionsPage::anyModsDirty() const
 {
-    return mods_.Dirty() || assets_.Dirty() || maps_.Dirty();
+    return civilizations_.Dirty() || units_.Dirty() || mods_.Dirty() || assets_.Dirty() || maps_.Dirty();
 }
 
-// Match F2 discard order: Packages, Assets, then Maps.
+// Match F2 discard order; maps are saved separately after all Mods sections.
 bool OptionsPage::askDiscard()
 {
     size_t tab     = maps_tab::kPackagesTab;
     size_t section = 0;
-    if (!mods_.Dirty())
+    if (!civilizations_.Dirty())
     {
-        if (assets_.Dirty())
+        if (units_.Dirty())
             section = 1;
+        else if (mods_.Dirty())
+            section = 2;
+        else if (assets_.Dirty())
+            section = 3;
         else if (maps_.Dirty())
             tab = maps_tab::kMapsTab;
         else
@@ -880,7 +915,7 @@ bool OptionsPage::askDiscard()
     releaseWheel();
     modsTab_     = tab;
     modsSection_ = section;
-    auto& model  = tab == maps_tab::kMapsTab ? maps_ : sectionModel(section);
+    auto& model  = activeModel();
     for (int i = 0; i < 3 && model.Confirmation() != mods_list::Confirm::kDiscard; ++i)
         model.Back();
     return model.Confirmation() == mods_list::Confirm::kDiscard;
@@ -907,10 +942,11 @@ void OptionsPage::onBack()
         if (model.Grabbing() || model.Confirmation() != mods_list::Confirm::kNone)
         {
             const bool   replaceAsked = model.Confirmation() == mods_list::Confirm::kReplace;
-            const size_t section      = modsTab_ == maps_tab::kMapsTab ? 0 : focusedSection();
+            const bool   singleTab    = modsTab_ == maps_tab::kMapsTab;
+            const size_t section      = singleTab ? 0 : focusedSection();
             model.Back();
             // Keep leaves that section unsaved; the sections after it are still saved.
-            if (replaceAsked && modsTab_ != maps_tab::kMapsTab)
+            if (replaceAsked && !singleTab)
                 applyFrom(section + 1);
             if (model.Confirmation() == mods_list::Confirm::kNone && handoffAsking_)
             {
@@ -933,7 +969,7 @@ void OptionsPage::beginSettingsHandoff()
         model_.ClosePicker();
     model_.CancelText();
     model_.CancelCapture();
-    for (auto* model : { &mods_, &assets_, &maps_ })
+    for (auto* model : { &civilizations_, &units_, &mods_, &assets_, &maps_ })
     {
         for (int i = 0; i < 2 && (model->Grabbing() || model->Confirmation() != mods_list::Confirm::kNone); ++i)
             model->Back();
@@ -1567,8 +1603,15 @@ void OptionsPage::refreshMods()
     auto* kernel  = REX_KERNEL_STATE();
     auto* runtime = kernel ? kernel->emulator() : nullptr;
 
-    std::vector<mods_list::Mod> mods;
+    std::vector<mods_list::Mod> gameplay;
+    std::vector<mods_list::Mod> civilizations;
+    std::vector<mods_list::Mod> units;
     mods_list::RuntimeState     state;
+    mods_list::RuntimeState     civilizationState;
+    mods_list::RuntimeState     unitState;
+    content_tab::Order          applied;
+    std::vector<std::string>    civilizationOrder;
+    std::vector<std::string>    unitOrder;
     if (runtime)
     {
         const auto& catalog = runtime->mod_catalog();
@@ -1588,7 +1631,12 @@ void OptionsPage::refreshMods()
                 const bool error = diagnostic.severity == rex::system::ModDiagnosticSeverity::kError;
                 mod.messages.push_back({ error, severityText(error, diagnostic.message) });
             }
-            mods.push_back(std::move(mod));
+            if (!content_tab::IsContent(package))
+                gameplay.push_back(std::move(mod));
+            else if (package.content_kind == custom_civilization::kContentKind)
+                civilizations.push_back(std::move(mod));
+            else
+                units.push_back(std::move(mod));
         }
         for (const auto& diagnostic : catalog.diagnostics)
         {
@@ -1598,7 +1646,8 @@ void OptionsPage::refreshMods()
                 state.catalogMessages.push_back({ error, severityText(error, diagnostic.message) });
             }
         }
-        state.applied          = runtime->mod_order_ids();
+        applied                = content_tab::SplitOrder(runtime->mod_order_ids(), catalog);
+        state.applied          = applied.packages;
         state.lock             = runtime->mod_loadout_lock_reason();
         state.orderFileExists  = runtime->mod_order_file_exists();
         state.orderFileInvalid = runtime->mod_order_file_invalid();
@@ -1609,17 +1658,56 @@ void OptionsPage::refreshMods()
         state.currentInvalid   = !current.empty();
         if (!current.empty())
             state.currentProblem = describe(current.front());
+        for (const auto& id : applied.content)
+        {
+            const auto* package = catalog.Find(id);
+            if (package && package->content_kind == custom_civilization::kContentKind)
+                civilizationOrder.push_back(id);
+            else
+                unitOrder.push_back(id);
+        }
+        // Civilizations are installed at launch only; the first three count.
+        auto loadedCivilizations = civilizationOrder;
+        loadedCivilizations.resize(std::min(loadedCivilizations.size(), custom_civilization::kMaxCustomCivilizations));
+        state.restartRequired     = state.restartRequired || loadedCivilizations != custom_civilization_probe::LoadedPackageIds();
+        civilizationState         = state;
+        civilizationState.applied = civilizationOrder;
+        civilizationState.catalogMessages.clear();
+        unitState         = state;
+        unitState.applied = unitOrder;
+        unitState.catalogMessages.clear();
     }
-    mods_.Update(std::move(mods), std::move(state));
+    mods_.Update(std::move(gameplay), std::move(state));
+    civilizations_.Update(std::move(civilizations), std::move(civilizationState));
+    units_.Update(std::move(units), std::move(unitState));
     if (runtime)
     {
-        const auto  selection = runtime->ValidateModLoadout(mods_.Staged());
-        std::string problem;
-        if (!selection.diagnostics.empty())
-            problem = describe(selection.diagnostics.front());
-        mods_.SetStagedValidity(selection.IsValid(), problem);
+        const auto validate = [&](mods_list::Model& model, const std::vector<std::string>& order, std::string problem)
+        {
+            const auto selection = runtime->ValidateModLoadout(order);
+            if (!selection.diagnostics.empty())
+                problem = describe(selection.diagnostics.front());
+            model.SetStagedValidity(selection.IsValid() && problem.empty(), problem);
+        };
+        const auto        stagedContent = stagedContentOrder();
+        const auto        combined      = content_tab::JoinOrder(stagedContent, mods_.Staged());
+        const bool        withinLimit   = civilizations_.Staged().size() <= custom_civilization::kMaxCustomCivilizations;
+        const std::string problem       = withinLimit ? std::string{} : pageText(title_text::Id::kContentCivilizationLimit);
+        validate(mods_, combined, problem);
+        validate(civilizations_, combined, problem);
+        validate(units_, combined, problem);
     }
-    modsValidatedRevision_ = mods_.Revision();
+    modsValidatedRevision_          = mods_.Revision();
+    civilizationsValidatedRevision_ = civilizations_.Revision();
+    unitsValidatedRevision_         = units_.Revision();
+}
+
+std::vector<std::string> OptionsPage::stagedContentOrder() const
+{
+    std::vector<std::string> content = civilizations_.Staged();
+    const auto&              units   = units_.Staged();
+    content.insert(content.end(), units.begin(), units.end());
+    return content;
 }
 
 void OptionsPage::refreshAssets()
@@ -1697,7 +1785,8 @@ void OptionsPage::refreshModsIfDue()
         }
         rescanMaps();
     }
-    if (modsFrame_ < 0 || entry || frame - modsFrame_ >= kModRefreshFrames || mods_.Revision() != modsValidatedRevision_)
+    if (modsFrame_ < 0 || entry || frame - modsFrame_ >= kModRefreshFrames || mods_.Revision() != modsValidatedRevision_ ||
+        civilizations_.Revision() != civilizationsValidatedRevision_ || units_.Revision() != unitsValidatedRevision_)
         refreshMods();
     if (assetsFrame_ < 0 || entry || frame - assetsFrame_ >= kModRefreshFrames || assets_.Revision() != assetsValidatedRevision_)
         refreshAssets();
@@ -1737,7 +1826,7 @@ void OptionsPage::refreshSection(size_t section)
 {
     if (modsTab_ == maps_tab::kMapsTab)
         refreshMaps();
-    else if (section == 1)
+    else if (section == 3)
         refreshAssets();
     else
         refreshMods();
@@ -1747,8 +1836,9 @@ void OptionsPage::acceptMods()
 {
     if (!takeRowAction())
         return;
-    const size_t section = modsTab_ == maps_tab::kMapsTab ? 0 : focusedSection();
-    auto&        model   = activeModel();
+    const bool   singleTab = modsTab_ == maps_tab::kMapsTab;
+    const size_t section   = singleTab ? 0 : focusedSection();
+    auto&        model     = activeModel();
     switch (model.Accept())
     {
         case mods_list::Accepted::kClose:
@@ -1760,7 +1850,7 @@ void OptionsPage::acceptMods()
                 runApply(section, true);
             if (model.Confirmation() != mods_list::Confirm::kNone)
                 modsSection_ = section;
-            else if (modsTab_ != maps_tab::kMapsTab)
+            else if (!singleTab)
                 applyFrom(section + 1);
             questionShown_ = false;
             break;
@@ -1773,7 +1863,7 @@ void OptionsPage::applyMods()
 {
     if (!takeRowAction())
         return;
-    saveEdited_ = mods_.Dirty() || assets_.Dirty();
+    saveEdited_ = civilizations_.Dirty() || units_.Dirty() || mods_.Dirty() || assets_.Dirty();
     applyFrom(0);
 }
 
@@ -1827,7 +1917,7 @@ void OptionsPage::runApply(size_t section, bool replace)
         refreshMaps();
         return;
     }
-    if (section == 1)
+    if (section == 3)
     {
         const std::vector<std::string> staged = assets_.Staged();
         const auto                     result = runtime->ApplyAssetOverlayLoadout(staged, replace);
@@ -1847,19 +1937,21 @@ void OptionsPage::runApply(size_t section, bool replace)
         refreshAssets();
         return;
     }
-    const std::vector<std::string> staged = mods_.Staged();
-    const auto                     result = runtime->ApplyModLoadout(staged, replace);
+    auto&                          model   = sectionModel(section);
+    const auto                     content = stagedContentOrder();
+    const std::vector<std::string> staged  = content_tab::JoinOrder(content, mods_.Staged());
+    const auto                     result  = runtime->ApplyModLoadout(staged, replace);
     if (result.succeeded())
     {
-        mods_.ApplyFinished(mods_list::ApplyResult::kSaved, {});
+        model.ApplyFinished(mods_list::ApplyResult::kSaved, {});
     }
     else if (result.status == rex::system::ModLoadoutApplyStatus::kInvalidCurrent)
     {
-        mods_.ApplyFinished(mods_list::ApplyResult::kInvalidCurrent, {});
+        model.ApplyFinished(mods_list::ApplyResult::kInvalidCurrent, {});
     }
     else
     {
-        mods_.ApplyFinished(mods_list::ApplyResult::kFailed,
+        model.ApplyFinished(mods_list::ApplyResult::kFailed,
                             result.diagnostics.empty() ? pageText(title_text::Id::kModsSaveFailed) : result.diagnostics.front().message);
     }
     refreshMods();
@@ -1955,10 +2047,10 @@ std::string OptionsPage::modsNote() const
 void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
 {
     using mods_list::RowKind;
-    const bool onMaps = modsTab_ == maps_tab::kMapsTab;
-    if (!onMaps)
+    const bool onPackages = modsTab_ == maps_tab::kPackagesTab;
+    if (onPackages)
         settleFocus();
-    size_t                            focus     = onMaps ? 0 : focusedSection();
+    size_t                            focus     = onPackages ? focusedSection() : 0;
     const rex::ui::Style&             style     = imgui_drawer()->style();
     const rex::ui::AchievementsStyle& look      = style.achievements;
     const bool                        requested = modsEnsure_;
@@ -1967,25 +2059,31 @@ void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
     float                             scrollMax = 0.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    if (beginBodyChild(onMaps ? "##rerevved_maps_rows" : "##rerevved_mods_rows", m))
+    if (beginBodyChild(modsTab_ == maps_tab::kMapsTab ? "##rerevved_maps_rows" : "##rerevved_mods_rows",
+                       m))
     {
-        ImDrawList*  rows         = ImGui::GetWindowDrawList();
-        const float  rowH         = kModRowEm * m.em;
-        const float  pad          = kPadEm * m.em;
-        const float  boxSize      = kModBoxEm * m.em;
-        const float  iconSize     = kModIconEm * m.em;
-        const float  arrowW       = kModArrowEm * m.em;
-        const float  headerH      = kModHeaderEm * m.em;
-        const ImVec2 origin       = ImGui::GetCursorScreenPos();
-        const float  winTop       = ImGui::GetWindowPos().y;
-        const float  winEnd       = winTop + ImGui::GetWindowHeight();
-        const float  panelTop     = origin.y;
-        float        y            = panelTop;
-        const float  width        = ImGui::GetWindowWidth();
-        const size_t sectionCount = onMaps ? 1 : kModsSections;
-        bool         anyRows      = false;
+        ImDrawList*  rows            = ImGui::GetWindowDrawList();
+        const float  rowH            = kModRowEm * m.em;
+        const float  pad             = kPadEm * m.em;
+        const float  boxSize         = kModBoxEm * m.em;
+        const float  iconSize        = kModIconEm * m.em;
+        const float  arrowW          = kModArrowEm * m.em;
+        const float  headerH         = kModHeaderEm * m.em;
+        const ImVec2 origin          = ImGui::GetCursorScreenPos();
+        const float  winTop          = ImGui::GetWindowPos().y;
+        const float  winEnd          = winTop + ImGui::GetWindowHeight();
+        const float  panelTop        = origin.y;
+        float        y               = panelTop;
+        const float  width           = ImGui::GetWindowWidth();
+        const size_t sectionCount    = onPackages ? kModsSections : 1;
+        const auto   modelForSection = [&](size_t section)
+            -> mods_list::Model&
+        {
+            return onPackages ? sectionModel(section) : activeModel();
+        };
+        bool anyRows = false;
         for (size_t s = 0; s < sectionCount; ++s)
-            anyRows = anyRows || !(onMaps ? maps_ : sectionModel(s)).Rows().empty();
+            anyRows = anyRows || !modelForSection(s).Rows().empty();
         // Actions rebuild the rows being walked, so they wait for the walk.
         int  shiftDirection = 0;
         bool toggleRow      = false;
@@ -2000,11 +2098,11 @@ void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
                 float at = panelTop + pad;
                 for (size_t s = 0; s < sectionCount; ++s)
                 {
-                    auto&        model = onMaps ? maps_ : sectionModel(s);
+                    auto&        model = modelForSection(s);
                     const size_t count = model.Rows().size();
                     if (count == 0)
                         continue;
-                    if (!onMaps)
+                    if (onPackages)
                         at += headerH;
                     const float end = at + rowH * static_cast<float>(count);
                     if (mouse.y >= at && mouse.y < end)
@@ -2012,10 +2110,10 @@ void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
                         const size_t r = static_cast<size_t>((mouse.y - at) / rowH);
                         if (s != focus || r != model.Highlight())
                         {
-                            if (!onMaps)
+                            if (onPackages)
                                 modsSection_ = s;
                             model.Select(r);
-                            focus = onMaps ? 0 : focusedSection();
+                            focus = onPackages ? focusedSection() : 0;
                             if (click)
                                 clickSelected = mods_sections::Position{ s, r };
                         }
@@ -2027,7 +2125,7 @@ void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
         }
         if (!anyRows)
         {
-            const std::string text = pageText(onMaps ? title_text::Id::kMapsNone : title_text::Id::kModsNone);
+            const std::string text = pageText(modsTab_ == maps_tab::kMapsTab ? title_text::Id::kMapsNone : title_text::Id::kModsNone);
             const ImVec2      size = ImGui::CalcTextSize(text.c_str());
             rows->AddText(ImVec2(std::floor(origin.x + (width - size.x) * 0.5f), std::floor(panelTop + m.em)), color(kValue), text.c_str());
             y += 3.0f * m.em;
@@ -2040,15 +2138,19 @@ void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
             y += pad;
             for (size_t s = 0; s < sectionCount; ++s)
             {
-                auto&       model = onMaps ? maps_ : sectionModel(s);
+                auto&       model = modelForSection(s);
                 const auto& list  = model.Rows();
                 if (list.empty())
                     continue;
                 const float sectionTop = first ? panelTop : y;
                 first                  = false;
-                if (!onMaps)
+                if (onPackages)
                 {
-                    const std::string title = pageText(s == 1 ? title_text::Id::kModsSectionVisuals : title_text::Id::kModsSectionGameplay);
+                    const auto        titleId = s == 0   ? title_text::Id::kModsSectionCivilizations
+                                                : s == 1 ? title_text::Id::kModsSectionUnits
+                                                : s == 2 ? title_text::Id::kModsSectionGameplay
+                                                         : title_text::Id::kModsSectionVisuals;
+                    const std::string title   = pageText(titleId);
                     rows->AddText(ImVec2(pMin.x + 2.0f * pad, std::floor(y + (headerH - ImGui::GetFontSize()) * 0.5f)), color(kGlow), title.c_str());
                     y += headerH;
                 }
@@ -2094,7 +2196,7 @@ void OptionsPage::drawModsBody(ImGuiIO& io, const Metrics& m)
                             const float mouseX = ImGui::GetMousePos().x;
                             if (!highlighted)
                             {
-                                if (!onMaps)
+                                if (onPackages)
                                     modsSection_ = s;
                                 model.Select(r);
                             }

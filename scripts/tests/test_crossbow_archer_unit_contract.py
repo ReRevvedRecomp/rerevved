@@ -246,7 +246,7 @@ class CrossbowArcherUnitContractTests(unittest.TestCase):
             bundle.split("stages;", 1)[0]
             .rstrip()
             .endswith(
-                "Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>>"
+                "Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>, Stage<civilization_bonus::Rule>>"
             )
         )
 

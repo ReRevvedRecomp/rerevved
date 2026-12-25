@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "content_tab.h"
 #include "map_packs.h"
 #include "title_text.h"
 
@@ -69,7 +70,7 @@ struct TempProfile
 
 } // namespace
 
-TEST_CASE("maps tab indexes map to the two Mods tabs and wrap", "[ctest][maps-tab]")
+TEST_CASE("maps tab indexes the two Mods tabs and wraps", "[ctest][maps-tab]")
 {
     CHECK(mt::kModsTabCount == 2);
     CHECK(mt::kPackagesTab == 0);
@@ -78,6 +79,43 @@ TEST_CASE("maps tab indexes map to the two Mods tabs and wrap", "[ctest][maps-ta
     CHECK(mt::StepModsTab(1, 1) == 0);
     CHECK(mt::StepModsTab(0, -1) == 1);
     CHECK(mt::StepModsTab(1, -1) == 0);
+}
+
+TEST_CASE("content packages split and rejoin the one load order", "[ctest][maps-tab]")
+{
+    namespace ct = rerevved::content_tab;
+    namespace tt = rerevved::title_text;
+    rex::system::ModCatalog catalog;
+    const auto              add = [&catalog](std::string id, std::string kind)
+    {
+        rex::system::ModPackage package;
+        package.folder_name  = id;
+        package.id           = std::move(id);
+        package.content_kind = std::move(kind);
+        catalog.packages.push_back(std::move(package));
+    };
+    add("rules-a", "");
+    add("canada", "civilization");
+    add("rules-b", "");
+    add("crossbow", "unit");
+    add("mexico", "civilization");
+    CHECK(!ct::IsContent(catalog.packages[0]));
+    CHECK(ct::IsContent(catalog.packages[1]));
+
+    const std::vector<std::string> saved = { "rules-b", "crossbow", "gone", "canada", "rules-a", "mexico" };
+    const auto                     split = ct::SplitOrder(saved, catalog);
+    CHECK(split.content == std::vector<std::string>{ "crossbow", "canada", "mexico" });
+    CHECK(split.packages == std::vector<std::string>{ "rules-b", "gone", "rules-a" });
+    CHECK(ct::JoinOrder(split.content, split.packages) == std::vector<std::string>{ "crossbow", "canada", "mexico", "rules-b", "gone", "rules-a" });
+    CHECK(ct::OfKind(split.content, catalog, "civilization") == std::vector<std::string>{ "canada", "mexico" });
+    CHECK(ct::OfKind(split.packages, catalog, "civilization").empty());
+    CHECK(ct::SplitOrder({}, catalog).content.empty());
+
+    for (const auto id : { tt::Id::kModsSectionCivilizations, tt::Id::kModsSectionUnits, tt::Id::kModsSectionGameplay, tt::Id::kModsSectionVisuals, tt::Id::kContentCivilizationLimit })
+    {
+        for (const auto language : { tt::Language::kEnglish, tt::Language::kGerman, tt::Language::kFrench, tt::Language::kSpanish, tt::Language::kItalian })
+            CHECK_FALSE(tt::Entry(id, language).empty());
+    }
 }
 
 TEST_CASE("maps tab strings exist in every language", "[ctest][maps-tab]")

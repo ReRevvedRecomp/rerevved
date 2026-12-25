@@ -124,19 +124,26 @@ class BuildingVeteranContractTests(unittest.TestCase):
         body = source.split("void ApplyBuildingVeteranRank(", 1)[1]
         self.assertLess(body.index("return;"), body.index("VeteranRank("))
 
-    def test_kind_is_bound_last(self) -> None:
+    def test_kind_is_bound_in_schema_order(self) -> None:
         host = (ROOT / "src/mod_script_rules.cpp").read_text(encoding="utf-8")
         schema = host.split("const Schema schemas[] = {", 1)[1].split("};", 1)[0]
         self.assertIn('{ "building_veteran", { "building", "class" } }', schema)
         names = re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)
-        self.assertEqual(names[-2:], ["era_unit_ability", "building_veteran"])
+        self.assertEqual(
+            names[18:21],
+            ["era_unit_ability", "building_veteran", "civilization_starting_building"],
+        )
         self.assertIn("case 19:", host)
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")
         self.assertIn("Registry<building_veteran::Rule>", bundle)
         stages = bundle.split("std::tuple<Stage<TerrainYieldRule>", 1)[1].split(
             " stages;", 1
         )[0]
-        self.assertTrue(stages.endswith("Stage<building_veteran::Rule>>"))
+        self.assertTrue(
+            stages.endswith(
+                "Stage<building_veteran::Rule>, Stage<civilization_bonus::Rule>>"
+            )
+        )
         self.assertLess(
             stages.index("Stage<crossbow_archer_unit::Rule>"),
             stages.index("Stage<building_veteran::Rule>"),

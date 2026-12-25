@@ -565,6 +565,7 @@ set(REREVVED_SOURCES
     src/achievement_icons.cpp
     src/achievement_icons.h
     src/maps_tab.cpp
+    src/content_tab.h
     src/maps_tab.h
     src/mods_sections.h
     src/assets_list.cpp
@@ -749,6 +750,22 @@ list(APPEND REREVVED_SOURCES
     src/raging_barbarians_settings.h
     src/raging_barbarians_hooks.cpp
     src/raging_barbarians_hooks.h
+    src/civilization_bonus_rules.cpp
+    src/civilization_bonus_rules.h
+    src/custom_civilization_definition.cpp
+    src/custom_civilization_definition.h
+    src/custom_civilization_figure.cpp
+    src/custom_civilization_figure.h
+    src/custom_civilization_figure_hooks.cpp
+    src/custom_civilization_lobby.cpp
+    src/custom_civilization_lobby.h
+    src/custom_civilization_lobby_hooks.cpp
+    src/custom_civilization_probe.cpp
+    src/custom_civilization_probe.h
+    src/custom_civilization_probe_bonuses.cpp
+    src/custom_civilization_probe_music.cpp
+    src/custom_civilization_probe_names.cpp
+    src/custom_civilization_probe_select.cpp
     src/capital_grace.cpp
     src/capital_grace.h
     src/capital_grace_hooks.cpp

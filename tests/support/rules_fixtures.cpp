@@ -1,5 +1,6 @@
 #include "rules_fixtures.hpp"
 #include "building_effect_rules_registry.h"
+#include "civilization_bonus_rules.h"
 #include "nation_select_text_registry.h"
 #include "rules_bundle.h"
 #include "terrain_yield_rules_registry.h"
@@ -152,6 +153,7 @@ void reset()
     unit_body_names::ResetForTests();
     crossbow_archer_unit::ResetForTests();
     building_veteran::ResetForTests();
+    civilization_bonus::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -230,6 +232,8 @@ std::string snapshot()
     const auto veteranMasks = building_veteran::EffectiveMasks();
     bytes.append(reinterpret_cast<const char*>(&veteranCount), sizeof(veteranCount));
     bytes.append(reinterpret_cast<const char*>(&veteranMasks), sizeof(veteranMasks));
+    const auto bonusCount = civilization_bonus::RuleCount();
+    bytes.append(reinterpret_cast<const char*>(&bonusCount), sizeof(bonusCount));
     return bytes;
 }
 

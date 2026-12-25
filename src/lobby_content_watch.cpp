@@ -1,5 +1,6 @@
 #include "lobby_content_watch.h"
 
+#include "custom_civilization_definition.h"
 #include "gameplay_session_settings.h"
 #include "host_mod_match.h"
 
@@ -100,7 +101,8 @@ std::optional<host_settings::LobbyWarning> ReadyRefusal(const rex::session_data:
     const auto boundary = gameplay_session::TryLockRuleBoundary();
     if (!boundary.owns_lock())
     {
-        return std::nullopt;
+        // The fingerprint is read without the boundary.
+        return host_settings::CheckLobbyCivilizations(status, custom_civilization::LoadedFingerprint());
     }
     return host_settings::CheckLobbyContent(status, local());
 }
@@ -133,10 +135,11 @@ void Stop()
 
 } // namespace rerevved::lobby_content_watch
 
-bool RefuseLobbyReady()
-try
+namespace rerevved::lobby_content_watch
 {
-    const auto status = rex::session_data::Current();
+
+bool RefuseReady(const rex::session_data::Status& status, LocalProvider local, Poster post)
+{
     // A running match holds the rule boundary, which ReadyRefusal reads as nothing to refuse.
     if (rerevved::host_mod_match::MatchPending() && rerevved::host_mod_match::Joined(status.state) && !status.game_ready)
     {
@@ -144,18 +147,60 @@ try
         rex::ui::PostNotification("You can't ready up", "Your mods are still being matched to the host's. Try again in a moment.");
         return true;
     }
-    const auto refusal = rerevved::lobby_content_watch::ReadyRefusal(status, rerevved::host_settings::LocalSettings);
+    std::optional<host_settings::LobbyWarning> refusal;
+    try
+    {
+        refusal = ReadyRefusal(status, local);
+    }
+    catch (...)
+    {
+        // A peer with custom civilizations is refused when they cannot be compared.
+        const auto fingerprint = custom_civilization::LoadedFingerprint();
+        try
+        {
+            refusal = host_settings::CheckLobbyCivilizations(status, fingerprint);
+        }
+        catch (...)
+        {
+            return !custom_civilization::IsEmptyFingerprint(fingerprint);
+        }
+    }
     if (!refusal)
     {
         return false;
     }
     REXLOG_WARN("Lobby content: ready press refused");
-    rex::ui::PostNotification("You can't ready up", refusal->message);
+    try
+    {
+        post(*refusal);
+    }
+    catch (...)
+    {
+    }
     // Try again in case the first match was refused; this press already told the player.
     (void)rerevved::host_mod_match::RequestMatch(*refusal, true);
     return true;
 }
+
+} // namespace rerevved::lobby_content_watch
+
+namespace
+{
+
+void postRefusal(const rerevved::host_settings::LobbyWarning& refusal)
+{
+    REXLOG_WARN("Lobby content: ready press refused");
+    rex::ui::PostNotification("You can't ready up", refusal.message);
+}
+
+} // namespace
+
+bool RefuseLobbyReady()
+try
+{
+    return rerevved::lobby_content_watch::RefuseReady(rex::session_data::Current(), rerevved::host_settings::LocalSettings, postRefusal);
+}
 catch (...)
 {
-    return false;
+    return !rerevved::custom_civilization::IsEmptyFingerprint(rerevved::custom_civilization::LoadedFingerprint());
 }

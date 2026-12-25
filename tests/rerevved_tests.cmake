@@ -114,6 +114,12 @@ add_executable(rerevved_tests
     src/occ_settings.cpp
     src/portable_mode.cpp
     src/raging_barbarians_hooks.cpp
+    src/civilization_bonus_rules.cpp
+    src/custom_civilization_definition.cpp
+    src/custom_civilization_figure.cpp
+    src/custom_civilization_lobby.cpp
+    src/custom_civilization_probe.cpp
+    src/custom_civilization_probe_music.cpp
     src/raging_barbarians_settings.cpp
     src/screenshots.cpp
     src/capital_grace.cpp
@@ -159,6 +165,9 @@ add_executable(rerevved_tests
     tests/ai_civilization_setup_test.cpp
     tests/human_limit_test.cpp
     tests/ai_economy_settings_test.cpp
+    tests/custom_civilization_figure_test.cpp
+    tests/custom_civilization_lobby_test.cpp
+    tests/custom_civilization_probe_test.cpp
     tests/custom_achievements_test.cpp
     tests/ai_economy_hooks_test.cpp
     tests/barbarian_messages_test.cpp
@@ -174,6 +183,7 @@ add_executable(rerevved_tests
     tests/naval_air_rank_rules_test.cpp
     tests/naval_air_upgrade_rules_test.cpp
     tests/building_veteran_rules_test.cpp
+    tests/civilization_bonus_rules_test.cpp
     tests/gameplay_fixes_test.cpp
     tests/apollo_discovery_test.cpp
     tests/backfill_government_test.cpp
@@ -277,8 +287,12 @@ set_source_files_properties(
     tests/support/rules_fixtures.cpp
     tests/rules_bundle_test.cpp
     tests/mod_script_rules_test.cpp
+    tests/civilization_bonus_rules_test.cpp
     PROPERTIES COMPILE_DEFINITIONS RULES_BUNDLE_TESTING)
 
+target_compile_definitions(rerevved_tests PRIVATE
+    REREVVED_CUSTOM_CIVILIZATIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/custom-civilizations"
+    REREVVED_PROBE_HOOKS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/custom_civilization_probe_hooks.toml")
 target_compile_definitions(rerevved_tests PRIVATE
     REREVVED_KEYBOARD_ICONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/button-icons/xelu-light")
 

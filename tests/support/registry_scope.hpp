@@ -7,6 +7,7 @@
 #include "building_effect_rules_registry.h"
 #include "building_veteran_rules.h"
 #include "city_founding_unit_rules.h"
+#include "civilization_bonus_rules.h"
 #include "crossbow_archer_unit.h"
 #include "main_menu_logo_asset.h"
 #include "nation_select_text_registry.h"
@@ -49,6 +50,7 @@ inline void ResetAllRegistries()
     unit_body_names::ResetForTests();
     crossbow_archer_unit::ResetForTests();
     building_veteran::ResetForTests();
+    civilization_bonus::ResetForTests();
     main_menu_logo::ResetForTests();
 }
 

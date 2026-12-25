@@ -61,7 +61,7 @@ requires = ["terrain_yield"]
 ```
 
 `requires` declares every kind the script can return. Unused declarations are
-allowed. The title advertises all twenty kinds below.
+allowed. The title advertises all twenty-five kinds below.
 
 The SDK executes the source once at module launch, before guest execution.
 Return exactly one plain table with exactly `provider_id` and `rules`:
@@ -104,6 +104,11 @@ Each record has string `id` and `kind`, plus exactly these fields:
 | `crossbow_archer_unit` | `attack`, `defense`, `production`, optional `body` |
 | `era_unit_ability` | `civilization`, `unlock_era`, `ability` |
 | `building_veteran` | `building`, `class` |
+| `civilization_starting_building` | `civilization`, `building` |
+| `civilization_terrain_yield` | `civilization`, `unlock_era`, `terrain`, `component`, `operation`, `value` |
+| `civilization_building_cost` | `civilization`, `unlock_era`, `building`, `percentage_delta` |
+| `civilization_unit_scalar` | `civilization`, `unlock_era`, `unit`, `property`, `operation`, `value` |
+| `civilization_technology` | `civilization`, `unlock_era`, `technology` |
 
 Text surface `unique_unit` requires `civilization`, `base_unit_type`,
 `identity`, and `display_form = "unit"`. Surface `era_ability` requires
@@ -117,23 +122,24 @@ combinations:
 
 | Field | Tokens |
 |---|---|
-| `civilization` | `china` for `building_yield`; `aztec`, `roman`, `greek`, `mongolian`, `chinese` for other kinds |
+| `civilization` | `china` for `building_yield`; `aztec`, `roman`, `greek`, `mongolian`, `chinese` for other kinds; the package ID of a civilization package for the `civilization_` kinds |
 | `base_unit_type` | `warrior`, `knights`, `horsemen`, `phalanx`, `archer` |
 | `identity` | `jaguar_warrior`, `cataphract`, `keshik`, `hoplite`, `chu_ko_nu` |
-| `terrain` | `hill`, `forest`; combat accepts only `forest` |
-| `component` | `production` |
+| `terrain` | `hill`, `forest`; combat accepts only `forest`; `plains`, `forest` for `civilization_terrain_yield` |
+| `component` | `production`; `production`, `food` for `civilization_terrain_yield` |
 | `operation` | `add` |
 | Combat `property` | `attack`, `defense` |
 | Scalar `property` | `base_attack`, `base_defense` |
+| `civilization_unit_scalar` `property` | `defense`, `attack` |
 | Unit `effect` | `creation_loyalty` |
-| `building`, `yield` | `library`, `gold` respectively |
+| `building`, `yield` | `library`, `gold` respectively; `building` is `temple`, `market` for the `civilization_` kinds |
 | `wonder` | `stonehenge` |
-| `technology` | `religion` for `wonder_completion_technology`; `horseback_riding` for `era_technology_ability` |
-| `unit`, `upgrades` entries | `militia`, `loyalty` respectively |
+| `technology` | `religion` for `wonder_completion_technology`; `horseback_riding` for `era_technology_ability`; `railroad` for `civilization_technology` |
+| `unit`, `upgrades` entries | `militia`, `loyalty` respectively; `unit` is `riflemen` for `civilization_unit_scalar` |
 | `units` entries | `warrior`, `legion`, `archer`, `riflemen`, `modern_infantry`, `horsemen`, `knights`, `tank`, `phalanx`, `catapult`, `cannon`, `artillery` |
 | `unit_stealth` `units`, `detectors` entries | the `units` tokens above, `submarine`, `battleship` |
 | `building_veteran` `building`, `class` | `harbor`; `ship`, `plane` respectively |
-| `unlock_era` | `ancient` |
+| `unlock_era` | `ancient`; `ancient`, `medieval`, `industrial`, `modern` for the `civilization_` kinds |
 | `ability` | `archers_plus_one_attack` for `era_unit_ability`; `knowledge_of_horseback_riding`, `archers_plus_one_attack` for text |
 | `surface` | `unique_unit`, `era_ability` |
 | `display_form` | `unit` |
@@ -967,6 +973,136 @@ any later use. No AI promotion has been observed in the running title. A local
 player whose human bit is clear would get the pick in place of the prompt,
 because the prompt arm then reads rank 2; whether such a player exists is
 unverified.
+
+## Civilization bonus rules
+
+The five `civilization_` kinds of `rerevved.rules` version 1 give the custom
+civilizations their bonuses. Up to three civilization packages are loaded, as
+IDs 17 to 19 in load order. Further enabled civilization packages are ignored.
+A civilization package keeps its `[content]` table and adds a `[payload]`
+table. Declare the kinds the script returns in `requires`. `rules.lua` returns:
+
+```lua
+return {
+    provider_id = "canada",
+    rules = {
+        {
+            id = "forest-food", kind = "civilization_terrain_yield",
+            civilization = "canada", unlock_era = "ancient",
+            terrain = "forest", component = "food",
+            operation = "add", value = 1,
+        },
+    },
+}
+```
+
+`civilization` is the ID of a content package of kind `civilization`. It has 1
+to 63 lowercase letters, digits and single hyphens, with no hyphen at either
+end. A rule applies only while that package is one of the loaded custom
+civilizations, and then only to players of that civilization. A rule that names
+another package is valid and has no effect. Packages load at launch, so a rule
+set published before its package loads starts to apply when the package does.
+With no rule published, or while Standard Rules suspends mod rules, a custom
+civilization gains no further bonus effects. A building or technology already
+granted stays in the game.
+
+In a single-player game without a scenario, the loaded custom civilizations
+can also go to AI players at new game. The rules then apply to them as they do
+to the human. The `custom_civilization_ai` setting, read at the next new game,
+selects the policy. `0` never. `1` is the default: each loaded civilization
+joins the native draw as one more equal candidate. `2` places every loaded
+civilization in the first AI slots. An AI never receives the civilization the
+human plays or one another player already holds. In the same games, the
+human's Random row draws among the retail and loaded civilizations as equals.
+The small leader portrait of the definition also stands for the leader on the
+victory status, statistics, save book and game-over panels. The large one
+stands for the winner on the game-over and save and load screens.
+
+A rule with `unlock_era` applies from that era on. An era below Ancient counts
+as Ancient. Rules of one kind compose:
+
+| Kind | Effect |
+|---|---|
+| `civilization_starting_building` | The civilization's first city starts with the building. |
+| `civilization_terrain_yield` | Adds `value` (1 to 10) to the tile's Food or Production on Plains or Forest, as `terrain` and `component` name. Values add. |
+| `civilization_building_cost` | Lowers the building's cost by `percentage_delta` (-90 to -1) percentage points. Deltas add and the total stops at -90. The discount truncates toward zero, so a Market at -50 costs half of a cost of zero or more, rounded up. |
+| `civilization_unit_scalar` | Adds `value` (1 to 10) to the unit's Defense or Attack, as `property` names. A unit with no base Attack stays at zero. Values add. |
+| `civilization_technology` | Grants the technology when the game makes its era technology grants for a player whose era has reached `unlock_era`, unless the player has it. A rule enabled after that point waits for the next such grant. |
+
+The tokens are `temple`, `market`, `plains`, `forest`, `production`, `food`,
+`add`, `riflemen`, `defense`, `attack` and `railroad`, with the era tokens
+above. Unsupported values report this set. The ability text of the
+civilization comes from its definition file and does not change with the rules.
+
+## Civilization greeting music
+
+A civilization package may hold two optional MP3 files beside
+`civilization.toml`. `music.mp3` plays when the player first meets the leader.
+`music_short.mp3` plays at later contacts. With only `music.mp3`, it serves
+both. `music_short.mp3` alone is ignored. Without `music.mp3`, the package
+plays the American greeting music as before.
+
+Loading the package fails, naming the file, when a file is empty or larger than
+71136 bytes. That is the size of the largest retail leader greeting,
+`FranceMusic.mp3`. It also fails when a file is not whole MPEG audio Layer 3
+frames. The file must start with a frame header, so an ID3 tag fails, and
+nothing may follow the last complete frame. The retail greetings are 22050 Hz
+stereo MP3s of about 3 to 9 seconds.
+
+## Civilization leader figure
+
+A civilization package may name its own 3D leader figure with the optional key
+`leader_figure` in `civilization.toml`. The value is the file stem of the
+figure's leader manifest: 1 to 31 lower-case letters, digits and underscores,
+such as `can_macdonald`. Loading the package fails, naming the key, for any
+other value.
+
+The figure applies when an enabled mod holds `<leader_figure>.xml` in its
+content archive, `mods/<id>/content/dlc.fpk`. The selection screen and the
+diplomacy scene then load that manifest instead of the stand-in leader. Without
+the key, or when no enabled mod's archive holds the manifest, the civilization
+keeps the stand-in, Lincoln. The log names which applies for each civilization.
+
+The manifest and the files it names are loaded like those of a retail leader.
+The CSV file beside the manifest, `<leader_figure>.csv`, holds its sound
+markers. A figure stem must differ from every retail leader's stem.
+
+## Civilization dialogue
+
+For a voiced figure, place the MP3 files under `voice/` in the civilization
+folder and include the sound marker CSV beside the figure XML inside
+`content/dlc.fpk`. Declare the bank in `civilization.toml`.
+
+```toml
+[voice]
+stem = "can92vox"
+code = "CAN92"
+entries = [1, 10, 20]
+```
+
+Each entry selects a numbered clip. For entry 1 the file is
+`voice/can92vox1.mp3`, the sound is `SND_CAN92_VOX_1` and the CSV event is
+`AS3D_CAN92_VOX_1`. Use a distinct stem and code for each civilization.
+The title adds the sound and 3D script records in memory. Leave the game
+archives unchanged. Greeting music uses separate files and events.
+
+## Civilization win achievement
+
+A civilization package may opt into the supplied win portrait with this exact
+table in `civilization.toml`:
+
+```toml
+[achievements]
+win = "achievement_win.dds"
+```
+
+The file must be beside `civilization.toml` and must be an uncompressed
+A8R8G8B8 DDS containing exactly a 128 by 128 image. The title registers the
+`We the North` achievement (15G) for the stable package ID `canada`. It awards
+only for a non-network victory by the local human playing that package; an AI
+winner, another civilization, or a missing opt-in does not qualify. The
+portrait is addressed as `civ:canada/achievement_win.dds` by the achievement
+icon provider.
 
 ## Building and Wonder effects
 

@@ -3,6 +3,7 @@
 #include "ai_civilizations.h"
 #include "ai_economy_settings.h"
 #include "custom_achievement_combat_hooks.h"
+#include "custom_civilization_definition.h"
 #include "gameplay_fixes.h"
 #include "map_packs.h"
 #include "occ_settings.h"
@@ -35,10 +36,12 @@ namespace achievements = rerevved::custom_achievements;
 namespace ai_civs      = rerevved::ai_civilizations;
 namespace combat       = rerevved::custom_achievement_combat;
 
-constexpr uint32_t kDifficulty = 0x82FFE7C8;
-constexpr uint32_t kNetwork    = 0x8314F10B;
-constexpr uint32_t kYear       = 0x8312B8E0; // Current signed calendar year, negative for BC.
-constexpr uint32_t kScenario   = 0x8312B8D4; // Scenario id, -1 in an ordinary game.
+constexpr uint32_t kDifficulty    = 0x82FFE7C8;
+constexpr uint32_t kNetwork       = 0x8314F10B; // rerevved::ai_civilizations::kNetworkGameByte
+constexpr uint32_t kYear          = 0x8312B8E0; // Current signed calendar year, negative for BC.
+constexpr uint32_t kScenario      = 0x8312B8D4; // Scenario id, -1 in an ordinary game.
+constexpr uint32_t kCivilizations = 0x830ECD28;
+constexpr uint32_t kHumanMask     = 0x8312E608;
 
 bool readBytes(uint32_t address, uint32_t size, uint8_t* out) noexcept
 {
@@ -179,19 +182,26 @@ const char* resultName(achievements::AwardResult result) noexcept
 REX_HOOK_RAW(sub_82D052C8)
 {
     const int32_t type = ctx.r3.s32;
-    // State is read before the native handler runs. Unreadable difficulty or network state never
-    // qualifies, and an unreadable year fails every year-gated predicate.
-    uint32_t   difficultyWord = 0;
-    uint8_t    networkByte    = 0;
-    uint32_t   yearWord       = 0;
-    const bool readable       = readWord(kDifficulty, difficultyWord) && readBytes(kNetwork, 1, &networkByte);
-    const bool yearReadable   = readWord(kYear, yearWord);
-    const auto scenario       = currentScenario();
-    const auto policy         = rerevved::ai_economy::ForGame();
-    const bool nativeEconomy  = rerevved::ai_economy::NativeCostsRequired();
-    const auto occ            = rerevved::occ::ForGame();
-    const bool occEnabled     = occ && occ->enabled;
-    const auto game           = achievements::CurrentProgress();
+    // State is read before the native handler runs. Unreadable difficulty or
+    // network state never qualifies, and an unreadable year fails every
+    // year-gated predicate.
+    uint32_t      difficultyWord = 0;
+    uint8_t       networkByte    = 0;
+    uint32_t      yearWord       = 0;
+    const bool    readable       = readWord(kDifficulty, difficultyWord) && readBytes(kNetwork, 1, &networkByte);
+    const bool    yearReadable   = readWord(kYear, yearWord);
+    const auto    scenario       = currentScenario();
+    const auto    policy         = rerevved::ai_economy::ForGame();
+    const bool    nativeEconomy  = rerevved::ai_economy::NativeCostsRequired();
+    const auto    occ            = rerevved::occ::ForGame();
+    const bool    occEnabled     = occ && occ->enabled;
+    const auto    game           = achievements::CurrentProgress();
+    const int32_t local          = localPlayer(ctx, base);
+    uint32_t      civilization   = 0;
+    uint32_t      humanMask      = 0;
+    const bool    playerStateReadable =
+        local >= 0 && local <= ai_civs::kMaxCivilizationPlayers &&
+        readWord(kCivilizations + static_cast<uint32_t>(local) * 4, civilization) && readWord(kHumanMask, humanMask);
 
     __imp__sub_82D052C8(ctx, base);
 
@@ -219,6 +229,13 @@ REX_HOOK_RAW(sub_82D052C8)
         context.alwaysAtWar        = rerevved::gameplay_fixes::AlwaysAtWarForGame();
         context.packId             = scenario ? scenario->pack : std::string{};
         context.mapName            = scenario ? scenario->map : std::string{};
+        if (playerStateReadable)
+        {
+            context.humanPlayer                = (humanMask & (uint32_t{ 1 } << static_cast<uint32_t>(local))) != 0;
+            context.civilizationPackage        = rerevved::custom_civilization::PackageId(static_cast<int32_t>(civilization));
+            const auto* definition             = rerevved::custom_civilization::Find(static_cast<int32_t>(civilization));
+            context.civilizationWinAchievement = definition && !definition->achievementWin.empty();
+        }
 
         const auto decisions = achievements::AwardVictory(context);
         if (REXCVAR_GET(custom_achievement_trace))
@@ -228,7 +245,7 @@ REX_HOOK_RAW(sub_82D052C8)
             {
                 decided += fmt::format(" {:X}={}/{}", decision.id, decision.qualifies, resultName(decision.result));
             }
-            REXLOG_INFO("Custom achievement trace: victory type={} difficulty={} network={} readable={} year={} year_read={} bonuses={}/{}/{}/{}/{} native_economy={} occ={} occ_from_setup={} history={} unit_built={} battle={} deep_ocean={} first_city_turn={} ai_opponents={} gotw={} week={} turn_limit={} always_at_war={} pack={} map={} decisions:{}",
+            REXLOG_INFO("Custom achievement trace: victory type={} difficulty={} network={} readable={} year={} year_read={} bonuses={}/{}/{}/{}/{} native_economy={} occ={} occ_from_setup={} history={} unit_built={} battle={} deep_ocean={} first_city_turn={} ai_opponents={} gotw={} week={} turn_limit={} always_at_war={} human={} civ_package={} civ_achievement={} pack={} map={} decisions:{}",
                         type,
                         context.difficulty,
                         networkByte,
@@ -253,6 +270,9 @@ REX_HOOK_RAW(sub_82D052C8)
                         game.gotwWeek,
                         context.turnLimit,
                         context.alwaysAtWar,
+                        context.humanPlayer,
+                        context.civilizationPackage,
+                        context.civilizationWinAchievement,
                         context.packId,
                         context.mapName,
                         decided);
