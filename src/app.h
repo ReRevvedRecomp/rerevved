@@ -140,6 +140,8 @@ private:
     void writeMainThreadPcSamples();
 #endif
 
+    struct NativeLog;
+    std::shared_ptr<NativeLog>                            nativeLog;
     std::shared_ptr<gpu::NativeAppSession>                nativePresentation;
     std::shared_ptr<gpu::GuestVideoServices>              guestVideo;
     std::unique_ptr<gpu::guest_d3d::NativeDrawDispatcher> nativeDraws;

@@ -8171,10 +8171,18 @@ restoration of the original backbuffer when the overlay closes.
 
 ## Renderer selection and shader requirements
 
-`--renderer=xenos` is the default. `--renderer=native` and
-`--native_present_fixture` exist only in a developer build
-(`REREVVED_DEVELOPER`); a player build renders with Xenos, logs a warning for
-any other `renderer` value or a set `native_present_fixture`, and ignores them.
+`--renderer=xenos` is the default. Windows player builds accept an explicit
+`--renderer=native` at launch and use Plume with Direct3D 12. Saved renderer
+choices and developer tuning flags do not opt a player into this path.
+Other player platforms use Xenos. Fixtures require a developer build.
+
+At Info level, `Native performance:` reports distinct frames shown per second,
+average and longest frame intervals, intervals over 33 ms, guest swaps,
+the longest swap interval and partial and failed swap counts. Repaints do
+not count toward FPS. The guest logs a window after ten seconds of activity
+and attempts a final summary on close. Explicit `--native_diagnostics=true`
+uses one-second windows and adds draw coverage and assembly timings.
+
 A native guest boot (`renderer=native` without `native_present_fixture`)
 loads the shader pack from `native-shaders/` beside the executable and refuses
 to start when the pack does not load, does not carry the pinned identity, or a
@@ -8184,6 +8192,8 @@ identity, the required families, the SPIR-V variants and the CMake variable
 that stages the pack are in [Native shader pack](native-shaders.md#native-shader-pack).
 `native_present_fixture` loads a presentation catalog and no pack.
 
+The game supplies original shader instructions at runtime. The vertex
+creation hook prepares matching stages before the game patches them.
 Every draw family requires its pinned shader form from the pack: DXIL on
 Direct3D 12, SPIR-V on Vulkan. A family whose stage or variant lacks the
 required form refuses admission by name, for example
@@ -8245,11 +8255,15 @@ set 0.
 
 ### Pipeline precache
 
-These options create guest-draw pipelines before the stream thread needs them,
-so a first draw does not wait for the driver. They apply under
-`native_executor=plume` on D3D12 and Vulkan. Helper pipelines are not covered.
-With both `native_pipeline_precache` and `native_pipeline_precache_record` off
-the stream thread creates each pipeline at first use.
+The Windows player's [experimental native renderer](configuration.md#experimental-native-rendering)
+automatically builds known guest-draw pipelines in the background and records
+new keys for later runs. Xenos does not use this cache. A first draw can
+still stall when a pipeline is new or its build is in progress.
+
+Developer builds control these operations independently under
+`native_executor=plume` on D3D12 and Vulkan. With both options off, the
+stream thread creates each pipeline at first use. Helper pipelines are
+outside the cache. The defaults below apply to developer builds.
 
 | Option | Default | Read | Effect and dependencies |
 |---|---|---|---|
@@ -8267,8 +8281,10 @@ draw can have is dropped with a warning. A file contributes at most 16384
 entries; later entries are dropped and counted. Writers take turns through a
 named mutex; a save gives up with one warning when it gets no mutex in time,
 cannot read an existing file or cannot replace it. The startup line
-`Native pipeline precache:` gives the key counts, and with
-`native_frame_timing` a companion line follows each timing line.
+`Native pipeline precache:` gives the key counts and recording status.
+A successful save logs the session's new keys, background builds, adoptions,
+waits, failures and mismatches. With `native_frame_timing` enabled in a
+developer build, a companion line follows each timing line.
 
 ## Guest graphics hooks and execution
 

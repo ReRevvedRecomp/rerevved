@@ -176,11 +176,14 @@ jobs:
           git clone --quiet --depth 1 --branch main --single-branch `
             "https://github.com/$env:ASSETS_REPO" $assetsRoot
           if ($LASTEXITCODE -ne 0) { throw 'Private asset clone failed' }
+          # Pull only game inputs and translated runtime pack files. Offline
+          # microcode, receipts and other assembly outputs stay private.
+          $lfsInclude = 'game/default.xex,game/default.xexp,native-shaders/pack/pack.toml,native-shaders/pack/stages/*/stage.toml,native-shaders/pack/*/family.toml,native-shaders/pack/objects/*.dxil,native-shaders/pack/objects/*.spv'
           # GitHub LFS sometimes fails with "couldn't respond to your request in time".
           foreach ($wait in 0, 15, 30, 60, 120) {
             Start-Sleep -Seconds $wait
             git -C $assetsRoot lfs pull `
-              --include='game/default.xex,game/default.xexp' --exclude=''
+              --include=$lfsInclude --exclude=''
             if ($LASTEXITCODE -eq 0) { break }
           }
           if ($LASTEXITCODE -ne 0) { throw 'Private asset LFS pull failed' }
@@ -190,6 +193,28 @@ jobs:
             -Destination (Join-Path $gameRoot 'default.xex')
           Copy-Item -LiteralPath (Join-Path $assetsRoot 'game\default.xexp') `
             -Destination (Join-Path $gameRoot 'default.xexp')
+
+      - name: Stage translated native shader pack
+        shell: pwsh
+        env:
+          PUBLISH_MODE: ${{ inputs.publish_mode }}
+        run: |
+          $assetsRoot = Join-Path $env:RUNNER_TEMP 'rerevved-private-assets'
+          $nativeAssets = Join-Path $assetsRoot 'native-shaders'
+          $packSource = Join-Path $nativeAssets 'pack'
+          if (Test-Path -LiteralPath $nativeAssets) {
+            if (-not (Test-Path -LiteralPath $packSource -PathType Container)) {
+              throw 'Private assets have a partial native shader tree'
+            }
+            $shaderPack = Join-Path $env:RUNNER_TEMP 'rerevved-native-shaders-pack'
+            python scripts/stage_native_shaders.py $packSource $shaderPack
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "REREVVED_NATIVE_SHADER_PACK=$shaderPack" >> $env:GITHUB_ENV
+          } elseif ($env:PUBLISH_MODE -eq 'release') {
+            throw 'Release requires the private translated native shader pack'
+          } else {
+            Write-Output 'Translated native shader pack is absent; building Xenos-only artifact'
+          }
 
       - name: Clean up private asset checkout
         if: always()
@@ -232,7 +257,11 @@ jobs:
         run: |
           $sdkConfig = Join-Path $env:RUNNER_TEMP `
             'rerevved-sdk\out\install\win-amd64\lib\cmake\rexglue'
-          cmake --preset win-amd64-release "-Drexglue_DIR=$sdkConfig"
+          $cmakeArgs = @('--preset', 'win-amd64-release', "-Drexglue_DIR=$sdkConfig")
+          if ($env:REREVVED_NATIVE_SHADER_PACK) {
+            $cmakeArgs += "-DREREVVED_NATIVE_SHADER_PACK=$env:REREVVED_NATIVE_SHADER_PACK"
+          }
+          cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Objects compiled from retail-derived generated code must not enter a
           # shared compiler cache; only the SDK build uses sccache.
@@ -250,7 +279,11 @@ jobs:
         run: |
           $sdkConfig = Join-Path $env:RUNNER_TEMP `
             'rerevved-sdk\out\install\win-amd64\lib\cmake\rexglue'
-          cmake --preset win-amd64-release "-Drexglue_DIR=$sdkConfig"
+          $cmakeArgs = @('--preset', 'win-amd64-release', "-Drexglue_DIR=$sdkConfig")
+          if ($env:REREVVED_NATIVE_SHADER_PACK) {
+            $cmakeArgs += "-DREREVVED_NATIVE_SHADER_PACK=$env:REREVVED_NATIVE_SHADER_PACK"
+          }
+          cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/audit_compile_launchers.py out/build/win-amd64-release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -261,49 +294,31 @@ jobs:
         shell: pwsh
         run: ctest --test-dir out/build/win-amd64-release -C Release -j 2 --output-on-failure
 
-      - name: Read launcher lock
-        id: launcher-lock
+      - name: Check translated native shader pack startup
+        if: env.REREVVED_NATIVE_SHADER_PACK != ''
         shell: pwsh
         run: |
-          if (-not (Test-Path -LiteralPath rerevved-launcher.lock.json)) {
-            'present=false' >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-          $lock = Get-Content -LiteralPath rerevved-launcher.lock.json -Raw | ConvertFrom-Json
-          if (($lock.repository -isnot [string]) -or ($lock.repository -cne 'https://github.com/ReRevvedRecomp/rerevved-launcher')) { throw 'Invalid rerevved-launcher lock repository' }
-          # SemVer 2.0 without build metadata (+...): the version becomes a tag and URL.
-          if (($lock.version -isnot [string]) -or ($lock.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?\z')) { throw 'Invalid rerevved-launcher lock version' }
-          if (($lock.sha256 -isnot [string]) -or ($lock.sha256 -cnotmatch '^[0-9a-f]{64}\z')) { throw 'Invalid rerevved-launcher lock sha256' }
-          if (($lock.licenses_sha256 -isnot [string]) -or ($lock.licenses_sha256 -cnotmatch '^[0-9a-f]{64}\z')) { throw 'Invalid rerevved-launcher lock licenses_sha256' }
-          'present=true' >> $env:GITHUB_OUTPUT
-          "version=$($lock.version)" >> $env:GITHUB_OUTPUT
+          $env:REREVVED_NATIVE_PACK_PUBLISHED = $env:REREVVED_NATIVE_SHADER_PACK
+          & 'out/build/win-amd64-release/rerevved_tests.exe' 'native_pack_startup'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # package.py checks both downloaded files against the locked SHA-256 values.
-      - name: Download launcher
+      # package.py remains the byte/hash authority for the downloaded files.
+      - name: Fetch launcher
         id: launcher
-        if: steps.launcher-lock.outputs.present == 'true'
         shell: pwsh
-        env:
-          LAUNCHER_VERSION: ${{ steps.launcher-lock.outputs.version }}
         run: |
-          $directory = Join-Path $env:RUNNER_TEMP 'launcher'
-          New-Item -ItemType Directory -Force -Path $directory | Out-Null
-          $path = Join-Path $directory 'rerevved-launcher.exe'
-          $uri = "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/v$env:LAUNCHER_VERSION/rerevved-launcher.exe"
-          Invoke-WebRequest -Uri $uri -OutFile $path -ErrorAction Stop
-          "path=$path" >> $env:GITHUB_OUTPUT
-          $licenses = Join-Path $directory 'rerevved-launcher-licenses.txt'
-          $uri = "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/v$env:LAUNCHER_VERSION/rerevved-launcher-licenses.txt"
-          Invoke-WebRequest -Uri $uri -OutFile $licenses -ErrorAction Stop
-          "licenses=$licenses" >> $env:GITHUB_OUTPUT
+          python scripts/fetch_launcher.py --platform windows --output-dir "$env:RUNNER_TEMP/launcher" --github-output "$env:GITHUB_OUTPUT"
 
       - name: Package archive
         shell: pwsh
         env:
-          LAUNCHER_EXE: ${{ steps.launcher.outputs.path }}
+          LAUNCHER_EXE: ${{ steps.launcher.outputs.binary }}
           LAUNCHER_LICENSES: ${{ steps.launcher.outputs.licenses }}
         run: |
           $packageArgs = @('--platform', 'windows', '--arch', 'x64', '--mods-dir', 'out/bundled-mods', '--maps-dir', 'out/bundled-maps')
+          if ($env:REREVVED_NATIVE_SHADER_PACK) {
+            $packageArgs += @('--native-shader-pack', $env:REREVVED_NATIVE_SHADER_PACK)
+          }
           if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE, '--launcher-licenses', $env:LAUNCHER_LICENSES) }
           python scripts/package.py @packageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -313,7 +328,9 @@ jobs:
         run: |
           $archives = @(Get-ChildItem -Path out -Filter 'rerevved-v*-windows-x64.zip')
           if ($archives.Count -ne 1) { throw 'Expected exactly one Windows x64 archive' }
-          python scripts/check_package_inventory.py --platform windows $archives[0].FullName
+          $inventoryArgs = @('--platform', 'windows', $archives[0].FullName)
+          if ($env:REREVVED_NATIVE_SHADER_PACK) { $inventoryArgs += '--with-native-shaders' }
+          python scripts/check_package_inventory.py @inventoryArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload archive
@@ -549,9 +566,23 @@ jobs:
       - name: Run tests
         run: ctest --test-dir out/build/linux-amd64-release -C Release -j 2 --output-on-failure
 
+      - name: Fetch Linux launcher
+        id: launcher-linux
+        shell: pwsh
+        run: |
+          python scripts/fetch_launcher.py --platform linux --output-dir "$env:RUNNER_TEMP/launcher-linux" --github-output "$env:GITHUB_OUTPUT"
+
       - name: Package archive
         shell: bash
-        run: python scripts/package.py --platform linux --arch x64 --mods-dir out/bundled-mods --maps-dir out/bundled-maps
+        env:
+          LAUNCHER_BINARY: ${{ steps.launcher-linux.outputs.binary }}
+          LAUNCHER_LICENSES: ${{ steps.launcher-linux.outputs.licenses }}
+        run: |
+          package_args=(--platform linux --arch x64 --mods-dir out/bundled-mods --maps-dir out/bundled-maps)
+          if [[ -n "$LAUNCHER_BINARY" ]]; then
+            package_args+=(--launcher-binary "$LAUNCHER_BINARY" --launcher-licenses "$LAUNCHER_LICENSES")
+          fi
+          python scripts/package.py "${package_args[@]}"
 
       - name: Validate archive allowlist
         shell: bash
@@ -852,11 +883,24 @@ jobs:
               --output "$notices/$destination"
           done
 
+      - name: Fetch macOS launcher
+        id: launcher-macos
+        shell: pwsh
+        run: |
+          python scripts/fetch_launcher.py --platform macos --output-dir "$env:RUNNER_TEMP/launcher-macos" --github-output "$env:GITHUB_OUTPUT"
+
       - name: Package archive
         shell: bash
+        env:
+          LAUNCHER_BINARY: ${{ steps.launcher-macos.outputs.binary }}
+          LAUNCHER_LICENSES: ${{ steps.launcher-macos.outputs.licenses }}
         run: |
-          python scripts/package.py --platform macos --arch arm64 \
-            --mods-dir out/bundled-mods --maps-dir out/bundled-maps --macos-licenses "$RUNNER_TEMP/macos-licenses"
+          package_args=(--platform macos --arch arm64 \
+            --mods-dir out/bundled-mods --maps-dir out/bundled-maps --macos-licenses "$RUNNER_TEMP/macos-licenses")
+          if [[ -n "$LAUNCHER_BINARY" ]]; then
+            package_args+=(--launcher-binary "$LAUNCHER_BINARY" --launcher-licenses "$LAUNCHER_LICENSES")
+          fi
+          python scripts/package.py "${package_args[@]}"
 
       - name: Validate archive contents, dependencies and signatures
         shell: bash

@@ -566,6 +566,30 @@ class PackageTests(unittest.TestCase):
             str(root / "rerevved-launcher-licenses.txt"),
         ]
 
+    def flat_launcher(self, root, platform, payload=b"flat launcher bytes"):
+        asset = {
+            "linux": "rerevved-launcher-linux-x64",
+            "macos": "rerevved-launcher-macos-arm64",
+        }[platform]
+        binary = root / asset
+        binary.write_bytes(payload)
+        licenses = root / "rerevved-launcher-licenses.txt"
+        licenses.write_bytes(b"launcher licenses")
+        lock = {
+            "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+            "version": "1.2.3",
+            "sha256": "ab" * 32,
+            "licenses_sha256": hashlib.sha256(b"launcher licenses").hexdigest(),
+            f"{platform}_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        options = [
+            "--launcher-binary",
+            str(binary),
+            "--launcher-licenses",
+            str(licenses),
+        ]
+        return binary, lock, options
+
     def test_no_launcher_lock_ships_no_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -582,6 +606,51 @@ class PackageTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(check(archive_path, "windows", launcher=False), [])
+
+    def test_flat_linux_launcher_is_shipped_with_fixture_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary, lock, options = self.flat_launcher(root, "linux")
+            self.make_build(root, "linux")
+            (root / "build" / "rerevved").chmod(0o755)
+            code, _, err = self.package_with_lock(
+                root, lock, *options, platform="linux"
+            )
+            self.assertEqual(code, 0, err)
+            archive_path = next((root / "output").glob("*.tar.gz"))
+            members = check_release_manifests(
+                self,
+                archive_path,
+                root / "output/rerevved-release-linux-x64.json",
+                "linux-x64",
+            )
+            self.assertEqual(members["rerevved-launcher"], binary.read_bytes())
+            self.assertEqual(check(archive_path, "linux", launcher=True), [])
+            with tarfile.open(archive_path) as archive:
+                launcher = archive.getmember(
+                    archive_path.name.removesuffix(".tar.gz") + "/rerevved-launcher"
+                )
+                self.assertTrue(launcher.mode & 0o111)
+
+    def test_flat_launcher_requires_a_platform_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "rerevved-launcher-linux-x64"
+            binary.write_bytes(b"flat launcher bytes")
+            licenses = root / "rerevved-launcher-licenses.txt"
+            licenses.write_bytes(b"launcher licenses")
+            lock = self.launcher_lock(root)[1]
+            code, _, err = self.package_with_lock(
+                root,
+                lock,
+                "--launcher-binary",
+                str(binary),
+                "--launcher-licenses",
+                str(licenses),
+                platform="linux",
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("linux_sha256", err)
 
     def test_launcher_option_is_refused_without_a_lock(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -750,14 +819,14 @@ class PackageTests(unittest.TestCase):
             _, lock = self.launcher_lock(root)
             code, out, err = self.package_with_lock(root, lock, platform="linux")
             self.assertEqual(code, 0, err)
-            self.assertNotIn("rerevved-launcher", out)
+            self.assertIn("no linux_sha256", out)
             archive_path = next((root / "output").glob("*.tar.gz"))
             with tarfile.open(archive_path) as archive:
                 self.assertFalse(
                     [
                         m.name
                         for m in archive.getmembers()
-                        if m.name.endswith("rerevved-launcher.exe")
+                        if m.name.endswith("rerevved-launcher")
                     ]
                 )
 
@@ -884,16 +953,27 @@ class MacOSPackageTests(unittest.TestCase):
         notices.mkdir()
         for filename in package.MACOS_LICENSES:
             (notices / filename).write_text(filename, encoding="ascii")
-        # A lock pins the Windows launcher only; a macOS package ignores it.
         lock_path = root / "rerevved-launcher.lock.json"
+        launcher_options = []
         if pinned:
+            binary = root / "rerevved-launcher-macos-arm64"
+            binary.write_bytes(b"flat launcher bytes")
+            launcher_licenses = root / "rerevved-launcher-licenses.txt"
+            launcher_licenses.write_bytes(b"launcher licenses")
             lock = {
                 "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
                 "version": "1.2.3",
                 "sha256": "0" * 64,
-                "licenses_sha256": "0" * 64,
+                "licenses_sha256": hashlib.sha256(b"launcher licenses").hexdigest(),
+                "macos_sha256": hashlib.sha256(b"flat launcher bytes").hexdigest(),
             }
             lock_path.write_text(json.dumps(lock), encoding="ascii")
+            launcher_options = [
+                "--launcher-binary",
+                str(binary),
+                "--launcher-licenses",
+                str(launcher_licenses),
+            ]
         argv = [
             "package.py",
             "--platform",
@@ -908,6 +988,7 @@ class MacOSPackageTests(unittest.TestCase):
             str(write_maps(root / "maps")),
             "--macos-licenses",
             str(notices),
+            *launcher_options,
         ]
         with (
             mock.patch.object(package, "LAUNCHER_LOCK", lock_path),
@@ -925,11 +1006,16 @@ class MacOSPackageTests(unittest.TestCase):
             output / "rerevved-release-macos-arm64.json",
             "macos-arm64",
         )
-        self.assertEqual(set(members), package.expected_entries("macos")[1])
+        self.assertEqual(
+            set(members), package.expected_entries("macos", launcher=pinned)[1]
+        )
         self.assertIn(b"not notarized", members["README.txt"])
         for filename in package.MACOS_LICENSES:
             self.assertEqual(members["licenses/" + filename], filename.encode("ascii"))
-        self.assertNotIn("rerevved-launcher.exe", members)
+        if pinned:
+            self.assertEqual(members["rerevved-launcher"], b"flat launcher bytes")
+        else:
+            self.assertNotIn("rerevved-launcher", members)
 
     def test_relocation_precedes_signing_and_executable_is_signed_last(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1293,11 +1379,11 @@ def sha(data):
 
 def native_pack_contents():
     """A synthetic pack in the loader's layout as {relative path: bytes}; no retail bytes."""
-    code, dxil, spirv = b"\0" * 12, b"dxil", b"spv"
+    dxil, spirv = b"DXBC", b"\x03\x02\x23\x07"
     digest = "ab" * 32
     stage = (
         f'schema_version = 1\nid = "stage-1"\nstage = "vs"\n'
-        f'word_sha256 = "{digest}"\ncode_sha256 = "{sha(code)}"\n'
+        f'word_sha256 = "{digest}"\ncode_sha256 = "{digest}"\n'
         f'container_sha256 = "{digest}"\ntranslation_sha256 = "{digest}"\n\n'
         f'[[variants]]\ndxil = "{sha(dxil)}"\nspirv = "{sha(spirv)}"\n'
     )
@@ -1309,7 +1395,6 @@ def native_pack_contents():
     return {
         "pack.toml": manifest.encode("ascii"),
         "stages/stage-1/stage.toml": stage.encode("ascii"),
-        f"objects/{sha(code)}.ucode.be.bin": code,
         f"objects/{sha(dxil)}.dxil": dxil,
         f"objects/{sha(spirv)}.spv": spirv,
         "scene/family.toml": b'schema_version = 1\nfamily = "scene"\ncontract = "x"\n',
@@ -1335,7 +1420,7 @@ def make_junction(link, target):
         raise unittest.SkipTest("cannot create a junction")
 
 
-class NativeVariantTests(unittest.TestCase):
+class NativePackTests(unittest.TestCase):
     run_package = PackageTests.run_package
     make_build = PackageTests.make_build
 
@@ -1349,18 +1434,16 @@ class NativeVariantTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def run_native(self, root, *extra, build=None):
+    def run_pack(self, root, *extra, build=None):
         return self.run_package(
             build or self.make_build(root),
             root / "output",
-            "--variant",
-            "native",
             "--native-shader-pack",
             str(write_native_pack(root / "pack")),
             *extra,
         )
 
-    def native_argv(self, root, build, pack=None, platform="windows", *extra):
+    def pack_argv(self, root, build, pack=None, platform="windows", *extra):
         mods, maps = write_mods(root / "mods"), write_maps(root / "maps")
         return [
             "package.py",
@@ -1374,93 +1457,56 @@ class NativeVariantTests(unittest.TestCase):
             str(mods),
             "--maps-dir",
             str(maps),
-            "--variant",
-            "native",
             "--native-shader-pack",
             str(pack or write_native_pack(root / "pack")),
             *extra,
         ]
 
-    def package_native(self, root, build=None, pack=None):
-        """Run main with the gate open, over a build tree that lacks the plugin."""
-        if build is None:
-            build = self.make_build(root)
-            (build / "rexgpu-xenos.dll").unlink()
-        with mock.patch.object(
-            package, "native_player_selection_accepted", return_value=True
+    def package_pack(self, root, build=None, pack=None):
+        """Run the normal package with the optional native shader pack."""
+        build = build or self.make_build(root)
+        with (
+            mock.patch.object(sys, "argv", self.pack_argv(root, build, pack)),
+            mock.patch.object(package, "RELEASE_NOTES", root / "release-notes"),
+            mock.patch("builtins.print"),
         ):
-            with mock.patch.object(sys, "argv", self.native_argv(root, build, pack)):
-                with mock.patch("builtins.print"):
-                    package.main()
-        return (
-            root
-            / "output"
-            / f"rerevved-v{package.read_version()}-windows-x64-native.zip"
-        )
+            package.main()
+        return root / "output" / f"rerevved-v{package.read_version()}-windows-x64.zip"
 
-    def test_native_variant_refuses_until_the_app_accepts_a_player_selection(self):
+    def test_pack_keeps_xenos_and_uses_normal_archive_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            result = self.run_native(root)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("non-developer native renderer selection", result.stderr)
-            self.assertIn("src/app.cpp", result.stderr)
-            self.assertFalse((root / "output").exists())
+            archive = self.package_pack(root)
+            self.assertEqual(check(archive, "windows", native_pack=True), [])
+            members = check_release_manifests(
+                self,
+                archive,
+                root / "output/rerevved-release-windows-x64.json",
+                "windows-x64",
+            )
+            self.assertIn("rexgpu-xenos.dll", members)
+            for name, data in native_pack_contents().items():
+                self.assertEqual(members["native-shaders/" + name], data)
 
-    def test_native_variant_does_not_weaken_the_developer_rejection(self):
+    def test_pack_does_not_weaken_the_developer_rejection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             build = self.make_build(root)
-            (build / "rexgpu-xenos.dll").unlink()
             (build / "CMakeCache.txt").write_text(
                 "REREVVED_DEVELOPER:BOOL=ON\n", encoding="ascii"
             )
             with self.assertRaisesRegex(SystemExit, "developer build"):
-                self.package_native(root, build=build)
+                self.package_pack(root, build=build)
             self.assertFalse((root / "output").exists())
 
-    def test_native_archive_has_no_plugin_and_ships_the_pack(self):
+    def test_xenos_plugin_is_required_in_the_build(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            archive_path = self.package_native(root)
-            self.assertEqual(check(archive_path, "windows", "native"), [])
-            with zipfile.ZipFile(archive_path) as archive:
-                names = {n.split("/", 1)[1] for n in archive.namelist()}
-            self.assertNotIn("rexgpu-xenos.dll", names)
-            self.assertIn("rexruntime.dll", names)
-            self.assertIn("native-shaders/pack.toml", names)
-            self.assertIn("native-shaders/scene/family.toml", names)
-            self.assertTrue(check(archive_path, "windows"))
-
-    def test_plugin_in_the_build_directory_is_an_error(self):
-        for name in (
-            "rexgpu-xenos.dll",
-            "REXGPU-XENOS.DLL",
-            "rexgpu-xenos.dll.",
-            "sub/rexgpu-xenos.dll",
-            "a/b/c/RexGpu-Xenos.Dll",
-        ):
-            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                build = self.make_build(root)
-                (build / "rexgpu-xenos.dll").unlink()
-                (build / name).parent.mkdir(parents=True, exist_ok=True)
-                (build / name).write_bytes(b"x")
-                with self.assertRaisesRegex(SystemExit, "holds the Xenos plugin"):
-                    self.package_native(root, build=build)
-                self.assertFalse((root / "output").exists())
-
-    def test_link_in_the_build_input_is_an_error_not_skipped(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            outside = root / "outside"
-            outside.mkdir()
-            (outside / "rexgpu-xenos.dll").write_bytes(b"x")
             build = self.make_build(root)
             (build / "rexgpu-xenos.dll").unlink()
-            make_junction(build / "linked", outside)
-            with self.assertRaisesRegex(SystemExit, "link or special entry"):
-                package.reject_plugin_input(build)
+            result = self.run_pack(root, build=build)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing release binaries", result.stderr)
 
     def test_the_staged_copy_is_checked(self):
         real_copy = package.copy_native_pack
@@ -1473,7 +1519,7 @@ class NativeVariantTests(unittest.TestCase):
             root = Path(directory)
             with mock.patch.object(package, "copy_native_pack", corrupting_copy):
                 with self.assertRaisesRegex(SystemExit, "empty file"):
-                    self.package_native(root)
+                    self.package_pack(root)
 
     def test_staging_copies_exactly_the_validated_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1492,7 +1538,6 @@ class NativeVariantTests(unittest.TestCase):
             with self.subTest(layout), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 build = self.make_build(root)
-                (build / "rexgpu-xenos.dll").unlink()
                 if layout == "pack-inside-out":
                     out = root / "output"
                     pack = write_native_pack(out / "pkg" / "mine")
@@ -1504,20 +1549,15 @@ class NativeVariantTests(unittest.TestCase):
                     out = pack
                 marker = pack / "pack.toml"
                 before = marker.read_bytes()
-                with mock.patch.object(
-                    package, "native_player_selection_accepted", return_value=True
-                ):
-                    argv = self.native_argv(root, build, pack)
-                    argv[argv.index("--out-dir") + 1] = str(out)
-                    with mock.patch.object(sys, "argv", argv):
-                        with self.assertRaisesRegex(SystemExit, "overlaps the output"):
-                            package.main()
+                argv = self.pack_argv(root, build, pack)
+                argv[argv.index("--out-dir") + 1] = str(out)
+                with mock.patch.object(sys, "argv", argv):
+                    with self.assertRaisesRegex(SystemExit, "overlaps the output"):
+                        package.main()
                 self.assertEqual(marker.read_bytes(), before)
                 self.assertFalse(
                     (
-                        out
-                        / "pkg"
-                        / f"rerevved-v{package.read_version()}-windows-x64-native"
+                        out / "pkg" / f"rerevved-v{package.read_version()}-windows-x64"
                     ).exists()
                 )
 
@@ -1547,8 +1587,62 @@ class NativeVariantTests(unittest.TestCase):
                 pack = write_native_pack(root / "pack")
                 mutate(pack)
                 with self.assertRaises(SystemExit):
-                    self.package_native(root, pack=pack)
+                    self.package_pack(root, pack=pack)
                 self.assertFalse((root / "output").exists())
+
+    def test_pack_manifests_reject_binary_and_lfs_content(self):
+        lfs = (
+            b"version https://git-lfs.github.com/spec/v1\n"
+            b"oid sha256:" + b"0" * 64 + b"\nsize 12\n"
+        )
+        for name in (
+            "pack.toml",
+            "stages/stage-1/stage.toml",
+            "scene/family.toml",
+        ):
+            for data, reason in (
+                (b"\0" * 12, "invalid TOML"),
+                (lfs, "Git LFS pointer"),
+            ):
+                with self.subTest(name=name, reason=reason):
+                    with tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        with self.assertRaisesRegex(SystemExit, reason):
+                            self.package_pack(
+                                root,
+                                pack=write_native_pack(
+                                    root / "pack",
+                                    {**native_pack_contents(), name: data},
+                                ),
+                            )
+
+    def test_original_microcode_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pack = write_native_pack(root / "pack")
+            code = b"\0" * 12
+            path = pack / "objects" / f"{sha(code)}.ucode.be.bin"
+            path.write_bytes(code)
+            with self.assertRaisesRegex(SystemExit, "unexpected entry"):
+                package.check_native_pack(pack)
+
+    def test_object_format_signatures_are_required(self):
+        for extension, label, invalid in (
+            ("dxil", "DXIL", b"not dxil"),
+            ("spv", "SPIR-V", b"not spirv"),
+        ):
+            with (
+                self.subTest(extension=extension),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                contents = native_pack_contents()
+                old = next(name for name in contents if name.endswith(f".{extension}"))
+                contents.pop(old)
+                contents[f"objects/{sha(invalid)}.{extension}"] = invalid
+                pack = write_native_pack(root / "pack", contents)
+                with self.assertRaisesRegex(SystemExit, f"invalid {label} signature"):
+                    package.check_native_pack(pack)
 
     def test_manifest_content_beyond_the_contract_is_the_loaders_check(self):
         contents = native_pack_contents()
@@ -1557,8 +1651,8 @@ class NativeVariantTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pack = write_native_pack(root / "pack", contents)
-            archive = self.package_native(root, pack=pack)
-            self.assertEqual(check(archive, "windows", "native"), [])
+            archive = self.package_pack(root, pack=pack)
+            self.assertEqual(check(archive, "windows", native_pack=True), [])
 
     def test_oversized_object_is_rejected_in_bounded_reads(self):
         big = b"\0" * (package.PACK_OBJECT_BOUND + 1)
@@ -1634,43 +1728,36 @@ class NativeVariantTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "not a directory"):
                 package.check_native_pack(root / "pack")
 
-    def test_native_variant_flags_are_validated(self):
+    def test_pack_flags_are_validated(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             build = self.make_build(root, "linux")
             result = self.run_package(
                 build,
                 root / "output",
-                "--variant",
-                "native",
                 "--native-shader-pack",
                 str(write_native_pack(root / "pack")),
                 platform="linux",
             )
             self.assertEqual(result.returncode, 2)
             self.assertIn("supports Windows x64 only", result.stderr)
-            result = self.run_package(
-                build,
-                root / "output",
-                "--native-shader-pack",
-                str(root / "pack"),
-                platform="linux",
-            )
-            self.assertIn("requires --variant native", result.stderr)
             (root / "windows").mkdir()
             windows = self.make_build(root / "windows")
             result = self.run_package(
-                windows,
-                root / "output",
-                "--variant",
-                "native",
+                windows, root / "output", "--native", str(root / "pack")
             )
-            self.assertIn("requires --native-shader-pack", result.stderr)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("unrecognized arguments", result.stderr)
             result = self.run_package(
                 windows,
                 root / "output",
                 "--variant",
                 "native",
+            )
+            self.assertIn("invalid choice", result.stderr)
+            result = self.run_package(
+                windows,
+                root / "output",
                 "--native-shader-pack",
                 str(root / "pack"),
                 "--arch",
@@ -1706,6 +1793,7 @@ class NativeVariantTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             build = self.make_build(root)
+            write_native_pack(build / "native-shaders")
             result = self.run_package(build, root / "output")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(

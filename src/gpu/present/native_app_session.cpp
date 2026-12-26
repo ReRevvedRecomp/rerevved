@@ -197,7 +197,17 @@ bool NativeAppSession::ShutdownPlume(std::chrono::steady_clock::time_point saveB
     if (idle && precache_ && precache_->GetOptions().record && !precacheFile_.empty() && !precacheSaved_.exchange(true))
     {
         if (std::string saveError; precache_->SaveRecorded(precacheFile_, saveError, NativePipelineKeySaveWait(saveBy)))
-            REXLOG_INFO("Native pipeline precache: recorded {} key(s) to {}", precache_->RecordedEntries().size(), precacheFile_.string());
+        {
+            const auto stats = precache_->Stats();
+            REXLOG_INFO("Native pipeline precache: saved {} (recorded_this_session={}, created={}, adopted={}, waits={}, failures={}, mismatches={})",
+                        precacheFile_.string(),
+                        stats.recorded,
+                        stats.created,
+                        stats.adopted,
+                        stats.waits,
+                        stats.failures,
+                        stats.mismatches);
+        }
         else
             REXLOG_WARN("Native pipeline precache: the recorded keys were not written: {}", saveError);
     }

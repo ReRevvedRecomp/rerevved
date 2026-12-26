@@ -1401,6 +1401,13 @@ class HookContractTests(unittest.TestCase):
         observe = census_hook.index("ObserveGuestProgress<0x##address>(ctx)")
         consume = census_hook.index("ConsumeGuestClear(")
         original = census_hook.index("__imp__sub_##address(ctx, base)")
+        self.assertIn(
+            ("826945E8", "ResourceCreate", "create_vertex_shader", "Census"), entries
+        )
+        create = census_hook.index("if constexpr (0x##address == 0x826945E8)")
+        bind = census_hook.index("ObserveGuestVertexShader(ctx.r3.u32)")
+        self.assertLess(create, bind)
+        self.assertLess(bind, original)
         self.assertLess(observe, consume)
         self.assertLess(consume, original)
         self.assertEqual(census_hook.count("ConsumeGuestClear("), 1)

@@ -5,6 +5,7 @@
 #include "gfx_movie_rows.h"
 #include "gotw_settings.h"
 #include "gpu/completion/guest_progress_hooks.h"
+#include "gpu/present/native_performance.h"
 
 #if defined(_WIN32)
 #include <Windows.h>
@@ -288,9 +289,11 @@ REXCVAR_DEFINE_INT32(ai_civilizations, 4, "ReRevved", "Number of AI civilization
 REXCVAR_DEFINE_COMMAND(open_log_folder, openLogFolder, "ReRevved", "Open the folder that holds the log file and crash dumps");
 REXCVAR_DEFINE_BOOL(xenos_frame_counter, false, "ReRevved", "Log one-second VdSwap return counts and decoded swap intervals")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_STRING(renderer, "xenos", "ReRevved", "Renderer backend: xenos or native")
+REXCVAR_DEFINE_STRING(renderer, "xenos", "ReRevved", "Renderer backend: xenos or experimental native rendering on Windows")
     .allowed({ "xenos", "native" })
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(native_diagnostics, false, "ReRevved", "Log additional timing and draw details for experimental native rendering")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #if REREVVED_DEVELOPER
 // No .allowed list: the SDK drops an unlisted value with a warning and keeps the default, so startup never sees it.
 REXCVAR_DEFINE_STRING(native_executor, "plume", "ReRevved", "Developer builds only, for renderer=native: draw executor, raw (D3D12 recorder) or plume (records through Plume; refused at startup until it can run a frame)")
@@ -380,9 +383,9 @@ REXCVAR_DEFINE_INT32(native_resource_mirror_share_read_verify, 0, "ReRevved", "r
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(native_census, false, "ReRevved", "For renderer=native: log each distinct unsupported draw, clear, resolve or completion failure once (census:), skip it and keep completing; overrides native_draw_skip. Release builds always run this way")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(native_pipeline_precache, false, "ReRevved", "renderer=native with native_executor=plume: after the shader pack loads, create the guest-draw pipelines named by the shipped key file beside the pack and the recorded one in the cache root on a background pool, and let the stream thread adopt them instead of creating them at first use; read at startup")
+REXCVAR_DEFINE_BOOL(native_pipeline_precache, false, "ReRevved", "Developer builds only, for renderer=native with native_executor=plume: after the shader pack loads, create the guest-draw pipelines named by the shipped key file beside the pack and the recorded one in the cache root on a background pool, and let the stream thread adopt them instead of creating them at first use; read at startup")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(native_pipeline_precache_record, false, "ReRevved", "renderer=native with native_executor=plume: note every guest-draw pipeline the stream thread creates that the precache set lacks, and at a clean exit write the union with the earlier recording to native-pipeline-keys.bin in the cache root; read at startup")
+REXCVAR_DEFINE_BOOL(native_pipeline_precache_record, false, "ReRevved", "Developer builds only, for renderer=native with native_executor=plume: note every guest-draw pipeline the stream thread creates that the precache set lacks, and at a clean exit write the union with the earlier recording to native-pipeline-keys.bin in the cache root; read at startup")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_UINT32(native_pipeline_precache_threads, 2, "ReRevved", "Threads of the native_pipeline_precache pool, run below normal priority; at least 1, at most 4 and the hardware threads minus 2")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -782,6 +785,19 @@ bool resolveShadowDirectory(std::string_view       configured,
 }
 #endif
 
+#if defined(_WIN32)
+rerevved::gpu::NativePipelinePrecacheOptions PipelinePrecacheOptions()
+{
+    // Player sessions learn from first use even with detailed logging off.
+    // Developer runs can isolate recording and warmup independently.
+    rerevved::gpu::NativePipelinePrecacheOptions options;
+    options.build   = !REREVVED_DEVELOPER || REXCVAR_GET(native_pipeline_precache);
+    options.record  = !REREVVED_DEVELOPER || REXCVAR_GET(native_pipeline_precache_record);
+    options.threads = REXCVAR_GET(native_pipeline_precache_threads);
+    return options;
+}
+#endif
+
 rerevved::gpu::guest_d3d::NativeDrawMode NativeDrawModeFromFlags()
 {
     return rerevved::gpu::guest_d3d::SelectNativeDrawMode(REREVVED_DEVELOPER != 0, REXCVAR_GET(native_census), REXCVAR_GET(native_draw_skip));
@@ -959,6 +975,71 @@ void RequestFineTimerResolution()
 
 } // namespace
 
+struct App::NativeLog
+{
+    using Clock = gpu::NativePerformance::Clock;
+
+    explicit NativeLog(bool detailed)
+    : performance(detailed)
+    {
+    }
+
+    std::mutex             mutex;
+    gpu::NativePerformance performance;
+
+    void Present(const gpu::PresentResult& result)
+    {
+        std::lock_guard lock(mutex);
+        performance.Present(Clock::now(), result);
+    }
+
+    void Report(const gpu::guest_d3d::NativeAssembledFrame* frame = nullptr, Clock::duration assembly = {})
+    {
+        std::optional<gpu::NativePerformance::Window> sample;
+        {
+            // A guest stopped during hard exit may still own the lock.
+            std::unique_lock lock(mutex, std::defer_lock);
+            if (frame)
+                lock.lock();
+            else if (!lock.try_lock())
+                return;
+            const auto now = Clock::now();
+            if (frame)
+                performance.Swap(now, *frame, assembly);
+            sample = performance.Take(now, !frame);
+        }
+        if (!sample)
+            return;
+        const auto& w  = *sample;
+        const auto  ms = [](Clock::duration value)
+        {
+            return std::chrono::duration<double, std::milli>(value).count();
+        };
+        const auto seconds = std::chrono::duration<double>(w.elapsed).count();
+        REXLOG_INFO("Native performance: window_ms={:.1f} shown={} fps={:.1f} avg_frame_ms={:.2f} longest_frame_ms={:.2f} frames_over_33ms={} swaps={} longest_swap_ms={:.2f} partial={} failed={} final={}",
+                    ms(w.elapsed),
+                    w.shown,
+                    seconds > 0 ? w.shown / seconds : 0,
+                    w.intervals ? ms(w.frameTime) / w.intervals : 0,
+                    ms(w.longestFrame),
+                    w.over33ms,
+                    w.swaps,
+                    ms(w.longestSwap),
+                    w.partial,
+                    w.failed,
+                    !frame);
+        if (performance.Detailed())
+            REXLOG_INFO("Native diagnostics: swaps={} assembly_ms={:.2f} longest_assembly_ms={:.2f} attempted={} admitted={} skipped={} rejected={}",
+                        w.swaps,
+                        ms(w.assembly),
+                        ms(w.longestAssembly),
+                        w.attempted,
+                        w.admitted,
+                        w.skipped,
+                        w.rejected);
+    }
+};
+
 void App::OnPreSetup(rex::RuntimeConfig& config)
 {
 #if defined(_WIN32)
@@ -1098,25 +1179,55 @@ bool App::SetupEnvironment()
         return false;
     }
 #else
-    if (configuredRenderer != "xenos")
-        REXLOG_WARN("Ignoring renderer '{}'; this build renders with Xenos", configuredRenderer);
+    rendererBackend   = gpu::LatchPlayerRendererBackend(configuredRenderer, rex::cvar::GetFlagSource("renderer") == rex::cvar::Source::kCommandLine);
+    const bool native = rendererBackend == gpu::RendererBackend::Native;
+    if (native)
+    {
+        // A shared developer profile can enable probes and experimental draw paths.
+        // Restore player defaults in memory before any native services read them.
+        for (const auto& flag : rex::cvar::GetRegistry())
+            if (flag.category == "ReRevved" && flag.name.starts_with("native_") && flag.name != "native_diagnostics")
+                rex::cvar::ResetToDefault(flag.name);
+        if (const auto error = gpu::NativeStartupError("plume", "d3d12", true); !error.empty())
+        {
+            REXLOG_ERROR("{}", error);
+            rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, error);
+            return false;
+        }
+        std::error_code packError;
+        if (!std::filesystem::is_regular_file(rex::filesystem::GetExecutableFolder() / "native-shaders" / "pack.toml", packError))
+        {
+            constexpr auto missing = "Experimental native rendering needs the native-shaders folder beside rerevved.exe. Check Files in the launcher or turn off native rendering to use Xenos.";
+            REXLOG_ERROR("{}", missing);
+            rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, missing);
+            return false;
+        }
+    }
+    else if (configuredRenderer != "xenos")
+        REXLOG_WARN("Ignoring renderer '{}'; experimental native rendering requires a Windows launch option", configuredRenderer);
     if (!std::string(REXCVAR_GET(native_present_fixture)).empty())
-        REXLOG_WARN("Ignoring native_present_fixture; this build renders with Xenos");
+        REXLOG_WARN("Ignoring developer-only native_present_fixture");
     // A saved gpu_plugin = "" outranks the Xenos default below and leaves a black window.
-    if (const auto plugin = rex::cvar::Query<std::string>("gpu_plugin"); plugin != "xenos")
+    if (const auto plugin = rex::cvar::Query<std::string>("gpu_plugin"); !native && plugin != "xenos")
     {
         REXLOG_WARN("Ignoring gpu_plugin '{}'; this build renders with Xenos", plugin);
         rex::cvar::SetFlagByName("gpu_plugin", "xenos");
     }
-    rendererBackend   = rerevved::gpu::LatchRendererBackend("xenos");
-    const bool native = false;
 #endif
     gpu::guest_d3d::SetGammaNativeRenderer(native);
     if (native)
     {
         rex::cvar::SetFlagByName("gpu_plugin", "");
+#if REREVVED_DEVELOPER
         nativeFixture = !std::string(REXCVAR_GET(native_present_fixture)).empty();
+#endif
         REXLOG_INFO("ReRevved renderer selected: native ({})", nativeFixture ? "fixture" : "guest boot");
+        const bool detailed = rex::cvar::GetFlagSource("native_diagnostics") == rex::cvar::Source::kCommandLine && REXCVAR_GET(native_diagnostics);
+        if (!nativeFixture && (!REREVVED_DEVELOPER || detailed))
+        {
+            nativeLog = std::make_shared<NativeLog>(detailed);
+            REXLOG_INFO("Experimental native rendering: diagnostics={}", detailed);
+        }
         return nativeFixture || selectGameData();
     }
     else if (rendererBackend == rerevved::gpu::RendererBackend::Xenos)
@@ -2012,6 +2123,8 @@ void App::OnShutdown()
         if (!nativeDrain)
             nativeDrain = nativePresentation->Close();
         nativeDrain->result.wait_until(nativeDrain->deadline.Expiry());
+        if (nativeLog)
+            nativeLog->Report();
         if (!guestVideoStopped)
             hardExitAfterMissedVblankJoin();
         releaseOptionsPage();
@@ -2163,7 +2276,8 @@ bool App::setupNativePresentation()
         gpu::NativePlumeProducer::SetDefaultAdmissionOptions(REXCVAR_GET(native_plume_admission_diagnostics), REXCVAR_GET(native_plume_handoff_slot_release));
         gpu::NativePlumeProducer::SetDefaultFramebufferDedupe(REXCVAR_GET(native_plume_framebuffer_dedupe));
         gpu::NativePlumeProducer::SetDefaultViewCache(REXCVAR_GET(native_plume_view_cache));
-        gpu::NativePlumeProducer::SetDefaultPipelinePrecache(REXCVAR_GET(native_pipeline_precache), REXCVAR_GET(native_pipeline_precache_record));
+        const auto precache = PipelinePrecacheOptions();
+        gpu::NativePlumeProducer::SetDefaultPipelinePrecache(precache.build, precache.record);
         REXLOG_INFO("{}", gpu::NativePlumeStreamOptionsStatement());
     }
     gpu::NativeRendererD3D12::SetDefaultFrameCommandOwners(REXCVAR_GET(native_frame_command_owners));
@@ -2211,10 +2325,12 @@ bool App::setupNativePresentation()
                            {
                                return frameRate->Snapshot(rex::ui::FrameRateMeter::Clock::now());
                            });
-        nativePresentation->Start([this, alive, context, dispatchMutex, frameRate](gpu::PresentResult result)
+        nativePresentation->Start([this, alive, context, dispatchMutex, frameRate, log = nativeLog](gpu::PresentResult result)
                                   {
                                       if (gpu::ShowsNewFrame(result))
                                           frameRate->Record(rex::ui::FrameRateMeter::Clock::now());
+                                      if (log)
+                                          log->Present(result);
                                       std::lock_guard lock(*dispatchMutex);
                                       if (!alive->load())
                                           return;
@@ -2771,17 +2887,15 @@ bool App::createNativeFrames()
     const gpu::NativeCorpusPackIdentity          trusted{ std::string(pin.corpus), std::string(pin.adapter), std::string(pin.compiler), std::string(pin.pack) };
     std::vector<std::string>                     summaries;
     std::shared_ptr<const gpu::NativeCorpusPack> loadedPack;
-    if (!guest::AdmitNativeDrawFamiliesFromPack(packRoot, read, gpu::SelectedNativeShaderFormat(), trusted, families, summaries, error, guest::NativeDrawFamilyRegistry(), &loadedPack))
+    if (!guest::AdmitNativeDrawFamiliesFromPack(packRoot, read, gpu::SelectedNativeShaderFormat(), trusted, families, summaries, error, guest::NativeDrawFamilyRegistry(), &loadedPack, gpu::NativeShaderSource::Guest))
         return refuse(fmt::format("{} is not a usable native shader pack: {}", packRoot.string(), error));
+    guest::PublishGuestShaderPack(loadedPack);
 #if defined(_WIN32)
-    if (nativePresentation && gpu::SelectedNativeExecutor() == gpu::NativeExecutor::Plume && (REXCVAR_GET(native_pipeline_precache) || REXCVAR_GET(native_pipeline_precache_record)))
+    auto precacheOptions = PipelinePrecacheOptions();
+    if (nativePresentation && gpu::SelectedNativeExecutor() == gpu::NativeExecutor::Plume && (precacheOptions.build || precacheOptions.record))
     {
         gpu::NativePipelineKeyFileIdentity keyIdentity;
         gpu::NativePipelineKeyFileIdentityOf(loadedPack->identity().packDigest, keyIdentity);
-        gpu::NativePipelinePrecacheOptions precacheOptions;
-        precacheOptions.build        = REXCVAR_GET(native_pipeline_precache);
-        precacheOptions.record       = REXCVAR_GET(native_pipeline_precache_record);
-        precacheOptions.threads      = REXCVAR_GET(native_pipeline_precache_threads);
         precacheOptions.shaderFormat = gpu::NativePlumeShaderFormatFor(gpu::SelectedNativeApi());
         // An unset cache root records nothing rather than writing to the working directory.
         const std::filesystem::path recordedFile = cache_root().empty() ? std::filesystem::path() : cache_root() / gpu::kNativePipelineKeyFileName;
@@ -2815,7 +2929,7 @@ bool App::createNativeFrames()
         if (std::string precacheError; !nativePresentation->StartPipelinePrecache(precache, recordedFile, precacheError))
             REXLOG_WARN("Native pipeline precache not started: {}", precacheError);
         else
-            REXLOG_INFO("Native pipeline precache: {} shipped and {} recorded key(s), {} to build, {} unresolved, {} thread(s), recording {}", shippedCount, recordedCount, planned.entries - planned.unresolved, planned.unresolved, gpu::NativePipelinePrecacheThreads(precacheOptions.threads, std::max(1U, std::thread::hardware_concurrency())), precacheOptions.record ? "on" : "off");
+            REXLOG_INFO("Native pipeline precache: {} shipped and {} recorded key(s), {} to build, {} unresolved, worker limit {}, recording {}", shippedCount, recordedCount, planned.entries - planned.unresolved, planned.unresolved, gpu::NativePipelinePrecacheThreads(precacheOptions.threads, std::max(1U, std::thread::hardware_concurrency())), precacheOptions.record ? "on" : "off");
     }
 #endif
     for (std::size_t index = 0; index < families.size(); ++index)
@@ -3014,7 +3128,9 @@ std::optional<std::string> App::assembleNativeSwap(const rex::system::DetachedVi
     frame.gammaAssumed     = gammaChoice.assumed;
     if (nativeDraws)
         nativeDraws->CloseFrame();
-    if (nativeDraws && frame.sequence % 600 == 0 && (REXCVAR_GET(native_draw_sequencer) || NativeDrawSplitWorker()))
+    const bool detailed    = REREVVED_DEVELOPER || (nativeLog && nativeLog->performance.Detailed());
+    const bool reportDraws = detailed && frame.sequence % 600 == 0;
+    if (nativeDraws && reportDraws && (REXCVAR_GET(native_draw_sequencer) || NativeDrawSplitWorker()))
     {
         const auto sequencer = nativeDraws->Sequencer();
         REXLOG_INFO("Native draw sequencer: VdSwap {} deferred={} drains={} drain_ms={:.1f} full_ms={:.1f} late_reads={}{}{}",
@@ -3027,19 +3143,19 @@ std::optional<std::string> App::assembleNativeSwap(const rex::system::DetachedVi
                     NativeDrawSplitWorker() ? gpu::guest_d3d::FormatNativeDrawSplit(sequencer) : std::string(),
                     REXCVAR_GET(native_draw_drain_stats) ? gpu::guest_d3d::FormatNativeDrawDrainStats(gpu::guest_d3d::SnapshotNativeDrawDrainStats()) : std::string());
     }
-    if (nativeDraws && frame.sequence % 600 == 0 && REXCVAR_GET(native_dirty_clear_block))
+    if (nativeDraws && reportDraws && REXCVAR_GET(native_dirty_clear_block))
     {
         const auto clears = gpu::guest_d3d::SnapshotNativeDrawDirtyClearCounts();
         REXLOG_INFO("Native dirty clear block: VdSwap {} dirty_clear_blocks={} dirty_clear_words={} dirty_clear_block_mismatch={}", frame.sequence, clears.blocks, clears.words, clears.mismatches);
     }
     gpu::guest_d3d::NoteOwnedPath(gpu::guest_d3d::OwnedPath::Swap);
-    if (gpu::guest_d3d::OwnedStateEnabled() && frame.sequence % 600 == 0)
+    if (gpu::guest_d3d::OwnedStateEnabled() && reportDraws)
         REXLOG_INFO("Native owned state: VdSwap {}{}", frame.sequence, gpu::guest_d3d::FormatOwnedState());
-    if (nativeDraws && frame.sequence % 600 == 0 && gpu::guest_d3d::SceneLaneEnabled())
+    if (nativeDraws && reportDraws && gpu::guest_d3d::SceneLaneEnabled())
         REXLOG_INFO("Native scene lane: VdSwap {}{}", frame.sequence, gpu::guest_d3d::FormatSceneLaneCounts(gpu::guest_d3d::SnapshotSceneLaneCounts()));
-    if (nativeDraws && frame.sequence % 600 == 0)
+    if (nativeDraws && reportDraws)
         logDrawProfile(fmt::format("VdSwap {}", frame.sequence));
-    if (nativeDraws && frame.sequence % 600 == 0 && REXCVAR_GET(native_shadow_record))
+    if (nativeDraws && reportDraws && REXCVAR_GET(native_shadow_record))
     {
         try
         {
@@ -3051,12 +3167,14 @@ std::optional<std::string> App::assembleNativeSwap(const rex::system::DetachedVi
         {
         }
     }
+    bool timeAssembly = nativeLog && nativeLog->performance.Detailed();
 #if REREVVED_DEVELOPER
-    std::chrono::steady_clock::time_point assemblyStart;
-    if (nativeFrameTiming)
-        assemblyStart = std::chrono::steady_clock::now();
+    timeAssembly |= nativeFrameTiming != nullptr;
 #endif
-    const auto result = nativeFrames->Swap(frame);
+    const auto assemblyStart = timeAssembly ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto result        = nativeFrames->Swap(frame);
+    if (nativeLog)
+        nativeLog->Report(&result, timeAssembly ? std::chrono::steady_clock::now() - assemblyStart : std::chrono::steady_clock::duration{});
     if (gammaView && result.status != gpu::guest_d3d::NativeFrameStatus::Failed && result.status != gpu::guest_d3d::NativeFrameStatus::Stopped)
         gpu::guest_d3d::PublishedGammaObserver().EndSwap(*gammaView, result.status == gpu::guest_d3d::NativeFrameStatus::Empty);
 #if REREVVED_DEVELOPER
@@ -4055,6 +4173,7 @@ bool App::installNativeDraws()
 
 bool App::removeNativeDraws()
 {
+    gpu::guest_d3d::PublishGuestShaderPack({});
     // Before the dispatcher goes, so no new root takes the lane's parts.
     const bool laneOn = gpu::guest_d3d::SceneLaneEnabled();
     if (nativeDraws)
@@ -4068,9 +4187,12 @@ bool App::removeNativeDraws()
     {
         nativeDraws.reset();
         nativeSceneLane.reset();
-        if (laneOn)
-            REXLOG_INFO("Native scene lane: final{}", gpu::guest_d3d::FormatSceneLaneCounts(gpu::guest_d3d::SnapshotSceneLaneCounts()));
-        logDrawProfile("final");
+        if (REREVVED_DEVELOPER || (nativeLog && nativeLog->performance.Detailed()))
+        {
+            if (laneOn)
+                REXLOG_INFO("Native scene lane: final{}", gpu::guest_d3d::FormatSceneLaneCounts(gpu::guest_d3d::SnapshotSceneLaneCounts()));
+            logDrawProfile("final");
+        }
         return true;
     }
     // A hook may still hold it; the dispatcher and the lane's parts must outlive that hook.
@@ -4289,6 +4411,8 @@ void App::requestNativeExtent()
 
 void App::OnBeforeHardExit()
 {
+    if (nativeLog)
+        nativeLog->Report();
     reportFinalOwnedState("hard_exit");
     reportCompareTotals();
 #if REREVVED_DEVELOPER

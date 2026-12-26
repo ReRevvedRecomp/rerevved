@@ -80,11 +80,29 @@ its admission. The message names the pack folder and the reason, such as
 `corpus_pack_identity` or `shader_format_missing: <stage id>`. A family
 admission error also names the family.
 
-The pack's bytes derive from the retail shaders, so they stay out of this
-repository, CI artifacts and packages. A Windows developer build stages the
-pack beside the executable when CMake finds it; set
-`REREVVED_NATIVE_SHADER_PACK` to the directory that holds `pack.toml`. Without
-a pack CMake warns and the native renderer refuses to start. For the runtime
+The player reads translated objects and manifests only. At vertex shader
+creation, the hook at `0x826945E8` hashes the unpatched code in the game's
+container. A match for `code_sha256` lets the renderer validate the words
+against `word_sha256` and prepare the fetch and linkage templates in memory.
+Draws still have to match the live metadata, definitions and instructions
+outside the patch sites. Pixel stages use the word digest of the live code.
+An unobserved vertex stage cannot resolve a draw.
+
+Offline assembly retains original microcode for validation. Before promotion,
+`native_pack_admission` checks each vertex stage with every linkage export
+disabled to ensure a later shader creation cannot make a cached match
+ambiguous. To replay creation against a staged pack, run
+`rerevved_tests.exe native_pack_startup` with `REREVVED_NATIVE_PACK_PUBLISHED`
+set to the staged directory and `REREVVED_NATIVE_PACK_REFERENCE` set to the
+full offline pack. With just the published path, the test checks startup
+and all eight families without any original objects.
+
+Keep the pack out of the source repository. A local Windows player build
+stages the [translated runtime files](releasing.md#checking-a-native-windows-layout)
+when CMake finds the pack. Set the CMake cache variable
+`REREVVED_NATIVE_SHADER_PACK` to the directory that holds `pack.toml`.
+Without a pack CMake warns and the native renderer refuses to start.
+For the runtime
 side of renderer, executor and API selection, see
 [Renderer selection and shader requirements](rexglue-runtime.md#renderer-selection-and-shader-requirements).
 

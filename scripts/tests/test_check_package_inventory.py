@@ -1,6 +1,8 @@
 """Archive inventory checker tests."""
 
+import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -36,7 +38,7 @@ def write_zip(path, files, extra, directories):
             archive.writestr(f"{root}/{name}/", "")
 
 
-def write_tar(path, files, extra, directories, mode=0o755):
+def write_tar(path, files, extra, directories, mode=0o755, launcher_mode=0o755):
     root = path.name.removesuffix(".tar.gz")
     with tarfile.open(path, "w:gz") as archive:
         for name in [""] + sorted(directories):
@@ -46,7 +48,13 @@ def write_tar(path, files, extra, directories, mode=0o755):
         for name in sorted(files) + list(extra):
             info = tarfile.TarInfo(f"{root}/{name}")
             info.size = 1
-            info.mode = mode if name == "rerevved" else 0o644
+            info.mode = (
+                mode
+                if name == "rerevved"
+                else launcher_mode
+                if name == "rerevved-launcher"
+                else 0o644
+            )
             archive.addfile(info, io.BytesIO(b"x"))
 
 
@@ -62,7 +70,19 @@ class InventoryTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         if self.pinned:
-            self.lock.write_text("{}", encoding="ascii")
+            self.lock.write_text(
+                json.dumps(
+                    {
+                        "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+                        "version": "1.2.3",
+                        "sha256": "ab" * 32,
+                        "licenses_sha256": "cd" * 32,
+                        "linux_sha256": "ef" * 32,
+                        "macos_sha256": "12" * 32,
+                    }
+                ),
+                encoding="ascii",
+            )
 
     def run_case(
         self,
@@ -71,6 +91,7 @@ class InventoryTests(unittest.TestCase):
         extra=(),
         without_directories=(),
         mode=0o755,
+        launcher_mode=0o755,
         launcher=None,
     ):
         if launcher is None:
@@ -82,7 +103,14 @@ class InventoryTests(unittest.TestCase):
             if platform == "windows":
                 write_zip(path, files - set(drop), extra, directories)
             else:
-                write_tar(path, files - set(drop), extra, directories, mode)
+                write_tar(
+                    path,
+                    files - set(drop),
+                    extra,
+                    directories,
+                    mode,
+                    launcher_mode,
+                )
             return check(path, platform, launcher=launcher)
 
     def test_exact_inventory_passes(self) -> None:
@@ -99,8 +127,9 @@ class InventoryTests(unittest.TestCase):
         )
         for platform in ("linux", "macos"):
             self.assertEqual(
-                expected_entries(platform, launcher=True),
-                expected_entries(platform),
+                expected_entries(platform, launcher=True)[1]
+                - expected_entries(platform)[1],
+                {"rerevved-launcher", "licenses/rerevved-launcher-licenses.txt"},
             )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / archive_name("windows")
@@ -132,11 +161,45 @@ class InventoryTests(unittest.TestCase):
                     "unexpected file: rerevved-launcher.exe",
                 ],
             )
-            self.lock.write_text("{}", encoding="ascii")
+            self.lock.write_text(
+                json.dumps(
+                    {
+                        "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+                        "version": "1.2.3",
+                        "sha256": "ab" * 32,
+                        "licenses_sha256": "cd" * 32,
+                    }
+                ),
+                encoding="ascii",
+            )
             self.assertEqual(check(path, "windows"), [])
             self.assertEqual(main(["--platform", "windows", str(path)]), 0)
             write_zip(path, files - {"rerevved-launcher.exe"}, (), directories)
             self.assertEqual(main(["--platform", "windows", str(path)]), 1)
+
+    def test_default_reports_a_malformed_platform_hash(self) -> None:
+        self.lock.write_text(
+            json.dumps(
+                {
+                    "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
+                    "version": "1.2.3",
+                    "sha256": "ab" * 32,
+                    "licenses_sha256": "cd" * 32,
+                    "linux_sha256": "bad",
+                }
+            ),
+            encoding="ascii",
+        )
+        directories, files = expected_entries("linux")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / archive_name("linux")
+            write_tar(path, files, (), directories)
+            self.assertEqual(
+                check(path, "linux"),
+                [
+                    "invalid launcher lock: Launcher lock linux_sha256 is not 64 lowercase hex digits"
+                ],
+            )
 
     def test_windows_only_files_are_not_expected_on_linux(self) -> None:
         self.assertEqual(
@@ -165,6 +228,10 @@ class InventoryTests(unittest.TestCase):
     def test_linux_executable_bit_is_required(self) -> None:
         self.assertEqual(
             self.run_case("linux", mode=0o644), ["rerevved has no executable mode bit"]
+        )
+        self.assertEqual(
+            self.run_case("linux", launcher=True, launcher_mode=0o644),
+            ["rerevved-launcher has no executable mode bit"],
         )
 
     def test_macos_runtime_files_and_executable_mode_are_required(self) -> None:
@@ -451,6 +518,45 @@ class NativeInventoryTests(unittest.TestCase):
                     problems,
                 )
 
+    def test_native_pack_rejects_injected_original_microcode(self) -> None:
+        for as_directory in (False, True):
+            with self.subTest(directory=as_directory):
+                problems = self.run_native(
+                    extra=[f"native-shaders/objects/{'ab' * 32}.ucode.be.bin"],
+                    as_directory=as_directory,
+                )
+                self.assertEqual(
+                    problems,
+                    [
+                        "unexpected file: "
+                        f"native-shaders/objects/{'ab' * 32}.ucode.be.bin"
+                    ],
+                )
+
+    def test_native_pack_object_signatures_are_required(self) -> None:
+        for extension, label, invalid in (
+            ("dxil", "DXIL", b"not dxil"),
+            ("spv", "SPIR-V", b"not spirv"),
+        ):
+            with self.subTest(extension=extension):
+                original = next(
+                    name
+                    for name in native_pack_contents()
+                    if name.endswith(f".{extension}")
+                )
+                replacement = (
+                    f"objects/{hashlib.sha256(invalid).hexdigest()}.{extension}"
+                )
+                problems = self.run_native(
+                    drop=[PACK + original], replace={replacement: invalid}
+                )
+                self.assertEqual(
+                    problems,
+                    [
+                        f"native-shaders: object has invalid {label} signature: {replacement}"
+                    ],
+                )
+
     def test_object_bytes_must_match_their_name(self) -> None:
         name = next(n for n in native_pack_contents() if n.endswith(".dxil"))
         for as_directory in (False, True):
@@ -459,14 +565,26 @@ class NativeInventoryTests(unittest.TestCase):
                 [f"native-shaders: object does not match its SHA-256: {name}"],
             )
 
-    def test_pack_manifest_must_parse_as_utf8_toml(self) -> None:
-        for data in (b"not toml [", b"a = '\xff'\n"):
-            self.assertEqual(
-                self.run_native(replace={"pack.toml": data}),
-                ["native-shaders: invalid TOML: pack.toml"],
-            )
-        for data in ("# caf\u00e9\nx = 1\n".encode("utf-8"), b"x = 1\n"):
-            self.assertEqual(self.run_native(replace={"pack.toml": data}), [])
+    def test_pack_manifests_reject_binary_and_lfs_content(self) -> None:
+        lfs = (
+            b"version https://git-lfs.github.com/spec/v1\n"
+            b"oid sha256:" + b"0" * 64 + b"\nsize 12\n"
+        )
+        for name in (
+            "pack.toml",
+            "stages/stage-1/stage.toml",
+            "scene/family.toml",
+        ):
+            for data, reason in (
+                (b"\0" * 12, "invalid TOML"),
+                (lfs, "Git LFS pointer"),
+            ):
+                with self.subTest(name=name, reason=reason):
+                    expected = f"native-shaders: {reason}: {name}"
+                    self.assertEqual(self.run_native(replace={name: data}), [expected])
+            for data in ("# caf\u00e9\nx = 1\n".encode("utf-8"), b"x = 1\n"):
+                with self.subTest(name=name, data=data):
+                    self.assertEqual(self.run_native(replace={name: data}), [])
 
     def test_family_named_like_a_pack_directory_is_a_family_path(self) -> None:
         for name in ("objects/family.toml", "stages/family.toml"):
@@ -609,6 +727,22 @@ class NativeInventoryTests(unittest.TestCase):
             self.assertIn(
                 "error: unexpected archive name: rerevved-v1.0.0-windows-x64.zip",
                 result.stderr,
+            )
+
+    def test_combined_inventory_needs_both_the_pack_and_xenos(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / archive_name("windows")
+            directories, files = expected_entries("windows")
+            write_zip(path, files, (), directories)
+            self.assertIn(
+                "missing file: native-shaders/pack.toml",
+                check(path, "windows", native_pack=True),
+            )
+            directories, files = expected_entries("windows", "native")
+            write_zip(path, files, (), directories)
+            self.assertIn(
+                "missing file: rexgpu-xenos.dll",
+                check(path, "windows", native_pack=True),
             )
 
     def test_default_archive_rejects_native_pack_and_name(self) -> None:

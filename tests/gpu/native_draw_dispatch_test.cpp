@@ -6003,12 +6003,21 @@ void testDrawProfile()
     DrawProfileMark(DrawProfileStage::Build);
     REQUIRE(stage(DrawProfileClass::Other, DrawProfileStage::Build) == 0);
 
+    // Count can finish within one clock tick. Do measurable work inside that stage on sampled roots.
+    const auto numberOperation = [sequence = std::uint64_t{}]() mutable
+    {
+        if (DrawProfileActive())
+            std::this_thread::sleep_for(2ms);
+        return ++sequence;
+    };
+
     // The chain's roots: the build's marks and class, and the root's end, in the sampled roots only.
     ResetDrawProfile();
     {
-        unsigned classified = 0;
-        auto     config     = skipConfig();
-        config.began        = [&](const NativeDrawSubmission&)
+        unsigned classified    = 0;
+        auto     config        = skipConfig();
+        config.numberOperation = numberOperation;
+        config.began           = [&](const NativeDrawSubmission&)
         {
             ++classified;
             if (!DrawProfileActive())
@@ -6038,7 +6047,9 @@ void testDrawProfile()
     // The lane's roots: a root the lane declines is not timed, one it keeps is, in the lane's class.
     ResetDrawProfile();
     {
-        ScopedDispatcher dispatcher(sceneLaneConfig());
+        auto config            = sceneLaneConfig();
+        config.numberOperation = numberOperation;
+        ScopedDispatcher dispatcher(std::move(config));
         install(dispatcher);
         auto memory = guestMemory();
         for (unsigned i = 1; i <= kSample; ++i)

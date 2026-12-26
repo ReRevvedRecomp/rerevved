@@ -435,15 +435,10 @@ struct UiDrawFastTable::Impl
 {
     struct Entry
     {
-        std::size_t               claimer = 0;
-        std::string               detail;
-        NativeDrawReplayRecipe    recipe;
-        ShadowWords               words;
-        std::vector<std::uint8_t> constants;
-        // The recipe's vertex and pixel constant files when `splitFiles`: they are not in `recipe`, so a hit copies
-        // them once, from here, or writes them fresh from the shadow, and never both.
-        std::vector<std::uint8_t>                        vertexFile, pixelFile;
-        bool                                             splitFiles = false;
+        std::size_t                                      claimer = 0;
+        std::string                                      detail;
+        NativeDrawReplayRecipe                           recipe;
+        ShadowWords                                      words;
         std::shared_ptr<const NativeDrawReplayAdmission> admitted;
         std::vector<std::uint8_t>                        admittedConstants;
         GuestReadJournal                                 journal;
@@ -455,6 +450,20 @@ struct UiDrawFastTable::Impl
         std::shared_ptr<const HitPlan>                   plan;
         std::shared_ptr<const UiStateRederive>           rederive;
         ShadowWords                                      fixed;
+
+        bool PrepareConstants(std::span<const std::uint8_t> state)
+        {
+            auto refreshed = recipe;
+            RefreshNativeRecipeConstants(state, refreshed);
+            if (NativeRecipeDifference(refreshed, recipe))
+                return false;
+
+            // The shadow reproduces both files and the clip plane. Rebuild them
+            // on a hit so the entry need not keep the files or a shadow copy.
+            std::vector<std::uint8_t>().swap(recipe.vertexConstants);
+            std::vector<std::uint8_t>().swap(recipe.pixelConstants);
+            return true;
+        }
     };
 
     struct Shape
@@ -490,20 +499,8 @@ struct UiDrawFastTable::Impl
         entry->detail  = detail;
         entry->recipe  = draw;
         entry->words   = ShadowWords::Capture(UiDrawShadowReads(draw.textureMask), state);
-        auto refreshed = entry->recipe;
-        RefreshNativeRecipeConstants(state, refreshed);
-        if (NativeRecipeDifference(refreshed, entry->recipe))
+        if (!entry->PrepareConstants(state))
             return nullptr;
-        entry->constants = constantBytes(state);
-        auto& recipe     = entry->recipe;
-        if (recipe.vertexConstants.size() == kNativeConstantFileBytes && recipe.pixelConstants.size() == kNativeConstantFileBytes)
-        {
-            entry->vertexFile = std::move(recipe.vertexConstants);
-            entry->pixelFile  = std::move(recipe.pixelConstants);
-            recipe.vertexConstants.clear();
-            recipe.pixelConstants.clear();
-            entry->splitFiles = true;
-        }
         entry->journal    = source.journal;
         entry->groups     = source.groups;
         entry->members    = source.members;
@@ -930,17 +927,8 @@ UiDrawFastTable::Serve UiDrawFastTable::Lookup(const NativeDrawSubmission& submi
                 state = taken;
                 RunUiHitTakenHook();
             }
-            draw                 = entry->recipe;
-            const bool unchanged = constantsEqual(entry->constants, state);
-            if (entry->splitFiles && unchanged)
-            {
-                draw.vertexConstants = TakeNativeConstantFile();
-                draw.pixelConstants  = TakeNativeConstantFile();
-                std::memcpy(draw.vertexConstants.data(), entry->vertexFile.data(), kNativeConstantFileBytes);
-                std::memcpy(draw.pixelConstants.data(), entry->pixelFile.data(), kNativeConstantFileBytes);
-            }
-            else if (!unchanged)
-                RefreshNativeRecipeConstants(state, draw);
+            draw = entry->recipe;
+            RefreshNativeRecipeConstants(state, draw);
             if (handOff)
             {
                 std::shared_ptr<const NativeDrawReplayAdmission> admission;
@@ -1065,21 +1053,7 @@ void UiDrawFastTable::Finish(Recording& recording, const NativeDrawSubmission& s
                     entry->journal.reads.push_back(std::move(read));
             }
             if (ok)
-            {
-                auto refreshed = entry->recipe;
-                RefreshNativeRecipeConstants(shadow, refreshed);
-                ok               = !NativeRecipeDifference(refreshed, entry->recipe);
-                entry->constants = constantBytes(shadow);
-                auto& recipe     = entry->recipe;
-                if (ok && recipe.vertexConstants.size() == kNativeConstantFileBytes && recipe.pixelConstants.size() == kNativeConstantFileBytes)
-                {
-                    entry->vertexFile = std::move(recipe.vertexConstants);
-                    entry->pixelFile  = std::move(recipe.pixelConstants);
-                    recipe.vertexConstants.clear();
-                    recipe.pixelConstants.clear();
-                    entry->splitFiles = true;
-                }
-            }
+                ok = entry->PrepareConstants(shadow);
             if (ok)
             {
                 const auto vertexObject = word(shadow, 0x3198), pixelObject = word(shadow, 0x3194);
@@ -1093,14 +1067,17 @@ void UiDrawFastTable::Finish(Recording& recording, const NativeDrawSubmission& s
                     return &inner != &outer && inner.physical == outer.physical && !header(outer) && inner.address >= outer.address && inner.address + inner.size <= outer.address + outer.size &&
                            std::equal(inner.bytes.begin(), inner.bytes.end(), outer.bytes.begin() + (inner.address - outer.address));
                 };
-                std::vector<GuestReadJournal::Read> survivors;
-                for (const auto& read : kept)
-                    if (!std::ranges::any_of(kept, [&](const GuestReadJournal::Read& other)
-                                             {
-                                                 return inside(read, other);
-                                             }))
-                        survivors.push_back(read);
-                kept = std::move(survivors);
+                // Later comparisons may still need an earlier read. Erase from the back
+                // after the scan so the pending iterators stay valid.
+                std::vector<decltype(kept.cbegin())> covered;
+                for (auto read = kept.cbegin(); read != kept.cend(); ++read)
+                    if (std::ranges::any_of(kept, [&](const GuestReadJournal::Read& other)
+                                            {
+                                                return inside(*read, other);
+                                            }))
+                        covered.push_back(read);
+                for (auto it = covered.rbegin(); it != covered.rend(); ++it)
+                    kept.erase(*it);
                 NarrowShaderObjectReads(entry->journal, vertexObject, pixelObject);
                 groupReads(entry->journal, entry->groups, entry->members);
                 // The plan's recipe is a copy, immutable, so a hit served inline still copies `recipe` as without it.

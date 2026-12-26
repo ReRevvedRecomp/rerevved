@@ -957,6 +957,17 @@ TEST_CASE("native_pipeline_precache_pool", "[ctest][native-pipeline-precache]")
         REQUIRE(loaded.entries.size() == 2);
         CHECK(SameEntry(loaded.entries[1], expected));
         std::filesystem::remove_all(folder);
+
+        UNSCOPED_INFO("the next session builds both saved keys without a shipped list");
+        NativePipelinePrecache next(options, {}, identity, {}, loaded.entries);
+        next.Start(device, AnyLayout());
+        REQUIRE(next.WaitFinished(std::chrono::steady_clock::now() + 10s));
+        REQUIRE(next.Stats().created == 2);
+        NativePlumePrecachedPipeline ready;
+        REQUIRE(next.Take(KeyOf(loose), ready));
+        CHECK(ready.pipeline != nullptr);
+        CHECK(next.Stats().unknown == 0);
+        CHECK(next.Stats().recorded == 0);
     }
 
     SECTION("with recording off nothing is noted")

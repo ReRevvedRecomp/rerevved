@@ -69,6 +69,9 @@ inline constexpr std::string_view kPublishedShaderPackAdapterDigest = "d0fb040b0
 inline constexpr std::string_view kPublishedShaderPackCompiler      = "dxc a0ea17e77bca8eaf/1220478c87af9755/e038a9755387fc39";
 inline constexpr std::string_view kPublishedShaderPackDigest        = "f77a63fb7aecc7b33896c438e792220d68e8e48731d80bdcf5dad568dc544ef2";
 
+void PublishGuestShaderPack(const std::shared_ptr<const NativeCorpusPack>& pack);
+void ObserveGuestVertexShader(std::uint32_t container) noexcept;
+
 // `expected` must pin the corpus, adapter, compiler and pack digests: a pack is trusted only as the build that
 // recorded those identities produced it. The pack must list a manifest for every registered family, migrated
 // or not.
@@ -76,7 +79,8 @@ bool LoadNativeShaderPack(const std::filesystem::path&             directory,
                           std::shared_ptr<const NativeCorpusPack>& pack,
                           std::string&                             error,
                           NativeShaderFormat                       format,
-                          const NativeCorpusPackIdentity&          expected);
+                          const NativeCorpusPackIdentity&          expected,
+                          NativeShaderSource                       source = NativeShaderSource::OfflinePack);
 
 bool AdmitNativeDrawFamiliesFromPack(const std::filesystem::path&                  directory,
                                      const ReadMemory&                             read,
@@ -86,7 +90,8 @@ bool AdmitNativeDrawFamiliesFromPack(const std::filesystem::path&               
                                      std::vector<std::string>&                     summaries,
                                      std::string&                                  error,
                                      std::span<const NativeDrawFamilyRegistration> registry,
-                                     std::shared_ptr<const NativeCorpusPack>*      packOut = nullptr);
+                                     std::shared_ptr<const NativeCorpusPack>*      packOut = nullptr,
+                                     NativeShaderSource                            source  = NativeShaderSource::OfflinePack);
 
 bool MakeNativeCorpusDraw(const NativeCorpusPack&     pack,
                           const SolidDrawInputs&      inputs,

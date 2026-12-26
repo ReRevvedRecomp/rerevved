@@ -60,7 +60,11 @@ class NativeAppHarnessTests(unittest.TestCase):
 
             output = io.StringIO()
             with (
-                patch.dict(os.environ, {"REREVVED_NATIVE_PRESENT_CATALOG": catalog}),
+                patch.object(
+                    os,
+                    "environ",
+                    {**os.environ, "REREVVED_NATIVE_PRESENT_CATALOG": catalog},
+                ),
                 patch.object(sys, "argv", [str(HARNESS), mode, "app.exe", directory]),
                 patch.object(harness.subprocess, "Popen", side_effect=launch),
                 contextlib.redirect_stdout(output),
@@ -197,16 +201,25 @@ class NativeAppHarnessTests(unittest.TestCase):
             (name, 0, int(name == "shutdown"))
             for name in (
                 "script_close",
-                "close_veto",
+                "close_accept",
                 "close_admission",
-                "close_veto",
                 "producer_stopped",
                 "shutdown",
-                "overlays_shutdown",
-                "close_accept",
             )
         )
         return events
+
+    def test_bounded_close_rejects_veto_and_duplicate_admission(self):
+        for name, message in (
+            ("close_veto", "bounded close was vetoed"),
+            ("close_admission", "expected one close admission"),
+        ):
+            with self.subTest(name=name):
+                events = self.complete_events()
+                events.insert(events.index(("close_admission", 0, 0)), (name, 0, 0))
+                result, output, _ = self.run_harness(events)
+                self.assertEqual(result, 1)
+                self.assertIn(message, output)
 
     def test_failed_drain_fails(self):
         events = [

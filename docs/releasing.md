@@ -35,22 +35,23 @@ renderer work uses `native-rendering` with pull requests into `develop`.
 
 2. Assemble the bundled mods and map packs from a `rerevved-mods` checkout at
    the commit in [`rerevved-mods.lock.json`](../rerevved-mods.lock.json), then
+   [stage the translated pack](#checking-a-native-windows-layout) and
    create the release archive:
 
    ```powershell
    python .\scripts\assemble_mods.py --mods-checkout ..\rerevved-mods
-   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps
+   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --native-shader-pack <staged-pack>
    ```
 
-   When [Pin the launcher](#pin-the-launcher) applies, that is, when
-   `rerevved-launcher.lock.json` exists, `package.py` also requires
-   `--launcher-exe` and `--launcher-licenses`. Download
+   When [Pin the launcher](#pin-the-launcher) applies, that is, when the
+   Windows hash is present in `rerevved-launcher.lock.json`, `package.py` also
+   requires `--launcher-exe` and `--launcher-licenses`. Download
    `rerevved-launcher.exe` and `rerevved-launcher-licenses.txt` from the
    launcher release named by the lock (`.../releases/download/v<version>/` in
    its repository) and add them to the command:
 
    ```powershell
-   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --launcher-exe <download>\rerevved-launcher.exe --launcher-licenses <download>\rerevved-launcher-licenses.txt
+   python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --native-shader-pack <staged-pack> --launcher-exe <download>\rerevved-launcher.exe --launcher-licenses <download>\rerevved-launcher-licenses.txt
    ```
 
    Without a lock, omit both options. They are refused.
@@ -68,13 +69,16 @@ renderer work uses `native-rendering` with pull requests into `develop`.
    directory, with no retail content, user files, or `mod_order.txt`. The
    Windows archive also contains the online server CLI `rexglue.exe`, `host-online.cmd`,
    `host-online.ps1`, `host-manual.cmd` and `ONLINE.txt` for online
-   play. When `rerevved-launcher.lock.json`
-   exists, it also contains `rerevved-launcher.exe` at the archive root and
+   play. When the Windows hash is present in `rerevved-launcher.lock.json`, it
+   also contains `rerevved-launcher.exe` at the archive root and
    `licenses/rerevved-launcher-licenses.txt`.
 
 Linux packaging produces a `.tar.gz` archive from a Linux Release binary. The
 release workflow publishes it beside the Windows `.zip`. Record the build
-environment.
+environment. When the lock has the optional `linux_sha256` field, the
+workflow also downloads `rerevved-launcher-linux-x64` and the shared
+`rerevved-launcher-licenses.txt`; packaging stages the binary as executable
+`rerevved-launcher` beside `rerevved`.
 
 macOS packaging produces `rerevved-v<version>-macos-arm64.tar.gz`, an archive
 for Apple Silicon with a Vulkan-capable GPU and macOS 13.3 or newer.
@@ -83,6 +87,11 @@ CI includes the runtime libraries, Xenos plugin, Vulkan loader, MoltenVK and
 dependency licenses. The ICD JSON uses a relative library path. Packaging
 rewrites library paths before ad hoc signing. CI checks architecture, minimum
 OS, library paths and signatures after extraction. The archive is not notarized.
+When the lock has the optional `macos_sha256` field, the workflow also
+downloads `rerevved-launcher-macos-arm64` and the shared
+`rerevved-launcher-licenses.txt`; packaging stages the binary as executable
+`rerevved-launcher` beside `rerevved`. The network scripts, server probe and
+native shader option remain Windows-only.
 
 For local packaging, supply `--platform macos --arch arm64 --macos-licenses <dir>`,
 `--mods-dir <assembled-mods>` and `--maps-dir <assembled-maps>`. The license
@@ -117,10 +126,26 @@ Packaging also writes three JSON files, all ASCII:
 
 ### Checking a native Windows layout
 
-`package.py` packages only Xenos player builds. `--variant native` always exits
-at the player-build gate: `native_player_selection_accepted` in
-`scripts/package.py` returns false because `src/app.cpp` selects the native
-renderer only in developer builds, which the packager rejects.
+Windows releases include `rexgpu-xenos.dll` and a translated pack for the
+[experimental option](configuration.md#experimental-native-rendering).
+Use a launcher release that supports the option. CI requires the pack for
+releases. Ordinary CI builds can produce a Xenos-only archive when the
+pack is absent.
+
+Run `python scripts/stage_native_shaders.py <pack> <staged-pack>` with a
+fresh destination outside the packaging output directory. The script copies
+the manifests and the translated objects they reference. The offline
+`.ucode.be.bin` files and assembly receipts stay out of the archive.
+Supply the staged path explicitly to `package.py`. The pack beside the
+build executable is never included automatically. For a staged pack under
+`out/build`, pass `--out-dir out/candidate` to keep the two paths separate.
+
+Run `python scripts/check_package_inventory.py --platform windows
+--with-native-shaders <archive>` to require both Xenos and the shader pack.
+Without this flag the standard inventory check rejects a pack. Test the
+default launch, the experimental option and log export on Windows.
+
+### Checking a native-only layout
 
 `check_package_inventory.py --platform windows --variant native
 <archive-or-extracted-directory>` validates an existing Windows x64 native
@@ -133,29 +158,33 @@ case, trailing dots or spaces, or directory. The check covers the pack
 contract only:
 
 - Layout: `pack.toml`, `stages/<id>/stage.toml`,
-  `objects/<sha256>.{ucode.be.bin,dxil,spv}` and `<name>/family.toml`. Ids and
+  `objects/<sha256>.{dxil,spv}` and `<name>/family.toml`. Ids and
   names follow the loader's id rule (lowercase letters, digits, `.`, `_`, `-`;
   at most 64 characters; no `..`) and also exclude a trailing dot and the
   Windows device names, which Windows cannot extract faithfully.
   `objects/family.toml` and `stages/family.toml` are family paths.
 - Every file is non-empty and within the loader's size limit (1 MiB metadata,
-  4 MiB objects). Every object's bytes hash to its file name. `pack.toml` is
-  present and parses as UTF-8 TOML.
+  4 MiB objects). Objects must match their SHA-256 file names and the DXBC
+  or SPIR-V signature for their extension. All manifests must parse as
+  UTF-8 TOML, including the required `pack.toml`.
 
 The game validates pack identity, shader manifests and references at startup,
 so a layout that passes the script can still be refused there.
 
 ## Pin the launcher
 
-The optional Windows launcher is built and released from its own repository.
-The title ships a launcher only when `rerevved-launcher.lock.json` is present:
+The optional launcher is built and released from its own repository. The title
+ships each platform launcher only when its optional platform hash is present in
+`rerevved-launcher.lock.json`:
 
 ```json
 {
   "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
   "version": "<MAJOR.MINOR.PATCH, optionally -prerelease>",
   "sha256": "<64 lowercase hex digits of rerevved-launcher.exe>",
-  "licenses_sha256": "<64 lowercase hex digits of rerevved-launcher-licenses.txt>"
+  "licenses_sha256": "<64 lowercase hex digits of rerevved-launcher-licenses.txt>",
+  "linux_sha256": "<optional hash of rerevved-launcher-linux-x64>",
+  "macos_sha256": "<optional hash of rerevved-launcher-macos-arm64>"
 }
 ```
 
@@ -165,33 +194,40 @@ rejected on purpose, because the version becomes a release tag and download URL.
 
 Release in this order:
 
-1. Release the launcher. Its release workflow publishes
-   `rerevved-launcher.exe`, `rerevved-launcher.exe.sha256` and
-   `rerevved-launcher-licenses.txt` at the tag `v<version>`.
+1. Release the launcher. Its release workflow publishes the available raw
+   assets (`rerevved-launcher.exe`, `rerevved-launcher-linux-x64`, and
+   `rerevved-launcher-macos-arm64`) plus `rerevved-launcher-licenses.txt` at
+   the tag `v<version>`.
 2. Update `rerevved-launcher.lock.json` to that version and the SHA-256 values
-   of that `rerevved-launcher.exe` and `rerevved-launcher-licenses.txt`, and
-   land it.
+   of the Windows asset, shared licenses, and any Unix assets to ship, then
+   land it. Existing locks with only the Windows fields remain valid.
 3. Release the title.
 
 `scripts/check_pins.py` validates the lock when it exists. The Windows CI job
-downloads both files from `v<version>` and passes them to `scripts/package.py`
-as `--launcher-exe` and `--launcher-licenses`. Packaging fails unless each
-file's SHA-256 equals the lock, and then stages them as `rerevved-launcher.exe`
-and `licenses/rerevved-launcher-licenses.txt`, which `rerevved-release.json`
-lists like any other file. `scripts/check_package_inventory.py` expects both
-files exactly when the lock exists. Without a lock, packaging ships no launcher
-and prints one line saying so, and both options are refused. Linux and macOS
-packages never include it.
+downloads the Windows assets from `v<version>` and passes them to
+`scripts/package.py` as `--launcher-exe` and `--launcher-licenses`. The Linux
+and macOS jobs use `--launcher-binary` with their platform raw asset. Packaging
+fails unless each supplied file's SHA-256 equals the corresponding lock field,
+then stages Windows as `rerevved-launcher.exe` and Unix as executable
+`rerevved-launcher`, with `licenses/rerevved-launcher-licenses.txt`; the
+release manifest and inventory list those files like any other. A missing
+platform hash leaves that platform package without a launcher. Without a
+lock, packaging ships no launcher and both options are refused.
 
 For a local Windows package with a lock, pass the matching launcher files:
 
 ```powershell
-python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --launcher-exe <path>\rerevved-launcher.exe --launcher-licenses <path>\rerevved-launcher-licenses.txt
+python .\scripts\package.py --mods-dir out\bundled-mods --maps-dir out\bundled-maps --native-shader-pack <staged-pack> --launcher-exe <path>\rerevved-launcher.exe --launcher-licenses <path>\rerevved-launcher-licenses.txt
 ```
 
-The launcher's **Check Network** runs `rexglue.exe online-probe`, so the SDK
-lock must name an SDK commit that provides that command before a title that
-ships the launcher is released.
+For a pinned Linux or macOS package, pass the matching raw asset with
+`--launcher-binary` and the same shared license file. The staged output name is
+`rerevved-launcher`, regardless of the downloaded asset name.
+
+The Windows launcher's **Check Network** runs `rexglue.exe online-probe`, so
+the SDK lock must name an SDK commit that provides that command before a title
+that ships the Windows launcher is released. The network scripts, server probe
+and native shader option remain Windows-only.
 
 ## Accept the standalone archive
 

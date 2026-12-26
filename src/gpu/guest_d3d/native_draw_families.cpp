@@ -3,6 +3,7 @@
 #include "ui_draw_fast.h"
 
 #include "gfx_draw_adapter.h"
+#include "guest_memory.h"
 #include "label_draw_adapter.h"
 #include "leader_draw_adapter.h"
 #include "lean_hooks.h"
@@ -17,6 +18,7 @@
 
 #include <rex/graphics/format/ucode.h>
 #include <rex/hash.h>
+#include <rex/logging.h>
 
 #include <algorithm>
 #include <array>
@@ -25,6 +27,7 @@
 #include <cstring>
 #include <format>
 #include <map>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -59,11 +62,55 @@ std::span<const NativeDrawFamilyRegistration> NativeDrawFamilyRegistry()
     return registry;
 }
 
+namespace
+{
+
+std::mutex                            guestShaderMutex;
+std::weak_ptr<const NativeCorpusPack> guestShaderPack;
+
+} // namespace
+
+void PublishGuestShaderPack(const std::shared_ptr<const NativeCorpusPack>& pack)
+{
+    const std::lock_guard lock(guestShaderMutex);
+    guestShaderPack = pack;
+}
+
+void ObserveGuestVertexShader(std::uint32_t container) noexcept
+{
+    try
+    {
+        std::shared_ptr<const NativeCorpusPack> pack;
+        {
+            const std::lock_guard lock(guestShaderMutex);
+            pack = guestShaderPack.lock();
+        }
+        if (!pack)
+            return;
+        const ReadMemory read = [](std::uint64_t address, std::uint64_t size, bool physical)
+        {
+            const auto                view = ViewGuestMemory(address, size, physical);
+            std::vector<std::uint8_t> bytes(view.size());
+            if (!CopyGuestGuarded(bytes.data(), view.data(), view.size()))
+                bytes.clear();
+            return bytes;
+        };
+        std::string error;
+        if (!BindGuestVertexShader(container, read, pack->PreparedVertexStages(), error))
+            REXLOG_WARN("Native vertex shader creation: {}", error);
+    }
+    catch (...)
+    {
+        // Observation must never prevent the guest from creating its shader.
+    }
+}
+
 bool LoadNativeShaderPack(const std::filesystem::path&             directory,
                           std::shared_ptr<const NativeCorpusPack>& pack,
                           std::string&                             error,
                           NativeShaderFormat                       format,
-                          const NativeCorpusPackIdentity&          expected)
+                          const NativeCorpusPackIdentity&          expected,
+                          NativeShaderSource                       source)
 {
     pack.reset();
     if (expected.corpusDigest.empty() || expected.adapterDigest.empty() || expected.compiler.empty() || expected.packDigest.empty())
@@ -72,6 +119,7 @@ bool LoadNativeShaderPack(const std::filesystem::path&             directory,
         return false;
     }
     NativeCorpusPackOptions options;
+    options.source        = source;
     options.format        = format;
     options.prepareVertex = &PrepareCorpusVertexStage;
     options.expected      = expected;
@@ -92,12 +140,13 @@ bool AdmitNativeDrawFamiliesFromPack(const std::filesystem::path&               
                                      std::vector<std::string>&                     summaries,
                                      std::string&                                  error,
                                      std::span<const NativeDrawFamilyRegistration> registry,
-                                     std::shared_ptr<const NativeCorpusPack>*      packOut)
+                                     std::shared_ptr<const NativeCorpusPack>*      packOut,
+                                     NativeShaderSource                            source)
 {
     families.clear();
     summaries.clear();
     std::shared_ptr<const NativeCorpusPack> pack;
-    if (!LoadNativeShaderPack(directory, pack, error, format, expected))
+    if (!LoadNativeShaderPack(directory, pack, error, format, expected, source))
         return false;
     const bool                       registryComposition = registry.data() == NativeDrawFamilyRegistry().data() && registry.size() == NativeDrawFamilyRegistry().size();
     std::shared_ptr<UiDrawFastTable> ui;
@@ -309,7 +358,7 @@ static bool buildNativeCorpusDraw(const NativeCorpusPack&     pack,
     if (!vertex || vertex->pixel || vertex->id != resolution.id || vertex->wordDigest != resolution.originalDigest ||
         resolution.candidate >= pack.PreparedVertexStages().size())
         return refuse(error, "corpus_resolution_mismatch");
-    const auto& prepared = pack.PreparedVertexStages()[resolution.candidate];
+    const auto& prepared = *pack.PreparedVertexStages()[resolution.candidate].active();
 
     const NativeCorpusStage* pixel = nullptr;
     if (inputs.pixelObject)
@@ -561,8 +610,8 @@ bool MakeNativeCorpusDraw(const NativeCorpusPack&     pack,
     const bool ok = buildNativeCorpusDraw(pack, inputs, identity, draw, error);
     // The builder and the metadata fold turn a caught std::bad_alloc into a refusal
     // that names it; that is this call's memory, not the draw, so it is not kept.
-    // Every other refusal is a function of the key.
-    if (!ok && error.find(std::bad_alloc().what()) != std::string::npos)
+    // Shader creation can supply a missing stage before the next identical draw.
+    if (!ok && (error == "guest_vertex_shader_pending" || error.find(std::bad_alloc().what()) != std::string::npos))
         return false;
     // The entry answers only once it is complete: a failure while filling it
     // leaves it empty, never a matching key over half a result.

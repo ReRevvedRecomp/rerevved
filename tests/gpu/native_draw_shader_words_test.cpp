@@ -9,11 +9,13 @@
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <rex/crypto/sha256.h>
 
 using namespace rerevved::gpu::guest_d3d;
 
@@ -299,6 +301,88 @@ struct SparseMemory
 };
 
 } // namespace
+
+TEST_CASE("corpus_vs_guest_creation", "[ctest][native-draw-shader-words]")
+{
+    const auto  original     = preparedStage("guest", originalCode());
+    auto        manifest     = original.manifest();
+    const auto& code         = original.manifest().code;
+    manifest.guestCodeDigest = rex::crypto::sha256(std::string_view(reinterpret_cast<const char*>(code.data()), code.size()));
+    manifest.code.clear();
+    auto unrelated = manifest;
+    unrelated.fieldWords[0] ^= 1;
+    unrelated.guestCodeDigest = std::string(64, 'a');
+    const std::array corpus{ prepare(manifest), prepare(unrelated) };
+    auto             draw     = drawInputs(original, kLayoutA, true);
+    const auto       expected = patchedBy(original, draw);
+    draw.vertexCode           = patchedBy(original, drawInputs(original, kLayoutB, true));
+    REQUIRE(!corpus.front().active());
+    REQUIRE(refusedAs(resolve(draw, corpus), "guest_vertex_shader_pending"));
+
+    SparseMemory            memory;
+    constexpr std::uint32_t address   = 0x2000;
+    auto&                   container = memory.regions[address];
+    container.resize(88);
+    put(container, 0, 0x102A1101);
+    put(container, 4, 80);
+    put(container, 8, static_cast<std::uint32_t>(code.size() + 8));
+    put(container, 24, 40);
+    put(container, 40, 8);
+    put(container, 44, static_cast<std::uint32_t>(code.size()));
+    container.insert(container.end(), code.begin(), code.end());
+    std::string error;
+    const auto  bind = [&]
+    {
+        return BindGuestVertexShader(address, memory.reader(), corpus, error);
+    };
+
+    SECTION("the game can patch or release its container after creation")
+    {
+        REQUIRE(bind());
+        const auto* active = corpus.front().active();
+        REQUIRE(active);
+        REQUIRE(bind());
+        REQUIRE(corpus.front().active() == active);
+        container.clear();
+        const auto result = resolve(draw, corpus);
+        REQUIRE(result.ok);
+        CHECK(result.code == expected);
+        CHECK(result.originalDigest == original.manifest().wordDigest);
+        draw.vertexCode[4 * 12] ^= 1;
+        CHECK(refusedAs(resolve(draw, corpus), "mutation_outside_patch_site"));
+    }
+    SECTION("a bad extent or unknown code cannot populate the stage")
+    {
+        put(container, 40, 12);
+        CHECK_FALSE(bind());
+        CHECK(error == "guest_vertex_code_extent");
+        put(container, 40, 8);
+        container.back() ^= 1;
+        CHECK_FALSE(bind());
+        CHECK(error == "guest_vertex_shader_unknown");
+        CHECK_FALSE(corpus.front().active());
+        container.pop_back();
+        CHECK_FALSE(bind());
+        CHECK(error == "guest_vertex_container_unreadable");
+    }
+    SECTION("simultaneous creations publish the same immutable stage")
+    {
+        auto                             second = memory;
+        const PreparedCorpusVertexStage* seen   = nullptr;
+        const auto                       create = [&]
+        {
+            std::string reason;
+            if (BindGuestVertexShader(address, second.reader(), corpus, reason))
+                seen = corpus.front().active();
+        };
+        std::thread worker(create);
+        const bool  bound = bind();
+        worker.join();
+        REQUIRE(bound);
+        REQUIRE(seen == corpus.front().active());
+        REQUIRE(resolve(draw, corpus).code == expected);
+    }
+}
 
 TEST_CASE("corpus_vs_unpatched_words", "[ctest][native-draw-shader-words]")
 {
@@ -633,6 +717,10 @@ TEST_CASE("corpus_vs_refuses_ambiguous_candidates", "[ctest][native-draw-shader-
     UNSCOPED_INFO("an exact match does not hide a stage that differs only at its sites");
     const auto ambiguous = resolve(unpatched, both);
     REQUIRE((!ambiguous.ok && ambiguous.error == "ambiguous_candidates" && ambiguous.ambiguous == std::vector<std::string>{ "first", "linked" }));
+    auto disabled = unpatched;
+    for (const auto slot : first.linkageSlots())
+        setSlot(disabled.vertexCode, slot, { 0xC8000000, 0, 0x02000000 });
+    REQUIRE(refusedAs(resolve(disabled, both), "ambiguous_candidates"));
     UNSCOPED_INFO("a single exact candidate still resolves exact");
     const std::array alone{ first };
     REQUIRE(resolve(unpatched, alone).match == CorpusVertexMatch::ExactOriginal);

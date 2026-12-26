@@ -1058,11 +1058,9 @@ add_custom_command(TARGET rerevved POST_BUILD
         "$<TARGET_FILE_DIR:rerevved>/gamecontrollerdb.txt"
     COMMENT "Staging SDL controller mappings"
     VERBATIM)
-if(REREVVED_DEVELOPER AND WIN32)
-    # Translated from retail shaders, so the pack stays in the private asset
-    # checkout and only a developer build stages it. The native route refuses
-    # to start without it.
-    set(REREVVED_NATIVE_SHADER_PACK "" CACHE PATH "Translated native shaders staged beside the developer executable")
+if(WIN32)
+    # Xenos works without the translated pack. Native validates it at startup.
+    set(REREVVED_NATIVE_SHADER_PACK "" CACHE PATH "Translated native shaders staged beside the executable")
     set(_rerevved_shader_pack "${REREVVED_NATIVE_SHADER_PACK}")
     if(_rerevved_shader_pack AND NOT EXISTS "${_rerevved_shader_pack}/pack.toml")
         message(FATAL_ERROR "REREVVED_NATIVE_SHADER_PACK has no pack.toml: ${_rerevved_shader_pack}")
@@ -1074,11 +1072,25 @@ if(REREVVED_DEVELOPER AND WIN32)
         endif()
     endforeach()
     if(_rerevved_shader_pack)
-        add_custom_target(rerevved_native_shaders
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${_rerevved_shader_pack}" "$<TARGET_FILE_DIR:rerevved>/native-shaders"
-            COMMENT "Staging native shaders"
-            VERBATIM)
+        cmake_path(ABSOLUTE_PATH _rerevved_shader_pack
+            BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+        if(REREVVED_DEVELOPER)
+            add_custom_target(rerevved_native_shaders
+                COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${_rerevved_shader_pack}" "$<TARGET_FILE_DIR:rerevved>/native-shaders"
+                COMMENT "Staging native shaders for developer tools"
+                VERBATIM)
+        else()
+            add_custom_target(rerevved_native_shaders
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/stage_native_shaders.py"
+                    "${_rerevved_shader_pack}"
+                    "$<TARGET_FILE_DIR:rerevved>/native-shaders"
+                    --allow-existing
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/stage_native_shaders.py"
+                COMMENT "Staging translated native shaders"
+                VERBATIM)
+        endif()
         add_dependencies(rerevved rerevved_native_shaders)
     else()
         message(WARNING "No native shader pack found; renderer=native will refuse to start. Set REREVVED_NATIVE_SHADER_PACK.")

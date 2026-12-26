@@ -50,7 +50,7 @@ bool LoadNativeDepthOnlyShaders(const std::filesystem::path&                dire
 //
 //   pack.toml
 //   stages/<stage-id>/stage.toml
-//   objects/<sha256>.ucode.be.bin   original microcode, guest big-endian words
+//   objects/<sha256>.ucode.be.bin   offline validation inputs only
 //   objects/<sha256>.dxil           compiled stage artifact
 //   objects/<sha256>.spv            compiled stage artifact (SPIR-V)
 //   <family>/family.toml
@@ -78,7 +78,7 @@ bool LoadNativeDepthOnlyShaders(const std::filesystem::path&                dire
 //   stage = "vs" | "ps"
 //   word_sha256 = "<digest>"         word digest of the original microcode:
 //                                    SHA-256 over its numeric words, little-endian
-//   code_sha256 = "<digest>"         objects/<digest>.ucode.be.bin
+//   code_sha256 = "<digest>"         SHA-256 of the guest big-endian code
 //   container_sha256 = "<digest>"    the extracted container (identity record)
 //   translation_sha256 = "<digest>"  the translation identity (identity record)
 //   [requirements]                   the translator's static requirements
@@ -170,6 +170,12 @@ using NativeCorpusVertexPreparer = bool (*)(const guest_d3d::CorpusVertexStage&,
                                             guest_d3d::PreparedCorpusVertexStage&,
                                             std::string&);
 
+enum class NativeShaderSource
+{
+    OfflinePack,
+    Guest,
+};
+
 struct NativeCorpusPackOptions
 {
     NativeShaderFormat         format        = NativeShaderFormat::Dxil;
@@ -178,6 +184,7 @@ struct NativeCorpusPackOptions
     // nothing; the startup loader (LoadNativeShaderPack) requires all four.
     NativeCorpusPackIdentity expected;
     std::vector<std::string> requiredFamilies;
+    NativeShaderSource       source = NativeShaderSource::OfflinePack;
 };
 
 class NativeCorpusPack

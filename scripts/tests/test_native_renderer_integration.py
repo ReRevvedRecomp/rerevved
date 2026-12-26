@@ -120,11 +120,38 @@ class NativeRendererIntegrationTests(unittest.TestCase):
         # Native test builds saved renderer and native_* paths to rerevved.toml.
         start = APP_CPP.index("configuredRenderer = REXCVAR_GET(renderer)")
         player = APP_CPP[APP_CPP.index("#else", start) : APP_CPP.index("#endif", start)]
-        self.assertIn('LatchRendererBackend("xenos")', player)
+        self.assertIn(
+            'GetFlagSource("renderer") == rex::cvar::Source::kCommandLine', player
+        )
+        self.assertIn("LatchPlayerRendererBackend(configuredRenderer,", player)
+        self.assertIn('NativeStartupError("plume", "d3d12", true)', player)
+        self.assertIn('flag.name.starts_with("native_")', player)
+        self.assertIn('flag.name != "native_diagnostics"', player)
+        self.assertIn("rex::cvar::ResetToDefault(flag.name)", player)
+        self.assertNotIn("nativeFixture =", player)
         # They also saved gpu_plugin = "", which outranks the Xenos default.
         self.assertIn('rex::cvar::SetFlagByName("gpu_plugin", "xenos")', player)
-        self.assertNotIn("ShowSimpleMessageBox", player)
-        self.assertNotIn("return false", player)
+        self.assertIn('!native && plugin != "xenos"', player)
+
+    def test_native_player_precaches_and_records_without_developer_flags(self) -> None:
+        # The producer must accept the same cache the pack loader starts.
+        start = APP_CPP.index("NativePipelinePrecacheOptions PipelinePrecacheOptions()")
+        options = APP_CPP[start : APP_CPP.index("return options;", start)]
+        for field, flag in (
+            ("build", "native_pipeline_precache"),
+            ("record", "native_pipeline_precache_record"),
+        ):
+            self.assertRegex(
+                options,
+                rf"options\.{field}\s*= !REREVVED_DEVELOPER \|\| REXCVAR_GET\({flag}\);",
+            )
+        self.assertIn("const auto precache = PipelinePrecacheOptions();", APP_CPP)
+        self.assertIn(
+            "SetDefaultPipelinePrecache(precache.build, precache.record)", APP_CPP
+        )
+        self.assertIn("auto precacheOptions = PipelinePrecacheOptions();", APP_CPP)
+        self.assertIn("precacheOptions.build || precacheOptions.record", APP_CPP)
+        self.assertIn("StartPipelinePrecache(precache, recordedFile,", APP_CPP)
 
     def test_rerevved_cvars_share_one_settings_page(self) -> None:
         declarations = (
