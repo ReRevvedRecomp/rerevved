@@ -275,7 +275,7 @@ bool isExpandedLobby(rex::memory::Memory* memory)
     const auto* object = memory->TranslateVirtual<const uint8_t*>(session);
     const auto  mode   = rex::memory::load_and_swap<uint32_t>(object + human::kModeOffset);
     const auto  type   = rex::memory::load_and_swap<uint32_t>(object + human::kGameTypeOffset);
-    return human::HumanLimit(mode, type) > human::kNativeLimit;
+    return human::HumanLimit(mode, type) > human::kNativeLimit && human::LobbyRows() > human::kNativeLimit;
 }
 
 // Prepared rows and prompt copies bypass the retail load the probe patches.

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 
+#include <rex/cvar.h>
 #include <rex/kernel/init.h>
 #include <rex/memory/utils.h>
 #include <rex/runtime.h>
@@ -75,13 +76,54 @@ TEST_CASE("human_limit_hook_reads_the_session_object", "[ctest][human-limit]")
     };
 
     PPCRegister limit{};
-    CHECK(expand(4, 3, limit));
+    REQUIRE(rex::cvar::Query<int32_t>("max_players") == 4);
+    PPCRegister setup{};
+    setup.u32 = kSession;
+    for (uint32_t cap = 4; cap <= 7; ++cap)
+    {
+        REQUIRE(rex::cvar::SetFlagByName("max_players", std::to_string(cap)));
+        CHECK(expand(6, 3, limit));
+        CHECK(limit.u64 == cap);
+        CHECK(expand(4, 3, limit));
+        CHECK(limit.u64 == cap);
+        rex::memory::store_and_swap<uint32_t>(object + kPrivateSlotsOffset, 6);
+        REQUIRE(SetAdvertisedHumanLimit(limit, setup));
+        CHECK(limit.u64 == cap);
+        CHECK(rex::memory::load_and_swap<uint32_t>(object + kPrivateSlotsOffset) == cap - 1);
+    }
+    REQUIRE(rex::cvar::SetFlagByName("max_players", "4"));
+    for (uint32_t cap = 4; cap <= 7; ++cap)
+    {
+        const rex::live_invite::SessionStatus guest{ .active = true, .host = false, .max_members = cap };
+        CHECK(SessionLimit(4, guest, true) == cap);
+        CHECK(SessionLimit(4, guest, false) == cap);
+        CHECK(SessionLimit(6, guest, true) == 7);
+    }
+    CHECK(SessionLimit(4, { .active = true, .max_members = 0 }, true) == 7);
+    CHECK(SessionLimit(4, { .active = true, .max_members = 8 }, true) == 7);
+    const rex::live_invite::SessionStatus host{ .active = true, .host = true, .max_members = 4 };
+    REQUIRE(rex::cvar::SetFlagByName("max_players", "7"));
+    CHECK(SessionLimit(4, host, true) == 4);
+    CHECK(SessionLimit(4, host, false) == 4);
+    CHECK(SessionLimit(6, host, false) == 4);
+    REQUIRE(rex::cvar::SetFlagByName("max_players", "4"));
+    rex::memory::store_and_swap<uint32_t>(object + kPrivateSlotsOffset, 1);
+    REQUIRE(SetAdvertisedHumanLimit(limit, setup));
+    CHECK(rex::memory::load_and_swap<uint32_t>(object + kPrivateSlotsOffset) == 1);
+    // No session yet. The saved four-player preference must not undersize
+    // a joining screen. Changing it cannot resize the open screen either.
+    REQUIRE(BeginLobbyRows(limit, setup));
     CHECK(limit.u64 == 7);
-    CHECK(expand(6, 3, limit));
+    REQUIRE(rex::cvar::SetFlagByName("max_players", "5"));
+    REQUIRE(UseLobbyRows(limit, setup));
     CHECK(limit.u64 == 7);
+    REQUIRE(rex::cvar::SetFlagByName("max_players", "4"));
 
     // False leaves the register for the native `li rX,4`.
     CHECK_FALSE(expand(5, 3, limit));
+    CHECK_FALSE(BeginLobbyRows(limit, setup));
+    CHECK_FALSE(UseLobbyRows(limit, setup));
+    CHECK_FALSE(SetAdvertisedHumanLimit(limit, setup));
     CHECK(limit.u64 == 2);
     CHECK_FALSE(expand(4, 2, limit));
     CHECK(limit.u64 == 2);
