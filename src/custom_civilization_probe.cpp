@@ -944,7 +944,14 @@ bool hasRetailNumberChain(std::span<const uint8_t> movie, size_t sixteenAt) noex
     return (seen & 0xFFFE) == 0xFFFE;
 }
 
-uint32_t patchLookupChain(std::span<uint8_t> movie, const std::optional<ThumbnailLookup>& lookup, bool requireRetailChain) noexcept
+enum class LookupKind
+{
+    Thumbnail,
+    Portrait,
+    Lobby
+};
+
+uint32_t patchLookupChain(std::span<uint8_t> movie, const std::optional<ThumbnailLookup>& lookup, LookupKind kind) noexcept
 {
     constexpr size_t kChainTailSize = kCompareSize + kCompareSize + kCompareSize + kJumpSize;
     // The chain ends with the barbarian name II, equals-17 and equals-minus-1
@@ -954,9 +961,25 @@ uint32_t patchLookupChain(std::span<uint8_t> movie, const std::optional<Thumbnai
     {
         return 0;
     }
-    const size_t          barbarianStore = lookup->at;
-    const size_t          fallbackStore  = barbarianStore + kStoreConstant.size() + kJumpSize;
-    const size_t          returnAt       = fallbackStore + kStoreConstant.size();
+    const size_t barbarianStore = lookup->at;
+    const size_t fallbackStore  = barbarianStore + kStoreConstant.size() + kJumpSize;
+    size_t       returnAt       = fallbackStore + kStoreConstant.size();
+    if (kind == LookupKind::Lobby)
+    {
+        // Both staging layouts use the selection portrait canvas. Reuse England's
+        // position stores, leaving the fallback placement for Random alone.
+        if (barbarianStore < kHighPlaceSpan || returnAt + 22 > movie.size())
+            return 0;
+        const size_t place    = barbarianStore - kHighPlaceSpan;
+        auto         position = kHighPlace;
+        // The staging movie uses different constant-pool indices for x and y.
+        position[4]  = movie[returnAt + 4];
+        position[15] = movie[returnAt + 15];
+        if (std::memcmp(movie.data() + place, position.data(), position.size()) != 0 ||
+            barbarianStore + readU16(movie, barbarianStore - 2) != returnAt + 22)
+            return 0;
+        returnAt = place;
+    }
     std::optional<size_t> barbarianCompare;
     for (size_t at = kCompareSize; at + kChainTailSize <= movie.size(); ++at)
     {
@@ -988,7 +1011,7 @@ uint32_t patchLookupChain(std::span<uint8_t> movie, const std::optional<Thumbnai
     }
     const auto barbarianName = poolStringAt(movie, 8 + rectBytes(movie[8]) + 4, movie.size(), at, lookup->constant, 0);
     const auto sixteenName   = poolStringAt(movie, 8 + rectBytes(movie[8]) + 4, movie.size(), at, sixteen->constant, 0);
-    if (barbarianName != "barbarian" || sixteenName != "16" || (requireRetailChain && !hasRetailNumberChain(movie, at - kCompareSize)))
+    if (barbarianName != "barbarian" || sixteenName != "16" || (kind != LookupKind::Thumbnail && !hasRetailNumberChain(movie, at - kCompareSize)))
     {
         return 0;
     }
@@ -1029,12 +1052,17 @@ uint32_t patchLookupChain(std::span<uint8_t> movie, const std::optional<Thumbnai
 
 uint32_t PatchLeaderThumbnailMovie(std::span<uint8_t> movie) noexcept
 {
-    return patchLookupChain(movie, findThumbnailLookup(movie), false);
+    return patchLookupChain(movie, findThumbnailLookup(movie), LookupKind::Thumbnail);
 }
 
 uint32_t PatchLeaderPortraitMovie(std::span<uint8_t> movie) noexcept
 {
-    return patchLookupChain(movie, findPositionedLookup(movie), true);
+    return patchLookupChain(movie, findPositionedLookup(movie), LookupKind::Portrait);
+}
+
+uint32_t PatchLobbyPortraitMovie(std::span<uint8_t> movie) noexcept
+{
+    return patchLookupChain(movie, findPositionedLookup(movie), LookupKind::Lobby);
 }
 
 int32_t StandInCivilization(int32_t civilization) noexcept

@@ -1,3 +1,4 @@
+#include "custom_civilization_lobby.h"
 #include "gfx_movie_rows.h"
 
 #include <algorithm>
@@ -1454,6 +1455,13 @@ TEST_CASE("gfx_movie_rows_staging_patches_supplied_retail_movie", "[.][manual][g
     const auto    result = rerevved::gfx_movie_rows::PatchMovie(Movie::StagingScreen, source);
     INFO(result.reason);
     REQUIRE(!result.bytes.empty());
+    namespace lobby = rerevved::custom_civilization_lobby;
+    for (auto movie : { source, result.bytes })
+    {
+        const auto changed = lobby::PatchStagingMovie(movie);
+        lobby::SetStagingMoviePatched(false);
+        REQUIRE(changed == 1);
+    }
     if (const std::string output = environmentValue("REREVVED_STAGING_GFX_OUT"); !output.empty())
     {
         std::ofstream out(output, std::ios::binary);

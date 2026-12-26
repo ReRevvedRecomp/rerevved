@@ -1654,7 +1654,7 @@ std::vector<uint8_t> lookupBody(std::span<const std::string_view> pool, LookupLa
     }
     layout.chain      = body.size() + 2 * kCompareBytes;
     const size_t stub = layout.chain + kChainBytes;
-    layout.barbarian  = stub + 10 + 5;
+    layout.barbarian  = stub + 10 + (positioned ? 22 : 0) + 5;
     layout.fallback   = layout.barbarian + 15;
     layout.end        = layout.fallback + 10;
     appendCompare(body, 1, layout.barbarian);
@@ -1664,7 +1664,12 @@ std::vector<uint8_t> lookupBody(std::span<const std::string_view> pool, LookupLa
     appendJump(body, layout.fallback);
     REQUIRE(body.size() == layout.chain + kChainBytes);
     appendBytes(body, { 0x96, 0x02, 0x00, 0x08, 0x00, 0x87, 0x01, 0x00, 0x01, 0x17 });
-    appendJump(body, layout.end);
+    if (positioned)
+    {
+        appendBytes(body, { 0x96, 0x07, 0x00, 0x08, 0x04, 0x07, 0x7C, 0x01, 0x00, 0x00, 0x1D });
+        appendBytes(body, { 0x96, 0x07, 0x00, 0x08, 0x06, 0x07, 0x03, 0x00, 0x00, 0x00, 0x1D });
+    }
+    appendJump(body, layout.end + (positioned ? 22 : 0));
     REQUIRE(body.size() == layout.barbarian);
     appendBytes(body, { 0x96, 0x02, 0x00, 0x08, 0x02, 0x87, 0x01, 0x00, 0x01, 0x17 });
     appendBytes(body, { 0x99, 0x02, 0x00, positioned ? uint8_t{ 0x20 } : uint8_t{ 0x0A }, 0x00 });
@@ -1832,7 +1837,22 @@ TEST_CASE("custom_civilization_leader_portrait_movie", "[ctest][custom-civilizat
         auto staging = movie;
         CHECK(lobby::PatchStagingMovie({}) == 0);
         CHECK_FALSE(lobby::StagingMoviePatched());
-        CHECK(lobby::PatchStagingMovie(staging) == 1);
+        auto         invalid   = movie;
+        const size_t placement = fromTag + layout.barbarian - 27;
+        invalid[placement + 6] ^= 1;
+        const auto before = invalid;
+        CHECK(lobby::PatchStagingMovie(invalid) == 0);
+        CHECK(invalid == before);
+        CHECK_FALSE(lobby::StagingMoviePatched());
+        REQUIRE(lobby::PatchStagingMovie(staging) == 1);
+        const auto target = [&](size_t end)
+        {
+            return end + static_cast<int16_t>(staging[end - 2] | (staging[end - 1] << 8));
+        };
+        CHECK(target(chain + 16) == fromTag + layout.fallback);
+        CHECK(target(chain + kChainBytes) == placement);
+        CHECK(target(fromTag + layout.barbarian) == fromTag + layout.end + 22);
+        CHECK(std::equal(staging.begin() + placement, staging.end(), movie.begin() + placement));
         CHECK(lobby::PatchStagingMovie(staging) == 0);
         CHECK(lobby::StagingMoviePatched());
         lobby::SetStagingMoviePatched(false);
