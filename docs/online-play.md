@@ -58,9 +58,12 @@ Close the game and open the optional
 
 ## Lobby size
 
-A free-for-all lobby holds up to 7 players. Head-to-head holds 2, and team and
-scenario games hold 4. Every player in the lobby needs a version of the game
-with this limit.
+Before creating a free-for-all Player Match or System Link lobby, choose
+**F1 > Online > Max Players** and save. The limit includes the host. Choose
+**4 (Default)** for the original four-row layout or **5**, **6** or **7**
+for the expanded layout. The setting limits human players only.
+
+Head-to-Head holds 2 players. Ranked, team and scenario games hold 4.
 
 ## Gameplay settings and mods
 

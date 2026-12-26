@@ -113,6 +113,7 @@ class OverlaySettingsContractTests(unittest.TestCase):
                 "",
                 [
                     "multiplayer_ai_difficulty",
+                    "max_players",
                     "system_link_status",
                 ],
             ),

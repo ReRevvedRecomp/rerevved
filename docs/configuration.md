@@ -16,7 +16,7 @@ Close ReRevved before editing the file directly.
 - **Notifications**: Spaceship Scenes, research prompts, advisor pop-ups, and Barbarian messages. Each is on by default; turn a row off to hide it.
   New government prompts and Wonder completions always show, and online games always show the first Barbarian message.
   Turning off **Save Reminder** hides the prompt; it does not save the game.
-- **Online**: AI Difficulty (Multiplayer), connection status, invite code, and Discord options.
+- **Online**: AI Difficulty (Multiplayer), Max Players, connection status, invite code, and Discord options.
   See [Online play](online-play.md).
 - **Controls**: keyboard/controller bindings, Mouse Aim, mouse sensitivity,
   Drag to Pan, Drag Sensitivity, vibration, controller input in the

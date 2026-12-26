@@ -87,6 +87,7 @@ std::map<std::string, ns::FlagState> defaultFlags()
     flags["turn_limit"]                 = enumState("2100", { "2100", "2200", "2300", "2500", "unlimited" });
     flags["starting_era"]               = enumState("ancient", { "ancient", "medieval", "industrial", "modern", "future" });
     flags["technology_cost_multiplier"] = intState("1", 1, 100);
+    flags["max_players"]                = intState("4", 4, 7);
     flags["ai_civilizations"]           = intState("4", 0, 6);
     flags["multiplayer_ai_difficulty"]  = enumState("king", { "king", "emperor", "deity" });
     for (const char* key : { "ai_research_bonus_percent", "ai_production_bonus_percent", "ai_gold_bonus_percent", "ai_food_bonus_percent", "ai_culture_bonus_percent" })
@@ -302,6 +303,7 @@ TEST_CASE("native_settings_rows_keep_the_f1_order_and_captions", "[ctest][native
     CHECK(notifications.back() == "Trophy Room Offer: Off");
 
     CHECK(captionsOf(model, "Online") == std::vector<std::string>{ "AI Difficulty (Multiplayer): King",
+                                                                   "Max Players: 4 (Default)",
                                                                    "Connection Status: Off",
                                                                    "Hosting Status: Not hosting",
                                                                    "Host Game: Host",
@@ -914,7 +916,23 @@ TEST_CASE("options_model_activate_toggles_a_bool_and_cycles_a_short_list", "[cte
     CHECK(services.applied.back().second == "auto");
 }
 
-TEST_CASE("options_model_opens_a_picker_only_past_the_threshold", "[ctest][native-settings]")
+TEST_CASE("online_max_players_picker_offers_four_to_seven_humans", "[ctest][native-settings]")
+{
+    FakeServices     services;
+    ns::OptionsModel model(services);
+    const auto&      row = selectRow(model, "max_players");
+    REQUIRE(row.choices.size() == 4);
+    for (size_t index = 0; index < row.choices.size(); ++index)
+        CHECK(row.choices[index].raw == std::to_string(index + 4));
+    CHECK(row.Caption() == "4 (Default)");
+    REQUIRE(model.Activate() == ns::OptionsModel::Press::kOpenPicker);
+    CHECK(model.PickerCursor() == 0);
+    model.SetPickerCursor(3);
+    REQUIRE(model.CommitPicker());
+    CHECK(services.applied.back() == std::pair<std::string, std::string>{ "max_players", "7" });
+}
+
+TEST_CASE("options_model_uses_the_picker_threshold_for_standard_choices", "[ctest][native-settings]")
 {
     FakeServices     services;
     ns::OptionsModel model(services);
@@ -1959,8 +1977,8 @@ TEST_CASE("options_model_labels_and_times_the_text_rows", "[ctest][native-settin
     CHECK(general.rows[0].timing == ns::Timing::kRestart);
     const auto& online = model.Sections()[3];
     REQUIRE(online.title == "Online");
-    CHECK(online.rows[6].label == "Invite Code");
-    CHECK(online.rows[6].timing == ns::Timing::kRestart);
+    CHECK(online.rows[7].label == "Invite Code");
+    CHECK(online.rows[7].timing == ns::Timing::kRestart);
 }
 
 TEST_CASE("options_model_a_text_row_opens_an_entry_and_applies_the_text", "[ctest][native-settings]")

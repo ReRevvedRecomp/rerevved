@@ -3320,8 +3320,12 @@ only when it did. A movie that does not match the retail layout, including one
 that already has the new clips or removes their depths, is left unchanged and
 logged, and the fill then ranks five.
 
-The online lobby lists seven players when the session's human limit is above
-four. The game then reads your own `gfx_stagingscreen.gfx` from `Common0.FPK`,
+The [free-for-all host limit](online-play.md#lobby-size) sets the total
+public and private slots. The first staging allocation fixes the row count
+for that screen. Player Match uses the advertised count. A direct LAN join
+or a screen opened before session creation reserves seven rows so every
+player ordinal fits. The original layout handles four rows. For larger
+lobbies the game reads your own `gfx_stagingscreen.gfx` from `Common0.FPK`,
 adds list rows 5 to 7 with their portraits, clocks and check marks and a second
 portrait mask for them, shrinks the list to 57 percent and starts with seven
 options, and shows the copy as `GFX_StagingScreenRows.gfx`. A movie that does

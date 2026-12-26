@@ -3951,7 +3951,15 @@ class HookContractTests(unittest.TestCase):
         for hook in hooks:
             address = hook["address"]
             limit, session = HUMAN_LIMIT_SITES[address]
-            self.assertEqual(hook["name"], "ExpandHumanLimit")
+            if address == 0x82D8CE48:
+                name = "SetAdvertisedHumanLimit"
+            elif address == 0x82E4D9F4:
+                name = "BeginLobbyRows"
+            elif 0x82E4B94C <= address <= 0x82E4DD40:
+                name = "UseLobbyRows"
+            else:
+                name = "ExpandHumanLimit"
+            self.assertEqual(hook["name"], name)
             self.assertEqual(hook["registers"], [limit, session])
             self.assertEqual(hook["jump_address_on_true"], address + 4)
         self.assertEqual({hook["address"] for hook in hooks}, set(HUMAN_LIMIT_SITES))
