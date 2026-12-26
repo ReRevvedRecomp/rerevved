@@ -46,6 +46,7 @@ constexpr uint32_t kAroundTheWorldId          = 0x1001D;
 constexpr uint32_t kBayHarborButcherId        = 0x1001E;
 constexpr uint32_t kMorteEternaId             = 0x1001F;
 constexpr uint32_t kEternalWarId              = 0x10020;
+constexpr uint32_t kWeTheNorthId              = 0x10021;
 
 constexpr int32_t kDeityDifficulty       = 4;
 constexpr int32_t kBarbarianDefeatTarget = 50;
@@ -78,6 +79,7 @@ std::vector<rex::system::AchievementInfo> AllAchievements();
 rex::system::AchievementInfo              ConcentratedPowerOfWill();
 rex::system::AchievementInfo              OneToRule();
 rex::system::AchievementInfo              TheirRageIsWithinYourControl();
+rex::system::AchievementInfo              WeTheNorth();
 // Label for an ID in AllAchievements(), or "unknown" otherwise.
 const char* AchievementName(uint32_t id) noexcept;
 
@@ -128,6 +130,10 @@ struct VictoryContext
     // Map pack that supplied the scenario and its map name. Empty for a retail or ordinary game.
     std::string packId;
     std::string mapName;
+    // Stable package identity and local-player ownership read at victory time.
+    std::string civilizationPackage;
+    bool        humanPlayer                = false;
+    bool        civilizationWinAchievement = false;
 };
 
 // 200% Concentrated Power of Will.
@@ -159,6 +165,7 @@ bool QualifiesWeatherWithYou(const VictoryContext& context) noexcept;
 bool QualifiesAroundTheWorld(const VictoryContext& context) noexcept;
 bool QualifiesMorteEterna(const VictoryContext& context) noexcept;
 bool QualifiesEternalWar(const VictoryContext& context) noexcept;
+bool QualifiesWeTheNorth(const VictoryContext& context) noexcept;
 
 // Registers the achievements with the SDK catalog. Returns false unless every
 // one registers, such as when no runtime is live.

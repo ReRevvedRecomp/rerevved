@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <rex/session_data.h>
+#include <rex/system/mod_script.h>
 
 namespace rerevved::host_settings
 {
@@ -69,11 +70,15 @@ struct HostSettings
     bool                    gotwAllowSaving          = false; // Local-only practice permission, never serialized.
     bool                    rulesDigestPresent       = false;
     std::array<uint8_t, 32> rulesDigest{}; // SHA-256 of accepted normalized rule content.
+    // All zero when none.
+    std::array<uint8_t, 32> civilizationDigest{};
 };
 
 // Format 10 has a fixed gameplay header and optional content digest, followed
 // by sorted mods with length-prefixed id, version and display name fields and
-// a load-order rank byte. Ranks number the sent mods from 0 in load order.
+// a load-order rank byte. When gameplay bit 0x40 is set, a non-empty custom
+// civilization fingerprint follows the content digest. Ranks number the sent
+// mods from 0 in load order.
 // Normalize local selections before publication. Decode rejects noncanonical values.
 // The local-only Game of the Week civilization is never serialized.
 // Gameplay bit 0x20 must equal Raging bit 0x01: peers must support capital grace.
@@ -106,8 +111,9 @@ struct GameSnapshot
 enum class ContentMismatch
 {
     None,
-    Mods,  // A list is truncated or the loadouts differ.
-    Rules, // The content digest is missing on either side or different.
+    Mods,          // A list is truncated or the loadouts differ.
+    Rules,         // The content digest is missing on either side or different.
+    Civilizations, // The custom civilization fingerprints differ; the empty one is a value.
 };
 
 // The lobby warning runs the same comparison as game-start admission.
@@ -121,6 +127,10 @@ struct LobbyWarning
 
 // Lobby bytes are not game-ready data, so a mismatch here only warns; admission still decides at game start.
 std::optional<LobbyWarning> CheckLobbyContent(const rex::session_data::Status& status, const HostSettings& local);
+
+// While the host's snapshot is pending, a peer with a non-empty `local` is told
+// to wait; one with none is not.
+std::optional<LobbyWarning> CheckLobbyCivilizations(const rex::session_data::Status& status, const std::array<uint8_t, 32>& local);
 
 // Call after SDK PrepareForGame/WaitForHostData, before freezing gameplay settings.
 // Treat the returned owned value as immutable. No local gameplay fallback is
@@ -145,13 +155,19 @@ std::string DescribeModMismatch(const std::vector<ModRef>& host,
                                 const std::vector<ModRef>& local,
                                 bool                       hostTruncated = false);
 
+// Content without a script participates in the same loadout and digest.
+constexpr bool CanMatchPayload(rex::system::ModPayloadKind kind)
+{
+    return kind == rex::system::ModPayloadKind::kLua || kind == rex::system::ModPayloadKind::kNone;
+}
+
 struct InstalledMod
 {
     std::string id;
     std::string version;
     std::string displayName;
-    bool        lua    = false;
-    bool        usable = false; // Discovery accepted the package.
+    bool        matchable = false;
+    bool        usable    = false; // Discovery accepted the package.
 };
 
 struct MatchPlan

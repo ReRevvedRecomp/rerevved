@@ -286,6 +286,7 @@ void rerevved::map_packs::RegisterSelected(std::span<const rex::system::AssetOve
                          result);
             continue;
         }
+        // A mod archive takes the map pack scan too: that is the route observed to mount an archive.
         mapPacksRegistered.store(true);
         for (const auto& scenario : candidates[index].contents.scenarios)
         {

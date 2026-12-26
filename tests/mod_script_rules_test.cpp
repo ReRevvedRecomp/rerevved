@@ -300,9 +300,9 @@ void TestScripts()
     UNSCOPED_INFO("contract descriptor");
     REQUIRE((contracts.size() == 1 && contracts[0].api == "rerevved.rules" && contracts[0].version == 1));
     const std::vector<std::string> implemented{
-        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "shore_ship_attack", "unit_stealth", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability", "building_veteran"
+        "terrain_yield", "unit_combat", "unique_unit_scalar", "unit_movement", "unit_effect", "unit_production_cost", "era_technology_ability", "nation_select_text", "building_yield", "wonder_completion_technology", "city_founding_unit", "naval_city_attack", "shore_ship_attack", "unit_stealth", "naval_air_rank", "naval_air_upgrade", "unit_body", "crossbow_archer_unit", "era_unit_ability", "building_veteran", "civilization_starting_building", "civilization_terrain_yield", "civilization_building_cost", "civilization_unit_scalar", "civilization_technology"
     };
-    UNSCOPED_INFO("exactly twenty bound kinds");
+    UNSCOPED_INFO("all bound kinds");
     REQUIRE(contracts[0].domains == implemented);
     for (size_t package = 0; package < 6; ++package)
     {

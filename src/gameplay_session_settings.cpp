@@ -1,6 +1,7 @@
 #include "gameplay_session_settings.h"
 #include "ai_economy_settings.h"
 #include "custom_achievements.h"
+#include "custom_civilization_definition.h"
 #include "gameplay_fixes.h"
 #include "gotw_settings.h"
 #include "mod_script_rules.h"
@@ -63,6 +64,7 @@ HostSettings LocalSettings()
     settings.rulesDigestPresent = metadata.rulesDigestPresent;
     settings.rulesDigest        = metadata.rulesDigest;
     settings.modsTruncated      = !metadata.complete;
+    settings.civilizationDigest = custom_civilization::LoadedFingerprint();
     return settings;
 }
 

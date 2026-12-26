@@ -102,10 +102,32 @@ differs from the host's stops it, and a message names the cause. That player
 can't ready up, so the host's countdown can't start until they match or leave.
 The match uses the loadout the host had when the lobby opened.
 
+Custom civilization packages must also load the same way. The game compares a
+fingerprint of the loaded civilizations in ID order. It covers each package's
+ID and version, its definition and the bytes of its images and music. A package
+that fails to load, a changed file or a different order differs even when the
+package list matches. A player with civilizations loaded also differs from a
+host with none. Both players need this version or later when either uses custom
+civilizations. Older builds send no fingerprint and cannot be checked.
+A player with custom civilizations must receive the host content before
+they can ready up.
+
+With the same custom civilizations loaded, a player chooses one in the lobby by
+moving the leader choice past the last retail leader. In the game, each player
+holding a custom civilization has its names, city names, colour, portraits, era
+text and rule bonuses on every player's screen. A player who leaves the choice
+on Random can also get a custom civilization. Each loaded one is one more equal
+entry beside the sixteen retail leaders. As in retail, two Random players never
+get the same one, and Random can give a player the civilization another player
+chose. AI civilizations in a multiplayer game are always retail. Players who
+share a civilization take the retail duplicate colours, rows 16 and 17. A third
+player sharing a civilization has the first custom civilization's colour when a
+player holds it.
+
 New-game setup waits up to 15 seconds for the host's verified settings for
 that game. Missing, old, invalid, incomplete, or incompatible settings block
-setup, as do different or unverified mod rules. The game shows **Can't start this game**
-and logs the reason. Correct the settings or loadout before retrying.
+setup, as do different or unverified mod rules or different custom
+civilizations. The game shows **Can't start this game** and logs the reason. Correct the settings or loadout before retrying.
 If the settings cannot be confirmed as current, create the game again. See
 [Mods](mods.md#enable-or-change-mods) to apply Lua changes after leaving a game.
 

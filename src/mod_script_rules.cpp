@@ -51,6 +51,11 @@ const Schema schemas[] = {
     { "crossbow_archer_unit", { "attack", "defense", "production" } },
     { "era_unit_ability", { "civilization", "unlock_era", "ability" } },
     { "building_veteran", { "building", "class" } },
+    { "civilization_starting_building", { "civilization", "building" } },
+    { "civilization_terrain_yield", { "civilization", "unlock_era", "terrain", "component", "operation", "value" } },
+    { "civilization_building_cost", { "civilization", "unlock_era", "building", "percentage_delta" } },
+    { "civilization_unit_scalar", { "civilization", "unlock_era", "unit", "property", "operation", "value" } },
+    { "civilization_technology", { "civilization", "unlock_era", "technology" } },
 };
 
 struct EffectRequest
@@ -555,11 +560,22 @@ private:
                                                                                                                             : 12,
                                      locator);
             };
-            const auto validate = [&](std::string_view name)
+            const bool bonusKind = kind.starts_with("civilization_");
+            const auto validate  = [&](std::string_view name)
             {
                 if (name == "value" || name == "percentage_delta" || name == "amount" || name == "slot" || name == "attack" || name == "defense" || name == "production" || name == "movement")
                 {
-                    integerField(record, name, locator);
+                    const auto number = integerField(record, name, locator);
+                    if (bonusKind)
+                    {
+                        const bool    delta = name == "percentage_delta";
+                        const int32_t low   = delta ? civilization_bonus::kMinPercentageDelta : civilization_bonus::kMinValue;
+                        const int32_t high  = delta ? civilization_bonus::kMaxPercentageDelta : civilization_bonus::kMaxValue;
+                        if (number < low || number > high)
+                        {
+                            fail(locator, "field " + std::string(name) + ": expected integer from " + std::to_string(low) + " to " + std::to_string(high));
+                        }
+                    }
                 }
                 else if (name == "units" || name == "detectors" || name == "classes")
                 {
@@ -571,6 +587,10 @@ private:
                     const bool freeText = name == "text" || name == "body" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
                     if (!freeText && !IsContractToken(kind, name, value))
                     {
+                        if (bonusKind && name == "civilization")
+                        {
+                            fail(locator, "field civilization: expected a civilization package ID of 1 to 63 lowercase letters, digits and single hyphens, with no hyphen at either end");
+                        }
                         const auto supported = SupportedRuleParameterValues(kind, name);
                         fail(locator, "field " + std::string(name) + (supported.empty() ? ": invalid token" : ": unsupported value; supported values: " + supported));
                     }
@@ -755,6 +775,21 @@ private:
                     break;
                 case 19:
                     status = BuildBuildingVeteranRule(ids, s("building"), s("class"), mapped.emplace<building_veteran::Rule>());
+                    break;
+                case 20:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .building = s("building") }, 0, mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 21:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .terrain = s("terrain"), .component = s("component"), .operation = s("operation") }, n("value"), mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 22:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .building = s("building") }, n("percentage_delta"), mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 23:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .operation = s("operation"), .unit = s("unit"), .property = s("property") }, n("value"), mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 24:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .technology = s("technology") }, 0, mapped.emplace<civilization_bonus::Rule>());
                     break;
             }
             if (status != 0)

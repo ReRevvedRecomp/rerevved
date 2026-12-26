@@ -20,6 +20,8 @@ namespace
 constexpr uint8_t kFormatVersion    = 11;
 constexpr uint8_t kTruncatedFlag    = 0x01;
 constexpr uint8_t kCapitalGraceFlag = 0x20;
+// A non-empty custom civilization fingerprint follows the rules digest.
+constexpr uint8_t kCivilizationFlag = 0x40;
 constexpr size_t  kHeaderSize       = 27;
 constexpr size_t  kMaxFieldLength   = 255;
 constexpr size_t  kMaxModCount      = 255;
@@ -28,6 +30,14 @@ constexpr size_t  kMaxListedIssues  = 4;
 std::mutex                              localModsMutex;
 std::shared_ptr<const LocalModSnapshot> localModSnapshot;
 std::atomic<bool>                       localModSnapshotInvalid{ false };
+
+bool isEmptyCivilizations(const std::array<uint8_t, 32>& digest)
+{
+    return std::ranges::all_of(digest, [](uint8_t byte)
+                               {
+                                   return byte == 0;
+                               });
+}
 
 int32_t clampAi(int32_t value)
 {
@@ -173,9 +183,10 @@ std::vector<uint8_t> Encode(const HostSettings& settings)
     const auto duplicates = std::ranges::unique(mods, {}, &ModRef::id);
     mods.erase(duplicates.begin(), duplicates.end());
 
-    bool   truncated = settings.modsTruncated;
-    size_t size      = kHeaderSize + (normalized.rulesDigestPresent ? normalized.rulesDigest.size() : 0);
-    size_t kept      = 0;
+    bool       truncated        = settings.modsTruncated;
+    const bool hasCivilizations = !isEmptyCivilizations(normalized.civilizationDigest);
+    size_t     size             = kHeaderSize + (normalized.rulesDigestPresent ? normalized.rulesDigest.size() : 0) + (hasCivilizations ? normalized.civilizationDigest.size() : 0);
+    size_t     kept             = 0;
     for (const ModRef& mod : mods)
     {
         if (kept == kMaxModCount || !fitsFields(mod) || size + encodedSize(mod) > rex::session_data::kMaxBytes)
@@ -206,7 +217,8 @@ std::vector<uint8_t> Encode(const HostSettings& settings)
                                        (normalized.gotwCustomWeek ? 4 : 0) |
                                        (normalized.gotwStandardRules ? 8 : 0) |
                                        (normalized.rulesDigestPresent ? 16 : 0) |
-                                       (normalized.ragingBarbarians ? kCapitalGraceFlag : 0)));
+                                       (normalized.ragingBarbarians ? kCapitalGraceFlag : 0) |
+                                       (hasCivilizations ? kCivilizationFlag : 0)));
     out.push_back(static_cast<uint8_t>(normalized.resources));
     out.push_back(static_cast<uint8_t>(normalized.aiResearchBonusPercent));
     out.push_back(static_cast<uint8_t>(normalized.aiProductionBonusPercent));
@@ -232,6 +244,10 @@ std::vector<uint8_t> Encode(const HostSettings& settings)
     {
         out.insert(out.end(), normalized.rulesDigest.begin(), normalized.rulesDigest.end());
     }
+    if (hasCivilizations)
+    {
+        out.insert(out.end(), normalized.civilizationDigest.begin(), normalized.civilizationDigest.end());
+    }
     for (size_t index = 0; index < kept; ++index)
     {
         appendField(out, mods[index].id);
@@ -245,7 +261,7 @@ std::vector<uint8_t> Encode(const HostSettings& settings)
 std::optional<HostSettings> Decode(std::span<const uint8_t> bytes)
 {
     if (bytes.size() < kHeaderSize || bytes.size() > rex::session_data::kMaxBytes || bytes[0] != kFormatVersion ||
-        bytes[1] > kMaxAiCivilizations || (bytes[2] & ~kTruncatedFlag) != 0 || (bytes[4] & ~0x3Fu) != 0 ||
+        bytes[1] > kMaxAiCivilizations || (bytes[2] & ~kTruncatedFlag) != 0 || (bytes[4] & ~0x7Fu) != 0 ||
         ((bytes[4] & kCapitalGraceFlag) != 0) != ((bytes[4] & 1) != 0) ||
         (bytes[5] != 0 && bytes[5] != 1 && bytes[5] != 3) || bytes[6] > ai_economy::kMaxBonusPercent || bytes[7] > ai_economy::kMaxBonusPercent ||
         bytes[8] > ai_economy::kMaxBonusPercent || bytes[9] > ai_economy::kMaxBonusPercent || bytes[10] > ai_economy::kMaxBonusPercent ||
@@ -299,6 +315,20 @@ std::optional<HostSettings> Decode(std::span<const uint8_t> bytes)
         }
         std::copy_n(bytes.begin() + offset, settings.rulesDigest.size(), settings.rulesDigest.begin());
         offset += settings.rulesDigest.size();
+    }
+    if ((bytes[4] & kCivilizationFlag) != 0)
+    {
+        if (bytes.size() - offset < settings.civilizationDigest.size())
+        {
+            return std::nullopt;
+        }
+        std::copy_n(bytes.begin() + offset, settings.civilizationDigest.size(), settings.civilizationDigest.begin());
+        offset += settings.civilizationDigest.size();
+        // The flag means non-empty, so all-zero is not canonical.
+        if (isEmptyCivilizations(settings.civilizationDigest))
+        {
+            return std::nullopt;
+        }
     }
     for (size_t index = 0; index < count; ++index)
     {
@@ -356,6 +386,8 @@ GameSnapshot ResolveForGame(bool networkGame, const rex::session_data::Status& s
             return { SnapshotState::Incompatible, {}, "The host's full set of mods does not match" };
         case ContentMismatch::Rules:
             return { SnapshotState::Incompatible, {}, "The host's rules differ or have not been checked" };
+        case ContentMismatch::Civilizations:
+            return { SnapshotState::Incompatible, {}, "The host's custom civilizations differ from yours" };
         case ContentMismatch::None:
             break;
     }
@@ -373,19 +405,64 @@ ContentMismatch CompareContent(const HostSettings& host, const HostSettings& loc
     {
         return ContentMismatch::Rules;
     }
+    if (host.civilizationDigest != local.civilizationDigest)
+    {
+        return ContentMismatch::Civilizations;
+    }
     return ContentMismatch::None;
+}
+
+namespace
+{
+
+LobbyWarning waitingWarning()
+{
+    return { "Waiting for the host's content", "Your custom civilizations can't be checked until the host's content arrives. Try again in a moment." };
+}
+
+LobbyWarning civilizationWarning()
+{
+    return { "Custom civilizations differ from the host's",
+             "Your custom civilization packages, their versions and their order must match the host's before the game can start." };
+}
+
+} // namespace
+
+std::optional<LobbyWarning> CheckLobbyCivilizations(const rex::session_data::Status& status, const std::array<uint8_t, 32>& local)
+{
+    using State = rex::session_data::State;
+    if ((status.state == State::kPending || status.state == State::kUnavailable) && !isEmptyCivilizations(local))
+    {
+        return waitingWarning();
+    }
+    if (status.state != State::kReceived || status.game_ready)
+    {
+        return std::nullopt;
+    }
+    const auto host = Decode(status.bytes);
+    if (host)
+    {
+        return host->civilizationDigest != local ? std::optional(civilizationWarning()) : std::nullopt;
+    }
+    // Undecodable bytes whose header advertises a fingerprint are unverified.
+    const bool advertised = status.bytes.size() > 4 && (status.bytes[4] & kCivilizationFlag) != 0;
+    return advertised || !isEmptyCivilizations(local) ? std::optional(civilizationWarning()) : std::nullopt;
 }
 
 std::optional<LobbyWarning> CheckLobbyContent(const rex::session_data::Status& status, const HostSettings& local)
 {
     if (status.state != rex::session_data::State::kReceived || status.game_ready)
     {
-        return std::nullopt;
+        return CheckLobbyCivilizations(status, local.civilizationDigest);
     }
     const auto host = Decode(status.bytes);
     if (host && CompareContent(*host, local) == ContentMismatch::None)
     {
         return std::nullopt;
+    }
+    if (host && CompareContent(*host, local) == ContentMismatch::Civilizations)
+    {
+        return civilizationWarning();
     }
     if (host && !host->modsTruncated && !local.modsTruncated)
     {
@@ -504,7 +581,7 @@ MatchPlan PlanHostMatch(const HostSettings& host, const std::vector<InstalledMod
         {
             issues.push_back(name + ": your copy can't be used");
         }
-        else if (!found->lua)
+        else if (!found->matchable)
         {
             issues.push_back(name + ": needs a restart to turn on");
         }

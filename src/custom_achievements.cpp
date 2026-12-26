@@ -19,7 +19,7 @@ namespace
 std::mutex mutex;
 Progress   progress;
 
-// Total 1645G.
+// Total 1660G.
 struct Entry
 {
     uint32_t    id;
@@ -28,6 +28,7 @@ struct Entry
     uint32_t    gamerscore;
     uint32_t    imageId;
     const char* iconPath;
+    const char* unachievedDescription = nullptr;
 };
 
 constexpr Entry kCatalog[] = {
@@ -63,6 +64,7 @@ constexpr Entry kCatalog[] = {
     { kBayHarborButcherId, "The Bay Harbor Butcher", "Defeat 50 ships in a single game on Deity on any map from the Islands map pack.", 50, 24, "fpk:pedia.FPK/bldg_harbor.dds" },
     { kMorteEternaId, "Morte Eterna", "Win a Domination Victory on the Europe map on Deity with Always At War enabled.", 50, 35, "fpk:pedia.FPK/unit_great_general.dds" },
     { kEternalWarId, "Eternal War", "Win a game on Deity with Always At War enabled and Technology Cost set to 100x.", 30, 13, "fpk:pedia.FPK/tech_ironworking.dds" },
+    { kWeTheNorthId, "We the North", "You have won as a Canadian civilization!", 15, 21, "civ:canada/achievement_win.dds", "Win as a Canadian civilization." },
 };
 
 rex::system::AchievementInfo makeInfo(const Entry& entry)
@@ -71,7 +73,7 @@ rex::system::AchievementInfo makeInfo(const Entry& entry)
     info.id                     = entry.id;
     info.label                  = entry.label;
     info.description            = entry.description;
-    info.unachieved_description = entry.description;
+    info.unachieved_description = entry.unachievedDescription ? entry.unachievedDescription : entry.description;
     info.icon_path              = entry.iconPath;
     info.image_id               = entry.imageId;
     info.gamerscore             = entry.gamerscore;
@@ -207,6 +209,7 @@ constexpr VictoryRule kVictoryRules[] = {
     { kAroundTheWorldId, QualifiesAroundTheWorld },
     { kMorteEternaId, QualifiesMorteEterna },
     { kEternalWarId, QualifiesEternalWar },
+    { kWeTheNorthId, QualifiesWeTheNorth },
 };
 
 bool inMap(Tile tile) noexcept
@@ -240,6 +243,11 @@ rex::system::AchievementInfo OneToRule()
 rex::system::AchievementInfo TheirRageIsWithinYourControl()
 {
     return makeInfo(kCatalog[2]);
+}
+
+rex::system::AchievementInfo WeTheNorth()
+{
+    return makeInfo(kCatalog[32]);
 }
 
 const char* AchievementName(uint32_t id) noexcept
@@ -433,6 +441,11 @@ bool QualifiesEternalWar(const VictoryContext& context) noexcept
 {
     return deity(context) && !context.nativeEconomy && context.alwaysAtWar &&
            context.policy.technologyCostMultiplier == ai_economy::kMaxTechnologyCostMultiplier;
+}
+
+bool QualifiesWeTheNorth(const VictoryContext& context) noexcept
+{
+    return !context.networkGame && context.humanPlayer && context.civilizationPackage == "canada" && context.civilizationWinAchievement;
 }
 
 bool Register()

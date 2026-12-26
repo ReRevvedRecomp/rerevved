@@ -1,5 +1,7 @@
 #include "host_settings.h"
 
+#include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <span>
@@ -24,12 +26,9 @@ TEST_CASE("host_settings_raging_requires_capital_grace", "[ctest][host-settings]
     CHECK_FALSE(Decode(bytes)); // Raging without capital grace.
     bytes[4] ^= 0x21;
     CHECK_FALSE(Decode(bytes)); // Capital grace without Raging.
-    for (const uint8_t undefined : { 0x40, 0x80 })
-    {
-        bytes = Encode(settings);
-        bytes[4] |= undefined;
-        CHECK_FALSE(Decode(bytes));
-    }
+    bytes = Encode(settings);
+    bytes[4] |= 0x80;
+    CHECK_FALSE(Decode(bytes));
 }
 
 namespace
@@ -480,9 +479,7 @@ TEST_CASE("host_settings gameplay snapshot validates complete policy", "[ctest][
     }
     // Peers must use a supported Domination value and no undefined flag bit.
     auto unsupported = bytes;
-    unsupported[4] |= 0x40;
-    CHECK(!Decode(unsupported));
-    unsupported[4] = bytes[4] | 0x80;
+    unsupported[4]   = bytes[4] | 0x80;
     CHECK(!Decode(unsupported));
     unsupported     = bytes;
     unsupported[11] = 1;
@@ -734,9 +731,9 @@ TEST_CASE("host_settings match plan lists the host's mods in load order or says 
     shadowed.insert(shadowed.begin(), { "keshik_movement", "0.4.1", "Keshik Movement", true, false });
     CHECK(PlanHostMatch(host, shadowed, false).problem.empty());
 
-    auto other       = installed;
-    other[0].version = "1.3.0";
-    other[1].lua     = false;
+    auto other         = installed;
+    other[0].version   = "1.3.0";
+    other[1].matchable = false;
     other.push_back({ "broken", "2", "Broken", true, false });
     host.mods.push_back({ "absent", "1", "Absent Mod", 2 });
     host.mods.push_back({ "broken", "2", "", 3 });
@@ -754,4 +751,174 @@ TEST_CASE("host_settings match plan lists the host's mods in load order or says 
     CHECK(PlanHostMatch(host, installed, true).problem == "One of your mods needs a restart to turn off");
     host.modsTruncated = true;
     CHECK(PlanHostMatch(host, installed, false).problem == "The host's full mod list could not be checked");
+}
+
+TEST_CASE("host_settings accepts content without a script in the loadout digest", "[ctest][host-settings]")
+{
+    using rex::system::ModPayloadKind;
+    CHECK_FALSE(CanMatchPayload(ModPayloadKind::kNative));
+    CHECK(CanMatchPayload(ModPayloadKind::kLua));
+    auto local               = sample();
+    local.rulesDigestPresent = CanMatchPayload(ModPayloadKind::kNone);
+    REQUIRE(local.rulesDigestPresent);
+    local.civilizationDigest.fill(7);
+    const auto decoded = Decode(Encode(local));
+    REQUIRE(decoded);
+    CHECK(CompareContent(*decoded, local) == ContentMismatch::None);
+}
+
+TEST_CASE("host_settings carries the custom civilization fingerprint only when it is not empty", "[ctest][host-settings]")
+{
+    HostSettings local       = sample();
+    local.rulesDigestPresent = true;
+    local.rulesDigest.fill(9);
+    const auto empty = Encode(local);
+    CHECK((empty[4] & 0x40) == 0);
+
+    local.civilizationDigest.fill(5);
+    const auto bytes = Encode(local);
+    CHECK((bytes[4] & 0x40) == 0x40);
+    CHECK(bytes.size() == empty.size() + local.civilizationDigest.size());
+    const auto decoded = Decode(bytes);
+    REQUIRE(decoded);
+    CHECK(decoded->civilizationDigest == local.civilizationDigest);
+    CHECK(decoded->rulesDigest == local.rulesDigest);
+    CHECK(sameMods(decoded->mods, local.mods));
+    CHECK(Encode(*decoded) == bytes);
+
+    const auto older = Decode(empty);
+    REQUIRE(older);
+    CHECK(older->civilizationDigest == std::array<uint8_t, 32>{});
+
+    auto zero = bytes;
+    std::fill_n(zero.begin() + 27 + 32, 32, uint8_t{ 0 });
+    CHECK_FALSE(Decode(zero));
+    for (size_t length = 0; length < bytes.size(); ++length)
+    {
+        CHECK_FALSE(Decode(std::span(bytes).first(length)));
+    }
+    local.rulesDigestPresent = false;
+    local.rulesDigest.fill(0);
+    local.mods.clear();
+    const auto alone = Decode(Encode(local));
+    REQUIRE(alone);
+    CHECK(alone->civilizationDigest == local.civilizationDigest);
+    CHECK_FALSE(alone->rulesDigestPresent);
+}
+
+TEST_CASE("host_settings compares custom civilizations after mods and rules", "[ctest][host-settings]")
+{
+    HostSettings host       = sample();
+    host.rulesDigestPresent = true;
+    host.rulesDigest.fill(7);
+    HostSettings local = host;
+    CHECK(CompareContent(host, local) == ContentMismatch::None);
+
+    host.civilizationDigest.fill(3);
+    CHECK(CompareContent(host, local) == ContentMismatch::Civilizations);
+    CHECK(CompareContent(local, host) == ContentMismatch::Civilizations);
+    local.civilizationDigest = host.civilizationDigest;
+    CHECK(CompareContent(host, local) == ContentMismatch::None);
+    local.civilizationDigest[31] ^= 1;
+    CHECK(CompareContent(host, local) == ContentMismatch::Civilizations);
+
+    auto mods = local;
+    mods.mods.pop_back();
+    CHECK(CompareContent(host, mods) == ContentMismatch::Mods);
+    auto rules = local;
+    rules.rulesDigest[0] ^= 1;
+    CHECK(CompareContent(host, rules) == ContentMismatch::Rules);
+
+    HostSettings none;
+    CHECK(CompareContent(none, none) == ContentMismatch::None);
+}
+
+TEST_CASE("host_settings refuses a game whose custom civilizations differ", "[ctest][host-settings]")
+{
+    HostSettings host       = sample();
+    host.rulesDigestPresent = true;
+    host.rulesDigest.fill(7);
+    host.civilizationDigest.fill(3);
+    HostSettings local = host;
+    auto         lobby = statusWith(State::kReceived, Encode(host));
+    CHECK(ResolveForGame(true, lobby, local).state == SnapshotState::Received);
+    CHECK_FALSE(CheckLobbyContent({ State::kReceived, Encode(host), false }, local));
+
+    for (const auto& other : { std::array<uint8_t, 32>{}, std::array<uint8_t, 32>{ 4 } })
+    {
+        local.civilizationDigest = other;
+        const auto resolved      = ResolveForGame(true, lobby, local);
+        CHECK(resolved.state == SnapshotState::Incompatible);
+        CHECK_FALSE(resolved.settings);
+        CHECK(resolved.diagnostic == "The host's custom civilizations differ from yours");
+        const auto warning = CheckLobbyContent({ State::kReceived, Encode(host), false }, local);
+        REQUIRE(warning);
+        CHECK(warning->title == "Custom civilizations differ from the host's");
+        CHECK(warning->message == "Your custom civilization packages, their versions and their order must match the host's before the game can start.");
+    }
+
+    HostSettings older       = sample();
+    older.rulesDigestPresent = true;
+    older.rulesDigest.fill(7);
+    local = older;
+    local.civilizationDigest.fill(3);
+    CHECK(CheckLobbyContent({ State::kReceived, Encode(older), false }, local));
+    CHECK(ResolveForGame(true, statusWith(State::kReceived, Encode(older)), local).state == SnapshotState::Incompatible);
+    CHECK_FALSE(CheckLobbyContent({ State::kReceived, Encode(older), false }, older));
+}
+
+TEST_CASE("host_settings checks the civilizations alone for a caller without the local settings", "[ctest][host-settings]")
+{
+    HostSettings host;
+    host.civilizationDigest.fill(3);
+    const std::array<uint8_t, 32> same = host.civilizationDigest;
+    const std::array<uint8_t, 32> none{};
+
+    CHECK_FALSE(CheckLobbyCivilizations({ State::kReceived, Encode(host), false }, same));
+    const auto differs = CheckLobbyCivilizations({ State::kReceived, Encode(host), false }, none);
+    REQUIRE(differs);
+    CHECK(differs->title == "Custom civilizations differ from the host's");
+    CHECK(CheckLobbyCivilizations({ State::kReceived, Encode(HostSettings{}), false }, same));
+    CHECK_FALSE(CheckLobbyCivilizations({ State::kReceived, Encode(HostSettings{}), false }, none));
+
+    CHECK_FALSE(CheckLobbyCivilizations({ State::kReceived, Encode(host), true }, none));
+    for (const State state : { State::kNone, State::kHost, State::kPending, State::kUnavailable })
+    {
+        CHECK_FALSE(CheckLobbyCivilizations({ state, Encode(host), false }, none));
+    }
+
+    CHECK(CheckLobbyCivilizations({ State::kReceived, { 1, 4, 0, 0 }, false }, same));
+    CHECK_FALSE(CheckLobbyCivilizations({ State::kReceived, { 1, 4, 0, 0 }, false }, none));
+    auto advertised = Encode(host);
+    REQUIRE((advertised[4] & 0x40) == 0x40);
+    advertised[1] = 0xFF; // Invalid AI count: the bytes no longer decode.
+    REQUIRE_FALSE(Decode(advertised));
+    CHECK(CheckLobbyCivilizations({ State::kReceived, advertised, false }, none));
+    CHECK(CheckLobbyCivilizations({ State::kReceived, advertised, false }, same));
+    advertised[4] &= ~uint8_t{ 0x40 };
+    CHECK_FALSE(CheckLobbyCivilizations({ State::kReceived, advertised, false }, none));
+}
+
+TEST_CASE("host_settings tells a peer with civilizations to wait for the host's snapshot, then admission decides", "[ctest][host-settings]")
+{
+    HostSettings host;
+    host.civilizationDigest.fill(3);
+    HostSettings local;
+    local.civilizationDigest.fill(4);
+
+    for (const State state : { State::kPending, State::kUnavailable })
+    {
+        Status pending;
+        pending.state      = state;
+        const auto waiting = CheckLobbyContent(pending, local);
+        REQUIRE(waiting);
+        CHECK(waiting->title == "Waiting for the host's content");
+        CHECK(CheckLobbyCivilizations(pending, local.civilizationDigest));
+        CHECK_FALSE(CheckLobbyContent(pending, {}));
+        CHECK_FALSE(CheckLobbyCivilizations(pending, {}));
+    }
+
+    const auto admitted = ResolveForGame(true, statusWith(State::kReceived, Encode(host)), local);
+    CHECK(admitted.state == SnapshotState::Incompatible);
+    CHECK_FALSE(admitted.settings);
 }

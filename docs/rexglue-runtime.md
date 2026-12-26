@@ -852,7 +852,7 @@ session, but it could not be saved." and "That value was not accepted." replace
 that note until the highlight moves; a rejected value changes nothing.
 
 **Mods page.** The second page has two tabs, Mods and Maps, on a tab
-strip with LB and RB at its ends (LB and RB wrap around the two tabs, are ignored while a
+strip with LB and RB at its ends (LB and RB switch between the tabs, are ignored while a
 mod is picked up or a question is up, and a switch ends the frame's input). Each
 tab keeps its highlighted row and its scroll while the screen is open (a tab
 switch never scrolls to the highlight; only moving the selection does, and a
@@ -862,12 +862,12 @@ hidden). Entering the Mods page reads the catalogs again from disk once
 buttons, and the `maps` folder beside the executable), so packages installed or repaired while the screen is open appear;
 the rescan is synchronous on the UI thread, never per frame. The
 panel's title strip shows "N installed, M enabled" for the shown tab (the Mods
-tab counts both of its sections). The Mods tab is one scrolling list of sections,
+tab counts all four sections). The Mods tab is one scrolling list of sections,
 each under a header line and numbered from 1 inside itself; an empty section has
 no header, and "No mod packages are installed." shows once when every section is
-empty. Gameplay is first and Visuals is last; the section list is the page's
+empty. Civilizations, Units, Gameplay and Visuals appear in that order. The page uses
 `kModsSections` and the index arithmetic is `src/mods_sections.h`. The Gameplay
-section lists every installed mod package from the same
+section lists ordinary gameplay packages from the same
 runtime catalog the F2 manager reads (`Runtime::mod_catalog`), with the enabled
 ones first in load order (numbered, on a tinted row with a ticked box) and the
 disabled ones after them by name, as F2 sorts them. Each row has the package's icon (the manifest icon, a
@@ -939,7 +939,309 @@ packages?" first (A Replace, B Keep), also when the SDK reports that only on
 the write. A failure shows the SDK's first diagnostic, or "Could not save the
 mod loadout.", and keeps the staged list.
 
-The Maps tab is the Visuals section for map packs and never appears there. It
+The Civilizations and Units sections list packages with a matching
+`[content]` kind. They share one saved load order with Gameplay.
+A save writes civilizations first, then units, then gameplay packages
+(`src/content_tab.h`). At most three
+civilization packages can be enabled. A fourth makes the selection invalid with
+"At most three custom civilizations can be enabled." The civilizations are
+installed once, as IDs 17 to 19 in load order, after the launch dispatch
+(`custom_civilization_probe::LoadFromPackages`). The footer reads "Restart
+required for saved changes." while the first three saved enabled civilizations
+differ from the ones loaded at launch.
+
+A loaded custom civilization can also go to an AI player. The hook at
+`0x82D22EC8` in `sub_82D217C8` sees each candidate before the setup loop stores
+it in the player's civilization word (`0x830ECD28`). It may replace the
+candidate when the game is single-player, has no scenario (the halfwords at
+`0x8314F1CC` and `0x8314F1D0` are zero), and the player is neither human nor
+the Barbarian player. The ID must not be the human's or held by a
+lower-numbered player, because the later repair pass advances duplicates of the
+human's ID modulo 16.
+
+`custom_civilization_ai` (`0` never, `1` default, `2` every loaded one) is read
+at the next new game. At `1` the draw value is the upper 16 bits of the guest
+generator state. With N eligible IDs, a value modulo 16 + N of 16 or more takes
+the matching ID, and the result follows the game's own seed. At `2` the first
+AI slots reached each take the lowest eligible ID. The log line
+`Custom civilization probe: new game gave player <p> civilization <id>`
+reports each assignment. The colour table row of the ID is rewritten as for the
+human.
+
+The human's Random row can also give a custom civilization. The selection
+accept handler `sub_82D76658` redraws a Random candidate that is taken or is 16
+or more. The hook at `0x82D767D8` sees each candidate that is not taken. It
+reads `r4` candidate, `r31` screen, `r8` generator state and `r3` its draw
+counter. The screen keeps its candidate vector at `+276` to `+280` and the
+taken civilizations at `+304` to `+308`, in 8-byte entries with the
+civilization at `+4`.
+
+This applies in a single-player game without a scenario, with the custom rows
+installed on this screen. The row builder clears that state and sets it only
+when it added them. Each loaded ID that is not taken counts as one more entry
+of the candidate vector. After the retail rejection, every allowed retail ID
+and every loaded ID is equally likely. The pick mixes the state with the
+counter, since the game may reduce the state by a modulus to a few values.
+
+A drawn ID takes the path of an accepted custom row. It goes to the owner call
+at `0x82D767E0` and to `CivProbeAssignHuman`, which writes the colour, so the
+name, bonuses and portraits follow. The log line is
+`Custom civilization probe: Random drew civilization <id>`. A network game or a
+scenario keeps the retail draw.
+
+The `civilization_terrain_yield` rules reach the guest through two hooks. They
+read the player's civilization and era from guest memory and write only the
+yield register. One sits in the tile production function `sub_82CF1AF0` at
+`0x82CF1BFC`, before `cmpwi cr6,r30,-1`. The other sits in the tile food
+function `sub_82CF1CE8` at `0x82CF1DF0`, before the `beq` that follows
+`cmpwi cr6,r29,-1`. Each sees the terrain (`r10`), the owning player (`r30` or
+`r29`, -1 for none) and the yield (`r31` or `r30`). This is after the retail
+city terrain bonuses and before the retail per-civilization terrain abilities.
+For a player holding a loaded custom civilization, the rules of that package
+for the terrain and component are added to the yield from their era on. Any
+other player is left alone.
+
+The read-only `TraceTerrainBonuses` hook sits on the preceding instruction,
+`0x82CF1DEC`, and logs the total before the food hook. The food function
+returns early for tile flag `0x1000`, before the food hook. Food added to a
+tile that had none also opens the later retail food bonuses, which skip tiles
+without food. Every caller of the tile functions goes through them, including
+the city update `sub_82D13978`. The log lines are
+`Custom civilization probe: A tile gave extra production` and
+`Custom civilization probe: A tile gave extra food`, once each per run.
+
+The `civilization_unit_scalar` rules reach the guest through one hook per
+property. Each reads the player's civilization and era from guest memory and
+writes only the stat register.
+
+- Defense: the hook in `sub_82CF21A0` at `0x82CF2224`, before
+  `addi r1,r1,112` where both returns meet. It sees the player (`r29`), the
+  unit type (`r30`) and the finished defense (`r3`).
+- Attack: the hook in `sub_82CF2230` at `0x82CF2270`, before `lis r11,-31985`
+  at the branch target after the zero base attack return. It sees the player
+  (`r28`), the unit type (`r29`) and the attack so far (`r27`). The function
+  afterwards only adds terms, so a unit with no base attack is never raised.
+
+The combat resolver calls both accessors. Code that reads a unit's base byte
+directly does not see the rules. The log lines are
+`Custom civilization probe: A unit defended with extra strength` and
+`Custom civilization probe: A unit attacked with extra strength`, once each per
+run.
+
+A custom civilization with `music.mp3` also plays its own leader greeting
+music. The contact handler `sub_82CCEFA8` calls the selector `sub_82D81E38`
+with the other player's civilization. The selector builds
+`AS2D_MUSIC_LEADER_GREET_<code>`, appending `_SHORT` for a later contact. It
+uppercases and hashes the name and looks it up in the 2D script table parsed
+from `Audio2DScripts.xml`. The record names a `SoundData` of
+`AudioDefines.xml`. Its `Filename` stem is probed with `.wav`, `.mp3` and
+`.xma`, and the whole file is read by the load job `sub_82D31828`,
+`sub_82D421A0` and `sub_82D41658`.
+
+Slot ID `n` (17 to 19) uses the event `AS2D_MUSIC_LEADER_GREET_C<n>` and
+`_C<n>_SHORT`, the sounds `SND_C<n>_MUSIC` and `SND_C<n>_MUSIC_SHORT`, and the
+stems `Civ<n>Music` and `Civ<n>MusicShort`
+(`src/custom_civilization_probe_music.cpp`). Every hook is inert unless a
+loaded custom civilization has music. Each failure leaves the retail American
+music and logs once. The hooks only read and write guest memory. None calls a
+guest function.
+
+| Site | Instruction | Effect |
+|---|---|---|
+| `0x82D32DCC`, `sub_82D32D38` | `li r5,0`, after `lwz r4,132(r1)` | For `Audio2DScripts.xml` and `AudioDefines.xml` (`r30`), `r4` becomes a process-lifetime guest copy of the text with the new records before `</Script2DSounds>` or `</SoundDatas>`. Each record is a copy of the retail American one (the script `AS2D_MUSIC_LEADER_GREET_AME` and its `_SHORT` twin, the sounds `SND_AME_LINCOLN_MUSIC` and `_SHORT`) with only the IDs and the `Filename` stem substituted. Nothing is added unless each retail record, tag and container is found exactly once. |
+| `0x82D81F08`, `sub_82D81E38` | `cmplwi cr6,r29,16` | The stand-in shows IDs 17 to 19 as 7, so the native code builds the American name; a custom ID with music is also noted in a thread-local for the same call, and every other call clears the note. |
+| `0x82D82058`, `sub_82D81E38` | `lwz r27,80(r1)` | The name is complete, after the `_SHORT` append and before it is copied and hashed. When the noted ID is set and `80(r1)` points to the frame's own buffer (`r1 + 128`) holding exactly the American event, and both audio XML files were extended this run with the records of that ID, `AME` is overwritten with `C<n>` in place; otherwise the American name stays. |
+| `0x82E8012C`, `sub_82E80120` | `mr r31,r3` | The existence probe: `r3`, exactly `Civ<n>Music.mp3` or `Civ<n>MusicShort.mp3` of a loaded ID with music (ignoring case; numbered variations and other extensions are not matched), is replaced by a guest string naming `FranceMusic.mp3`, the largest retail leader greeting (71136 bytes in `Common0.FPK`). |
+| `0x82D31974`, `sub_82D31828` | `bctrl` | The file-stream open of a job made with `r5 = 0`, as `sub_82D421A0` does for sounds: `r4` is redirected to the same file. The job keeps its original name at `+4`. |
+| `0x82D41690`, `sub_82D41658` | `lwz r11,60(r31)` | After `sub_82D30768` read the whole file into the job buffer. When the job state at `+60` is 1 and its name at `+4` is one of those files, the package music (the short one for `_SHORT`, else the first) is copied over the start of the buffer at `+8` and its length is stored at `+56`, when the buffer length at `+56` is at least the music's; otherwise the retail bytes stay. |
+
+The job fields are read by the getters at vtable `0x82147DF0` slots `+8` and
+`+12` (`+56` once the state is 1, and `+8`). `sub_82D41F68` publishes them as
+the buffer and length of the finished load. The buffer is freed by pointer
+alone (`sub_82D46758`). The log lines are
+`Custom civilization probe: audio XML extended with <s> script and <d> sound records for <n> civilizations`
+once, and
+`Custom civilization probe: civilization <id> <first contact|later contact> greeting music, <bytes> bytes`
+for each played request.
+
+Six in-game movies resolve a leader portrait by name through the same lookup
+as the selection movie: `gfx_statscreen`, `gfx_saveload_book`,
+`gfx_whoswinning`, `gfx_winlosescreen`, `gfx_diplopanel` and
+`gfx_saveloadscreen`. The lookup compares the lower-cased input with the retail
+numbers and names in turn. It ends with the compares for `16`, `barbarian`,
+`-1` and `17`, and falls back to the unknown portrait.
+
+After the load, `PatchLeaderThumbnailMovie` replaces the last two compares and
+the jump (31 bytes). An input that sorts above `16` is then returned as it is.
+The retail inputs were matched earlier. The custom numbers `17` to `19` and the
+art names `civ17` to `civ19` sort above it. The movie then loads `LDR_17.dds`
+to `LDR_19.dds`, or `LDR_civ17.dds` to `LDR_civ19.dds`. The title serves these
+from the small leader portrait of the definition. The patch is all or nothing.
+It needs the one lookup, the chain of compares before it, and the pool entries
+`16` and `barbarian` where the compares read them. It changes no length.
+
+`gfx_winlosescreen` (its large winner portrait) and `gfx_saveloadscreen` carry
+a second shape of the lookup, with positions. The barbarian store jumps 32 over
+the fallback store and the stores of the two positions.
+`PatchLeaderPortraitMovie` replaces the same 31 bytes with the same code. It
+does so only where the compares before `16` test every retail number `1` to
+`15`. Its jump lands on the fallback positions, so a custom portrait sits where
+the fallback one does.
+
+These movies ask for `LDR_Lrg_<text>.dds`. The title serves it from the large
+leader portrait for the art name (`LDR_Lrg_civ17.dds`) and the number
+(`LDR_Lrg_17.dds`). Both patches also run over a prepared copy of a movie when
+it is served. `gfx_stagingscreen`, the multiplayer lobby, carries the shape
+with positions as its only lookup (`GetImageName`, used by the row thumbnails
+and the large panel). It takes `PatchLeaderPortraitMovie`, and the
+`LDR_<text>.dds` and `LDR_Lrg_<text>.dds` files it then asks for are served as
+above.
+
+In the multiplayer lobby (`gfx_stagingscreen`) a loaded custom civilization is a
+leader choice. The left and right keys reach the guest as the movie commands
+`OnPressLeft` and `OnPressRight`, which call `sub_82E4C5D0` and `sub_82E4C538`.
+Each ends by sending its choice (`r4`) through `sub_82E4C260`, and the movie
+shows what the guest sends back. `sub_82DAD818` maps the lookup key in `r31` to
+the current choice, which stays in `r3` at the hook sites. No key handler calls
+the movie's own `leaderLeft` and `leaderRight`.
+
+The choices cycle as -1 (Random), 0 to 15, then the loaded IDs in ascending
+order, never 16 (`custom_civilization_lobby::NextChoice` and `PreviousChoice`).
+The shared leader count that `StartBuilding` and Game of the Week read stays 16,
+so the initial random pick stays 0 to 15. The hooks only read and write
+registers and guest memory. None calls a guest function.
+
+| Site | Instruction | Effect |
+|---|---|---|
+| `0x82E4C5C0`, `sub_82E4C538` | `mr r3,r29` | `r3` is the choice before the move and `r4` the guest's pick; after the last retail leader `r4` becomes the first loaded ID, after a loaded ID the next one or -1. |
+| `0x82E4C658`, `sub_82E4C5D0` | `mr r3,r29` | The same for the move back: from Random the last loaded ID, from the first loaded ID 15. |
+| `0x82D73634`, `sub_82D735B8` | `lwz r11,0(r3)` | A row whose civilization (`148(r1)`) is a loaded custom ID reads `r3` as a cell of ours holding a guest string, "The <civilization>" like the retail rows, instead of the lookup result. |
+| `0x82D72E30`, `sub_82D72DD0` | `bl 0x82CF97D0` | In the description mode for row 0, a loaded custom ID (`r4`) gets its starting bonus text as the string at `r5` and the call is skipped (jump to `0x82D73160`). |
+
+The cycle hooks act only after `PatchLeaderPortraitMovie` has patched a load of
+`gfx_stagingscreen` (`custom_civilization_lobby::StagingMoviePatched`). A lobby
+that cannot draw a custom portrait is never offered one. The guest passes each
+load through the hook twice. The second pass finds the patched bytes, changes
+nothing and leaves the state set. The only direct call of the two cycles is in
+the lobby command handler `sub_82D73198`.
+
+Two guards keep a civilization this peer cannot represent out of guest state.
+Both act on a message another peer sent, whatever the lobby movie shows:
+
+| Site | Instruction | Effect |
+|---|---|---|
+| `0x82D91738`, `sub_82D91720` (lobby choice message, kind 1) | `lwz r4,52(r31)` | `r31` is the message, `+52` the choice and `+32` the member key. A choice other than -1, 0 to 15 and the loaded IDs is rewritten to -1 in the message before the array setter `sub_82D05AD0` and the setup map store read it. |
+| `0x82D91AC0`, `sub_82D91AB0` (setup message store) | `lis r30,-31979` | `r31` is the message and `+56` the civilization written to the setup map; it is rewritten the same way. |
+
+`custom_civilization_lobby::AcceptedPeerChoice` decides. 16 (Barbarian) is never
+accepted from a peer. The first rewrite of each site logs
+`Custom civilization: a peer's lobby choice <n> is not available here and became Random`
+(`setup` for the second site) once per run. A lobby with no custom civilization
+loaded and only retail values changes nothing.
+
+A new game from the lobby installs the colour of each custom civilization a
+human holds on every peer. `0x82D22CA4` in `sub_82D217C8`, before displaced
+`li r29,0`, is where the single-player human assignment already runs. It comes
+after the loop at `0x82D21FF4` that waits for each participant's word of the
+player-civilization array (`0x830ECD28`) to leave -1, so the words are final.
+
+The hook `CivLobbySetup` runs `CivProbeAssignHuman` first, which refuses a
+network game (`0x8314F10B`). In a network game it then reads the eight words
+and the human player mask (`0x8312E608`). The head of the wait loop rebuilds
+that mask through `0x82CD59A8`. It uses the preset word `0x8314F1B0` when that
+is nonzero. Otherwise it uses the session membership test `0x82D8AB00` for each
+player, the test the loop itself applies. A zero mask names no member, so
+nothing is installed.
+
+Each loaded custom ID that a human slot holds gets its row
+`0x82F7A068 + 4 * ID` set to the definition's colour
+(`custom_civilization_lobby::HeldCustomCivilizations`). An AI slot, an unloaded
+ID, 16, a zero mask and a game that is not a network game install nothing. A
+lobby game with only retail civilizations leaves the table as it is. The log
+line is
+`Custom civilization probe: network game set the colour of civilization <id>`,
+once for each held ID at every game start.
+
+The AI draw (`CivProbeAssignAi`) and the selection-screen Random draw
+(`CivProbeSelectRandom`) stay single-player only, so AI opponents of a lobby
+game are retail. The other custom hooks read the civilization of the player
+they are given from the same array. The name tables hold every loaded ID, the
+era rows and static table aliases are by ID, and the bonus hooks look up the
+owning player's word and era (`0x830ECD08`).
+
+A human who leaves the lobby on Random (-1) is resolved by the guest in setup,
+not by the lobby movie. `sub_82D217C8` seeds the generators at `0x82D21E58`
+(`sub_82E2A638`, the host's seed from word `+308` of the lobby object
+`0x8314EFC8`) and advances `0x8314F750` once, the same on every peer. It then
+calls virtual `+60` of `0x8314F76C`, `sub_82D7ED10` (cell `0x821387A4` of table
+`0x82138768`), for the local player and returns to `0x82D21F10`.
+
+That function reads the lobby choice of the player (`sub_82DAD818`). A choice of
+0 or more is returned. A negative one builds a pool of 0 to the leader count
+minus 1, makes one draw from `0x8314F750` (`sub_821B28A0`) and returns pool
+entry `(5 * player + floor(draw * size)) mod size`. Every Random human of every
+peer takes the same draw from the same state, and the factor 5 keeps two of
+them on different entries. Nothing is excluded.
+
+Setup sends the result in a choice message (kind 1, value at `+52`) to every
+peer. The loop at `0x82D21FF4` waits for every member's word of `0x830ECD28` to
+leave -1 before any setup consumer. The loop also exits when both of its
+callbacks return zero, with a word possibly still -1. That exit is retail, and
+its reach in a network start is not established. The retail `bypass` branch at
+`0x82D22848`, taken for a restored game, does not run this resolution.
+
+`CivLobbyRandomChoice` at `0x82D7EE48` (displaced `beq cr6,0x82D7EE54`, after
+`lwzx r30,r6,r31` picked the entry) makes each loaded custom ID one more entry
+of that pool. It reads `r30` pick, `r28` player, `r31` and `r11` the pool and
+its size, `f1` the draw and `r1` the frame. The pick uses the same draw and
+player offset (`custom_civilization_lobby::ResolveRandom`). Like the retail
+pool it excludes nothing, so the pool is the same on every peer.
+
+It acts only when the saved return address at `r1 + 152` is `0x82D21F10`, in a
+network game (`0x8314F10B`) without a scenario (`0x8314F1CC`, `0x8314F1D0`). It
+changes `r30` only. No draw is added or removed. A lobby with no custom
+civilization loaded, or a game that is not a network game, keeps the retail
+pick. The result is the word the Random human holds at the colour install
+above, so its row is set on every peer. The log line is
+`Custom civilization probe: lobby Random for player <p> took civilization <id>`.
+The staging movie patch does not gate this hook. A drawn ID is not shown in the
+lobby, and the loaded set is the one the Ready check already requires to match.
+
+The strings are guest blocks of a cell, then a string rep whose flag word at
+`+4` is 1, so the guest string destructor never frees them. Every choice other
+than the ones above, and every row or description of a retail ID, runs the
+retail code unchanged. Without a loaded civilization the hooks change nothing.
+The lobby movie has no per-civilization symbol, so the portrait is the only art
+shown for a custom choice.
+
+A custom civilization with a `leader_figure` shows its own 3D figure in the
+leader scenes when a registered mod archive holds `<leader_figure>.xml`
+(`map_packs::IsModContentEntry`, names compared without case). Two hooks carry
+it, in `src/custom_civilization_figure_hooks.cpp`. The selection screen
+(`sub_82D77050`) and the slot scenes (`sub_82DA7E78`) both turn a civilization
+into a stem with `sub_82CF8868` and the stem into a manifest name with
+`sub_82DA70D8`.
+
+| Site | Effect |
+|---|---|
+| `0x82CF8878`, `sub_82CF8868` | Before `mr r31,r5`, `CivProbeLeaderStem` writes the `leader_figure` of an ID 17 to 19 into the string `r5` and sets `r4` to 16, so the stem switch assigns nothing and the stand-in hook at `0x82CF887C` leaves it. The string is a guest block like the lobby strings, with the cell in the caller's stack string pointing at it. Both callers pass a string that holds the shared empty rep. |
+| `sub_82DA70D8` | The function override runs the retail chain, then replaces the result when the stem equals the figure of a loaded civilization. The replacement is `<leader_figure>.xml`, assigned with the guest string assign `sub_821B2AD8`. Every other stem keeps its retail manifest. |
+
+A civilization without an applied figure changes nothing in these hooks, and
+its ID still maps to 7 at `0x82CF887C`. The manifest hook is a function
+override because `sub_82DA70D8` has no frame, so a midasm hook at its entry
+cannot return from it. The manifest string is copied by the guest assign instead
+of shared, because a caller may reuse it and `sub_82DA7E78` clears it in place.
+
+The log lines are
+`Custom civilization: civilization <id> shows the leader figure <figure>.xml`,
+`Custom civilization: civilization <id> shows the stand-in leader` and
+`Custom civilization: civilization <id> shows the stand-in leader, no mod archive holds <figure>.xml`,
+once for each loaded definition at its first leader scene. The retail code
+derives the CSV name (`sub_82C760E8`) and the voice context (`sub_82DC3460`)
+from the manifest name.
+
+The Maps tab handles map packs separately from Visuals. It
 lists the packs in the `maps` folder beside the executable (`src/maps_tab.*`
 scans it with `DiscoverAssetOverlayCatalog` and reads and writes the profile's
 `map_order.txt` through the SDK's order-file functions, since the runtime keeps
@@ -1000,7 +1302,8 @@ drawn triangle as fallback.
 **Achievements page.** The third page lists every achievement the SDK catalog
 holds, from the same `AchievementManager` the F3 window reads (the catalog,
 `IsUnlocked` and `GetUnlockTime` of the live kernel state), so the XEX
-achievements and the thirty-two custom ones appear together. The order is the F3
+achievements and the thirty-two baseline custom ones plus the always-registered
+Canada win achievement appear together. The order is the F3
 window's: the original achievements in catalog order, then the custom ones by
 ascending gamerscore, label and ID (`src/achievements_list.cpp`). As in F3, the
 page has two tabs, Original (the game's own achievements) and Custom, on a tab
@@ -2579,6 +2882,20 @@ Unknown modes reject. On rejection, the `sub_82D217C8` hook returns `-1`, so the
 native failure path skips successful setup and recount. An error and the
 **Can't start this game** notification report the reason.
 
+The payload also carries a fingerprint of the loaded custom civilizations when
+any is loaded (gameplay bit `0x40`, 32 bytes after the rules digest). It is the
+SHA-256 (`custom_civilization::MappingFingerprint`, computed once by
+`SetLoaded`) over the ordered mapping. For each loaded ID it covers the ID,
+package ID and version, every field of the definition and the bytes of its
+icon, small and large portrait and music files. A payload without the field, or
+no civilization loaded, is the empty value.
+
+`CompareContent` compares it after the package list and the rules digest. The
+lobby warning ("Custom civilizations differ from the host's"), the refused
+Ready press and game-start admission all use it. The Ready refusal reads the
+local fingerprint without the rule boundary. A held boundary or a failed
+comparison still refuses a peer that has a civilization loaded.
+
 After startup and every committed live Apply, the
 [application callback](../src/app.cpp) publishes active package IDs and versions
 with the Lua digest as one snapshot under the rule/metadata boundary. The digest
@@ -2680,15 +2997,18 @@ multiplier minus one in one byte, so the zero word is the native policy.
 
 ## Custom achievements
 
-The title adds thirty-two achievements to the SDK catalog, 1645 gamerscore in
-total. Native XDBF achievement IDs are 16-bit, so these IDs cannot collide with
+The title adds thirty-three achievements to the SDK catalog, 1660 gamerscore in
+total, including the Canada metadata whether or not its package is active.
+Native XDBF achievement IDs are 16-bit, so these IDs cannot collide with
 them. `App::OnPostLoadXexImage` registers them after the XEX catalog is loaded
 and before the guest launches. Registration reports success only when all
-thirty-two register. Each icon comes from the player's own game files.
-Its `icon_path`, `fpk:<archive>/<entry>`, names a DDS in an FPK under
-`Resource/Common`, decoded at runtime by `retail_ui_art`. No retail bytes ship
-with the title. If the archive or entry is missing or decoding fails, the
-title XDBF image identified by the Image entry is shown instead.
+thirty-three register. Retail icons come from the player's own game files:
+their `icon_path`, `fpk:<archive>/<entry>`, names a DDS in an FPK under
+`Resource/Common`, decoded at runtime by `retail_ui_art`. The Canada win icon
+uses `civ:canada/achievement_win.dds` and is decoded from the active Canada
+package. No retail bytes ship with the title. If a required source is missing
+or decoding fails, the title XDBF image identified by the Image entry is shown
+instead.
 
 | ID | Label | G | Image | Picture |
 |---|---|---:|---:|---|
@@ -2724,6 +3044,7 @@ title XDBF image identified by the Image entry is shown instead.
 | `0x1001E` | `The Bay Harbor Butcher` | 50 | 24 | `pedia.FPK/bldg_harbor.dds` |
 | `0x1001F` | `Morte Eterna` | 50 | 35 | `pedia.FPK/unit_great_general.dds` |
 | `0x10020` | `Eternal War` | 30 | 13 | `pedia.FPK/tech_ironworking.dds` |
+| `0x10021` | `We the North` | 15 | 21 | `civ:canada/achievement_win.dds` |
 
 ### Victory achievements
 
@@ -2745,6 +3066,11 @@ same victory finds the achievements unlocked and does nothing, so duplicate
 delivery relies on that store. An unreadable difficulty or network byte never
 qualifies, and an unreadable year fails every predicate that requires a year.
 Network games are excluded from every predicate.
+
+`We the North` additionally requires the local human to have the stable
+civilization package ID `canada`. It does not use a civilization slot number,
+and AI winners do not qualify. The optional package opt-in and portrait format
+are documented in [Civilization win achievement](modding-api.md#civilization-win-achievement).
 
 | ID | Predicate |
 |---|---|
@@ -2774,6 +3100,7 @@ Network games are excluded from every predicate.
 | `0x1001D` | Any scenario of pack `rerevved-real-world`, any difficulty and victory type |
 | `0x1001F` | Domination victory (type 1), Deity, Always At War on, map `rr_europe` of pack `rerevved-real-world` |
 | `0x10020` | Deity, no native economy, Always At War on, technology cost multiplier 100, any victory type |
+| `0x10021` | Local human victory with the stable civilization package ID `canada`, any victory type and difficulty |
 
 The map pack is identified from the scenario word `0x8312B8D4` (-1 in an
 ordinary game). A value of 100 or more is looked up in the scenarios that

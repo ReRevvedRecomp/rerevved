@@ -61,6 +61,8 @@ enum class Id : uint8_t
     kAchievementsOriginal,
     kAchievementsCustom,
     kModsTabPackages,
+    kModsSectionCivilizations,
+    kModsSectionUnits,
     kModsSectionGameplay,
     kModsSectionVisuals,
     kAssetsMoving,
@@ -73,6 +75,7 @@ enum class Id : uint8_t
     kMapsSaveFailed,
     kMapsDiscardAsk,
     kMapsReplaceAsk,
+    kContentCivilizationLimit,
     kLegendBack,
     kLegendSelect,
     kDiagnosticError,       // Package error; {0}: message

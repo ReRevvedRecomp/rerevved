@@ -1,6 +1,7 @@
 #include "app.h"
 #include "achievement_icons.h"
 #include "custom_achievements.h"
+#include "custom_civilization_probe.h"
 #include "game_language.h"
 #include "gfx_movie_rows.h"
 #include "gotw_settings.h"
@@ -919,16 +920,16 @@ void PublishModSnapshot(rex::Runtime& activeRuntime)
 {
     host_settings::InvalidateLocalModSnapshot();
     host_settings::LocalModSnapshot snapshot;
-    bool                            luaOnly = true;
+    bool                            matchable = true;
     for (const auto& active : activeRuntime.active_mod_states())
     {
         const auto& packages = activeRuntime.active_mods_info();
         const auto  package  = std::ranges::find(packages, active.id, &rex::system::ModPackage::id);
-        luaOnly              = luaOnly && package != packages.end() && package->payload_kind == rex::system::ModPayloadKind::kLua;
+        matchable            = matchable && package != packages.end() && host_settings::CanMatchPayload(package->payload_kind);
         snapshot.mods.push_back({ active.id, package != packages.end() ? package->version : std::string{}, package != packages.end() ? package->display_name : std::string{}, static_cast<uint32_t>(active.order) });
     }
     const auto& digest          = activeRuntime.active_mod_script_digest();
-    snapshot.rulesDigestPresent = luaOnly && digest.size() == 64;
+    snapshot.rulesDigestPresent = matchable && digest.size() == 64;
     for (size_t index = 0; snapshot.rulesDigestPresent && index < snapshot.rulesDigest.size(); ++index)
     {
         const auto digit = [](char value) -> int
@@ -1569,7 +1570,24 @@ void App::OnPostLoadXexImage()
         if (auto source = rerevved::achievement_icons::ParseIconPath(achievement.icon_path))
             wanted.push_back(std::move(*source));
     }
-    auto icons = std::make_shared<rerevved::achievement_icons::Provider>(rerevved::achievement_icons::GameReader(game_data_root(), std::move(wanted)));
+    const auto customRead = [](const rerevved::achievement_icons::CustomSource& source) -> std::optional<rerevved::retail_ui_art::Image>
+    {
+        if (source.packageId != "canada" || source.entry != rerevved::custom_civilization::kAchievementWinFile)
+            return std::nullopt;
+        for (size_t slot = 0; slot < rerevved::custom_civilization::LoadedCount(); ++slot)
+        {
+            const int32_t civilization = rerevved::custom_civilization::kFirstCustomCivilization + static_cast<int32_t>(slot);
+            if (rerevved::custom_civilization::PackageId(civilization) != source.packageId)
+                continue;
+            const auto* definition = rerevved::custom_civilization::Find(civilization);
+            if (!definition || definition->achievementWin.empty())
+                return std::nullopt;
+            std::string error;
+            return rerevved::retail_ui_art::DecodeDds(definition->achievementWin, &error);
+        }
+        return std::nullopt;
+    };
+    auto icons = std::make_shared<rerevved::achievement_icons::Provider>(rerevved::achievement_icons::GameReader(game_data_root(), std::move(wanted)), customRead);
     rex::ui::AchievementIconCache::SetProvider([icons](const rex::system::AchievementInfo& info)
                                                {
                                                    return (*icons)(info);
@@ -1889,6 +1907,7 @@ void App::OnPostLaunchModule(rex::system::XThread* thread)
         }
     }
     rerevved::map_packs::RegisterModArchives(modContent, game_data_root(), rerevved::retail_dlc::RegisteredEntryNames());
+    rerevved::custom_civilization_probe::LoadFromPackages(runtime()->mod_catalog());
     PublishModSnapshot(*runtime());
     rerevved::support_log::LogLoadout(*runtime());
     rerevved::support_log::EnterPhase("guest launched");

@@ -1,4 +1,5 @@
 #include "crossbow_archer_unit.h"
+#include "custom_civilization_probe.h"
 #include "map_packs.h"
 
 #include <atomic>
@@ -215,6 +216,7 @@ REX_HOOK_RAW(sub_82CFD210)
 {
     __imp__sub_82CFD210(ctx, base);
     applyChuKoNuNames(ctx, base);
+    rerevved::custom_civilization_probe::ApplyCivilizationNames(ctx, base);
 }
 
 void ApplyCrossbowArcherUnitCount(PPCRegister& count)

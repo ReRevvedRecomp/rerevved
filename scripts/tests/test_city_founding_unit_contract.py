@@ -93,6 +93,11 @@ class CityFoundingUnitContractTests(unittest.TestCase):
                 "crossbow_archer_unit",
                 "era_unit_ability",
                 "building_veteran",
+                "civilization_starting_building",
+                "civilization_terrain_yield",
+                "civilization_building_cost",
+                "civilization_unit_scalar",
+                "civilization_technology",
             ],
         )
         self.assertIn('{ "city_founding_unit", { "unit", "upgrades" } }', schema)
@@ -104,7 +109,7 @@ class CityFoundingUnitContractTests(unittest.TestCase):
         self.assertTrue(
             stages.endswith(
                 "Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>, "
-                "Stage<building_veteran::Rule>>"
+                "Stage<building_veteran::Rule>, Stage<civilization_bonus::Rule>>"
             )
         )
 
