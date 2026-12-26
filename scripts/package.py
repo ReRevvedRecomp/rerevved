@@ -87,6 +87,7 @@ CONTROLLER_DB_NOTICES = ("LICENSE",)
 
 BUNDLED_MODS = (
     "air-upgrades",
+    "canada",
     "cataphracts-defense",
     "chinese-archer-attack",
     "chinese-library-gold",
@@ -524,7 +525,45 @@ def is_link(path):
     return path.is_symlink() or bool(attributes & 0x400)
 
 
+CANADA_VOICE_CODES = (
+    1,
+    10,
+    20,
+    100,
+    120,
+    500,
+    510,
+    600,
+    700,
+    710,
+    800,
+    810,
+    900,
+    910,
+    1000,
+    1010,
+    1100,
+    1110,
+    1200,
+    1220,
+)
+
+
 def mod_files(package_id):
+    if package_id == "canada":
+        return (
+            "mod.toml",
+            "civilization.toml",
+            "rules.lua",
+            "content/dlc.fpk",
+            "icon.dds",
+            "leader.dds",
+            "leader_large.dds",
+            "achievement_win.dds",
+            "music.mp3",
+            "music_short.mp3",
+            *(f"voice/can92vox{code}.mp3" for code in CANADA_VOICE_CODES),
+        )
     if package_id in MODS_WITH_ASSETS:
         return (*MOD_FILES, f"{MOD_ASSET_DIR}/{MOD_ASSET_FILE}")
     return MOD_FILES
@@ -545,17 +584,23 @@ def check_mod(source, package_id):
         if not (source / name).is_file():
             raise SystemExit(f"error: bundled mod {package_id} lacks {name}")
     # The SDK loads source text only; reject precompiled chunks and binaries.
-    script = (source / "main.lua").read_bytes()
+    entry = "rules.lua" if package_id == "canada" else "main.lua"
+    script = (source / entry).read_bytes()
     if script.startswith(b"\x1bLua") or b"\0" in script:
-        raise SystemExit(f"error: bundled mod {package_id} main.lua is not text")
+        raise SystemExit(f"error: bundled mod {package_id} {entry} is not text")
     manifest = tomllib.loads((source / "mod.toml").read_text(encoding="utf-8"))
+    if package_id == "canada" and manifest.get("content") != {
+        "kind": "civilization",
+        "definition": "civilization.toml",
+    }:
+        raise SystemExit("error: Canada must declare a civilization definition")
     mod = manifest.get("mod", {})
     payload = manifest.get("payload", {})
     if (
         manifest.get("manifest_version") != 2
         or mod.get("id") != package_id
         or payload.get("kind") != "lua"
-        or payload.get("entry") != "main.lua"
+        or payload.get("entry") != entry
         or payload.get("api") != "rerevved.rules"
     ):
         raise SystemExit(f"error: bundled mod {package_id} is not a Lua rules package")

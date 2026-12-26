@@ -294,66 +294,6 @@ TEST_CASE("custom_civilization_definition", "[ctest][custom-civilization-probe]"
     CHECK(probe::LoadedPackageIds().empty());
     std::filesystem::remove_all(mods);
 
-    UNSCOPED_INFO("the shipped package loads once it has leader portraits");
-    const auto source = std::filesystem::path(REREVVED_CUSTOM_CIVILIZATIONS_DIR) / "canada";
-    CHECK(!definition::LoadDefinition(source, "civilization.toml", error));
-    CHECK(error.starts_with("leader.dds:"));
-    std::filesystem::create_directory(mods);
-    std::filesystem::copy(source, mods / "canada");
-    for (const auto& [name, height] : { std::pair{ definition::kLeaderFile, 128u }, std::pair{ definition::kLeaderLargeFile, 348u } })
-    {
-        const auto image = ddsImage(height == 128 ? 128 : 360, height);
-        std::ofstream(mods / "canada" / name, std::ios::binary).write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
-    }
-    const rerevved::tests::ScopedRegistryReset registryScope;
-    const auto                                 rulesHost = rerevved::CreateModScriptRulesHost();
-    auto                                       shipped   = rex::system::DiscoverModCatalog(mods, "1.0.0", rex::system::kModPluginAbiVersion, rulesHost->contracts());
-    REQUIRE(shipped.Find("canada"));
-    CHECK(shipped.Find("canada")->diagnostics.empty());
-    shipped.SetActive("canada", true, 0);
-    // Lua publishes before the definition is installed.
-    const auto  rules   = rex::system::RunModScriptFile(source, "rules.lua");
-    const auto* package = shipped.Find("canada");
-    REQUIRE(rules.ok);
-    REQUIRE(rulesHost->Publish({ package->id, package->entry, package->api, package->api_version, package->required_domains, rules.value }).published);
-    CHECK(bonus::RuleCount() == 5);
-    CHECK(bonus::Current(0)->technologies.empty());
-    probe::LoadFromPackages(shipped);
-    CHECK(bonus::Current(0)->technologies.size() == 1);
-    CHECK(bonus::Current(0)->TerrainYield(0, probe::kTerrainForest, bonus::kComponentFood, 1) == 2);
-    CHECK(bonus::Current(0)->startingBuildings == std::vector<int32_t>{ probe::kBuildingMarket });
-    CHECK(bonus::Current(1)->technologies.empty());
-    std::filesystem::remove_all(mods);
-    REQUIRE(probe::LoadedPackageIds() == std::vector<std::string>{ "canada" });
-    const auto* canada = definition::Find(17);
-    REQUIRE(canada);
-    CHECK(canada->civilization == "Canadians");
-    CHECK(canada->cities[0] == "Ottawa");
-    const auto iconByte = [canada](uint32_t row, uint32_t column, uint32_t channel)
-    {
-        return canada->icon[128 + (row * 128 + column) * 4 + channel];
-    };
-    CHECK(iconByte(0, 0, 3) == 0);
-    CHECK(iconByte(64, 50, 3) == 255);
-    CHECK(iconByte(64, 50, 0) > 240);
-    CHECK(iconByte(64, 64, 3) == 255);
-    CHECK(iconByte(64, 64, 0) < 16);
-    CHECK(definition::DdsImageSize(canada->leaderLarge)->height == 348);
-    REQUIRE(canada->achievementWin.size() == 65664);
-    CHECK(definition::DdsImageSize(canada->achievementWin)->width == 128);
-    CHECK(definition::DdsImageSize(canada->achievementWin)->height == 128);
-    std::string decodeError;
-    const auto  achievementImage = rerevved::retail_ui_art::DecodeDds(canada->achievementWin, &decodeError);
-    REQUIRE(achievementImage);
-    CHECK(achievementImage->width == 128);
-    CHECK(achievementImage->height == 128);
-    CHECK(achievementImage->rgba.size() == 128u * 128u * 4u);
-    probe::LoadFromPackages({});
-    CHECK(!probe::Enabled());
-    CHECK(probe::LoadedPackageIds().empty());
-    CHECK(bonus::RuleCount() == 5);
-    CHECK(bonus::Current(0)->technologies.empty());
-
     UNSCOPED_INFO("the selection row is built from the definition");
     const auto row = probe::BuildSelectionRow(*parsed, 0);
     CHECK(row[0] == "civ17");
@@ -454,6 +394,75 @@ PPCRegister registerWith(uint64_t value)
 } // namespace
 
 // Content tools read the limits from this table, so it must state the constants.
+TEST_CASE("custom_civilization_bundled_canada", "[ctest][custom-civilization-probe]")
+{
+    const std::filesystem::path mods{ REREVVED_BUNDLED_MODS_DIR };
+    if (!std::filesystem::is_directory(mods))
+        SKIP("Assemble the bundled mods before checking Canada");
+    const auto                                 source = mods / "canada";
+    const rerevved::tests::ScopedRegistryReset registryScope;
+    const auto                                 rulesHost = rerevved::CreateModScriptRulesHost();
+    auto                                       shipped   = rex::system::DiscoverModCatalog(mods, "1.0.0", rex::system::kModPluginAbiVersion, rulesHost->contracts());
+    REQUIRE(shipped.Find("canada"));
+    CHECK(shipped.Find("canada")->diagnostics.empty());
+    shipped.SetActive("canada", true, 0);
+    // Lua publishes before the definition is installed.
+    const auto  rules   = rex::system::RunModScriptFile(source, "rules.lua");
+    const auto* package = shipped.Find("canada");
+    REQUIRE(rules.ok);
+    REQUIRE(rulesHost->Publish({ package->id, package->entry, package->api, package->api_version, package->required_domains, rules.value }).published);
+    CHECK(bonus::RuleCount() == 5);
+    CHECK(bonus::Current(0)->technologies.empty());
+    probe::LoadFromPackages(shipped);
+    CHECK(bonus::Current(0)->technologies.size() == 1);
+    CHECK(bonus::Current(0)->TerrainYield(0, probe::kTerrainForest, bonus::kComponentFood, 1) == 2);
+    CHECK(bonus::Current(0)->startingBuildings == std::vector<int32_t>{ probe::kBuildingMarket });
+    CHECK(bonus::Current(1)->technologies.empty());
+    REQUIRE(probe::LoadedPackageIds() == std::vector<std::string>{ "canada" });
+    const auto* canada = definition::Find(17);
+    REQUIRE(canada);
+    CHECK(canada->civilization == "Canadians");
+    CHECK(canada->leaderFigure == "can_macdonald");
+    CHECK(!canada->music.empty());
+    CHECK(!canada->musicShort.empty());
+    REQUIRE(canada->voice.clips.size() == 20);
+    for (const auto& clip : canada->voice.clips)
+    {
+        CAPTURE(clip.code);
+        const auto file    = "can92vox" + std::to_string(clip.code) + ".mp3";
+        const auto request = probe::VoiceFileRequest(file);
+        REQUIRE(request);
+        CHECK(request->civilization == 17);
+        CHECK(request->code == clip.code);
+        CHECK(!clip.bytes.empty());
+    }
+    CHECK(canada->cities[0] == "Ottawa");
+    const auto iconByte = [canada](uint32_t row, uint32_t column, uint32_t channel)
+    {
+        return canada->icon[128 + (row * 128 + column) * 4 + channel];
+    };
+    CHECK(iconByte(0, 0, 3) == 0);
+    CHECK(iconByte(64, 50, 3) == 255);
+    CHECK(iconByte(64, 50, 0) > 240);
+    CHECK(iconByte(64, 64, 3) == 255);
+    CHECK(iconByte(64, 64, 0) < 16);
+    CHECK(definition::DdsImageSize(canada->leaderLarge)->height == 348);
+    REQUIRE(canada->achievementWin.size() == 65664);
+    CHECK(definition::DdsImageSize(canada->achievementWin)->width == 128);
+    CHECK(definition::DdsImageSize(canada->achievementWin)->height == 128);
+    std::string decodeError;
+    const auto  achievementImage = rerevved::retail_ui_art::DecodeDds(canada->achievementWin, &decodeError);
+    REQUIRE(achievementImage);
+    CHECK(achievementImage->width == 128);
+    CHECK(achievementImage->height == 128);
+    CHECK(achievementImage->rgba.size() == 128u * 128u * 4u);
+    probe::LoadFromPackages({});
+    CHECK(!probe::Enabled());
+    CHECK(probe::LoadedPackageIds().empty());
+    CHECK(bonus::RuleCount() == 5);
+    CHECK(bonus::Current(0)->technologies.empty());
+}
+
 TEST_CASE("custom_civilization_limits_table", "[ctest][custom-civilization-probe]")
 {
     const auto table = toml::parse_file((std::filesystem::path(REREVVED_CUSTOM_CIVILIZATIONS_DIR) / "limits.toml").string());
