@@ -4,8 +4,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace rerevved::civilization_bonus
@@ -24,9 +24,18 @@ struct LiveSet
     std::array<Live, custom_civilization::kMaxCustomCivilizations> slots;
 };
 
-const std::shared_ptr<const LiveSet>        kEmpty = std::make_shared<const LiveSet>();
-std::atomic<std::shared_ptr<const LiveSet>> published{ kEmpty };
-std::shared_ptr<const LiveSet>              pending;
+const std::shared_ptr<const LiveSet> kEmpty = std::make_shared<const LiveSet>();
+std::shared_ptr<const LiveSet>       pending;
+
+// Apple libc++ lacks atomic<shared_ptr>. Keep readers independent of registry updates.
+std::mutex                     snapshotMutex;
+std::shared_ptr<const LiveSet> published = kEmpty;
+
+void publish(std::shared_ptr<const LiveSet> next) noexcept
+{
+    std::lock_guard lock(snapshotMutex);
+    published.swap(next);
+}
 
 bool validRuleId(const char (&id)[64]) noexcept
 {
@@ -257,7 +266,7 @@ int32_t BuildCandidate(std::span<const Rule> requests, std::vector<Rule>& candid
 void CommitCandidate(std::vector<Rule>& candidate) noexcept
 {
     registry.swap(candidate);
-    published.store(pending ? std::move(pending) : kEmpty);
+    publish(pending ? std::move(pending) : kEmpty);
     pending.reset();
 }
 
@@ -267,7 +276,7 @@ void ResetForTests()
     registry.clear();
     loadedPackages.clear();
     pending.reset();
-    published.store(kEmpty);
+    publish(kEmpty);
 }
 
 void SetLoadedPackages(std::span<const std::string_view> packageIds) noexcept
@@ -280,19 +289,23 @@ void SetLoadedPackages(std::span<const std::string_view> packageIds) noexcept
         {
             loadedPackages.emplace_back(id);
         }
-        published.store(resolve(registry, loadedPackages));
+        publish(resolve(registry, loadedPackages));
     }
     catch (...)
     {
         loadedPackages.clear();
-        published.store(kEmpty);
+        publish(kEmpty);
     }
 }
 
 std::shared_ptr<const Live> Current(size_t slot) noexcept
 {
-    const auto set = slot < kEmpty->slots.size() ? published.load() : kEmpty;
-    return std::shared_ptr<const Live>(set, &set->slots[slot < set->slots.size() ? slot : 0]);
+    std::lock_guard lock(snapshotMutex);
+    if (slot >= published->slots.size())
+    {
+        return { kEmpty, &kEmpty->slots[0] };
+    }
+    return { published, &published->slots[slot] };
 }
 
 int32_t Live::TerrainYield(int32_t era, int32_t terrain, int32_t component, int32_t value) const noexcept
