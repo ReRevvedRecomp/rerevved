@@ -3,6 +3,7 @@
 #include "gpu/d3d12/native_gameplay_draw.h"
 #include "gpu/d3d12/native_gameplay_render_frame.h"
 #include "gpu/d3d12/native_renderer_d3d12.h"
+#include "gpu/d3d12/native_resource_pool.h"
 #include "gpu/d3d12/native_upload_pool.h"
 #include "gpu/d3d12/native_vertex_residency.h"
 #include "gpu/guest_d3d/solid_draw_samples.h"
@@ -31,7 +32,9 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -52,6 +55,15 @@ using namespace rerevved::gpu;
 
 REXCVAR_DECLARE(bool, native_vertex_residency);
 REXCVAR_DECLARE(bool, native_vertex_residency_exact);
+REXCVAR_DECLARE(bool, native_index_residency);
+REXCVAR_DECLARE(bool, native_rtv_write_cache);
+REXCVAR_DECLARE(bool, native_srv_table_reuse);
+REXCVAR_DECLARE(bool, native_texture_set_memo);
+REXCVAR_DECLARE(bool, native_forecast_at_admission);
+REXCVAR_DECLARE(bool, native_forecast_verify);
+REXCVAR_DECLARE(bool, native_skip_null_cube_srv);
+REXCVAR_DECLARE(bool, native_skip_dead_draw_setup);
+REXCVAR_DECLARE(bool, native_surface_texture_pool);
 
 namespace
 {
@@ -1464,6 +1476,14 @@ void checkRecordingPhaseTiming()
         phaseSum += after.recordingPhaseNanoseconds[phase] - before.recordingPhaseNanoseconds[phase];
     UNSCOPED_INFO(std::format("timed phases sum to the recording time: {} of {} ns", phaseSum, after.recordingNanoseconds - before.recordingNanoseconds));
     REQUIRE((after.recordedDraws > before.recordedDraws && phaseSum == after.recordingNanoseconds - before.recordingNanoseconds));
+    // Only the sampled draw reads the clocks, and its phases count for the
+    // whole sampling interval; the upload span is exact.
+    for (std::size_t phase = 0; phase < phases.size(); ++phase)
+        if (phase != upload)
+        {
+            UNSCOPED_INFO(std::format("phase {} counts in whole sampling intervals", phases[phase]));
+            REQUIRE((after.recordingPhaseNanoseconds[phase] - before.recordingPhaseNanoseconds[phase]) % NativeDrawReplayTimingStats::kRecordingSampleEvery == 0);
+        }
     UNSCOPED_INFO("the texture_upload phase is the timed upload span");
     REQUIRE((after.textureUploadNanoseconds > before.textureUploadNanoseconds &&
              after.recordingPhaseNanoseconds[upload] - before.recordingPhaseNanoseconds[upload] == after.textureUploadNanoseconds - before.textureUploadNanoseconds));
@@ -1478,6 +1498,46 @@ void checkRecordingPhaseTiming()
         REQUIRE((done.recordingNanoseconds > untimed.recordingNanoseconds && done.recordingPhaseNanoseconds == untimed.recordingPhaseNanoseconds &&
                  done.texturePrepareNanoseconds == untimed.texturePrepareNanoseconds));
     }
+    renderer.Shutdown();
+}
+
+// The timestamp queries exist only after a timed submission, and the summed
+// per-submission GPU time is positive and bounded.
+void checkGpuTimeQueries()
+{
+    NativeRenderFrame frame;
+    frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 1;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    frame.returnResolvedOutput = true;
+    frame.passes               = { { false, { makeDraw({ 1, 0, 0, 1 }, true) }, { frameResolve(1, 1280) } } };
+    {
+        NativeRendererD3D12 renderer;
+        std::string         error;
+        REQUIRE(renderer.StartDrawStream(error));
+        for (int round = 0; round < 3; ++round)
+            REQUIRE(renderer.SubmitRenderFrame(frame).success);
+        const auto stats = renderer.ReplayTimingStats();
+        UNSCOPED_INFO("with timing off no query heap exists and no GPU time is counted");
+        REQUIRE((!renderer.gpuTimeQueriesCreatedForTesting() && stats.gpuNanoseconds == 0 && stats.gpuSubmissions == 0 && stats.gpuFrames == 0));
+        renderer.Shutdown();
+    }
+    NativeRendererD3D12 renderer;
+    std::string         error;
+    REQUIRE(renderer.StartDrawStream(error));
+    renderer.SetPipelineTiming(true);
+    auto stats = renderer.ReplayTimingStats();
+    for (int round = 0; round < 8 && !stats.gpuFrames; ++round)
+    {
+        const auto result = renderer.SubmitRenderFrame(frame);
+        UNSCOPED_INFO(result.error);
+        REQUIRE(result.success);
+        stats = renderer.ReplayTimingStats();
+    }
+    UNSCOPED_INFO("a timed frame creates the queries and reads back a positive span of under ten seconds");
+    REQUIRE(renderer.gpuTimeQueriesCreatedForTesting());
+    REQUIRE((stats.gpuFrames >= 1 && stats.gpuSubmissions >= stats.gpuFrames && stats.gpuNanoseconds > 0 &&
+             stats.gpuNanoseconds < std::uint64_t(stats.gpuSubmissions) * 10'000'000'000ull));
     renderer.Shutdown();
 }
 
@@ -1525,6 +1585,34 @@ void checkResidentGeometryBytes()
     copy.passes[0].draws[0].sharedVertexData = std::make_shared<const std::vector<std::uint8_t>>(*draw.sharedVertexData);
     UNSCOPED_INFO("equal bytes under another owner are not resident");
     REQUIRE((resident(copy) == std::pair<std::uint64_t, std::uint64_t>{ 0, 0 }));
+    auto fresh            = frame;
+    fresh.passes[0].draws = { draw, draw, draw };
+    const auto freshOwner = std::make_shared<const std::vector<std::uint8_t>>(*draw.sharedVertexData);
+    for (auto& repeated : fresh.passes[0].draws)
+        repeated.sharedVertexData = freshOwner;
+    UNSCOPED_INFO("draws after the first of a new owner in one frame are resident");
+    REQUIRE((resident(fresh) == std::pair<std::uint64_t, std::uint64_t>{ 2 * vertexBytes, 2 * indexBytes }));
+    UNSCOPED_INFO("the owner stays resident for the next frame");
+    REQUIRE((resident(fresh) == std::pair<std::uint64_t, std::uint64_t>{ 3 * vertexBytes, 3 * indexBytes }));
+    UNSCOPED_INFO("an earlier owner is resident again after another owner");
+    REQUIRE((resident(copy) == std::pair<std::uint64_t, std::uint64_t>{ vertexBytes, indexBytes }));
+
+    // Two owners can share a control block yet name different vectors; the
+    // table keys on the vector.
+    struct Pair
+    {
+        std::vector<std::uint8_t> first, second;
+    };
+
+    const auto pair                             = std::make_shared<Pair>(Pair{ *draw.sharedVertexData, *draw.sharedVertexData });
+    auto       aliased                          = frame;
+    aliased.passes[0].draws                     = { draw, draw };
+    aliased.passes[0].draws[0].sharedVertexData = std::shared_ptr<const std::vector<std::uint8_t>>(pair, &pair->first);
+    aliased.passes[0].draws[1].sharedVertexData = std::shared_ptr<const std::vector<std::uint8_t>>(pair, &pair->second);
+    UNSCOPED_INFO("owners sharing a control block but not a vector are not resident the first time");
+    REQUIRE((resident(aliased) == std::pair<std::uint64_t, std::uint64_t>{ 0, 0 }));
+    UNSCOPED_INFO("each is resident the next time");
+    REQUIRE((resident(aliased) == std::pair<std::uint64_t, std::uint64_t>{ 2 * vertexBytes, 2 * indexBytes }));
     renderer.SetPipelineTiming(false);
     UNSCOPED_INFO("untimed frames count no resident geometry");
     REQUIRE((resident(frame) == std::pair<std::uint64_t, std::uint64_t>{ 0, 0 }));
@@ -1556,10 +1644,15 @@ void checkRepeatCounters()
         frame.passes[0].draws = std::move(draws);
         return frame;
     };
+    // Every draw counts four view writes only when no draw finds its views kept.
+    const bool savedRtvCache = REXCVAR_GET(native_rtv_write_cache);
+    REXCVAR_SET(native_rtv_write_cache, false);
     NativeRendererD3D12 renderer;
     std::string         error;
+    const bool          started = renderer.StartDrawStream(error);
+    REXCVAR_SET(native_rtv_write_cache, savedRtvCache);
     UNSCOPED_INFO(error);
-    REQUIRE(renderer.StartDrawStream(error));
+    REQUIRE(started);
     using Repeats        = std::array<std::uint64_t, 6>;
     std::uint64_t chunks = 0;
     const auto    submit = [&](const NativeRenderFrame& submitted, bool timing, bool succeeds = true)
@@ -1572,7 +1665,7 @@ void checkRepeatCounters()
         const auto after = renderer.ReplayTimingStats();
         chunks           = after.chunkSubmissions - before.chunkSubmissions;
         const auto rtv   = after.rtvWrites - before.rtvWrites;
-        UNSCOPED_INFO(std::format("each timed draw writes four color target views: {}", rtv));
+        UNSCOPED_INFO(std::format("each timed draw writes four color target views: {} for {} draws, timing {}", rtv, after.recordedDraws - before.recordedDraws, timing));
         REQUIRE((!timing || rtv == 4 * (after.recordedDraws - before.recordedDraws)));
         UNSCOPED_INFO("untimed draws count no view writes");
         REQUIRE((timing || rtv == 0));
@@ -1951,6 +2044,96 @@ void checkTextureKeyOutcomes()
     REQUIRE(counted(submitFrame) == Outcomes{});
     renderer.Shutdown();
 }
+
+// A short timing epoch samples a draw only when the epoch's offset reaches it,
+// so the offset must differ between epochs; an untimed draw still totals its
+// whole recording.
+void checkRecordingSampleEpochs()
+{
+    constexpr std::size_t kDraws = 8, kEpochs = 48;
+    NativeRenderFrame     frame;
+    frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 1;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    frame.returnResolvedOutput = true;
+    frame.passes               = { { false, std::vector<NativeDrawReplayRecipe>(kDraws, makeDraw({ 1, 0, 0, 1 }, true)), { frameResolve(1, 1280) } } };
+    NativeRendererD3D12 renderer;
+    std::string         error;
+    UNSCOPED_INFO(error);
+    REQUIRE(renderer.StartDrawStream(error));
+    std::size_t sampledEpochs = 0;
+    for (std::size_t epoch = 0; epoch < kEpochs; ++epoch)
+    {
+        renderer.SetPipelineTiming(true);
+        const auto before = renderer.ReplayTimingStats();
+        const auto result = renderer.SubmitRenderFrame(frame);
+        UNSCOPED_INFO(result.error);
+        REQUIRE(result.success);
+        sampledEpochs += renderer.ReplayTimingStats().recordingNanoseconds != before.recordingNanoseconds ? 1 : 0;
+    }
+    UNSCOPED_INFO(std::format("epochs of {} draws that sampled one: {} of {}", kDraws, sampledEpochs, kEpochs));
+    REQUIRE((sampledEpochs > 0 && sampledEpochs < kEpochs));
+    renderer.SetPipelineTiming(false);
+    const auto before = renderer.ReplayTimingStats();
+    const auto result = renderer.SubmitRenderFrame(frame);
+    UNSCOPED_INFO(result.error);
+    REQUIRE(result.success);
+    const auto after = renderer.ReplayTimingStats();
+    UNSCOPED_INFO("untimed draws are all recorded and their recording time is measured");
+    REQUIRE((after.recordedDraws - before.recordedDraws >= kDraws && after.recordingNanoseconds > before.recordingNanoseconds));
+    for (std::size_t phase = 0; phase < after.recordingPhaseNanoseconds.size(); ++phase)
+        REQUIRE(after.recordingPhaseNanoseconds[phase] == before.recordingPhaseNanoseconds[phase]);
+    renderer.Shutdown();
+}
+
+// Counts publish for every timed draw while only a sampled draw reads the clocks.
+void checkRecordingSampling()
+{
+    constexpr std::uint64_t kDraws = 3 * NativeDrawReplayTimingStats::kRecordingSampleEvery + 5;
+    NativeRenderFrame       frame;
+    frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 1;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    frame.returnResolvedOutput = true;
+    frame.passes               = { { false, std::vector<NativeDrawReplayRecipe>(kDraws, makeDraw({ 1, 0, 0, 1 }, true)), { frameResolve(1, 1280) } } };
+    NativeRendererD3D12 renderer;
+    std::string         error;
+    UNSCOPED_INFO(error);
+    REQUIRE(renderer.StartDrawStream(error));
+    renderer.SetPipelineTiming(true);
+    const auto before = renderer.ReplayTimingStats();
+    const auto result = renderer.SubmitRenderFrame(frame);
+    UNSCOPED_INFO(result.error);
+    REQUIRE(result.success);
+    const auto after = renderer.ReplayTimingStats();
+    const auto draws = after.recordedDraws - before.recordedDraws;
+    UNSCOPED_INFO(std::format("every draw of the frame is recorded: {}", draws));
+    REQUIRE(draws >= kDraws);
+    // Binds are counted for every draw although few read a clock.
+    const auto binds = after.bindCounts[0] - before.bindCounts[0];
+    UNSCOPED_INFO(std::format("each timed frame draw counts its binds: {} of {}", binds, draws));
+    REQUIRE((binds >= kDraws && binds <= draws));
+    std::uint64_t phaseSum = 0;
+    for (std::size_t phase = 0; phase < NativeDrawReplayTimingStats::kRecordingPhases.size(); ++phase)
+    {
+        const auto span = after.recordingPhaseNanoseconds[phase] - before.recordingPhaseNanoseconds[phase];
+        phaseSum += span;
+        // No texture uploads here, so every phase is a sum of weighted samples.
+        REQUIRE(span % NativeDrawReplayTimingStats::kRecordingSampleEvery == 0);
+    }
+    UNSCOPED_INFO("the sampled draws weighted phases are the recording total");
+    REQUIRE((phaseSum > 0 && phaseSum == after.recordingNanoseconds - before.recordingNanoseconds));
+    std::uint64_t splitSum = 0;
+    for (std::size_t split = 0; split < after.uploadSplitNanoseconds.size(); ++split)
+    {
+        const auto span = after.uploadSplitNanoseconds[split] - before.uploadSplitNanoseconds[split];
+        splitSum += span;
+        REQUIRE(span % NativeDrawReplayTimingStats::kRecordingSampleEvery == 0);
+    }
+    REQUIRE(splitSum > 0);
+    renderer.Shutdown();
+}
+
 #endif
 
 void checkFrameTextureStorageReuse()
@@ -2808,7 +2991,7 @@ void checkAdmittedTextureVersions()
     renderer.Shutdown();
 }
 
-// Pressure: 16 stored 16 MiB versions plus 17 more exceed the 512 MiB domain.
+// 16 stored 16 MiB versions plus 17 more pass the former 512 MiB storage bound; all stay.
 void checkVersionTexturePressure()
 {
     std::string error;
@@ -2849,11 +3032,6 @@ void checkVersionTexturePressure()
     NativeRendererD3D12 renderer;
     UNSCOPED_INFO(error);
     REQUIRE(renderer.StartDrawStream(error));
-    onRendererThread(renderer, [&]
-                     {
-                         detail::NativeRenderFrameTestAccess::SetVersionTextureCap(renderer, UINT64_MAX);
-                         return 0;
-                     });
     const auto stored = [&]
     {
         const auto resources = onRendererThread(renderer, [&]
@@ -2870,7 +3048,7 @@ void checkVersionTexturePressure()
     REQUIRE(result.success);
     checkGammaPixels(result.resolvedOutput, green, green);
     const auto held = renderer.ReplayCacheStats();
-    UNSCOPED_INFO("the uncapped store holds the first frame's versions");
+    UNSCOPED_INFO("the store holds the first frame's versions");
     REQUIRE((stored() == 16 && held.versionTextureBytes >= 16ULL * 16ULL * 1024ULL * 1024ULL));
     const auto second = versions(17);
     result            = renderer.SubmitRenderFrame(frameOf(second));
@@ -2878,13 +3056,15 @@ void checkVersionTexturePressure()
     REQUIRE(result.success);
     checkGammaPixels(result.resolvedOutput, green, green);
     const auto pressed = renderer.ReplayCacheStats();
-    UNSCOPED_INFO("texture storage pressure evicts the stored versions the open frame does not use");
-    REQUIRE((pressed.versionTextureEvictions >= held.versionTextureEvictions + 16 && stored() == 17));
+    UNSCOPED_INFO("stored versions past the former storage bound stay: no pressure evicts them");
+    REQUIRE((pressed.versionTextureEvictions == held.versionTextureEvictions && stored() == 33 && pressed.versionTextureBytes >= 33ULL * 16ULL * 1024ULL * 1024ULL));
     renderer.Shutdown();
 }
 
 // Versions upload once across contexts; expiry/eviction returns storage.
-void checkVersionTextureStore()
+// `slotViews` is the draw slot view reuse assertion, which fails on the base as well; the case that
+// leaves it out reaches the expiry, retention and entry-limit assertions after it.
+void checkVersionTextureStore(bool slotViews = true)
 {
     std::string error;
     const auto  version = [&](std::array<std::uint8_t, 4> texel)
@@ -3004,7 +3184,8 @@ void checkVersionTextureStore()
         const auto sameVersion    = reusesOf(redFrame, red);
         const auto changedVersion = reusesOf(greenFrame, green);
         UNSCOPED_INFO("stored versions keep their draw slot views until the slot binds another version");
-        REQUIRE(sameVersion == changedVersion + 2);
+        if (slotViews)
+            REQUIRE(sameVersion == changedVersion + 2);
     }
     auto* const redStored = storedOf(redTexture);
     UNSCOPED_INFO("the store holds each version in its own texture");
@@ -3032,23 +3213,42 @@ void checkVersionTextureStore()
     UNSCOPED_INFO("the new blue version is stored");
     REQUIRE((storedCount() == 3 && storedOf(blueTexture)));
 
-    // Over the cap the least recently used versions leave for the pool, and
-    // a version's next use uploads it again. Green is the newest here.
+    // Counted bytes past the former 256 MiB evict nothing: the store has no byte bound.
     render(greenFrame, green, green);
-    auto* const blueAgain = storedOf(blueTexture);
-    const auto  entry     = stats().versionTextureBytes / 3;
+    const auto     entry      = stats().versionTextureBytes / 3;
+    constexpr auto kPreloaded = std::uint64_t(512) << 20;
     onRendererThread(renderer, [&]
                      {
-                         detail::NativeRenderFrameTestAccess::SetVersionTextureCap(renderer, 2 * entry);
+                         detail::NativeRenderFrameTestAccess::SeamVersionTextureBytes(renderer, kPreloaded);
                          return 0;
                      });
-    const auto uncapped = stats();
+    const auto beforeRed = stats();
     render(redFrame, red, red);
-    const auto capped = stats();
-    UNSCOPED_INFO("the cap evicts the oldest versions and red uploads again");
-    REQUIRE((capped.versionTextureUploads == uncapped.versionTextureUploads + 1 && capped.versionTextureEvictions == uncapped.versionTextureEvictions + 2 &&
-             capped.versionTextureBytes == 2 * entry));
-    UNSCOPED_INFO("the cap keeps the two most recent versions");
+    const auto afterRed = stats();
+    UNSCOPED_INFO("with the store counting past its old cap, red is served from its stored version and nothing is evicted");
+    REQUIRE((afterRed.versionTextureUploads == beforeRed.versionTextureUploads && afterRed.versionTextureEvictions == beforeRed.versionTextureEvictions &&
+             afterRed.versionTextureBytes == beforeRed.versionTextureBytes && afterRed.versionTextureBytes >= kPreloaded + 3 * entry && storedCount() == 3));
+    onRendererThread(renderer, [&]
+                     {
+                         detail::NativeRenderFrameTestAccess::SeamVersionTextureBytes(renderer, std::uint64_t(0) - kPreloaded);
+                         return 0;
+                     });
+
+    // Under an entry limit (a test hook) the least recently used versions leave for the pool, and
+    // a version's next use uploads it again. Red is the newest here.
+    auto* const blueAgain = storedOf(blueTexture);
+    onRendererThread(renderer, [&]
+                     {
+                         detail::NativeRenderFrameTestAccess::SetVersionTextureEntryLimit(renderer, 2);
+                         return 0;
+                     });
+    const auto unlimited = stats();
+    render(greenFrame, green, green);
+    render(redFrame, red, red);
+    const auto limited = stats();
+    UNSCOPED_INFO("the limit evicts the oldest version");
+    REQUIRE((limited.versionTextureEvictions == unlimited.versionTextureEvictions + 1 && limited.versionTextureBytes == 2 * entry));
+    UNSCOPED_INFO("the limit keeps the two most recent versions");
     REQUIRE((storedCount() == 2 && storedOf(greenTexture) && storedOf(redTexture) && !storedOf(blueTexture) && pooled(blueAgain)));
 
     UNSCOPED_INFO("stored versions keep their actual allocation charge");
@@ -3695,6 +3895,143 @@ void checkDrawStreamQueue()
     }
 }
 
+// Bytes the renderer counts as retained limit nothing: an admission completes, queued or
+// synchronous, with the stream charging or walking, past the former 512 MiB total.
+void checkRetainedBytesDoNotGateAdmission()
+{
+    using namespace std::chrono_literals;
+
+    struct Restore
+    {
+        ~Restore()
+        {
+            NativeRendererD3D12::SetDefaultDirectStream(false);
+            NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        }
+    } restore;
+
+    const auto frameOf = [](std::uint64_t key)
+    {
+        NativeRenderFrame frame;
+        frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8, key } };
+        frame.outputTextureId      = 1;
+        frame.returnResolvedOutput = true;
+        frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+        frame.passes.push_back({ false, { makeDraw({ 1, 0, 0, 1 }, false) }, { frameResolve(1, 1280) } });
+        return frame;
+    };
+    constexpr std::uint64_t kCounted = 768ULL * 1024 * 1024;
+    std::uint64_t           key      = 10101;
+    for (const bool direct : { false, true })
+        for (const std::size_t depth : { std::size_t{ 1 }, NativeRendererD3D12::kDrawStreamQueueDepth })
+        {
+            NativeRendererD3D12::SetDefaultDirectStream(direct);
+            NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(depth);
+            std::string         error;
+            NativeRendererD3D12 renderer;
+            UNSCOPED_INFO(error);
+            REQUIRE(renderer.StartDrawStream(error));
+            detail::NativeRenderFrameTestAccess::SeamOwnedBytes(renderer, kCounted);
+            // A direct stream's owner heap holds as many live bytes as well; they refuse no request.
+            if (direct)
+                detail::NativeRenderFrameTestAccess::SeamHeapBytes(renderer, kCounted);
+            UNSCOPED_INFO(std::format("direct {}, depth {}", direct, depth));
+            auto sync = std::async(std::launch::async, [&]
+                                   {
+                                       return renderer.SubmitRenderFrame(frameOf(++key));
+                                   });
+            UNSCOPED_INFO("a synchronous frame is admitted beside 768 MiB of counted bytes");
+            REQUIRE(sync.wait_for(60s) == std::future_status::ready);
+            const auto done = sync.get();
+            UNSCOPED_INFO("a synchronous frame records beside counted bytes: " + done.error);
+            REQUIRE(done.success);
+            if (depth > 1)
+            {
+                std::shared_ptr<NativeRenderFrameTicket> ticket;
+                UNSCOPED_INFO(error);
+                REQUIRE(renderer.QueueRenderFrame(frameOf(++key), ticket, error));
+                UNSCOPED_INFO("a queued frame is admitted beside counted bytes");
+                REQUIRE(ticket->Completion().wait_for(60s) == std::future_status::ready);
+                UNSCOPED_INFO("a queued frame records beside counted bytes: " + ticket->Completion().get().error);
+                REQUIRE(ticket->Completion().get().success);
+            }
+            const auto stats = renderer.ReplayCacheStats();
+            UNSCOPED_INFO(std::format("the counted bytes stay in the owned charge: {} peak", stats.ownedChargePeakBytes));
+            REQUIRE(stats.ownedChargePeakBytes >= kCounted);
+            renderer.Shutdown();
+        }
+
+    // A request the recorder refuses does not tick the pools' age clocks; an accepted one does.
+    {
+        NativeRendererD3D12::SetDefaultDirectStream(false);
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        REQUIRE(renderer.SubmitRenderFrame(frameOf(++key)).success);
+        const auto ticked = renderer.ReplayCacheStats().poolFrameTicks;
+        UNSCOPED_INFO("an accepted terminal frame ticks the pools");
+        REQUIRE(ticked >= 1);
+        auto refused = frameOf(++key);
+        // Whole and unretained, so validation passes and the recorder is the one that refuses.
+        refused.textures[0].persistentKey      = 0;
+        refused.passes[0].resolves[0].readback = true;
+        const auto result                      = renderer.SubmitRenderFrame(refused);
+        UNSCOPED_INFO("a terminal frame with a resolve readback is refused: " + result.error);
+        REQUIRE(!result.success);
+        UNSCOPED_INFO("refused requests tick nothing");
+        REQUIRE(renderer.ReplayCacheStats().poolFrameTicks == ticked);
+        renderer.Shutdown();
+    }
+
+    // A request the recorder refuses late, a GPU output with no publisher, does not tick either.
+    {
+        NativeRendererD3D12::SetDefaultDirectStream(false);
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        const auto before      = renderer.ReplayCacheStats().poolFrameTicks;
+        auto       output      = frameOf(++key);
+        output.returnGpuOutput = true;
+        const auto result      = renderer.SubmitRenderFrame(std::move(output));
+        UNSCOPED_INFO("a GPU output frame without a publisher is refused by the recorder: " + result.error);
+        REQUIRE((!result.success && result.error.find("publisher") != std::string::npos));
+        UNSCOPED_INFO("the late refusal ticks nothing");
+        REQUIRE(renderer.ReplayCacheStats().poolFrameTicks == before);
+        renderer.Shutdown();
+    }
+
+    // A frame records beside a version store counting past its former bound.
+    {
+        NativeRendererD3D12::SetDefaultDirectStream(false);
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        auto textured    = frameOf(++key);
+        auto draw        = makeDraw({ 1, 1, 1, 1 }, true);
+        draw.sampleCount = draw.sampleMask = 1;
+        draw.textureMask                   = 1;
+        draw.textures[0]                   = { { 255, 0, 0, 255 }, 1, 1, NativeDrawReplayTextureFormat::Rgba8 };
+        draw.pixelShaderDxil               = compile(
+            "Texture2D<float4> source_texture:register(t0);"
+            "float4 main(float4 p:SV_Position):SV_Target0 { return source_texture.Load(int3(0,0,0)); }",
+            "ps_5_1");
+        textured.passes = { { false, { draw }, { frameResolve(1, 1280) } } };
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        detail::NativeRenderFrameTestAccess::SeamVersionTextureBytes(renderer, kCounted);
+        UNSCOPED_INFO("the version store seam publishes its bytes");
+        REQUIRE(renderer.ReplayCacheStats().versionTextureBytes >= kCounted);
+        const auto result = renderer.SubmitRenderFrame(textured);
+        UNSCOPED_INFO("a frame records beside 768 MiB counted in the version store: " + result.error);
+        REQUIRE(result.success);
+        renderer.Shutdown();
+    }
+}
+
 // Direct stream charges each request; held terminals retire off-thread.
 void checkDirectStream()
 {
@@ -3881,8 +4218,8 @@ void checkDirectStream()
         REQUIRE((on != std::thread::id{} && on != worker.load() && on != std::this_thread::get_id()));
     }
 
-    // 4. The running total holds a chain's recorded packets: a second 300 MiB
-    // packet exceeds the byte bound, is refused as it queues and ends the stream.
+    // 4. A chain's own bytes are one frame's input: a second 300 MiB packet takes
+    // the chain past the 512 MiB input check, is refused at intake and ends the stream.
     {
         NativeRendererD3D12 renderer;
         UNSCOPED_INFO(error);
@@ -3905,15 +4242,18 @@ void checkDirectStream()
         REQUIRE(renderer.QueueRenderFramePasses(heavy(0), opened, error));
         UNSCOPED_INFO("the first 300 MiB packet records: " + opened.get().error);
         REQUIRE((settled(opened, kReadyCeiling) && opened.get().success));
-        UNSCOPED_INFO("a packet past the running total's bound is refused as it queues: " + error);
-        REQUIRE((!renderer.QueueRenderFramePasses(heavy(1), refused, error) && error.find("frame bytes exceed the owned byte bound") != std::string::npos));
+        UNSCOPED_INFO("a packet past the chain's input check queues: " + error);
+        REQUIRE(renderer.QueueRenderFramePasses(heavy(1), refused, error));
+        UNSCOPED_INFO("the chain's second packet is refused at intake: " + refused.get().error);
+        REQUIRE((settled(refused, kReadyCeiling) && !refused.get().success && refused.get().error.find("owned byte bound") != std::string::npos));
         UNSCOPED_INFO("a refused packet stops the direct stream");
         REQUIRE(!renderer.QueueRenderFramePasses(graph(9932), next, error));
         renderer.Shutdown();
     }
 
-    // 5. Queued packets are charged as they queue: with the worker held, a
-    // chain's third 200 MiB packet cannot fit before its tail and is refused.
+    // 5. Queued packets are not limited by the bytes queued before them: with the
+    // worker held, a chain's third 200 MiB packet queues, and is refused at intake
+    // once the chain passes the 512 MiB input check.
     {
         NativeRendererD3D12 renderer;
         UNSCOPED_INFO(error);
@@ -3934,17 +4274,15 @@ void checkDirectStream()
         std::array<std::shared_future<NativeDrawReplayResult>, 3> recorded;
         {
             WorkerHold hold(renderer);
-            UNSCOPED_INFO("two 200 MiB packets queue while the worker is held: " + error);
-            REQUIRE((renderer.QueueRenderFramePasses(packet(0), recorded[0], error) && renderer.QueueRenderFramePasses(packet(1), recorded[1], error)));
-            UNSCOPED_INFO("a third 200 MiB packet is refused while the worker is held: " + error);
-            REQUIRE((!renderer.QueueRenderFramePasses(packet(2), recorded[2], error) && error.find("frame bytes exceed the owned byte bound") != std::string::npos));
+            UNSCOPED_INFO("three 200 MiB packets queue while the worker is held: " + error);
+            REQUIRE((renderer.QueueRenderFramePasses(packet(0), recorded[0], error) && renderer.QueueRenderFramePasses(packet(1), recorded[1], error) &&
+                     renderer.QueueRenderFramePasses(packet(2), recorded[2], error)));
             hold.release();
         }
-        UNSCOPED_INFO("the refused packet's chain is canceled");
-        REQUIRE((settled(recorded[0], kReadyCeiling) && settled(recorded[1], kReadyCeiling) && !recorded[1].get().success));
-        const auto stats = renderer.ReplayCacheStats();
-        UNSCOPED_INFO(std::format("queued packets stay within the bound: {} at most", stats.ownedChargePeakBytes));
-        REQUIRE(stats.ownedChargePeakBytes <= 512 * kMiB);
+        UNSCOPED_INFO("the first two packets record: " + recorded[0].get().error + recorded[1].get().error);
+        REQUIRE((settled(recorded[0], kReadyCeiling) && settled(recorded[1], kReadyCeiling) && recorded[0].get().success && recorded[1].get().success));
+        UNSCOPED_INFO("the third packet is refused at intake: " + recorded[2].get().error);
+        REQUIRE((settled(recorded[2], kReadyCeiling) && !recorded[2].get().success && recorded[2].get().error.find("owned byte bound") != std::string::npos));
         renderer.Shutdown();
     }
 
@@ -3969,8 +4307,8 @@ void checkDirectStream()
         renderer.Shutdown();
     }
 
-    // 7. A packet waits for a held terminal's bytes, not for its own tail:
-    // behind a 300 MiB terminal, a 300 MiB packet queues once it retires.
+    // 7. A packet does not wait for a held terminal's bytes: behind a queued
+    // 300 MiB terminal, a 300 MiB packet queues at once.
     {
         NativeRendererD3D12 renderer;
         UNSCOPED_INFO(error);
@@ -3994,25 +4332,23 @@ void checkDirectStream()
                                      packetsQueued    = renderer.QueueRenderFramePasses(std::move(opening), opened, packetError) &&
                                                         renderer.QueueRenderFramePasses(std::move(append), appended, packetError);
                                  });
-            UNSCOPED_INFO("a packet waits while a held terminal's bytes do not leave room");
-            REQUIRE(blocked.wait_for(100ms) == std::future_status::timeout);
-            hold.release();
-            UNSCOPED_INFO("the packet queues once the terminal retires");
+            UNSCOPED_INFO("a packet queues beside a held terminal's bytes");
             REQUIRE(blocked.wait_for(kReadyCeiling) == std::future_status::ready);
             blocked.get();
-            UNSCOPED_INFO("a packet queues once the held terminal retires: " + packetError);
+            hold.release();
+            UNSCOPED_INFO("a packet queues beside the held terminal: " + packetError);
             REQUIRE(packetsQueued);
         }
         UNSCOPED_INFO("the held terminal records: " + ticket->Completion().get().error);
         REQUIRE((settled(ticket->Completion(), kReadyCeiling) && ticket->Completion().get().success));
         const auto tail = renderer.SubmitRenderFrame(tailOf(graph(9962), 3));
-        UNSCOPED_INFO("the chain under byte pressure records its pixels: " + opened.get().error + tail.error);
+        UNSCOPED_INFO("the chain beside held bytes records its pixels: " + opened.get().error + tail.error);
         REQUIRE((settled(opened, kReadyCeiling) && opened.get().success && appended.get().success && tail.success && tail.resolvedOutput == expected.resolvedOutput));
         renderer.Shutdown();
     }
 
-    // 8. Storage a cache keeps past its request stays charged: a retained
-    // 64 MiB texture version leaves no room for a 460 MiB frame.
+    // 8. Storage a cache keeps past its request stays counted but limits nothing:
+    // beside a retained 64 MiB texture version, a 460 MiB frame records.
     {
         NativeRendererD3D12 renderer;
         UNSCOPED_INFO(error);
@@ -4042,12 +4378,10 @@ void checkDirectStream()
         UNSCOPED_INFO(std::format("the cache's version stays charged: {} held, {} persistent", held, persistent));
         REQUIRE((held == 0 && persistent >= 64 * kMiB));
         std::shared_ptr<NativeRenderFrameTicket> ticket;
-        UNSCOPED_INFO("a 460 MiB frame is refused beside the retained version: " + error);
-        REQUIRE((!renderer.QueueRenderFrame(heavyGraph(9971, 460 * kMiB), ticket, error) && error.find("frame bytes exceed the owned byte bound") != std::string::npos));
-        UNSCOPED_INFO(error);
-        REQUIRE((renderer.QueueRenderFrame(heavyGraph(9972, 400 * kMiB), ticket, error) && settled(ticket->Completion(), kReadyCeiling)));
+        UNSCOPED_INFO("a 460 MiB frame queues beside the retained version: " + error);
+        REQUIRE((renderer.QueueRenderFrame(heavyGraph(9971, 460 * kMiB), ticket, error) && settled(ticket->Completion(), kReadyCeiling)));
         const auto done = ticket->Completion().get();
-        UNSCOPED_INFO("a 400 MiB frame records beside the retained version: " + done.error);
+        UNSCOPED_INFO("a 460 MiB frame records beside the retained version: " + done.error);
         REQUIRE((done.success && done.resolvedOutput == expected.resolvedOutput));
         renderer.Shutdown();
     }
@@ -4140,20 +4474,23 @@ void checkDirectStream()
         renderer.Shutdown();
     }
 
-    // 11. A raw draw frame waiting for a slowly destroyed terminal's charge
-    // is refused once a prefix records meanwhile, leaving the prefix intact.
+    // 11. A raw draw frame does not wait for a slowly destroyed terminal's charge: it
+    // records while the deleter still holds the 400 MiB terminal.
     {
         NativeRendererD3D12 renderer;
         UNSCOPED_INFO(error);
         REQUIRE(renderer.StartDrawStream(error));
-        auto  slow     = graph(10011);
-        auto& draw     = slow.passes[0].draws[0];
-        auto* geometry = new std::vector<std::uint8_t>(std::move(draw.vertexData));
+        std::atomic<bool> destroying{ false }, destroyed{ false };
+        auto              slow     = graph(10011);
+        auto&             draw     = slow.passes[0].draws[0];
+        auto*             geometry = new std::vector<std::uint8_t>(std::move(draw.vertexData));
         geometry->reserve(400 * kMiB);
-        draw.sharedVertexData = std::shared_ptr<std::vector<std::uint8_t>>(geometry, [](std::vector<std::uint8_t>* bytes)
+        draw.sharedVertexData = std::shared_ptr<std::vector<std::uint8_t>>(geometry, [&](std::vector<std::uint8_t>* bytes)
                                                                            {
-                                                                               std::this_thread::sleep_for(1000ms);
+                                                                               destroying = true;
+                                                                               std::this_thread::sleep_for(3000ms);
                                                                                delete bytes;
+                                                                               destroyed = true;
                                                                            });
         draw.vertexData.clear();
         NativeDrawStreamOutput output;
@@ -4165,35 +4502,20 @@ void checkDirectStream()
         raw.sharedVertexData = std::move(rawGeometry);
         raw.vertexData.clear();
         std::shared_ptr<NativeRenderFrameTicket> ticket;
-        std::future<NativeDrawReplayResult>      pending;
         {
-            WorkerHold hold(renderer);
-            UNSCOPED_INFO("a 400 MiB terminal queues: " + error);
+            UNSCOPED_INFO(error);
             REQUIRE(renderer.QueueRenderFrame(std::move(slow), ticket, error));
-            pending = std::async(std::launch::async, [&]
-                                 {
-                                     return renderer.SubmitDrawFrame({ raw }, {}, output);
-                                 });
-            hold.release();
         }
         UNSCOPED_INFO("the slowly destroyed terminal records");
         REQUIRE((settled(ticket->Completion(), kReadyCeiling) && ticket->Completion().get().success));
-        // The raw frame passes its first checks and waits for the charge.
-        std::this_thread::sleep_for(200ms);
-        UNSCOPED_INFO("the raw draw frame waits for the held charge");
-        REQUIRE(!settled(pending, 0ms));
-        auto                                       full = graph(10012);
-        NativeRenderFrame                          opening;
-        std::shared_future<NativeDrawReplayResult> recording;
-        opening.textures = full.textures;
-        opening.passes   = { full.passes[0], full.passes[1] };
-        UNSCOPED_INFO("a small prefix queues: " + error);
-        REQUIRE(renderer.QueueRenderFramePasses(std::move(opening), recording, error));
-        const auto refused = pending.get();
-        UNSCOPED_INFO("the prefix records");
-        REQUIRE((settled(recording, kReadyCeiling) && recording.get().success));
-        UNSCOPED_INFO("a raw draw frame woken after a prefix recorded is refused: " + refused.error);
-        REQUIRE((!refused.success && refused.error.find("unfinished render-frame prefix") != std::string::npos));
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        while (!destroying && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        UNSCOPED_INFO("the deleter holds the terminal's charge");
+        REQUIRE((destroying && !destroyed));
+        const auto done = renderer.SubmitDrawFrame({ raw }, {}, output);
+        UNSCOPED_INFO("a raw draw frame records while the held charge is still there: " + done.error);
+        REQUIRE((done.success && !destroyed));
         renderer.Shutdown();
     }
     std::cout << "Direct stream charges, queue room, deleter and byte bound passed\n";
@@ -5607,7 +5929,7 @@ void checkUnsignedTargetChanges(bool admittedDraws = false)
             break;
         const auto storage = renderer.ReplayCacheStats();
         UNSCOPED_INFO("unsigned layout retention must share the bounded attachment domain");
-        REQUIRE((storage.frameAttachmentByteBound && storage.frameAttachmentByteBound <= 512ULL * 1024 * 1024));
+        REQUIRE(storage.frameAttachmentByteBound > 0);
         UNSCOPED_INFO("hold the next unsigned native packet");
         REQUIRE(SUCCEEDED(queue->Wait(gates[index + 1].Get(), 1)));
         UNSCOPED_INFO(error);
@@ -6458,12 +6780,19 @@ void checkFrameAttachmentAllocationReuse()
     submit(frame);
     const auto cold = renderer.ReplayCacheStats();
     UNSCOPED_INFO("returning to a completed attachment layout must reuse bounded allocations");
-    REQUIRE((cold.frameAttachmentReuses > 0 && cold.frameAttachmentByteBound > 0 &&
-             cold.frameAttachmentByteBound <= 512ULL * 1024 * 1024));
+    REQUIRE((cold.frameAttachmentReuses > 0 && cold.frameAttachmentByteBound > 0));
     submit(frame);
     const auto warm = renderer.ReplayCacheStats();
     UNSCOPED_INFO("the next frame must reuse completed attachment allocations");
     REQUIRE(warm.frameAttachmentReuses > cold.frameAttachmentReuses);
+    // A working set counted past the former 512 MiB total keeps its cache.
+    constexpr std::uint64_t kCounted = 768ULL * 1024 * 1024;
+    detail::NativeRenderFrameTestAccess::SeamAttachmentBytes(renderer, kCounted);
+    submit(frame);
+    const auto counted = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("a working set counted past the former byte bound keeps caching and reusing");
+    REQUIRE((counted.frameAttachmentByteBound >= kCounted && counted.frameAttachmentReuses > warm.frameAttachmentReuses));
+    detail::NativeRenderFrameTestAccess::SeamAttachmentBytes(renderer, 0);
     const auto attachmentCensus = [&]
     {
         return onRendererThread(renderer, [&]
@@ -6488,8 +6817,7 @@ void checkFrameAttachmentAllocationReuse()
     submit(pruned);
     auto fallback = pruned;
     fallback.passes.clear();
-    // Distinct supported MSAA layouts exceed the retained allocation budget,
-    // but ordinary sequential allocation still holds only one target set.
+    // Distinct supported MSAA layouts past the former retained allocation budget are cached like any other.
     for (std::uint32_t index = 0; index < 12; ++index)
     {
         auto large                       = first;
@@ -6504,9 +6832,8 @@ void checkFrameAttachmentAllocationReuse()
     const auto beforeFallback = renderer.ReplayCacheStats();
     submit(fallback);
     const auto afterFallback = renderer.ReplayCacheStats();
-    UNSCOPED_INFO("over-budget layouts must retain sequential allocation without caching");
-    REQUIRE((afterFallback.frameAttachmentByteBound == 0 &&
-             afterFallback.frameAttachmentReuses == beforeFallback.frameAttachmentReuses));
+    UNSCOPED_INFO("layouts past the former budget are cached, with no bound refusing them");
+    REQUIRE((afterFallback.frameAttachmentByteBound > 0 && afterFallback.frameAttachmentReuses >= beforeFallback.frameAttachmentReuses));
     renderer.Shutdown();
     UNSCOPED_INFO("shutdown must clear the attachment working-set bound");
     REQUIRE(renderer.ReplayCacheStats().frameAttachmentByteBound == 0);
@@ -6584,17 +6911,19 @@ std::size_t residentReason(std::string_view name)
 
 // Starts the stream with the options set for its initialization, as the
 // options are read there, and restores them afterwards.
-void startResident(NativeRendererD3D12& renderer, bool on, bool exact, int fault = 0)
+void startResident(NativeRendererD3D12& renderer, bool on, bool exact, int fault = 0, bool indexOn = true)
 {
-    const bool savedOn = REXCVAR_GET(native_vertex_residency), savedExact = REXCVAR_GET(native_vertex_residency_exact);
+    const bool savedOn = REXCVAR_GET(native_vertex_residency), savedExact = REXCVAR_GET(native_vertex_residency_exact), savedIndex = REXCVAR_GET(native_index_residency);
     REXCVAR_SET(native_vertex_residency, on);
     REXCVAR_SET(native_vertex_residency_exact, exact);
+    REXCVAR_SET(native_index_residency, indexOn);
     if (fault)
         detail::NativeRenderFrameTestAccess::ResidencyFault(renderer, fault);
     std::string error;
     const bool  started = renderer.StartDrawStream(error);
     REXCVAR_SET(native_vertex_residency, savedOn);
     REXCVAR_SET(native_vertex_residency_exact, savedExact);
+    REXCVAR_SET(native_index_residency, savedIndex);
     UNSCOPED_INFO(error);
     REQUIRE(started);
     DEV_DO(renderer.SetPipelineTiming(true));
@@ -6828,11 +7157,11 @@ void residentCompare()
     }
 }
 
-// Residency defaults off; requesting exact alone leaves frames unchanged.
+// Residency defaults on without exact; requesting exact alone leaves frames unchanged.
 void residentDefaults()
 {
-    UNSCOPED_INFO("residency and its exact mode default off");
-    REQUIRE((!REXCVAR_GET(native_vertex_residency) && !REXCVAR_GET(native_vertex_residency_exact)));
+    UNSCOPED_INFO("residency defaults on and its exact mode off");
+    REQUIRE((REXCVAR_GET(native_vertex_residency) && !REXCVAR_GET(native_vertex_residency_exact)));
     const auto a      = residentOwner({ 1, 0, 0, 1 });
     const auto frames = std::vector<NativeRenderFrame>{ residentFrame({ residentDraw(a, 0) }), residentFrame({ residentDraw(a, 0) }) };
     const auto plain  = residentSequence(false, false, frames);
@@ -7199,6 +7528,96 @@ void residentAbandon()
     }
 }
 
+// Shared index payloads: the picture is unchanged with index residency, and
+// the debug layer accepts the chunk's copy and index-buffer states.
+void residentIndexCompare()
+{
+    const auto a       = residentOwner({ 1, 0, 0, 1 });
+    const auto b       = residentOwner({ 0, 1, 0, 1 });
+    const auto payload = []
+    {
+        return std::make_shared<const NativeDrawReplayIndices>(std::vector<std::uint32_t>{ 0, 1, 2, 0, 1, 2 });
+    };
+    const auto shared = [](const ResidentOwner& owner, std::int32_t column, const std::shared_ptr<const NativeDrawReplayIndices>& indices)
+    {
+        auto draw = residentDraw(owner, column);
+        draw.indices.clear();
+        draw.indexCount    = static_cast<std::uint32_t>(indices->Values().size());
+        draw.sharedIndices = indices;
+        return draw;
+    };
+    [[maybe_unused]] constexpr std::uint64_t kIndexSpan = 6 * sizeof(std::uint32_t);
+    const auto                               p          = payload();
+    const auto                               q          = payload();
+    // Admission and a hit in one list; hits in the next; equal words under a
+    // new payload; and indices the draw owns.
+    const std::vector<NativeRenderFrame> frames = {
+        residentFrame({ shared(a, 0, p), shared(b, 1, p) }),
+        residentFrame({ shared(a, 0, p), shared(b, 1, p) }),
+        residentFrame({ shared(a, 0, q) }),
+        residentFrame({ residentDraw(a, 0, true) }),
+    };
+
+    struct Run
+    {
+        std::vector<std::vector<std::uint8_t>> pixels;
+#if REREVVED_DEVELOPER
+        std::vector<NativeDrawReplayTimingStats> after;
+#endif
+    };
+
+    const auto submit = [&](bool indexOn)
+    {
+        NativeRendererD3D12 renderer;
+        startResident(renderer, true, false, 0, indexOn);
+        ResidentValidation validation(renderer);
+        Run                run;
+        for (const auto& frame : frames)
+        {
+            const auto result = renderer.SubmitRenderFrame(frame);
+            UNSCOPED_INFO(result.error);
+            REQUIRE(result.success);
+            run.pixels.push_back(result.resolvedOutput);
+            DEV_DO(run.after.push_back(renderer.ReplayTimingStats()));
+        }
+        validation.check();
+        renderer.Shutdown();
+        return run;
+    };
+    const auto off = submit(false);
+    const auto on  = submit(true);
+    for (std::size_t index = 0; index < frames.size(); ++index)
+    {
+        UNSCOPED_INFO(std::format("frame {} must draw what index residency off draws", index));
+        REQUIRE(on.pixels[index] == off.pixels[index]);
+    }
+#if REREVVED_DEVELOPER
+    const auto delta = [&](std::size_t frame, auto member)
+    {
+        return (on.after[frame].*member) - (frame ? (on.after[frame - 1].*member) : 0);
+    };
+    using Stats = NativeDrawReplayTimingStats;
+    // Frame by frame: {hits, misses}. The last frame's draw owns its indices.
+    const std::array<std::array<std::uint64_t, 2>, 4> outcomes = { { { 1, 1 }, { 2, 0 }, { 0, 1 }, { 0, 0 } } };
+    for (std::size_t index = 0; index < frames.size(); ++index)
+    {
+        UNSCOPED_INFO(std::format("frame {} index hits and misses", index));
+        REQUIRE((delta(index, &Stats::residentIndexHits) == outcomes[index][0] && delta(index, &Stats::residentIndexMisses) == outcomes[index][1]));
+        REQUIRE((delta(index, &Stats::residentIndexBytesAvoided) == outcomes[index][0] * kIndexSpan && delta(index, &Stats::residentIndexCopyBytes) == outcomes[index][1] * kIndexSpan));
+    }
+    UNSCOPED_INFO("a draw that owns its indices falls back as owner");
+    REQUIRE(delta(3, &Stats::residentIndexFallbacks) >= 1);
+    const auto& last = on.after.back();
+    UNSCOPED_INFO("the index table holds two payloads in a fixed 16 MiB footprint and loses nothing");
+    REQUIRE((last.residentIndexEntries == 2 && last.residentIndexBytes == 16ULL * 1024 * 1024 && last.residentIndexUploadFailures == 0 && last.residentIndexInitFailures == 0));
+    constexpr std::size_t kIndexBind = 8;
+    UNSCOPED_INFO("a resident span bound by consecutive draws skips the index bind; fresh uploads never do");
+    REQUIRE((on.after[1].bindSkips[kIndexBind] > on.after[0].bindSkips[kIndexBind] && off.after.back().bindSkips[kIndexBind] == 0));
+    UNSCOPED_INFO("hits skip the index upload");
+    REQUIRE(off.after.back().drawUploadBytes[2] - on.after.back().drawUploadBytes[2] == 3 * kIndexSpan);
+#endif
+}
+
 // Chunks charge Texture; CPU metadata/exact ceiling charge owned bytes.
 void residentAccounting()
 {
@@ -7552,6 +7971,7 @@ bool runVertexResidencyCases(std::string_view only)
     const std::vector<std::pair<const char*, std::function<void()>>> cases = {
         { "residentDefaults", residentDefaults },
         { "residentCompare", residentCompare },
+        { "residentIndexCompare", residentIndexCompare },
         { "residentExact", residentExact },
         { "residentStandalone", residentStandalone },
         { "residentFaults", residentFaults },
@@ -7599,7 +8019,1268 @@ bool runVertexResidencyCases(std::string_view only)
     return ok;
 }
 
+// native_rtv_write_cache device cases. Every case runs its frames with the
+// option off and on and requires identical complete output bytes.
+struct RtvCacheRun
+{
+    std::vector<std::vector<std::uint8_t>> pixels;
+    std::uint64_t                          rtvWrites = 0, recordedDraws = 0; // developer telemetry only
+};
+
+bool rtvCacheDeviceEnabled()
+{
+    char enabled[2]{};
+    return GetEnvironmentVariableA("REREVVED_TEST_NATIVE_D3D12", enabled, sizeof(enabled)) == 1 && enabled[0] == '1';
+}
+
+// Starts the stream with the option set for its initialization, as the option
+// is read there, and restores it afterwards.
+void startRtvCache(NativeRendererD3D12& renderer, bool cache)
+{
+    const bool saved = REXCVAR_GET(native_rtv_write_cache);
+    REXCVAR_SET(native_rtv_write_cache, cache);
+    std::string error;
+    const bool  started = renderer.StartDrawStream(error);
+    REXCVAR_SET(native_rtv_write_cache, saved);
+    UNSCOPED_INFO(error);
+    REQUIRE(started);
+    DEV_DO(renderer.SetPipelineTiming(true));
+}
+
+// One frame submitted; the output must be complete.
+std::vector<std::uint8_t> submitRtvCacheFrame(NativeRendererD3D12& renderer, const NativeRenderFrame& frame)
+{
+    const auto result = renderer.SubmitRenderFrame(frame);
+    UNSCOPED_INFO(result.error);
+    REQUIRE(result.success);
+    UNSCOPED_INFO("a skipped or empty frame accepts nothing");
+    REQUIRE(result.resolvedOutput.size() == 1280U * 720U * 4U);
+    return result.resolvedOutput;
+}
+
+// Submits the frames in order on a fresh renderer under the debug layer.
+RtvCacheRun runRtvCache(bool cache, const std::vector<NativeRenderFrame>& frames)
+{
+    NativeRendererD3D12 renderer;
+    startRtvCache(renderer, cache);
+    ResidentValidation validation(renderer);
+    RtvCacheRun        run;
+    for (const auto& frame : frames)
+        run.pixels.push_back(submitRtvCacheFrame(renderer, frame));
+    DEV_DO(run.rtvWrites = renderer.ReplayTimingStats().rtvWrites);
+    DEV_DO(run.recordedDraws = renderer.ReplayTimingStats().recordedDraws);
+    validation.check();
+    renderer.Shutdown();
+    return run;
+}
+
+void expectRtvCacheEqual(const RtvCacheRun& off, const RtvCacheRun& on)
+{
+    REQUIRE(off.pixels.size() == on.pixels.size());
+    for (std::size_t index = 0; index < off.pixels.size(); ++index)
+    {
+        UNSCOPED_INFO(std::format("frame {} differs between the option off and on", index));
+        REQUIRE((off.pixels[index] == on.pixels[index]));
+    }
+}
+
+NativeDrawReplayRecipe rtvCacheDraw(const std::array<float, 4>& color, bool half, bool singleSample = true)
+{
+    auto draw = makeDraw(color, half);
+    if (singleSample)
+        draw.sampleCount = draw.sampleMask = 1;
+    return draw;
+}
+
+#define RTV_CACHE_CASE_PREAMBLE()                                                             \
+    if (!rtvCacheDeviceEnabled())                                                             \
+    {                                                                                         \
+        SKIP("Set REREVVED_TEST_NATIVE_D3D12=1 to run the D3D12 submission lifecycle check"); \
+    }                                                                                         \
+    rerevved::tests::ScopedLogging logging;                                                   \
+    NativeRendererD3D12::ConfigureReplayDiagnostics()
+
+// native_srv_table_reuse device cases. Every case runs its frames with the
+// option off and on and requires identical complete output bytes.
+struct SrvReuseRun
+{
+    std::vector<std::vector<std::uint8_t>> pixels;
+    std::uint64_t                          textureSrvWrites = 0, tableReuses = 0; // developer telemetry only
+};
+
+using SrvReuseTexel = std::shared_ptr<const std::vector<std::uint8_t>>;
+
+// Texel payloads are keyed by pointer, so one texel is one resource.
+SrvReuseTexel srvReuseTexel(std::array<std::uint8_t, 4> color)
+{
+    return std::make_shared<const std::vector<std::uint8_t>>(color.begin(), color.end());
+}
+
+// Averages one Load per bound texture, so a wrong table changes the pixels.
+const std::vector<std::uint8_t>& srvReuseShader(std::size_t count)
+{
+    static std::map<std::size_t, std::vector<std::uint8_t>> shaders;
+    auto                                                    found = shaders.find(count);
+    if (found == shaders.end())
+    {
+        std::string body;
+        for (std::size_t index = 0; index < count; ++index)
+            body += std::format("r = r * 0.5 + t[{}].Load(int3(0,0,0)) * 0.5;", index);
+        const auto source = std::format("Texture2D<float4> t[{}]:register(t0); float4 main(float4 p:SV_Position):SV_Target0 {{ float4 r = float4(0,0,0,0); {} return r; }}", count, body);
+        found             = shaders.emplace(count, compile(source.c_str(), "ps_5_1")).first;
+    }
+    return found->second;
+}
+
+// A draw filling the 160-pixel band with the blend of its 1x1 textures.
+NativeDrawReplayRecipe srvReuseDraw(std::int32_t band, const std::vector<SrvReuseTexel>& texels, std::array<std::uint8_t, 4> swizzle = { 0, 1, 2, 3 })
+{
+    auto draw        = makeDraw({ 1, 1, 1, 1 }, false);
+    draw.sampleCount = draw.sampleMask = 1;
+    draw.scissor                       = { band * 160, 0, band * 160 + 160, 720 };
+    draw.textureMask                   = (1U << texels.size()) - 1;
+    draw.pixelShaderHash               = static_cast<std::uint32_t>(200 + texels.size());
+    draw.pixelShaderDxil               = srvReuseShader(texels.size());
+    for (std::size_t slot = 0; slot < texels.size(); ++slot)
+    {
+        draw.textures[slot]             = { {}, 1, 1, NativeDrawReplayTextureFormat::Rgba8 };
+        draw.textures[slot].sharedBytes = texels[slot];
+        draw.textures[slot].swizzle     = swizzle;
+    }
+    return draw;
+}
+
+NativeRenderFrame srvReuseFrame(std::vector<NativeDrawReplayRecipe> draws)
+{
+    NativeRenderFrame frame;
+    frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 1;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    frame.returnResolvedOutput = true;
+    frame.passes               = { { false, std::move(draws), { frameResolve(1, 1280) } } };
+    return frame;
+}
+
+// The output pixel in the middle of a 160-pixel band.
+std::uint32_t srvReuseBand(const std::vector<std::uint8_t>& pixels, std::size_t band)
+{
+    std::uint32_t pixel = 0;
+    std::memcpy(&pixel, pixels.data() + (360U * 1280U + band * 160U + 80U) * 4U, sizeof(pixel));
+    return pixel;
+}
+
+// Starts the stream with the option set for its initialization, as the option
+// is read there, and restores it afterwards.
+void startSrvReuse(NativeRendererD3D12& renderer, bool reuse)
+{
+    const bool saved = REXCVAR_GET(native_srv_table_reuse);
+    REXCVAR_SET(native_srv_table_reuse, reuse);
+    std::string error;
+    const bool  started = renderer.StartDrawStream(error);
+    REXCVAR_SET(native_srv_table_reuse, saved);
+    UNSCOPED_INFO(error);
+    REQUIRE(started);
+    DEV_DO(renderer.SetPipelineTiming(true));
+}
+
+// Submits the frames in order on a fresh renderer under the debug layer.
+SrvReuseRun runSrvReuse(bool reuse, const std::vector<NativeRenderFrame>& frames)
+{
+    NativeRendererD3D12 renderer;
+    startSrvReuse(renderer, reuse);
+    ResidentValidation validation(renderer);
+    SrvReuseRun        run;
+    for (const auto& frame : frames)
+        run.pixels.push_back(submitRtvCacheFrame(renderer, frame));
+    DEV_DO(run.textureSrvWrites = renderer.ReplayTimingStats().textureSrvWrites);
+    DEV_DO(run.tableReuses = renderer.ReplayTimingStats().srvTableReuses);
+    validation.check();
+    renderer.Shutdown();
+    return run;
+}
+
+void expectSrvReuseEqual(const SrvReuseRun& off, const SrvReuseRun& on)
+{
+    REQUIRE(off.pixels.size() == on.pixels.size());
+    for (std::size_t index = 0; index < off.pixels.size(); ++index)
+    {
+        UNSCOPED_INFO(std::format("frame {} differs between the option off and on", index));
+        REQUIRE((off.pixels[index] == on.pixels[index]));
+    }
+    UNSCOPED_INFO("the option off never borrows a table");
+    REQUIRE(off.tableReuses == 0);
+}
+
+// Recorder cut cases: each runs frames with its cvar off and on under the
+// debug layer and requires identical output bytes.
+struct CutOptions
+{
+    bool forecast = false, verify = false, nullCube = false, deadSetup = false;
+};
+
+struct CutRun
+{
+    std::vector<std::vector<std::uint8_t>> pixels;
+    std::uint64_t                          textureSrvWrites = 0, forecastVerified = 0, forecastMismatches = 0; // developer telemetry only
+};
+
+CutRun runCut(const CutOptions& options, const std::vector<NativeRenderFrame>& frames)
+{
+    const bool savedForecast = REXCVAR_GET(native_forecast_at_admission), savedVerify = REXCVAR_GET(native_forecast_verify);
+    const bool savedNull = REXCVAR_GET(native_skip_null_cube_srv), savedDead = REXCVAR_GET(native_skip_dead_draw_setup);
+    REXCVAR_SET(native_forecast_at_admission, options.forecast);
+    REXCVAR_SET(native_forecast_verify, options.verify);
+    REXCVAR_SET(native_skip_null_cube_srv, options.nullCube);
+    REXCVAR_SET(native_skip_dead_draw_setup, options.deadSetup);
+    NativeRendererD3D12 renderer;
+    std::string         error;
+    const bool          started = renderer.StartDrawStream(error);
+    REXCVAR_SET(native_forecast_at_admission, savedForecast);
+    REXCVAR_SET(native_forecast_verify, savedVerify);
+    REXCVAR_SET(native_skip_null_cube_srv, savedNull);
+    REXCVAR_SET(native_skip_dead_draw_setup, savedDead);
+    UNSCOPED_INFO(error);
+    REQUIRE(started);
+    DEV_DO(renderer.SetPipelineTiming(true));
+    ResidentValidation validation(renderer);
+    CutRun             run;
+    for (const auto& frame : frames)
+        run.pixels.push_back(submitRtvCacheFrame(renderer, frame));
+    DEV_DO(run.textureSrvWrites = renderer.ReplayTimingStats().textureSrvWrites);
+    DEV_DO(run.forecastVerified = renderer.ReplayTimingStats().forecastVerified);
+    DEV_DO(run.forecastMismatches = renderer.ReplayTimingStats().forecastMismatches);
+    validation.check();
+    renderer.Shutdown();
+    return run;
+}
+
+void expectCutEqual(const CutRun& off, const CutRun& on)
+{
+    REQUIRE(off.pixels.size() == on.pixels.size());
+    for (std::size_t index = 0; index < off.pixels.size(); ++index)
+    {
+        UNSCOPED_INFO(std::format("frame {} differs between the option off and on", index));
+        REQUIRE((off.pixels[index] == on.pixels[index]));
+    }
+}
+
+#if REREVVED_DEVELOPER
+// native_texture_set_memo: a frame draw whose texture set equals the previous
+// draw's binds that draw's table without resolving each slot. With the option
+// on, every draw must bind the same root tables with the same descriptor
+// contents, every texture upload must carry the same bytes, the stores and
+// counters must end as with it off, and the pixels must match.
+struct MemoSequenceDraw
+{
+    int texture; // index into the texture versions, or -1 for a draw without textures
+    int band;
+    int second = -1; // a second texture slot, or none
+};
+
+// One step of a run: a frame (failing when `fails`), or a stream restart, or a
+// new limit on the stored versions.
+struct MemoStep
+{
+    const NativeRenderFrame* frame = nullptr;
+    bool                     fails = false, restart = false;
+    std::size_t              entries = 0;
+};
+
+struct MemoRun
+{
+    std::vector<std::vector<std::uint8_t>>                                          pixels;
+    std::vector<NativeTextureTableTraceEntry>                                       trace;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>>                            uploads;
+    std::vector<std::vector<std::pair<const void*, std::uint64_t>>>                 use;
+    std::array<std::uint64_t, NativeDrawReplayTimingStats::kTextureOutcomes.size()> outcomes{}, outcomeBytes{};
+    std::array<std::uint64_t, NativeDrawReplayTimingStats::kDrawUploadKinds.size()> uploadBytes{};
+    std::uint64_t                                                                   reuses = 0, writes = 0, tables = 0, versionHits = 0, versionUploads = 0, versionEvictions = 0, versionBytes = 0, versionEntries = 0, descriptorReuses = 0, draws = 0, memoHits = 0;
+};
+
+// Adds the renderer's counters and traces to the run.
+void collectMemoRun(const NativeRendererD3D12& renderer, MemoRun& run)
+{
+    const auto timing = renderer.ReplayTimingStats();
+    const auto cache  = renderer.ReplayCacheStats();
+    for (const auto& entry : detail::NativeRenderFrameTestAccess::TextureTableTrace(renderer))
+        run.trace.push_back(entry);
+    for (const auto& entry : detail::NativeRenderFrameTestAccess::TextureUploadTrace(renderer))
+        run.uploads.push_back(entry);
+    for (std::size_t outcome = 0; outcome < run.outcomes.size(); ++outcome)
+    {
+        run.outcomes[outcome] += timing.textureOutcomes[outcome];
+        run.outcomeBytes[outcome] += timing.textureOutcomeBytes[outcome];
+    }
+    for (std::size_t kind = 0; kind < run.uploadBytes.size(); ++kind)
+        run.uploadBytes[kind] += timing.drawUploadBytes[kind];
+    run.reuses += timing.textureDescriptorReuses;
+    run.writes += timing.textureSrvWrites;
+    run.tables += timing.srvTableReuses;
+    run.draws += timing.recordedDraws;
+    run.memoHits += timing.textureSetMemoHits;
+    run.versionHits += cache.versionTextureHits;
+    run.versionUploads += cache.versionTextureUploads;
+    run.versionEvictions += cache.versionTextureEvictions;
+    run.versionBytes += cache.versionTextureBytes;
+    run.versionEntries += detail::NativeRenderFrameTestAccess::VersionTextures(renderer).size();
+    run.descriptorReuses += cache.descriptorReuses;
+}
+
+MemoRun runMemoSteps(bool memo, const std::vector<MemoStep>& steps, std::size_t entries)
+{
+    auto       owner    = std::make_unique<NativeRendererD3D12>();
+    const auto renderer = [&]() -> NativeRendererD3D12&
+    {
+        return *owner;
+    };
+    const auto start = [&]
+    {
+        const bool saved = REXCVAR_GET(native_texture_set_memo);
+        REXCVAR_SET(native_texture_set_memo, memo);
+        std::string error;
+        const bool  started = renderer().StartDrawStream(error);
+        REXCVAR_SET(native_texture_set_memo, saved);
+        UNSCOPED_INFO(error);
+        REQUIRE(started);
+        renderer().SetPipelineTiming(true);
+        if (entries)
+            detail::NativeRenderFrameTestAccess::SetVersionTextureEntryLimit(renderer(), entries);
+        detail::NativeRenderFrameTestAccess::SetTextureTableTrace(renderer(), true);
+    };
+    start();
+    // A failing frame ends the stream with errors the layer reports, so only
+    // runs without one are validated.
+    const bool                        validated = std::none_of(steps.begin(), steps.end(), [](const MemoStep& step)
+                                                               {
+                                            return step.fails || step.restart;
+                                                               });
+    std::optional<ResidentValidation> validation;
+    if (validated)
+        validation.emplace(renderer());
+    MemoRun run;
+    for (const auto& step : steps)
+    {
+        if (step.restart)
+        {
+            collectMemoRun(renderer(), run);
+            renderer().Shutdown();
+            // A failed stream cannot start again, so a restart is a new renderer.
+            owner = std::make_unique<NativeRendererD3D12>();
+            start();
+        }
+        else if (step.frame && step.fails)
+        {
+            const auto result = renderer().SubmitRenderFrame(*step.frame);
+            UNSCOPED_INFO("the broken frame fails");
+            REQUIRE(!result.success);
+            run.pixels.emplace_back();
+            run.use.emplace_back();
+        }
+        else if (step.frame)
+        {
+            run.pixels.push_back(submitRtvCacheFrame(renderer(), *step.frame));
+            run.use.push_back(detail::NativeRenderFrameTestAccess::VersionTextureUse(renderer()));
+        }
+        else
+        {
+            entries = step.entries;
+            detail::NativeRenderFrameTestAccess::SetVersionTextureEntryLimit(renderer(), entries);
+        }
+    }
+    collectMemoRun(renderer(), run);
+    if (validation)
+        validation->check();
+    renderer().Shutdown();
+    return run;
+}
+
+MemoRun runTextureSetMemo(bool memo, const NativeRenderFrame& frame, std::size_t entries)
+{
+    std::vector<MemoStep> steps(6);
+    for (auto& step : steps)
+        step.frame = &frame;
+    return runMemoSteps(memo, steps, entries);
+}
+
+// Tables compare by the order they first appear in, as the descriptor heaps
+// differ between renderers.
+template <typename Pointer>
+std::vector<std::size_t> memoOrdinals(const MemoRun& run, Pointer pointer)
+{
+    std::map<const void*, std::size_t> seen;
+    std::vector<std::size_t>           ordinals;
+    for (const auto& entry : run.trace)
+        ordinals.push_back(seen.try_emplace(pointer(entry), seen.size()).first->second);
+    return ordinals;
+}
+
+void expectMemoRunsEqual(const MemoRun& off, const MemoRun& on)
+{
+    UNSCOPED_INFO("every frame ends with the same pixels");
+    REQUIRE(off.pixels == on.pixels);
+    UNSCOPED_INFO("every frame draw binds the same root tables and descriptor contents");
+    REQUIRE(off.trace.size() == on.trace.size());
+    REQUIRE(memoOrdinals(off, [](const auto& entry)
+                         {
+                             return entry.table;
+                         }) == memoOrdinals(on, [](const auto& entry)
+                                            {
+                                                return entry.table;
+                                            }));
+    REQUIRE(memoOrdinals(off, [](const auto& entry)
+                         {
+                             return entry.samplers;
+                         }) == memoOrdinals(on, [](const auto& entry)
+                                            {
+                                                return entry.samplers;
+                                            }));
+    for (std::size_t index = 0; index < off.trace.size(); ++index)
+    {
+        UNSCOPED_INFO(std::format("draw {} binds different descriptors", index));
+        REQUIRE((off.trace[index].count == on.trace[index].count && off.trace[index].serials == on.trace[index].serials && off.trace[index].viewHash == on.trace[index].viewHash));
+    }
+    UNSCOPED_INFO("every texture upload has the same size and content");
+    REQUIRE(off.uploads == on.uploads);
+    UNSCOPED_INFO("the version store holds the same entries with the same last-use order after every frame");
+    REQUIRE(off.use == on.use);
+    UNSCOPED_INFO("counters, store counts and upload bytes match");
+    REQUIRE(off.outcomes == on.outcomes);
+    REQUIRE(off.outcomeBytes == on.outcomeBytes);
+    REQUIRE(off.uploadBytes == on.uploadBytes);
+    REQUIRE((off.reuses == on.reuses && off.writes == on.writes && off.tables == on.tables && off.draws == on.draws));
+    REQUIRE((off.versionHits == on.versionHits && off.versionUploads == on.versionUploads && off.versionEvictions == on.versionEvictions && off.versionBytes == on.versionBytes && off.descriptorReuses == on.descriptorReuses));
+    UNSCOPED_INFO(std::format("the option off never hits the memo: {}", off.memoHits));
+    REQUIRE(off.memoHits == 0);
+}
+
+void checkTextureSetMemo()
+{
+    std::string error;
+    const auto  version = [&](std::array<std::uint8_t, 4> texel)
+    {
+        NativeDrawReplayTexture texture{ { texel[0], texel[1], texel[2], texel[3] }, 1, 1, NativeDrawReplayTextureFormat::Rgba8 };
+        UNSCOPED_INFO(error);
+        REQUIRE(CopyNativeDrawReplayTextureVersion(texture, error));
+        return texture;
+    };
+    auto textured        = makeDraw({ 1, 1, 1, 1 }, true);
+    textured.sampleCount = textured.sampleMask = 1;
+    textured.textureMask                       = 1;
+    textured.pixelShaderDxil                   = compile(
+        "Texture2D<float4> t:register(t0); SamplerState s:register(s0,space3);"
+        "float4 main():SV_Target0 { return t.SampleLevel(s,float2(2,2),0); }",
+        "ps_5_1");
+    auto twoSlots            = textured;
+    twoSlots.textureMask     = 3;
+    twoSlots.pixelShaderHash = 202;
+    twoSlots.pixelShaderDxil = srvReuseShader(2);
+    auto plain               = makeDraw({ 0, 0, 1, 1 }, true);
+    plain.sampleCount = plain.sampleMask = 1;
+    plain.pixelShaderHash                = 77;
+    const std::array<NativeDrawReplayTexture, 4> textures{ version({ 255, 0, 0, 255 }), version({ 0, 255, 0, 255 }), version({ 0, 0, 255, 255 }), version({ 255, 255, 0, 255 }) };
+
+    const auto makeFrame = [&](const std::vector<MemoSequenceDraw>& sequence, bool admit = true, bool broken = false)
+    {
+        NativeRenderFrame frame;
+        frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+        frame.outputTextureId      = 1;
+        frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+        frame.returnResolvedOutput = true;
+        NativeRenderFramePass pass;
+        for (const auto& entry : sequence)
+        {
+            auto draw = entry.texture < 0 ? plain : entry.second >= 0 ? twoSlots
+                                                                      : textured;
+            if (entry.texture >= 0)
+                draw.textures[0] = textures[static_cast<std::size_t>(entry.texture)];
+            if (entry.second >= 0)
+                draw.textures[1] = textures[static_cast<std::size_t>(entry.second)];
+            draw.scissor = { entry.band * 160, 0, entry.band * 160 + 160, 720 };
+            pass.draws.push_back(std::move(draw));
+        }
+        if (broken)
+            pass.draws.back().pixelShaderDxil = { 1, 2, 3, 4 };
+        pass.resolves = { frameResolve(1, 1280) };
+        frame.passes  = { std::move(pass) };
+        if (admit)
+            admitFrameDraws(frame);
+        return frame;
+    };
+
+    // Early draws are overwritten: the last draw of each band wins.
+    const auto overwritten = makeFrame({ { 0, 0 }, { 0, 0 }, { 1, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 }, { 0, 1 }, { 0, 1 } });
+    // Early draws survive: every run of equal texture sets owns its own bands.
+    const auto disjoint = makeFrame({ { 0, 0 }, { 0, 1 }, { 1, 2 }, { 1, 3 }, { 2, 4 }, { 2, 5 }, { 3, 6 }, { 3, 7 } });
+    // Equal sets around a draw without textures and around draws that upload
+    // under a store cap that holds about two of the four versions.
+    const auto pressure = makeFrame({ { 0, 0 }, { 0, 1 }, { -1, 2 }, { 0, 3 }, { 1, 4 }, { 1, 5 }, { 2, 6 }, { 2, 7 }, { 3, 0 }, { 0, 1 }, { 0, 2 }, { 3, 3 }, { 3, 4 } });
+    // Two slots: equal pairs, a pair whose second slot differs, and one whose
+    // first slot differs.
+    const auto pairs = makeFrame({ { 0, 0, 1 }, { 0, 1, 1 }, { 0, 2, 2 }, { 0, 3, 2 }, { 3, 4, 2 }, { 3, 5, 2 }, { 3, 6, 2 }, { 0, 7, 1 } });
+
+    {
+        const auto off = runTextureSetMemo(false, overwritten, 0), on = runTextureSetMemo(true, overwritten, 0);
+        expectMemoRunsEqual(off, on);
+        // Five of the eight draws repeat the previous draw's set; in the first
+        // frame two of them follow an upload, which ends the memo.
+        UNSCOPED_INFO(std::format("memo hits over six frames: {}", on.memoHits));
+        REQUIRE(on.memoHits == 6 * 5 - 2);
+        UNSCOPED_INFO("the last draw of a band wins");
+        REQUIRE(srvReuseBand(on.pixels.back(), 0) == packRgb10Output(17, 617, 47));
+        REQUIRE(srvReuseBand(on.pixels.back(), 1) == packRgb10Output(311, 31, 47));
+    }
+    {
+        const auto off = runTextureSetMemo(false, disjoint, 0), on = runTextureSetMemo(true, disjoint, 0);
+        expectMemoRunsEqual(off, on);
+        UNSCOPED_INFO(std::format("memo hits over six frames: {}", on.memoHits));
+        // Every second draw of a pair follows the first frame's upload there.
+        REQUIRE(on.memoHits == 5 * 4);
+        const auto& last = on.pixels.back();
+        const auto  band = [&](std::size_t index)
+        {
+            return srvReuseBand(last, index);
+        };
+        UNSCOPED_INFO("each band keeps the draw that painted it");
+        REQUIRE((band(0) == band(1) && band(2) == band(3) && band(4) == band(5) && band(6) == band(7)));
+        REQUIRE((band(0) != band(2) && band(2) != band(4) && band(4) != band(6) && band(0) != band(6)));
+    }
+    {
+        // The limit is half of the entries the four versions make, so two stay.
+        const auto probe = runTextureSetMemo(false, disjoint, 0);
+        REQUIRE(probe.versionEntries > 1);
+        const auto limit = probe.versionEntries / 2;
+        const auto off = runTextureSetMemo(false, pressure, limit), on = runTextureSetMemo(true, pressure, limit);
+        expectMemoRunsEqual(off, on);
+        UNSCOPED_INFO(std::format("the limit forces evictions and repeat uploads: {} evictions, {} uploads", off.versionEvictions, off.versionUploads));
+        REQUIRE((off.versionEvictions > 0 && off.versionUploads > 4));
+        UNSCOPED_INFO(std::format("equal sets still hit the memo under the limit: {}", on.memoHits));
+        REQUIRE(on.memoHits > 0);
+    }
+    {
+        const auto off = runTextureSetMemo(false, pairs, 0), on = runTextureSetMemo(true, pairs, 0);
+        expectMemoRunsEqual(off, on);
+        // Draws 1, 3, 5 and 6 repeat their predecessor's pair; in the first
+        // frame only draw 6 follows no upload.
+        UNSCOPED_INFO(std::format("memo hits over six frames: {}", on.memoHits));
+        REQUIRE(on.memoHits == 1 + 5 * 4);
+        const auto& last = on.pixels.back();
+        UNSCOPED_INFO("a pair differing in one slot paints a different color");
+        REQUIRE((srvReuseBand(last, 1) != srvReuseBand(last, 3) && srvReuseBand(last, 3) != srvReuseBand(last, 4) && srvReuseBand(last, 0) == srvReuseBand(last, 7)));
+    }
+    {
+        // Between equal draws of later frames: a failing frame whose recording
+        // is discarded, a stream restart, and a smaller then no limit on the store.
+        const auto probe  = runTextureSetMemo(false, pairs, 0);
+        const auto shrunk = std::max<std::size_t>(probe.versionEntries / 2, 1);
+        const auto failed = makeFrame({ { 0, 0, 1 }, { 0, 1, 1 }, { 2, 2, 3 } }, false, true);
+        MemoStep   fail, restart, shrink, grow;
+        fail.fails      = true;
+        fail.frame      = &failed;
+        restart.restart = true;
+        shrink.entries  = shrunk;
+        grow.entries    = 0;
+        MemoStep good;
+        good.frame = &pairs;
+        MemoStep plainFrame;
+        plainFrame.frame = &pressure;
+        const std::vector<MemoStep> steps{ good, good, shrink, plainFrame, good, grow, good, fail, restart, good, good, plainFrame, good };
+        const auto                  off = runMemoSteps(false, steps, 0), on = runMemoSteps(true, steps, 0);
+        expectMemoRunsEqual(off, on);
+        UNSCOPED_INFO(std::format("equal pairs still hit the memo across the resets: {}", on.memoHits));
+        REQUIRE(on.memoHits > 0);
+    }
+}
+#endif
+
+// Admits the draws of the passes with index parity "first" (all passes when
+// every is set); a pass holds raw or admitted draws, never both.
+void admitPasses(NativeRenderFrame& frame, std::size_t first, bool every)
+{
+    for (std::size_t index = 0; index < frame.passes.size(); ++index)
+    {
+        auto& pass = frame.passes[index];
+        if (!every && index % 2 != first)
+            continue;
+        for (auto& draw : pass.draws)
+        {
+            std::string                                      error;
+            std::shared_ptr<const NativeDrawReplayAdmission> admitted;
+            const bool                                       accepted = AdmitNativeDrawReplayRecipe(std::move(draw), admitted, error);
+            UNSCOPED_INFO(error);
+            REQUIRE(accepted);
+            pass.admittedDraws.push_back(std::move(admitted));
+        }
+        pass.draws.clear();
+    }
+}
+
+// A cube texture draw filling one 160-pixel band.
+NativeDrawReplayRecipe cutCubeDraw(std::int32_t band)
+{
+    auto draw        = makeDraw({ 1, 1, 1, 1 }, false);
+    draw.sampleCount = draw.sampleMask = 1;
+    draw.scissor                       = { band * 160, 0, band * 160 + 160, 720 };
+    draw.textureMask                   = 1;
+    draw.pixelShaderHash               = 300;
+    draw.pixelShaderDxil               = compile(
+        "TextureCube<float4> t:register(t0,space2); SamplerState s:register(s0,space3);"
+        "float4 main():SV_Target0 { float4 first=t.SampleLevel(s,float3(1,0,0),0);"
+        "float4 last=t.SampleLevel(s,float3(0,0,-1),0); return float4(first.r,0,last.b,1); }",
+        "ps_5_1");
+    auto& texture     = draw.textures[0];
+    texture           = { {}, 4, 4, NativeDrawReplayTextureFormat::Rgba8 };
+    texture.mipLevels = 2;
+    texture.dimension = NativeDrawReplayTextureDimension::TextureCube;
+    texture.bytes.resize((64 + 16) * 6);
+    std::size_t offset = 0;
+    for (std::size_t face = 0; face < 6; ++face)
+        for (std::size_t level = 0; level < 2; ++level)
+        {
+            const auto                        bytes = level == 0 ? 64U : 16U;
+            const std::array<std::uint8_t, 4> color{ static_cast<std::uint8_t>(face == 0 ? 255 : 0), 0, static_cast<std::uint8_t>(face == 5 ? 255 : 0), 255 };
+            for (std::size_t pixel = 0; pixel < bytes / 4; ++pixel)
+                std::memcpy(texture.bytes.data() + offset + pixel * 4, color.data(), 4);
+            offset += bytes;
+        }
+    return draw;
+}
+
+#define SRV_REUSE_CASE_PREAMBLE() RTV_CACHE_CASE_PREAMBLE()
+
+// native_surface_texture_pool device cases. Every cycle resolves fresh keys
+// for an assembled RGBA8 surface (the right part of 1280x720 is written, the
+// left must read zero), an assembled R32Uint words surface and a converted
+// depth surface, and releases the previous cycle's.
+constexpr std::size_t kSurfacePoolCycles = 12;
+
+std::array<std::uint8_t, 4> surfacePoolColor(std::size_t cycle)
+{
+    return { static_cast<std::uint8_t>(40 + 17 * cycle), static_cast<std::uint8_t>(250 - 13 * cycle), static_cast<std::uint8_t>(7 + 29 * cycle), 255 };
+}
+
+NativeRenderFrame surfacePoolColorFrame(std::array<std::uint8_t, 4> color, std::uint64_t key, std::vector<std::uint64_t> released, std::uint32_t tileWidth = 640, std::uint32_t surfaceWidth = 1280)
+{
+    auto frame = uploadPoolFrame(64, color, color);
+    frame.textures.push_back({ 2, tileWidth, 720, NativeDrawReplayTextureFormat::Rgba8 });
+    frame.passes[0].resolves = { frameResolve(2, tileWidth), frameResolve(1, 1280) };
+    frame.surfaces.push_back({ 2, key, 0, surfaceWidth - tileWidth, 0, surfaceWidth, 720 });
+    frame.releasedSurfaces = std::move(released);
+    return frame;
+}
+
+NativeRenderFrame surfacePoolDepthFrame(float depth, std::uint64_t wordsKey, std::uint64_t depthKey, std::vector<std::uint64_t> released)
+{
+    NativeRenderFrame frame;
+    frame.textures.push_back({ 3, 640, 720, NativeDrawReplayTextureFormat::R32Uint, wordsKey });
+    NativeRenderFramePass pass;
+    pass.target = { 1280, 720, 1, NativeDrawReplayTargetFormat::Rgba8, 0, 0x5E4 };
+    NativeRenderFramePass::Clear clear;
+    clear.rectangle  = { 0, 0, 1280, 720 };
+    clear.depth      = true;
+    clear.stencil    = true;
+    clear.depthValue = depth;
+    pass.clears.push_back(clear);
+    NativeRenderFrameResolve resolve;
+    resolve.textureId  = 3;
+    resolve.depth      = true;
+    resolve.width      = 640;
+    resolve.height     = 720;
+    resolve.guestWords = NativeGuestWordPacking::Depth24Stencil8;
+    pass.resolves.push_back(resolve);
+    frame.passes.push_back(std::move(pass));
+    frame.outputTextureId = 3;
+    frame.retainOnly = frame.returnRawOutput = true;
+    frame.surfaces.push_back({ 3, wordsKey, depthKey, 640, 0, 1280, 720 });
+    frame.releasedSurfaces = std::move(released);
+    return frame;
+}
+
+NativeRenderFrame surfacePoolConsumer(const NativeRenderFrameTexture& imported, const char* source)
+{
+    NativeRenderFrame frame;
+    frame.textures             = { imported, { 30, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 30;
+    frame.returnResolvedOutput = true;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    auto sample                = makeDraw({ 1, 1, 1, 1 }, false);
+    sample.sampleCount = sample.sampleMask = 1;
+    sample.textureMask                     = 1;
+    sample.textures[0]                     = frameTexture(imported.id, imported.format);
+    sample.pixelShaderDxil                 = compile(source, "ps_5_1");
+    frame.passes                           = { { false, { sample }, { frameResolve(30, 1280) } } };
+    return frame;
+}
+
+// Starts the stream with the option set for its initialization, as the option
+// is read there, and restores it afterwards.
+void startSurfacePool(NativeRendererD3D12& renderer, bool pooled)
+{
+    const bool saved = REXCVAR_GET(native_surface_texture_pool);
+    REXCVAR_SET(native_surface_texture_pool, pooled);
+    std::string error;
+    const bool  started = renderer.StartDrawStream(error);
+    REXCVAR_SET(native_surface_texture_pool, saved);
+    UNSCOPED_INFO(error);
+    REQUIRE(started);
+}
+
+NativeDrawReplayResult submitSurfacePoolFrame(NativeRendererD3D12& renderer, const NativeRenderFrame& frame)
+{
+    auto result = renderer.SubmitRenderFrame(frame);
+    UNSCOPED_INFO(result.error);
+    REQUIRE(result.success);
+    return result;
+}
+
+// The left half of the surface was never written, so it reads zero, which
+// the gamma table maps to black; the right half holds the written tile.
+void checkSurfacePoolImage(const std::vector<std::uint8_t>& bytes)
+{
+    const auto black = packRgb10Output(17, 31, 47);
+    UNSCOPED_INFO("complete output required");
+    REQUIRE(bytes.size() == 1280U * 720U * 4U);
+    std::uint32_t right = black;
+    std::memcpy(&right, bytes.data() + 640 * 4, sizeof(right));
+    UNSCOPED_INFO("the written half is not black");
+    REQUIRE(right != black);
+    for (std::size_t y = 0; y < 720; ++y)
+        for (std::size_t x = 0; x < 1280; ++x)
+        {
+            std::uint32_t pixel = 0;
+            std::memcpy(&pixel, bytes.data() + (y * 1280 + x) * 4, sizeof(pixel));
+            UNSCOPED_INFO(std::format("pixel ({}, {}) of a surface image", x, y));
+            REQUIRE(pixel == (x < 640 ? black : right));
+        }
+}
+
+// ResidentValidation, which also allows the unoptimized depth clear of the
+// depth producer's pass.
+void checkSurfacePoolMessages(const ResidentValidation& validation)
+{
+    const auto& queue = validation.queue;
+    for (UINT64 index = 0; index < queue->GetNumStoredMessagesAllowedByRetrievalFilter(); ++index)
+    {
+        SIZE_T size = 0;
+        REQUIRE(SUCCEEDED(queue->GetMessage(index, nullptr, &size)));
+        std::vector<std::uint8_t> bytes(size);
+        auto*                     message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+        REQUIRE(SUCCEEDED(queue->GetMessage(index, message, &size)));
+        const bool recorderWarning = message->Severity == D3D12_MESSAGE_SEVERITY_WARNING &&
+                                     (message->ID == D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE || message->ID == D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE ||
+                                      message->ID == D3D12_MESSAGE_ID_CREATE_SAMPLER_COMPARISON_FUNC_IGNORED);
+        UNSCOPED_INFO(message->pDescription);
+        REQUIRE((recorderWarning || (message->Severity != D3D12_MESSAGE_SEVERITY_WARNING && message->Severity != D3D12_MESSAGE_SEVERITY_ERROR && message->Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION)));
+    }
+}
+
+struct SurfacePoolRun
+{
+    std::vector<std::vector<std::uint8_t>> images;
+    NativeDrawReplayCacheStats             midpoint, final;
+};
+
+constexpr auto kSurfacePoolColorSource = "Texture2D<float4> t:register(t0); float4 main(float4 p:SV_Position):SV_Target0 { return t.Load(int3(p.xy,0)); }";
+constexpr auto kSurfacePoolDepthSource = "Texture2D<float4> t:register(t0); float4 main(float4 p:SV_Position):SV_Target0 { float d = t.Load(int3(p.xy,0)).r; return float4(d, d, d, 1); }";
+
+SurfacePoolRun runSurfacePool(bool pooled, bool poison)
+{
+    SurfacePoolRun      run;
+    NativeRendererD3D12 renderer;
+    startSurfacePool(renderer, pooled);
+    detail::NativeRenderFrameTestAccess::SetSurfacePoison(renderer, poison);
+    ResidentValidation         validation(renderer);
+    std::uint64_t              key = 7000;
+    std::vector<std::uint64_t> previousColor, previousDepth;
+    for (std::size_t cycle = 0; cycle < kSurfacePoolCycles; ++cycle)
+    {
+        const auto color = ++key, words = ++key, depth = ++key;
+        submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(cycle), color, previousColor));
+        submitSurfacePoolFrame(renderer, surfacePoolDepthFrame(0.05F + 0.07F * float(cycle), words, depth, previousDepth));
+        previousColor = { color };
+        previousDepth = { words, depth };
+        run.images.push_back(submitSurfacePoolFrame(renderer, surfacePoolConsumer({ 10, 1280, 720, NativeDrawReplayTextureFormat::Rgba8, color, true }, kSurfacePoolColorSource)).resolvedOutput);
+        run.images.push_back(submitSurfacePoolFrame(renderer, surfacePoolConsumer({ 11, 1280, 720, NativeDrawReplayTextureFormat::R32Float, depth, true }, kSurfacePoolDepthSource)).resolvedOutput);
+        checkSurfacePoolImage(run.images[run.images.size() - 2]);
+        checkSurfacePoolImage(run.images.back());
+        if (cycle == kSurfacePoolCycles / 2)
+            run.midpoint = renderer.ReplayCacheStats();
+    }
+    run.final = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("pooled and stored surface textures keep their actual allocation charge");
+    REQUIRE(onRendererThread(renderer, [&]
+                             {
+                                 return detail::NativeRenderFrameTestAccess::CheckedResourceStorage(renderer);
+                             }) > 0);
+    checkSurfacePoolMessages(validation);
+    renderer.Shutdown();
+    const auto closed = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("shutdown empties the surface pool");
+    REQUIRE((closed.surfacePoolIdleBytes == 0 && closed.surfacePoolPendingBytes == 0));
+    return run;
+}
+
+bool surfacePoolHolds(NativeRendererD3D12& renderer, ID3D12Resource* texture)
+{
+    const auto pooled = onRendererThread(renderer, [&]
+                                         {
+                                             return detail::NativeRenderFrameTestAccess::PooledTextures(renderer);
+                                         });
+    const bool found  = std::find(pooled.begin(), pooled.end(), texture) != pooled.end();
+    for (auto* resource : pooled)
+        resource->Release();
+    return found;
+}
+
 } // namespace
+
+TEST_CASE("native_rtv_cache_repeat", "[ctest][native-rtv-cache][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    // Four draws on one target: left half blue, right half red.
+    const auto red   = rtvCacheDraw({ 1, 0, 0, 1 }, false);
+    const auto blue  = rtvCacheDraw({ 0, 0, 1, 1 }, true);
+    const auto frame = residentFrame({ red, blue, red, blue });
+    const auto off   = runRtvCache(false, { frame, frame });
+    const auto on    = runRtvCache(true, { frame, frame });
+    expectRtvCacheEqual(off, on);
+    checkGammaPixels(on.pixels[1], packRgb10Output(17, 31, 919), packRgb10Output(311, 31, 47));
+#if REREVVED_DEVELOPER
+    // Off writes four slots per draw; on writes them once while the target lives.
+    UNSCOPED_INFO(std::format("draw-side color RTV writes: off {} on {}", off.rtvWrites, on.rtvWrites));
+    REQUIRE((off.rtvWrites == 4 * off.recordedDraws && off.recordedDraws >= 8));
+    REQUIRE((on.rtvWrites >= 4 && on.rtvWrites < off.rtvWrites));
+#endif
+}
+
+TEST_CASE("native_rtv_cache_helper_overwrite", "[ctest][native-rtv-cache][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    // The first pass resolves through the helper, which writes slot 0 with the
+    // resolve destination; the preserved-target draw that follows must restore
+    // the replay color target view before drawing.
+    NativeRenderFrame frame;
+    frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 },
+                                   { 2, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 1;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    frame.returnResolvedOutput = true;
+    frame.passes               = { { false, { rtvCacheDraw({ 1, 0, 0, 1 }, false) }, { frameResolve(2, 1280) } },
+                                   { true, { rtvCacheDraw({ 0, 0, 1, 1 }, true) }, { frameResolve(1, 1280) } } };
+    const auto off             = runRtvCache(false, { frame, frame });
+    const auto on              = runRtvCache(true, { frame, frame });
+    expectRtvCacheEqual(off, on);
+    checkGammaPixels(on.pixels[0], packRgb10Output(17, 31, 919), packRgb10Output(311, 31, 47));
+    checkGammaPixels(on.pixels[1], packRgb10Output(17, 31, 919), packRgb10Output(311, 31, 47));
+}
+
+TEST_CASE("native_rtv_cache_attachment_change", "[ctest][native-rtv-cache][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    // A single-sample, B four-sample, then A again: the sample count changes
+    // the color targets, so a stale view of A would draw into a released target.
+    const auto                           a = residentFrame({ rtvCacheDraw({ 1, 0, 0, 1 }, false), rtvCacheDraw({ 0, 0, 1, 1 }, true) });
+    const auto                           b = residentFrame({ rtvCacheDraw({ 0, 1, 0, 1 }, false, false) });
+    const std::vector<NativeRenderFrame> frames{ a, b, a, b, a };
+    const auto                           off = runRtvCache(false, frames);
+    const auto                           on  = runRtvCache(true, frames);
+    expectRtvCacheEqual(off, on);
+    UNSCOPED_INFO("A before and after B draws the same pixels");
+    REQUIRE((on.pixels[0] == on.pixels[2] && on.pixels[2] == on.pixels[4]));
+    checkGammaPixels(on.pixels[0], packRgb10Output(17, 31, 919), packRgb10Output(311, 31, 47));
+}
+
+TEST_CASE("native_rtv_cache_clear", "[ctest][native-rtv-cache][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    // A full-surface clear, then a draw onto the cleared target, twice over.
+    NativeRenderFramePass clearPass;
+    clearPass.target = { 1280, 720, 1, NativeDrawReplayTargetFormat::Rgba8 };
+    NativeRenderFramePass::Clear clear;
+    clear.rectangle  = { 0, 0, 1280, 720 };
+    clear.color      = true;
+    clear.colorValue = { 0, 0, 1, 1 };
+    clearPass.clears = { clear };
+    NativeRenderFrame frame;
+    frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 1;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    frame.returnResolvedOutput = true;
+    frame.passes               = { clearPass, { true, { rtvCacheDraw({ 1, 0, 0, 1 }, true) }, { frameResolve(1, 1280) } } };
+    frame.passes.back().target = clearPass.target;
+    const auto off             = runRtvCache(false, { frame, frame });
+    const auto on              = runRtvCache(true, { frame, frame });
+    expectRtvCacheEqual(off, on);
+}
+
+TEST_CASE("native_rtv_cache_context_restart", "[ctest][native-rtv-cache][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    // Consecutive frames alternate between the two frame contexts, each with
+    // its own RTV heap, cache and color targets.
+    const auto                           a = residentFrame({ rtvCacheDraw({ 1, 0, 0, 1 }, false), rtvCacheDraw({ 0, 0, 1, 1 }, true) });
+    const auto                           b = residentFrame({ rtvCacheDraw({ 0, 1, 0, 1 }, false, false) });
+    const std::vector<NativeRenderFrame> frames{ a, b, a, b, b, a, a, b };
+    const auto                           off = runRtvCache(false, frames);
+    const auto                           on  = runRtvCache(true, frames);
+    expectRtvCacheEqual(off, on);
+
+    // Shutdown and restart on one renderer object never reuse the old heap's
+    // cached identity.
+    NativeRendererD3D12 renderer;
+    for (int round = 0; round < 3; ++round)
+    {
+        startRtvCache(renderer, true);
+        ResidentValidation validation(renderer);
+        for (std::size_t index = 0; index < 2; ++index)
+        {
+            UNSCOPED_INFO(std::format("restart round {} frame {}", round, index));
+            REQUIRE((submitRtvCacheFrame(renderer, frames[index]) == off.pixels[index]));
+        }
+        validation.check();
+        renderer.Shutdown();
+    }
+}
+
+#if REREVVED_DEVELOPER
+TEST_CASE("native_gpu_time", "[ctest][native-gpu-time][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkGpuTimeQueries();
+}
+
+TEST_CASE("native_recording_timing", "[ctest][native-recording-timing][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkRecordingPhaseTiming();
+    checkRecordingSampling();
+    checkRecordingSampleEpochs();
+    checkResidentGeometryBytes();
+    checkRepeatCounters();
+    checkTextureKeyOutcomes();
+}
+
+TEST_CASE("native_texture_set_memo", "[ctest][native-texture-set-memo][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkTextureSetMemo();
+}
+#endif
+
+TEST_CASE("native_srv_reuse_repeat", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // Four consecutive draws bind the same texture; the next frame, on the
+    // other command owner, repeats them.
+    const auto red   = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto frame = srvReuseFrame({ srvReuseDraw(0, { red }), srvReuseDraw(1, { red }), srvReuseDraw(2, { red }), srvReuseDraw(3, { red }) });
+    const auto off   = runSrvReuse(false, { frame, frame });
+    const auto on    = runSrvReuse(true, { frame, frame });
+    expectSrvReuseEqual(off, on);
+    UNSCOPED_INFO("every drawn band samples the one texture");
+    REQUIRE((srvReuseBand(on.pixels[1], 0) != srvReuseBand(on.pixels[1], 4) && srvReuseBand(on.pixels[1], 0) == srvReuseBand(on.pixels[1], 3)));
+#if REREVVED_DEVELOPER
+    UNSCOPED_INFO(std::format("texture SRV writes: off {} on {}, borrowed tables {}", off.textureSrvWrites, on.textureSrvWrites, on.tableReuses));
+    REQUIRE((on.tableReuses == 6 && on.textureSrvWrites < off.textureSrvWrites));
+#endif
+}
+
+TEST_CASE("native_srv_reuse_swizzle", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    const auto texel = srvReuseTexel({ 255, 64, 0, 255 });
+    const auto frame = srvReuseFrame({ srvReuseDraw(0, { texel }), srvReuseDraw(1, { texel }), srvReuseDraw(2, { texel }, { 2, 1, 0, 3 }), srvReuseDraw(3, { texel }, { 2, 1, 0, 3 }), srvReuseDraw(4, { texel }) });
+    const auto off   = runSrvReuse(false, { frame, frame });
+    const auto on    = runSrvReuse(true, { frame, frame });
+    expectSrvReuseEqual(off, on);
+    UNSCOPED_INFO("a changed swizzle must draw a different color and restore afterwards");
+    REQUIRE((srvReuseBand(on.pixels[0], 0) == srvReuseBand(on.pixels[0], 1) && srvReuseBand(on.pixels[0], 1) != srvReuseBand(on.pixels[0], 2) &&
+             srvReuseBand(on.pixels[0], 2) == srvReuseBand(on.pixels[0], 3) && srvReuseBand(on.pixels[0], 3) != srvReuseBand(on.pixels[0], 4) &&
+             srvReuseBand(on.pixels[0], 4) == srvReuseBand(on.pixels[0], 0)));
+#if REREVVED_DEVELOPER
+    REQUIRE((on.tableReuses == 4 && on.textureSrvWrites < off.textureSrvWrites));
+#endif
+}
+
+TEST_CASE("native_srv_reuse_count", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // One texture, two, two again, one, then two: a table of another size never
+    // stands in for it.
+    const auto a     = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto b     = srvReuseTexel({ 0, 0, 255, 255 });
+    const auto frame = srvReuseFrame({ srvReuseDraw(0, { a }), srvReuseDraw(1, { a, b }), srvReuseDraw(2, { a, b }), srvReuseDraw(3, { a }), srvReuseDraw(4, { a, b }) });
+    const auto off   = runSrvReuse(false, { frame, frame });
+    const auto on    = runSrvReuse(true, { frame, frame });
+    expectSrvReuseEqual(off, on);
+    UNSCOPED_INFO("one-texture and two-texture bands differ");
+    REQUIRE((srvReuseBand(on.pixels[0], 0) != srvReuseBand(on.pixels[0], 1) && srvReuseBand(on.pixels[0], 1) == srvReuseBand(on.pixels[0], 2) &&
+             srvReuseBand(on.pixels[0], 3) == srvReuseBand(on.pixels[0], 0)));
+#if REREVVED_DEVELOPER
+    REQUIRE((on.tableReuses == 2 && on.textureSrvWrites < off.textureSrvWrites));
+#endif
+}
+
+TEST_CASE("native_srv_reuse_resource", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // Equal descriptions over different resources are different tables.
+    const auto a     = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto b     = srvReuseTexel({ 0, 255, 0, 255 });
+    const auto frame = srvReuseFrame({ srvReuseDraw(0, { a }), srvReuseDraw(1, { a }), srvReuseDraw(2, { b }), srvReuseDraw(3, { b }), srvReuseDraw(4, { a }) });
+    const auto off   = runSrvReuse(false, { frame, frame });
+    const auto on    = runSrvReuse(true, { frame, frame });
+    expectSrvReuseEqual(off, on);
+    UNSCOPED_INFO("a changed resource must draw its own texel");
+    REQUIRE((srvReuseBand(on.pixels[0], 0) == srvReuseBand(on.pixels[0], 1) && srvReuseBand(on.pixels[0], 1) != srvReuseBand(on.pixels[0], 2) &&
+             srvReuseBand(on.pixels[0], 2) == srvReuseBand(on.pixels[0], 3) && srvReuseBand(on.pixels[0], 4) == srvReuseBand(on.pixels[0], 0)));
+#if REREVVED_DEVELOPER
+    REQUIRE((on.tableReuses == 4 && on.textureSrvWrites < off.textureSrvWrites));
+#endif
+}
+
+TEST_CASE("native_srv_reuse_helper", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // A resolve takes its own draw slot between two identical draws, and then a
+    // preserved pass draws a changed texture.
+    const auto        a = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto        b = srvReuseTexel({ 0, 0, 255, 255 });
+    NativeRenderFrame frame;
+    frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 },
+                                   { 2, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 } };
+    frame.outputTextureId      = 1;
+    frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    frame.returnResolvedOutput = true;
+    frame.passes               = { { false, { srvReuseDraw(0, { a }) }, { frameResolve(2, 1280) } },
+                                   { true, { srvReuseDraw(1, { a }), srvReuseDraw(2, { b }) }, {} },
+                                   { true, { srvReuseDraw(3, { b }) }, { frameResolve(1, 1280) } } };
+    const auto off             = runSrvReuse(false, { frame, frame });
+    const auto on              = runSrvReuse(true, { frame, frame });
+    expectSrvReuseEqual(off, on);
+    UNSCOPED_INFO("bands after a resolve keep their own textures");
+    REQUIRE((srvReuseBand(on.pixels[1], 0) == srvReuseBand(on.pixels[1], 1) && srvReuseBand(on.pixels[1], 1) != srvReuseBand(on.pixels[1], 2) &&
+             srvReuseBand(on.pixels[1], 2) == srvReuseBand(on.pixels[1], 3)));
+#if REREVVED_DEVELOPER
+    REQUIRE((on.tableReuses >= 2 && on.textureSrvWrites < off.textureSrvWrites));
+#endif
+}
+
+TEST_CASE("native_srv_reuse_owner_rollover", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // More draws than one owner holds, so a table never carries across the
+    // chunk that ends an owner; the frames also alternate both owners.
+    const auto                          a = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto                          b = srvReuseTexel({ 0, 255, 0, 255 });
+    std::vector<NativeDrawReplayRecipe> draws;
+    for (std::int32_t index = 0; index < 1030; ++index)
+        draws.push_back(srvReuseDraw(index % 8, { index < 1020 ? a : b }));
+    const auto frame = srvReuseFrame(std::move(draws));
+    const auto off   = runSrvReuse(false, { frame, frame, frame });
+    const auto on    = runSrvReuse(true, { frame, frame, frame });
+    expectSrvReuseEqual(off, on);
+#if REREVVED_DEVELOPER
+    UNSCOPED_INFO(std::format("texture SRV writes: off {} on {}, borrowed tables {}", off.textureSrvWrites, on.textureSrvWrites, on.tableReuses));
+    REQUIRE((on.tableReuses > 3 * 1000 && on.textureSrvWrites < off.textureSrvWrites));
+#endif
+}
+
+TEST_CASE("native_srv_null_cube_skip", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // Eight draws per frame on the same draw slots: another 2D texture, a cube
+    // texture that replaces the null cube view, a 2D texture again, a changed
+    // texture count and a changed swizzle, each over a slot that held a null.
+    const auto                        a = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto                        b = srvReuseTexel({ 0, 0, 255, 255 });
+    const std::array<std::uint8_t, 4> swapped{ 2, 1, 0, 3 };
+    const auto                        frameOf = [&](const std::function<NativeDrawReplayRecipe(std::int32_t)>& make)
+    {
+        std::vector<NativeDrawReplayRecipe> draws;
+        for (std::int32_t band = 0; band < 8; ++band)
+            draws.push_back(make(band));
+        return srvReuseFrame(std::move(draws));
+    };
+    const auto allA     = frameOf([&](std::int32_t band)
+                                  {
+                                  return srvReuseDraw(band, { a });
+                                  });
+    const auto allB     = frameOf([&](std::int32_t band)
+                                  {
+                                  return srvReuseDraw(band, { b });
+                                  });
+    const auto cubeEven = frameOf([&](std::int32_t band)
+                                  {
+                                      return band % 2 ? srvReuseDraw(band, { b }) : cutCubeDraw(band);
+                                  });
+    const auto pairAb   = frameOf([&](std::int32_t band)
+                                  {
+                                    return srvReuseDraw(band, { a, b });
+                                  });
+    const auto pairBa   = frameOf([&](std::int32_t band)
+                                  {
+                                    return srvReuseDraw(band, { b, a });
+                                  });
+    const auto swappedA = frameOf([&](std::int32_t band)
+                                  {
+                                      return srvReuseDraw(band, { a }, swapped);
+                                  });
+    const auto swappedB = frameOf([&](std::int32_t band)
+                                  {
+                                      return srvReuseDraw(band, { b }, swapped);
+                                  });
+    // Each shape twice, so both command owners see it.
+    std::vector<NativeRenderFrame> frames;
+    for (const auto* shape : { &allA, &allB, &cubeEven, &allA, &pairAb, &pairBa, &allA, &swappedA, &swappedB, &allB, &cubeEven, &cubeEven, &allA })
+    {
+        frames.push_back(*shape);
+        frames.push_back(*shape);
+    }
+    const auto off = runCut({}, frames);
+    CutOptions skip;
+    skip.nullCube = true;
+    const auto on = runCut(skip, frames);
+    expectCutEqual(off, on);
+    UNSCOPED_INFO("2D and cube draws sample different colors");
+    REQUIRE((srvReuseBand(on.pixels[0], 0) != srvReuseBand(on.pixels[4], 0) && srvReuseBand(on.pixels[4], 0) != srvReuseBand(on.pixels[4], 1)));
+#if REREVVED_DEVELOPER
+    UNSCOPED_INFO(std::format("texture SRV writes: off {} on {}", off.textureSrvWrites, on.textureSrvWrites));
+    REQUIRE((on.textureSrvWrites < off.textureSrvWrites));
+#endif
+}
+
+TEST_CASE("native_draw_dead_setup_skip", "[ctest][native-srv-reuse][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // Frame draws never carry initial samples, so no helper pass runs before
+    // their binds; plain and textured frames must draw the same bytes.
+    const auto                           a     = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto                           plain = srvReuseFrame({ rtvCacheDraw({ 1, 0, 0, 1 }, false), srvReuseDraw(1, { a }), rtvCacheDraw({ 0, 0, 1, 1 }, true) });
+    const auto                           multi = srvReuseFrame({ srvReuseDraw(0, { a }), srvReuseDraw(1, { a, a }), srvReuseDraw(2, { a }) });
+    const std::vector<NativeRenderFrame> frames{ plain, multi, plain, plain, multi };
+    const auto                           off = runCut({}, frames);
+    CutOptions                           skip;
+    skip.deadSetup = true;
+    const auto on  = runCut(skip, frames);
+    expectCutEqual(off, on);
+
+    // A standalone draw that restores initial color and depth samples through
+    // the copy helper needs the setup before its own binds.
+    constexpr std::size_t planeBytes  = 1280U * 720U * 4U;
+    auto                  initialized = rtvCacheDraw({ 1, 0, 0, 1 }, false);
+    initialized.initialSample0.resize(planeBytes);
+    initialized.depth.initialSamples.resize(planeBytes * 2);
+    for (std::size_t offset = 0; offset < planeBytes; offset += 4)
+    {
+        initialized.initialSample0[offset + 1] = initialized.initialSample0[offset + 3] = 255;
+        initialized.depth.initialSamples[offset + 3] = initialized.depth.initialSamples[planeBytes + offset + 3] = 128;
+    }
+    initialized.initialSample1 = initialized.initialSample0;
+    initialized.depth.enabled = initialized.depth.writeEnabled = true;
+    initialized.depth.compare                                  = 1;
+    auto colorOnly                                             = initialized;
+    colorOnly.depth                                            = {};
+    colorOnly.depth.initialSamples.clear();
+    colorOnly.depth.enabled = false;
+    const auto directory    = std::filesystem::temp_directory_path() / "native-dead-setup";
+    std::filesystem::create_directories(directory);
+    const auto replay = [&](bool skipSetup, NativeDrawReplayRecipe draw, const char* name)
+    {
+        const bool saved = REXCVAR_GET(native_skip_dead_draw_setup);
+        REXCVAR_SET(native_skip_dead_draw_setup, skipSetup);
+        draw.outputPath = directory / std::format("{}-{}.rgba", name, skipSetup);
+        NativeRendererD3D12 renderer;
+        const auto          result = renderer.ReplayOffscreen(draw);
+        REXCVAR_SET(native_skip_dead_draw_setup, saved);
+        UNSCOPED_INFO(result.error);
+        REQUIRE(result.success);
+        std::ifstream file(draw.outputPath, std::ios::binary);
+        auto          bytes = std::vector<std::uint8_t>{ std::istreambuf_iterator<char>(file), {} };
+        renderer.Shutdown();
+        return bytes;
+    };
+    for (const auto& [name, draw] : { std::pair<const char*, NativeDrawReplayRecipe>{ "depth", initialized }, std::pair<const char*, NativeDrawReplayRecipe>{ "color", colorOnly } })
+    {
+        const auto before = replay(false, draw, name);
+        const auto after  = replay(true, draw, name);
+        UNSCOPED_INFO(std::format("{}: the standalone replay with initial samples differs with the option on", name));
+        REQUIRE((!before.empty() && before == after));
+        if (std::string_view(name) == "depth")
+        {
+            UNSCOPED_INFO("the depth-rejected draw leaves the restored color plane");
+            REQUIRE(std::memcmp(before.data(), initialized.initialSample0.data(), planeBytes) == 0);
+        }
+    }
+    std::error_code removed;
+    std::filesystem::remove_all(directory, removed);
+}
+
+TEST_CASE("native_frame_forecast_admission", "[ctest][native-frame-forecast][native_gpu][timeout-120]")
+{
+    SRV_REUSE_CASE_PREAMBLE();
+    // Frames of raw passes, admitted passes and both, with CPU textures of one
+    // or two slots, a cube texture, a frame texture, several passes with
+    // resolves and a wide pass: the admission sum must equal the walk of every
+    // draw, the frame's own textures and passes included.
+    const auto                          a = srvReuseTexel({ 255, 0, 0, 255 });
+    const auto                          b = srvReuseTexel({ 0, 0, 255, 255 });
+    std::vector<NativeDrawReplayRecipe> varied;
+    for (std::int32_t index = 0; index < 40; ++index)
+    {
+        switch (index % 4)
+        {
+            case 0:
+                varied.push_back(srvReuseDraw(index % 8, { a }));
+                break;
+            case 1:
+                varied.push_back(srvReuseDraw(index % 8, { a, b }));
+                break;
+            case 2:
+                varied.push_back(cutCubeDraw(index % 8));
+                break;
+            default:
+                varied.push_back(rtvCacheDraw({ 1, 0, 0, 1 }, index % 8 > 3));
+                break;
+        }
+        if (index % 5 == 0)
+            varied.back().sharedVertexData = std::make_shared<const std::vector<std::uint8_t>>(std::move(varied.back().vertexData));
+    }
+    auto sample                       = rtvCacheDraw({ 0, 0, 1, 1 }, false);
+    sample.textureMask                = 1;
+    sample.textures[0]                = { {}, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 };
+    sample.textures[0].frameTextureId = 2;
+    sample.pixelShaderDxil            = compile("Texture2D<float4> t:register(t0); float4 main(float4 p:SV_Position):SV_Target0 { return t.Load(int3(p.xy,0)); }", "ps_5_1");
+    std::vector<NativeRenderFrame> frames;
+    for (std::size_t form = 0; form < 4; ++form)
+    {
+        auto wide = srvReuseFrame(varied);
+        auto two  = srvReuseFrame({});
+        two.textures.push_back({ 2, 1280, 720, NativeDrawReplayTextureFormat::Rgba8 });
+        two.passes = { { false, { srvReuseDraw(2, { b }), cutCubeDraw(3) }, { frameResolve(2, 1280) } },
+                       { false, { sample }, {} },
+                       { true, { srvReuseDraw(0, { a }), srvReuseDraw(1, { a, b }) }, { frameResolve(1, 1280) } } };
+        for (auto* frame : { &wide, &two })
+        {
+            if (form)
+                admitPasses(*frame, form - 2, form == 1);
+            frames.push_back(*frame);
+        }
+    }
+    const auto off = runCut({}, frames);
+    CutOptions at;
+    at.forecast = at.verify = true;
+    const auto on           = runCut(at, frames);
+    expectCutEqual(off, on);
+    CutOptions walkOnly;
+    walkOnly.verify   = true;
+    const auto walked = runCut(walkOnly, frames);
+    expectCutEqual(off, walked);
+#if REREVVED_DEVELOPER
+    UNSCOPED_INFO(std::format("frames verified: {} mismatches {}", on.forecastVerified, on.forecastMismatches));
+    REQUIRE((on.forecastVerified >= frames.size() && !on.forecastMismatches));
+    REQUIRE((walked.forecastVerified >= frames.size() && !walked.forecastMismatches));
+#endif
+}
 
 TEST_CASE("native_frame_stream", "[.][renderer-research][native-frame-stream][native_gpu][timeout-600]")
 {
@@ -8012,6 +9693,7 @@ TEST_CASE("native_frame_stream", "[.][renderer-research][native-frame-stream][na
     checkRetainedRenderFrame();
     checkDrawStreamQueue();
     checkDirectStream();
+    checkRetainedBytesDoNotGateAdmission();
     checkUnprovedTerminalDrain();
     checkFrameClearsAndStencil();
     checkColorAliasBits();
@@ -8020,6 +9702,56 @@ TEST_CASE("native_frame_stream", "[.][renderer-research][native-frame-stream][na
     REQUIRE(runVertexResidencyCases({}));
     std::cout << "Persistent native frame cache, preservation, clears, fences, rejection and shutdown passed\n";
     callbackChecks.Verify();
+}
+
+// The long case above stops at its first failing assertion; these run its sections that matter to the
+// retained stores on their own, so one early failure hides none of them.
+TEST_CASE("native_frame_stream_version_store", "[.][renderer-research][native-frame-stream][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkAdmittedTextureVersions();
+    checkVersionTextureStore();
+}
+
+TEST_CASE("native_frame_stream_version_retention", "[.][renderer-research][native-frame-stream][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkVersionTextureStore(false);
+}
+
+TEST_CASE("native_frame_stream_version_pressure", "[.][renderer-research][native-frame-stream][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkVersionTexturePressure();
+}
+
+TEST_CASE("native_frame_stream_prefix_admission", "[.][renderer-research][native-frame-stream][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkRecordedFramePrefix();
+    checkSignedPrefixChain();
+    checkAppendedFramePasses();
+    checkTailTerminals();
+    checkQueuedFramePasses();
+    checkDrawStreamQueue();
+}
+
+TEST_CASE("native_frame_stream_direct_chains", "[.][renderer-research][native-frame-stream][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkDirectStream();
+}
+
+TEST_CASE("native_frame_stream_terminal_drain", "[.][renderer-research][native-frame-stream][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkUnprovedTerminalDrain();
+}
+
+TEST_CASE("native_frame_stream_attachment_cache", "[.][renderer-research][native-frame-stream][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkFrameAttachmentAllocationReuse();
 }
 
 // Runs the vertex residency device cases, all or the one named:
@@ -8043,3 +9775,681 @@ TEST_CASE("native_frame_stream_vertex_residency", "[.][manual][native-frame-stre
 }
 
 REREVVED_MANUAL_HELPER(nativeFrameStreamVertexResidency, "native-frame-stream.vertex-residency", "native_frame_stream_vertex_residency")
+
+// The held-terminal limit changes when the guest waits, never what is drawn.
+// Terminals are distinct deferred frames (a raw output, no resolved output), as
+// the live swap terminal is, so held frames overlap on the GPU.
+TEST_CASE("native_retained_bytes_do_not_gate_admission", "[ctest][native-direct-held][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    checkRetainedBytesDoNotGateAdmission();
+}
+
+// A direct stream bounds one chain by its own input, counted where each packet is posted, and its
+// retired-frame backlog by a count.
+TEST_CASE("native_direct_chain_input", "[ctest][native-direct-held][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    using namespace std::chrono_literals;
+
+    struct Restore
+    {
+        ~Restore()
+        {
+            NativeRendererD3D12::SetDefaultDirectStream(false);
+            NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        }
+    } restore;
+
+    NativeRendererD3D12::SetDefaultDirectStream(true);
+
+    auto red        = makeDraw({ 1, 0, 0, 1 }, false);
+    red.sampleCount = red.sampleMask = 1;
+    // A prefix packet whose retained input capacities total `bytes`.
+    const auto packet = [&](std::uint64_t key, bool opening, std::size_t bytes)
+    {
+        NativeRenderFrame frame;
+        frame.textures        = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8, key } };
+        frame.outputTextureId = 0;
+        frame.passes          = { { !opening, { red }, { frameResolve(1, 1280) } } };
+        frame.releasedSurfaces.reserve(bytes / sizeof(std::uint64_t));
+        return frame;
+    };
+    constexpr std::size_t kLarge = std::size_t(300) << 20;
+    std::uint64_t         key    = 20202;
+    for (const std::size_t depth : { std::size_t{ 1 }, NativeRendererD3D12::kDrawStreamQueueDepth })
+    {
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(depth);
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        std::shared_future<NativeDrawReplayResult> first, second;
+        UNSCOPED_INFO(std::format("depth {}", depth));
+        {
+            // The worker is held at queue depth above one, so the first packet is only queued when the second posts.
+            std::optional<WorkerHold> hold;
+            if (depth > 1)
+                hold.emplace(renderer);
+            UNSCOPED_INFO("a 300 MiB prefix packet is posted: " + error);
+            REQUIRE(renderer.QueueRenderFramePasses(packet(++key, true, kLarge), first, error));
+            UNSCOPED_INFO("a second 300 MiB packet is posted too: " + error);
+            REQUIRE(renderer.QueueRenderFramePasses(packet(key, false, kLarge), second, error));
+        }
+        UNSCOPED_INFO("the chain's second packet is refused at intake, whatever the queue depth");
+        REQUIRE((second.wait_for(60s) == std::future_status::ready && !second.get().success &&
+                 second.get().error.find("owned byte bound") != std::string::npos));
+        renderer.Shutdown();
+    }
+
+    // A request over the input check waits for an earlier held terminal to settle; it is refused only
+    // once no held charge can release, and the terminal completes normally.
+    {
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(NativeRendererD3D12::kDrawStreamQueueDepth);
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        std::shared_ptr<NativeRenderFrameTicket>   ticket;
+        std::shared_future<NativeDrawReplayResult> oversized;
+        std::future<std::pair<bool, std::string>>  posted;
+        {
+            WorkerHold        hold(renderer);
+            NativeRenderFrame terminal;
+            terminal.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8, ++key } };
+            terminal.outputTextureId      = 1;
+            terminal.returnResolvedOutput = true;
+            terminal.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+            terminal.passes.push_back({ false, { makeDraw({ 1, 0, 0, 1 }, false) }, { frameResolve(1, 1280) } });
+            UNSCOPED_INFO("a terminal is held behind the stopped worker: " + error);
+            REQUIRE(renderer.QueueRenderFrame(std::move(terminal), ticket, error));
+            posted = std::async(std::launch::async, [&]
+                                {
+                                    std::string text;
+                                    const bool  ok = renderer.QueueRenderFramePasses(packet(++key, true, std::size_t(600) << 20), oversized, text);
+                                    return std::pair{ ok, text };
+                                });
+            UNSCOPED_INFO("the oversized request waits while the earlier terminal is held");
+            REQUIRE(posted.wait_for(500ms) == std::future_status::timeout);
+        }
+        UNSCOPED_INFO("the oversized request is refused once the terminal released its charge");
+        REQUIRE(posted.wait_for(60s) == std::future_status::ready);
+        const auto [ok, text] = posted.get();
+        UNSCOPED_INFO(text);
+        REQUIRE((!ok && text.find("owned byte bound") != std::string::npos));
+        UNSCOPED_INFO("the earlier terminal completed first and normally");
+        REQUIRE(ticket->Completion().wait_for(60s) == std::future_status::ready);
+        REQUIRE(ticket->Completion().get().success);
+        renderer.Shutdown();
+    }
+
+    // A chain whose packets stay within the check is accepted, and each packet is a request of its own.
+    {
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        std::shared_future<NativeDrawReplayResult> first, second;
+        UNSCOPED_INFO("a 300 MiB packet and a small one stay within the check: " + error);
+        REQUIRE((renderer.QueueRenderFramePasses(packet(++key, true, kLarge), first, error) && renderer.QueueRenderFramePasses(packet(key, false, 0), second, error)));
+        renderer.Shutdown();
+    }
+
+    // Prefix packets between terminals do not count toward the backlog: twenty of them, with the thread idle,
+    // are all kept and nothing is destroyed by the pusher.
+    {
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        detail::NativeRenderFrameTestAccess::SeamRetiredDeleter(renderer, true);
+        std::shared_future<NativeDrawReplayResult> recording;
+        for (std::size_t index = 0; index < 20; ++index)
+        {
+            const auto posted = renderer.QueueRenderFramePasses(packet(index ? key : ++key, !index, 0), recording, error);
+            UNSCOPED_INFO("a small prefix packet is posted: " + error);
+            REQUIRE(posted);
+            UNSCOPED_INFO("and records");
+            REQUIRE((recording.wait_for(60s) == std::future_status::ready && recording.get().success));
+        }
+        const auto [peak, overflowed] = detail::NativeRenderFrameTestAccess::RetiredBacklog(renderer);
+        UNSCOPED_INFO(std::format("twenty prefix packets: peak {} and {} destroyed by the pusher", peak, overflowed));
+        REQUIRE((peak >= 20 && overflowed == 0));
+        detail::NativeRenderFrameTestAccess::SeamRetiredDeleter(renderer, false);
+        renderer.Shutdown();
+    }
+
+    // The retired-frame backlog holds a bounded count while its thread is idle; past it the pusher destroys the oldest.
+    {
+        NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+        std::string         error;
+        NativeRendererD3D12 renderer;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        detail::NativeRenderFrameTestAccess::SeamRetiredDeleter(renderer, true);
+        constexpr std::size_t kFrames = 24;
+        for (std::size_t index = 0; index < kFrames; ++index)
+        {
+            NativeRenderFrame frame;
+            frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8, ++key } };
+            frame.outputTextureId      = 1;
+            frame.returnResolvedOutput = true;
+            frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+            frame.passes.push_back({ false, { makeDraw({ 1, 0, 0, 1 }, false) }, { frameResolve(1, 1280) } });
+            const auto result = renderer.SubmitRenderFrame(std::move(frame));
+            UNSCOPED_INFO("a frame records while the deleter is idle: " + result.error);
+            REQUIRE(result.success);
+        }
+        const auto [peak, overflowed] = detail::NativeRenderFrameTestAccess::RetiredBacklog(renderer);
+        UNSCOPED_INFO(std::format("the backlog peaked at {} and {} pushes destroyed the oldest", peak, overflowed));
+        REQUIRE((peak <= 7 && overflowed >= kFrames - 6));
+        detail::NativeRenderFrameTestAccess::SeamRetiredDeleter(renderer, false);
+        renderer.Shutdown();
+    }
+}
+
+TEST_CASE("native_direct_held_terminals", "[ctest][native-direct-held][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    using namespace std::chrono_literals;
+
+    struct Restore
+    {
+        ~Restore()
+        {
+            NativeRendererD3D12::SetDefaultDirectStream(false);
+            NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(1);
+            NativeRendererD3D12::SetDefaultDirectHeldTerminals(2);
+        }
+    } restore;
+
+    NativeRendererD3D12::SetDefaultDrawStreamQueueDepth(NativeRendererD3D12::kDrawStreamQueueDepth);
+    NativeRendererD3D12::SetDefaultDirectStream(true);
+
+    constexpr std::size_t kFrames  = 5;
+    const auto            frameFor = [](std::size_t index)
+    {
+        NativeRenderFrame frame;
+        frame.textures.push_back({ 1, 1280, 720, NativeDrawReplayTextureFormat::R32Uint, 7000 + index });
+        NativeRenderFramePass pass;
+        pass.target = { 1280, 720, 1, NativeDrawReplayTargetFormat::Rgba8 };
+        NativeRenderFramePass::Clear clear;
+        clear.rectangle    = { 0, 0, 1280, 720 };
+        clear.color        = true;
+        clear.colorTargets = 1;
+        clear.colorValue   = { (40 + 37 * index) / 255.0F, (250 - 41 * index) / 255.0F, (7 + 29 * index) / 255.0F, 1.0F };
+        pass.clears.push_back(clear);
+        NativeRenderFrameResolve resolve;
+        resolve.textureId  = 1;
+        resolve.width      = 1280;
+        resolve.height     = 720;
+        resolve.guestWords = NativeGuestWordPacking::Color8888;
+        pass.resolves.push_back(resolve);
+        frame.passes.push_back(std::move(pass));
+        frame.outputTextureId = 1;
+        frame.retainOnly = frame.returnRawOutput = true;
+        return frame;
+    };
+    const auto uniform = [](const std::vector<std::uint8_t>& bytes)
+    {
+        if (bytes.size() != std::size_t(1280) * 720 * 4)
+            return false;
+        for (std::size_t offset = 4; offset < bytes.size(); offset += 4)
+            if (std::memcmp(bytes.data() + offset, bytes.data(), 4) != 0)
+                return false;
+        return true;
+    };
+    const auto start = [&](NativeRendererD3D12& renderer, std::size_t limit)
+    {
+        NativeRendererD3D12::SetDefaultDirectHeldTerminals(limit);
+        std::string error;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+    };
+
+    // The per-frame expectation: each frame alone, one at a time.
+    std::vector<std::vector<std::uint8_t>> expected;
+    {
+        NativeRendererD3D12 renderer;
+        start(renderer, 2);
+        for (std::size_t index = 0; index < kFrames; ++index)
+        {
+            std::shared_ptr<NativeRenderFrameTicket> ticket;
+            std::string                              error;
+            UNSCOPED_INFO(error);
+            REQUIRE(renderer.QueueRenderFrame(frameFor(index), ticket, error));
+            REQUIRE(ticket->Completion().wait_for(kReadyCeiling) == std::future_status::ready);
+            const auto& done = ticket->Completion().get();
+            UNSCOPED_INFO("a single frame records: " + done.error);
+            REQUIRE((done.success && uniform(done.rawOutput)));
+            expected.push_back(done.rawOutput);
+        }
+        renderer.Shutdown();
+    }
+    for (std::size_t first = 0; first < kFrames; ++first)
+        for (std::size_t second = first + 1; second < kFrames; ++second)
+        {
+            UNSCOPED_INFO("the frames' outputs differ, so a swap would show");
+            REQUIRE(expected[first] != expected[second]);
+        }
+
+    // With the worker held, `limit` queued terminals are admitted at once and
+    // the next QueueRenderFrame blocks until one has recorded. Every frame is
+    // then compared with its expectation.
+    const auto run = [&](std::size_t limit)
+    {
+        NativeRendererD3D12 renderer;
+        start(renderer, limit);
+        std::vector<std::shared_ptr<NativeRenderFrameTicket>> tickets(limit + 1);
+        std::string                                           error;
+        std::future<void>                                     queued, blocked;
+        bool                                                  allQueued = false, extraQueued = false;
+        {
+            WorkerHold hold(renderer);
+            queued = std::async(std::launch::async, [&]
+                                {
+                                    allQueued = true;
+                                    for (std::size_t index = 0; index < limit; ++index)
+                                        allQueued = allQueued && renderer.QueueRenderFrame(frameFor(index), tickets[index], error);
+                                });
+            UNSCOPED_INFO(std::format("{} terminals queue while the worker is held", limit));
+            REQUIRE(queued.wait_for(10s) == std::future_status::ready);
+            queued.get();
+            UNSCOPED_INFO(error);
+            REQUIRE(allQueued);
+            std::string extraError;
+            blocked = std::async(std::launch::async, [&]
+                                 {
+                                     extraQueued = renderer.QueueRenderFrame(frameFor(limit), tickets[limit], extraError);
+                                 });
+            UNSCOPED_INFO(std::format("terminal {} blocks in QueueRenderFrame while {} are held", limit + 1, limit));
+            REQUIRE(blocked.wait_for(150ms) == std::future_status::timeout);
+            hold.release();
+            UNSCOPED_INFO("the blocked terminal is admitted once one records");
+            REQUIRE(blocked.wait_for(kReadyCeiling) == std::future_status::ready);
+            blocked.get();
+            UNSCOPED_INFO(extraError);
+            REQUIRE(extraQueued);
+        }
+        std::vector<std::vector<std::uint8_t>> pixels;
+        for (const auto& ticket : tickets)
+        {
+            REQUIRE(ticket->Completion().wait_for(kReadyCeiling) == std::future_status::ready);
+            const auto& done = ticket->Completion().get();
+            UNSCOPED_INFO("a held terminal records: " + done.error);
+            REQUIRE(done.success);
+            pixels.push_back(done.rawOutput);
+        }
+#if REREVVED_DEVELOPER
+        // The one wait was for a request slot.
+        const auto stats = renderer.ReplayTimingStats();
+        UNSCOPED_INFO(std::format("slot waits {} of {}", stats.streamQueueCauseWaits[0], stats.streamQueueWaits));
+        REQUIRE(stats.streamQueueCauseWaits[0] == 1);
+#endif
+        renderer.Shutdown();
+        return pixels;
+    };
+
+    for (const std::size_t limit : { std::size_t(2), std::size_t(3) })
+    {
+        const auto pixels = run(limit);
+        REQUIRE(pixels.size() == limit + 1);
+        for (std::size_t index = 0; index < pixels.size(); ++index)
+        {
+            UNSCOPED_INFO(std::format("frame {} at a limit of {} matches its single-frame output", index, limit));
+            REQUIRE(pixels[index] == expected[index]);
+        }
+    }
+}
+
+// The stream fence reaching a recorded prefix wakes the completion worker once
+// through the notify hook, with the stream idle and no frame to retire, and a
+// stop or restart leaves nothing behind.
+TEST_CASE("native_frame_stream_gpu_wake", "[ctest][native-gpu-wake][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    using namespace std::chrono_literals;
+
+    const std::array<std::array<float, 4>, 2> colors = { { { 1, 0, 0, 1 }, { 0, 1, 0, 1 } } };
+    const auto                                graph  = [&](std::uint64_t key)
+    {
+        NativeRenderFrame frame;
+        frame.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8, key } };
+        frame.outputTextureId      = 1;
+        frame.returnResolvedOutput = true;
+        frame.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+        for (std::uint32_t index = 0; index < colors.size(); ++index)
+        {
+            auto draw       = makeDraw(colors[index], false);
+            draw.scissor    = { static_cast<std::int32_t>(index * 640), 0, static_cast<std::int32_t>((index + 1) * 640), 720 };
+            auto resolve    = frameResolve(1, 640, index * 640);
+            resolve.sourceX = index * 640;
+            frame.passes.push_back({ index != 0, { draw }, { resolve } });
+        }
+        return frame;
+    };
+
+    std::atomic<std::uint64_t> notifies{ 0 };
+    NativeRendererD3D12        renderer;
+    renderer.SetCompletionNotify([&]
+                                 {
+                                     notifies.fetch_add(1);
+                                 });
+    // Each round is a new stream on the same renderer; the second stops with
+    // its prefix's fence possibly still unreached.
+    for (int round = 0; round < 3; ++round)
+    {
+        std::string error;
+        UNSCOPED_INFO(error);
+        REQUIRE(renderer.StartDrawStream(error));
+        auto              full = graph(9700 + round);
+        NativeRenderFrame opening;
+        opening.textures = full.textures;
+        opening.passes   = { full.passes[0] };
+#if REREVVED_DEVELOPER
+        const auto wakesBefore = renderer.ReplayTimingStats().completionGpuWakes;
+#endif
+        std::shared_future<NativeDrawReplayResult> recording;
+        UNSCOPED_INFO("a pass opens a chain: " + error);
+        REQUIRE(renderer.QueueRenderFramePasses(std::move(opening), recording, error));
+        UNSCOPED_INFO("the opening packet records");
+        REQUIRE((recording.wait_for(kReadyCeiling) == std::future_status::ready && recording.get().success && recording.get().completionFenceValue != 0));
+        if (round == 1)
+        {
+            renderer.Shutdown();
+            continue;
+        }
+#if REREVVED_DEVELOPER
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (renderer.ReplayTimingStats().completionGpuWakes == wakesBefore && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        UNSCOPED_INFO("the fence reaching the prefix wakes the worker");
+        REQUIRE(renderer.ReplayTimingStats().completionGpuWakes == wakesBefore + 1);
+        // Idle: no frame retires, and nothing notifies again for the same fence.
+        // The renderer counts the fence's wake apart from its other notifies,
+        // and the hook sees exactly their sum.
+        const auto settled      = renderer.ReplayTimingStats();
+        const auto settledHooks = notifies.load();
+        UNSCOPED_INFO("the hook was called once per counted notify");
+        REQUIRE(settledHooks == settled.completionGpuWakes + settled.completionOtherNotifies);
+        std::this_thread::sleep_for(250ms);
+        const auto idle = renderer.ReplayTimingStats();
+        UNSCOPED_INFO("an idle stream neither spins nor wakes twice");
+        REQUIRE((idle.completionGpuWakes == settled.completionGpuWakes && idle.completionOtherNotifies == settled.completionOtherNotifies && notifies.load() == settledHooks));
+#endif
+        const auto joined = renderer.SubmitRenderFrame(tailOf(full, 1));
+        UNSCOPED_INFO("the chain's tail completes: " + joined.error);
+        REQUIRE(joined.success);
+        renderer.Shutdown();
+    }
+    UNSCOPED_INFO("the hook was called");
+    REQUIRE(notifies.load() > 0);
+    renderer.SetCompletionNotify({});
+}
+
+// The stream timeline answers as the raw stream fence does: its completed
+// value before and after a submitted prefix, a wait on a completed value, and
+// a wait on a future value that ends at its deadline. Device loss cannot be
+// reached without removing the device, so the lost sentinel is not exercised.
+TEST_CASE("native_gpu_timeline_d3d12", "[ctest][native-gpu-timeline][native_gpu][timeout-120]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    using namespace std::chrono_literals;
+
+    NativeRenderFrame full;
+    full.textures             = { { 1, 1280, 720, NativeDrawReplayTextureFormat::Rgba8, 9800 } };
+    full.outputTextureId      = 1;
+    full.returnResolvedOutput = true;
+    full.gammaTable           = makeGammaTable(17, 31, 47, 311, 617, 919);
+    for (std::uint32_t index = 0; index < 2; ++index)
+    {
+        auto draw       = makeDraw({ 1, 0, 0, 1 }, false);
+        draw.scissor    = { static_cast<std::int32_t>(index * 640), 0, static_cast<std::int32_t>((index + 1) * 640), 720 };
+        auto resolve    = frameResolve(1, 640, index * 640);
+        resolve.sourceX = index * 640;
+        full.passes.push_back({ index != 0, { draw }, { resolve } });
+    }
+
+    NativeRendererD3D12 renderer;
+    std::string         error;
+    UNSCOPED_INFO(error);
+    REQUIRE(renderer.StartDrawStream(error));
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    fence.Attach(renderer.AcquireStreamFence());
+    const auto timeline = renderer.AcquireStreamTimeline();
+    UNSCOPED_INFO("the started stream exposes its fence and timeline");
+    REQUIRE((fence && timeline));
+    UNSCOPED_INFO("before any submission both report the same completed value");
+    REQUIRE(timeline->Completed() == fence->GetCompletedValue());
+
+    NativeRenderFrame opening;
+    opening.textures = full.textures;
+    opening.passes   = { full.passes[0] };
+    std::shared_future<NativeDrawReplayResult> recording;
+    UNSCOPED_INFO("a pass opens a chain: " + error);
+    REQUIRE(renderer.QueueRenderFramePasses(std::move(opening), recording, error));
+    UNSCOPED_INFO("the opening packet records");
+    REQUIRE((recording.wait_for(kReadyCeiling) == std::future_status::ready && recording.get().success));
+    const auto value = recording.get().completionFenceValue;
+    UNSCOPED_INFO("the packet has a fence value");
+    REQUIRE(value != 0);
+
+    // Only a prefix is open, so nothing else submits and the values are stable.
+    const auto timelineWait = timeline->Wait(value, std::chrono::steady_clock::now() + 10s);
+    const auto rawWait      = WaitStreamFence(fence.Get(), value, std::chrono::steady_clock::now() + 10s);
+    UNSCOPED_INFO("a wait on a completed value matches the raw wait");
+    REQUIRE((timelineWait >= value && timelineWait == rawWait));
+    UNSCOPED_INFO("after the submission both report the same completed value");
+    REQUIRE((timeline->Completed() == fence->GetCompletedValue() && timeline->Completed() >= value));
+
+    // WaitStreamFence waits remaining-milliseconds-plus-one on an OS timeout
+    // that can fire under a millisecond before the deadline (observed up to
+    // 0.6 ms) and late by up to a timer tick, so the timing checks allow 5 ms
+    // early and one second late; values are compared against samples around them.
+    const auto sampledBefore = timeline->Completed();
+    const auto future        = sampledBefore + 1000;
+    const auto timelineEnd   = std::chrono::steady_clock::now() + 50ms;
+    const auto timelineLate  = timeline->Wait(future, timelineEnd);
+    const auto timelineAt    = std::chrono::steady_clock::now();
+    const auto rawEnd        = std::chrono::steady_clock::now() + 50ms;
+    const auto rawLate       = WaitStreamFence(fence.Get(), future, rawEnd);
+    const auto rawAt         = std::chrono::steady_clock::now();
+    const auto sampledAfter  = timeline->Completed();
+    const auto earlyUs       = [](auto end, auto at)
+    {
+        return std::chrono::duration_cast<std::chrono::microseconds>(end - at).count();
+    };
+    INFO(std::format("sampled before {} timeline {} raw {} after {} future {}; returned {} us (timeline) and {} us (raw) before the deadline (negative is after)", sampledBefore, timelineLate, rawLate, sampledAfter, future, earlyUs(timelineEnd, timelineAt), earlyUs(rawEnd, rawAt)));
+    UNSCOPED_INFO("a wait on a future value returns a value no lower than before it and below the future value");
+    REQUIRE((timelineLate >= sampledBefore && timelineLate < future));
+    REQUIRE((rawLate >= timelineLate && rawLate < future));
+    REQUIRE(sampledAfter >= rawLate);
+    UNSCOPED_INFO("the timeline wait returns within a second of its deadline");
+    REQUIRE(timelineAt < timelineEnd + 1s);
+    UNSCOPED_INFO("the raw wait returns within a second of its deadline");
+    REQUIRE(rawAt < rawEnd + 1s);
+    UNSCOPED_INFO("neither wait returns more than 5 ms before its deadline");
+    REQUIRE(timelineAt + 5ms >= timelineEnd);
+    REQUIRE(rawAt + 5ms >= rawEnd);
+
+    const auto joined = renderer.SubmitRenderFrame(tailOf(full, 1));
+    UNSCOPED_INFO("the chain's tail completes: " + joined.error);
+    REQUIRE(joined.success);
+    renderer.Shutdown();
+}
+
+TEST_CASE("native_frame_surface_pool_sequence", "[ctest][native-surface-pool][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    const auto off = runSurfacePool(false, false);
+    UNSCOPED_INFO("without the pool surfaces create every texture and the pool stays empty");
+    REQUIRE((off.final.surfaceTextureCreations == 3 * kSurfacePoolCycles && off.final.surfacePoolHits == 0 && off.final.surfacePoolReturns == 0 && off.final.surfaceTextureDestroys >= 3 * (kSurfacePoolCycles - 2)));
+
+    const auto on = runSurfacePool(true, false);
+    UNSCOPED_INFO("pooled surfaces take idle textures");
+    REQUIRE(on.final.surfacePoolHits > 0);
+    UNSCOPED_INFO("after warm-up no surface texture is created");
+    REQUIRE(on.final.surfaceTextureCreations == on.midpoint.surfaceTextureCreations);
+    UNSCOPED_INFO("fewer textures are created than without the pool");
+    REQUIRE(on.final.surfaceTextureCreations < off.final.surfaceTextureCreations);
+    UNSCOPED_INFO("handed-back textures are pooled, not destroyed");
+    REQUIRE((on.final.surfacePoolReturns > 0 && on.final.surfaceTextureDestroys < off.final.surfaceTextureDestroys));
+    UNSCOPED_INFO("the short sequence releases nothing by age");
+    REQUIRE(on.final.surfacePoolEvictions == 0);
+    UNSCOPED_INFO("pooled images equal the unpooled ones");
+    REQUIRE(on.images == off.images);
+
+    // A reused texture is filled with garbage before it is restored.
+    const auto poisoned = runSurfacePool(true, true);
+    UNSCOPED_INFO("the poisoned run reuses textures");
+    REQUIRE(poisoned.final.surfacePoolHits > 0);
+    UNSCOPED_INFO("poisoned reuse leaves no stale texel visible");
+    REQUIRE(poisoned.images == off.images);
+}
+
+TEST_CASE("native_frame_surface_pool_pinned", "[ctest][native-surface-pool][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    NativeRendererD3D12 renderer;
+    startSurfacePool(renderer, true);
+    ResidentValidation validation(renderer);
+    std::uint64_t      key     = 8000;
+    const auto         produce = [&](std::size_t cycle, std::vector<std::uint64_t> released)
+    {
+        const auto color = ++key;
+        submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(cycle % 8), color, std::move(released)));
+        return color;
+    };
+    // The pinned surface's texture is released by the registry at once, yet
+    // its owner is still held, as by a frame importing it.
+    const auto      pinnedKey = produce(0, {});
+    ID3D12Resource* pinned    = nullptr;
+    auto            pin       = detail::NativeRenderFrameTestAccess::StoredSurface(renderer, pinnedKey, pinned);
+    UNSCOPED_INFO("the produced surface is stored");
+    REQUIRE((pin && pinned));
+    auto previous = produce(1, { pinnedKey });
+    for (std::size_t cycle = 2; cycle < 10; ++cycle)
+    {
+        const auto      next    = produce(cycle, { previous });
+        ID3D12Resource* texture = nullptr;
+        const auto      owner   = detail::NativeRenderFrameTestAccess::StoredSurface(renderer, next, texture);
+        UNSCOPED_INFO("a surface still held is not handed to a new one");
+        REQUIRE((owner && texture != pinned));
+        UNSCOPED_INFO("a surface still held is not pooled");
+        REQUIRE(!surfacePoolHolds(renderer, pinned));
+        previous = next;
+    }
+    // Once the holder lets go the texture is reused.
+    pin.reset();
+    bool recycled = false;
+    for (std::size_t cycle = 10; cycle < 30 && !recycled; ++cycle)
+    {
+        const auto      next    = produce(cycle, { previous });
+        ID3D12Resource* texture = nullptr;
+        const auto      owner   = detail::NativeRenderFrameTestAccess::StoredSurface(renderer, next, texture);
+        recycled                = texture == pinned || surfacePoolHolds(renderer, pinned);
+        previous                = next;
+    }
+    UNSCOPED_INFO("a released surface returns to the pool once its holder is gone");
+    REQUIRE(recycled);
+    checkSurfacePoolMessages(validation);
+    renderer.Shutdown();
+}
+
+TEST_CASE("native_frame_surface_pool_keys_and_bound", "[ctest][native-surface-pool][native_gpu][timeout-300]")
+{
+    RTV_CACHE_CASE_PREAMBLE();
+    NativeRendererD3D12 renderer;
+    startSurfacePool(renderer, true);
+    ResidentValidation validation(renderer);
+    std::uint64_t      key      = 9000;
+    std::size_t        cycle    = 0;
+    std::uint64_t      previous = 0;
+    const auto         produce  = [&](std::uint32_t tileWidth, std::uint32_t surfaceWidth)
+    {
+        const auto color = ++key;
+        submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(cycle++ % 8), color, previous ? std::vector<std::uint64_t>{ previous } : std::vector<std::uint64_t>{}, tileWidth, surfaceWidth));
+        previous = color;
+    };
+    for (int warm = 0; warm < 6; ++warm)
+        produce(640, 1280);
+    const auto warmed = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("the warmed pool serves the standard size");
+    REQUIRE(warmed.surfacePoolHits > 0);
+
+    // Another size is another allocation: it misses and leaves the pool's entries.
+    produce(320, 1024);
+    const auto resized = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("a different size does not take a pooled texture");
+    REQUIRE((resized.surfacePoolHits == warmed.surfacePoolHits && resized.surfaceTextureCreations == warmed.surfaceTextureCreations + 1));
+    for (int again = 0; again < 4; ++again)
+        produce(640, 1280);
+    UNSCOPED_INFO("the standard size still takes its own entries");
+    REQUIRE(renderer.ReplayCacheStats().surfacePoolHits > resized.surfacePoolHits);
+
+    // Many textures come back together; the pool keeps them all.
+    std::vector<std::uint64_t> live;
+    for (int count = 0; count < 20; ++count)
+    {
+        const auto color = ++key;
+        submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(count % 8), color, {}));
+        live.push_back(color);
+    }
+    const auto before = renderer.ReplayCacheStats();
+    submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(0), ++key, live));
+    for (int settle = 0; settle < 4; ++settle)
+        submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(settle), ++key, {}));
+    const auto after = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("returns evict nothing while the pool holds them idle, however many bytes");
+    REQUIRE(after.surfacePoolEvictions == before.surfacePoolEvictions);
+    UNSCOPED_INFO("the burst's textures are idle in the pool");
+    REQUIRE(after.surfacePoolIdleBytes > 0);
+    const auto retained = onRendererThread(renderer, [&]
+                                           {
+                                               return detail::NativeRenderFrameTestAccess::RetainedTextureStorage(renderer, false);
+                                           });
+    UNSCOPED_INFO("pooled textures count toward the retained texture storage");
+    REQUIRE(retained >= after.surfacePoolIdleBytes + after.surfacePoolPendingBytes);
+    UNSCOPED_INFO("pooled textures keep their actual allocation charge");
+    REQUIRE(onRendererThread(renderer, [&]
+                             {
+                                 return detail::NativeRenderFrameTestAccess::CheckedResourceStorage(renderer);
+                             }) > 0);
+    const auto    idle = renderer.ReplayCacheStats();
+    std::uint64_t last = 0;
+    for (std::uint64_t frame = 0; frame < kPoolIdleFrames + 8; ++frame)
+    {
+        const auto color = ++key;
+        submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(static_cast<int>(frame % 4)), color, last ? std::vector<std::uint64_t>{ last } : std::vector<std::uint64_t>{}));
+        last = color;
+    }
+    const auto aged = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("textures nobody took for the frame limit leave the pool as frames tick");
+    REQUIRE(aged.surfacePoolEvictions > idle.surfacePoolEvictions);
+
+    // Frames that take no surface texture: only the tick moves returned and fence-completed textures
+    // to the idle set and ages them out.
+    const auto first = ++key;
+    submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(1), first, { last }));
+    const auto second = ++key;
+    submitSurfacePoolFrame(renderer, surfacePoolColorFrame(surfacePoolColor(2), second, { first }));
+    const auto beforePlain = renderer.ReplayCacheStats();
+    for (std::uint64_t frame = 0; frame < kPoolIdleFrames + 8; ++frame)
+        submitSurfacePoolFrame(renderer, uploadPoolFrame(64, surfacePoolColor(static_cast<int>(frame % 4)), surfacePoolColor(0)));
+    const auto afterPlain = renderer.ReplayCacheStats();
+    UNSCOPED_INFO("released textures nobody takes leave the pool by the tick alone");
+    REQUIRE((afterPlain.surfacePoolEvictions >= beforePlain.surfacePoolEvictions + 2 && afterPlain.surfacePoolPendingBytes == 0));
+    checkSurfacePoolMessages(validation);
+    const auto remaining = onRendererThread(renderer, [&]
+                                            {
+                                                return detail::NativeRenderFrameTestAccess::PooledTextures(renderer);
+                                            });
+    renderer.Shutdown();
+    for (auto* resource : remaining)
+    {
+        UNSCOPED_INFO("shutdown releases every pooled texture");
+        REQUIRE(resource->Release() == 0);
+    }
+}

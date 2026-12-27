@@ -57,7 +57,7 @@ public:
         {
             for (const auto& package : runtime->mod_catalog().packages)
             {
-                installed.push_back({ package.id, package.version, package.display_name, package.payload_kind == rex::system::ModPayloadKind::kLua, (package.status == rex::system::ModPackageStatus::kReady || package.status == rex::system::ModPackageStatus::kLoadFailed) && !package.HasBlockingError() });
+                installed.push_back({ package.id, package.version, package.display_name, host_settings::CanMatchPayload(package.payload_kind), (package.status == rex::system::ModPackageStatus::kReady || package.status == rex::system::ModPackageStatus::kLoadFailed) && !package.HasBlockingError() });
             }
         }
         return installed;
@@ -74,7 +74,7 @@ public:
         return std::ranges::any_of(runtime->active_mod_states(), [&](const rex::Runtime::ActiveModState& state)
                                    {
                                        const auto package = std::ranges::find(packages, state.id, &rex::system::ModPackage::id);
-                                       return package == packages.end() || package->payload_kind != rex::system::ModPayloadKind::kLua;
+                                       return package == packages.end() || !host_settings::CanMatchPayload(package->payload_kind);
                                    });
     }
 

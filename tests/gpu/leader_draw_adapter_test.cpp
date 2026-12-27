@@ -528,9 +528,9 @@ void cache()
     std::vector<std::shared_ptr<const NativeDrawReplayTextureVersion>> frame;
     for (std::uint32_t i = 0; i < kWorkingSet; ++i)
         frame.push_back(decode(textures, i));
-    const auto [entryBytes, kept] = textures.Retained();
-    UNSCOPED_INFO(std::format("{} textures are kept within the budget", kept));
-    REQUIRE((kept == kWorkingSet + 1 && entryBytes <= LeaderTextureCache::kBudgetBytes));
+    const auto kept = textures.Retained();
+    UNSCOPED_INFO(std::format("{} textures are kept", kept));
+    REQUIRE(kept == kWorkingSet + 1);
     for (std::uint32_t i = 0; i < kWorkingSet; ++i)
     {
         UNSCOPED_INFO(std::format("texture {} reuses its version in the next frame", i));
@@ -539,21 +539,35 @@ void cache()
     UNSCOPED_INFO("the first texture is still kept");
     REQUIRE((textures.Decode(fetch, base, mips, again, error) && again.textureVersion == first.textureVersion));
 
-    // Over the budget the least recently used goes first.
-    const auto         one = entryBytes / (kWorkingSet + 1);
-    LeaderTextureCache bounded(one * 3);
-    const auto         a = decode(bounded, 0), b = decode(bounded, 1), c = decode(bounded, 2);
-    UNSCOPED_INFO("three textures fill the budget");
-    REQUIRE((decode(bounded, 0) == a && bounded.Retained() == std::pair{ one * 3, std::size_t(3) }));
-    const auto d = decode(bounded, 3);
-    UNSCOPED_INFO("a fourth keeps the three most recently used");
-    REQUIRE((bounded.Retained().second == 3 && decode(bounded, 0) == a && decode(bounded, 2) == c && decode(bounded, 3) == d));
-    UNSCOPED_INFO("the least recently used texture was evicted");
-    REQUIRE(decode(bounded, 1) != b);
-    LeaderTextureCache tiny(one - 1);
-    UNSCOPED_INFO("a texture over the whole budget decodes but is not kept");
-    REQUIRE((decode(tiny, 0) && tiny.Retained() == std::pair{ std::size_t(0), std::size_t(0) }));
-    std::cout << "The leader texture cache reuses versions by fetch and bytes and evicts the least recently used\n";
+    // The unused entries leave by age alone.
+    LeaderTextureCache aged(8);
+    const auto         a = decode(aged, 0), b = decode(aged, 1);
+    UNSCOPED_INFO("two textures are kept");
+    REQUIRE(aged.Retained() == 2);
+    // Texture 0 is used again after 7 presented frames; texture 1 is not. No decode is needed for the sweep.
+    for (std::uint32_t i = 0; i < 7; ++i)
+        LeaderTextureCache::TickAll();
+    UNSCOPED_INFO("an entry unused for one frame fewer than the idle frames is kept");
+    REQUIRE(aged.Retained() == 2);
+    REQUIRE(decode(aged, 0) == a);
+    LeaderTextureCache::TickAll();
+    UNSCOPED_INFO("an entry unused for the idle frames is dropped by the tick alone, one used since is kept");
+    REQUIRE(aged.Retained() == 1);
+    REQUIRE((decode(aged, 1) != b && decode(aged, 0) == a));
+    // A tick drops at most 16 expired entries, oldest first, and the next tick drops the rest.
+    LeaderTextureCache crowd(2);
+    for (std::size_t i = 0; i < 20; ++i)
+        crowd.SeamKeepEntry();
+    LeaderTextureCache::TickAll();
+    UNSCOPED_INFO("twenty entries idle for fewer frames than the idle frames all stay");
+    REQUIRE(crowd.Retained() == 20);
+    LeaderTextureCache::TickAll();
+    UNSCOPED_INFO("the tick that expires twenty drops sixteen");
+    REQUIRE(crowd.Retained() == 4);
+    LeaderTextureCache::TickAll();
+    UNSCOPED_INFO("the next tick drops the other four");
+    REQUIRE(crowd.Retained() == 0);
+    std::cout << "The leader texture cache reuses versions by fetch and bytes and drops the idle ones\n";
 }
 
 std::string dxilDigest(const std::vector<std::uint8_t>& bytes)
@@ -1677,9 +1691,9 @@ void unit()
 
     // The registry places the family after the menu backdrop.
     const auto registry = NativeDrawFamilyRegistry();
-    const auto at       = std::ranges::find(registry, std::string_view("native_draw_leader_shaders"), &NativeDrawFamilyRegistration::option);
+    const auto at       = std::ranges::find(registry, std::string_view("leader"), &NativeDrawFamilyRegistration::directory);
     UNSCOPED_INFO("the leader family follows the menu backdrop");
-    REQUIRE((at != registry.end() && at != registry.begin() && (at - 1)->option == "native_draw_menu_shaders" && at->name == "leader model"));
+    REQUIRE((at != registry.end() && at != registry.begin() && (at - 1)->directory == "menu" && at->name == "leader model"));
     std::string      summary;
     NativeDrawFamily admitted;
     UNSCOPED_INFO("a missing catalog is not admitted");

@@ -8,14 +8,10 @@
 namespace rerevved::gpu::guest_d3d
 {
 
-// Committed guest memory as native draw and capture readers see it, as a copy
-// or in place; throws for any unreadable byte. A view is valid while its range
-// is committed.
+// Throws for any unreadable byte; a view is valid while its range is committed.
 std::vector<std::uint8_t>     ReadGuestMemory(std::uint64_t address, std::uint64_t size, bool physical);
 std::span<const std::uint8_t> ViewGuestMemory(std::uint64_t address, std::uint64_t size, bool physical);
 
-// memcpy of guest bytes that returns false instead of faulting when the pages are
-// unmapped, decommitted or protected by the time of the copy.
 bool CopyGuestGuarded(void* destination, const void* source, std::size_t size) noexcept;
 
 // The same with the copy function chosen by the caller, for tests. Not noexcept: an
@@ -23,5 +19,12 @@ bool CopyGuestGuarded(void* destination, const void* source, std::size_t size) n
 // terminate instead.
 using GuestCopyFn = void* (*)(void*, const void*, std::size_t);
 bool CopyGuestGuardedWith(GuestCopyFn copy, void* destination, const void* source, std::size_t size);
+
+// Runs `read(context, source)` under the same guard: false when it faulted on an unmapped,
+// decommitted or protected page of the guest bytes it reads from `source`. `read` may have
+// written part of what `context` holds by then, and it may not hold a resource that needs
+// unwinding when it faults. Not noexcept, like CopyGuestGuardedWith.
+using GuestReadFn = void (*)(void* context, const void* source);
+bool GuestGuardedCall(GuestReadFn read, void* context, const void* source);
 
 } // namespace rerevved::gpu::guest_d3d

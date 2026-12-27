@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -14,7 +15,7 @@ import tomllib
 import zipfile
 
 from build_keyboard_icons import KEYS as KEYBOARD_ICON_KEYS
-from check_pins import read_launcher_lock
+from check_pins import LAUNCHER_PLATFORM_HASHES, read_launcher_lock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -40,6 +41,34 @@ BINARIES = {
     "macos": ["rerevved", *MACOS_LIBRARIES.values()],
 }
 
+XENOS_PLUGIN = {
+    "windows": "rexgpu-xenos.dll",
+    "linux": "librexgpu-xenos.so",
+    "macos": "librexgpu-xenos.dylib",
+}
+
+VARIANTS = ("xenos",)
+INVENTORY_VARIANTS = ("xenos", "native")
+NATIVE_PLATFORMS = ("windows",)
+NATIVE_PACK_DIR = "native-shaders"
+NATIVE_PACK_MANIFEST = "pack.toml"
+# The pack paths the loader builds: pack.toml, stages/<id>/stage.toml (.cpp:888),
+# <name>/family.toml (.cpp:924) and objects/<digest><ext> (.cpp:605), with ids per
+# validId (.cpp:559-569). The size bounds are .cpp:455-456, enforced at 587 and 613.
+PACK_METADATA_BOUND = 1024 * 1024
+PACK_OBJECT_BOUND = 4 * 1024 * 1024
+_PACK_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_PACK_OBJECT = re.compile(r"[0-9a-f]{64}\.(?:dxil|spv)")
+_PACK_OBJECT_SIGNATURES = {
+    ".dxil": ("DXIL", b"DXBC"),
+    ".spv": ("SPIR-V", b"\x03\x02\x23\x07"),
+}
+_PACK_SIGNATURE_SIZE = max(
+    len(expected) for _, expected in _PACK_OBJECT_SIGNATURES.values()
+)
+_GIT_LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
+_WINDOWS_RESERVED = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])")
+
 FORBIDDEN_SUFFIXES = {".xex", ".xexp", ".iso", ".sve", ".log", ".trace"}
 
 BUNDLED_ASSET_FILES = (
@@ -48,33 +77,32 @@ BUNDLED_ASSET_FILES = (
     "rerevved-logo/assets/file-data/GFX_MainMenu_logo.dds",
 )
 
-# Use the generator's key table so only generated keyboard icons ship.
 KEYBOARD_ICON_DIR = "button-icons/xelu-light"
 KEYBOARD_ICON_FILES = tuple(f"{name}.dds" for name in KEYBOARD_ICON_KEYS)
 
 XELU_NOTICES = ("Readme.txt", "PROVENANCE.md")
 
-# SDL loads the community controller mappings from beside the executable.
 CONTROLLER_DB = "gamecontrollerdb.txt"
 CONTROLLER_DB_NOTICES = ("LICENSE",)
 
-# First-party Lua mods shipped disabled under mods/.
 BUNDLED_MODS = (
+    "air-upgrades",
+    "canada",
     "cataphracts-defense",
+    "chinese-archer-attack",
     "chinese-library-gold",
-    "coastal-assault",
+    "crossbow-archers",
     "founding-militia",
     "hills-production",
     "hoplite-loyalty",
     "jaguar-woodsman",
     "keshik-movement",
     "mongol-horseback",
-    "naval-air-upgrades",
+    "naval-warfare",
     "stonehenge-religion",
 )
 MOD_FILES = ("mod.toml", "main.lua")
-# Bundled mods that also ship an icon archive.
-MODS_WITH_ASSETS = ("naval-air-upgrades",)
+MODS_WITH_ASSETS = ("air-upgrades", "naval-warfare")
 MOD_ASSET_DIR = "content"
 MOD_ASSET_FILE = "dlc.fpk"
 
@@ -92,12 +120,10 @@ MAP_FILES = (MAP_MANIFEST, MAP_ARCHIVE)
 
 DLC_README = "dlc/README.txt"
 
-# The optional launcher ships in Windows packages only, and only when the title
-# pins a release in this lock file.
 LAUNCHER_LOCK = REPO / "rerevved-launcher.lock.json"
 LAUNCHER_EXE = "rerevved-launcher.exe"
+LAUNCHER_BINARY = "rerevved-launcher"
 LAUNCHER_LICENSES = "licenses/rerevved-launcher-licenses.txt"
-# Each shipped launcher file and the lock key that holds its SHA-256.
 LAUNCHER_FILES = ((LAUNCHER_EXE, "sha256"), (LAUNCHER_LICENSES, "licenses_sha256"))
 
 RELEASE_MANIFEST = "rerevved-release.json"
@@ -109,20 +135,185 @@ LAUNCHER_PROFILE = {
     "start": {"program": ["rerevved.exe", "rerevved"]},
 }
 RELEASE_TAG_URL = "https://github.com/ReRevvedRecomp/rerevved/releases/tag/v{version}"
-# <version>.md holds the player notes the release page and the launcher show.
 RELEASE_NOTES = REPO / "docs" / "release-notes"
 
 
-def launcher_locked():
-    """Return whether the title pins a launcher release."""
-    return LAUNCHER_LOCK.is_file()
+def launcher_hash_key(platform):
+    """Return the lock hash key for a platform's launcher asset."""
+    return "sha256" if platform == "windows" else LAUNCHER_PLATFORM_HASHES[platform]
 
 
-def expected_entries(platform, launcher=False):
+def launcher_files(platform):
+    """Return (archive path, lock hash key) pairs for a platform launcher."""
+    binary = LAUNCHER_EXE if platform == "windows" else LAUNCHER_BINARY
+    return (
+        (binary, launcher_hash_key(platform)),
+        (LAUNCHER_LICENSES, "licenses_sha256"),
+    )
+
+
+def binaries(platform, variant="xenos"):
+    if variant not in INVENTORY_VARIANTS:
+        raise ValueError(f"unknown variant: {variant}")
+    if variant == "native":
+        return [b for b in BINARIES[platform] if b != XENOS_PLUGIN[platform]]
+    return BINARIES[platform]
+
+
+def valid_pack_id(name):
+    """The loader's id rule, minus names Windows cannot extract faithfully."""
+    return bool(
+        _PACK_ID.fullmatch(name)
+        and ".." not in name
+        and not name.endswith(".")
+        and not _WINDOWS_RESERVED.fullmatch(name.split(".", 1)[0])
+    )
+
+
+def is_plugin_name(name):
+    """Whether a path's final component names a Xenos plugin on Windows.
+
+    Windows ignores case, trailing dots and spaces and an alternate data stream.
+    """
+    base = name.rsplit("/", 1)[-1].split(":", 1)[0].rstrip(" .").casefold()
+    return base in {plugin.casefold() for plugin in XENOS_PLUGIN.values()}
+
+
+def is_pack_object(relative):
+    return relative.startswith("objects/") and bool(
+        _PACK_OBJECT.fullmatch(relative[len("objects/") :])
+    )
+
+
+def is_pack_manifest(relative):
+    return relative == NATIVE_PACK_MANIFEST or relative.endswith(
+        ("/stage.toml", "/family.toml")
+    )
+
+
+def native_pack_member_ok(relative, kind):
+    """The layout rule: pack.toml, stage.toml per stage id, objects by digest, family.toml per name.
+
+    A family name is any valid id, so objects/family.toml and stages/family.toml
+    are family paths. Directories are those leading to such files.
+    """
+    parts = relative.split("/")
+    if kind == "dir":
+        if len(parts) == 1:
+            return valid_pack_id(parts[0])
+        return len(parts) == 2 and parts[0] == "stages" and valid_pack_id(parts[1])
+    if relative == NATIVE_PACK_MANIFEST or is_pack_object(relative):
+        return True
+    if len(parts) == 3:
+        return (
+            parts[0] == "stages"
+            and valid_pack_id(parts[1])
+            and parts[2] == "stage.toml"
+        )
+    return len(parts) == 2 and valid_pack_id(parts[0]) and parts[1] == "family.toml"
+
+
+def pack_file_problem(name, stream):
+    """Stream one pack file: bounded, hashed, and in the approved format.
+
+    Pack manifests must parse as UTF-8 TOML; objects are checked by signature.
+    """
+    object_file = is_pack_object(name)
+    limit = PACK_OBJECT_BOUND if object_file else PACK_METADATA_BOUND
+    hasher, size = hashlib.sha256(), 0
+    signature = b""
+    kept = [] if is_pack_manifest(name) else None
+    while True:
+        chunk = stream.read(min(65536, limit + 1 - size))
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > limit:
+            return f"over the size bound: {name}"
+        if object_file:
+            hasher.update(chunk)
+            signature += chunk[: _PACK_SIGNATURE_SIZE - len(signature)]
+        if kept is not None:
+            kept.append(chunk)
+    if not size:
+        return f"empty file: {name}"
+    if object_file and hasher.hexdigest() != name.split("/")[1].split(".")[0]:
+        return f"object does not match its SHA-256: {name}"
+    if object_file:
+        extension = "." + name.rsplit(".", 1)[1]
+        label, expected = _PACK_OBJECT_SIGNATURES[extension]
+        if not signature.startswith(expected):
+            return f"object has invalid {label} signature: {name}"
+    if kept is not None:
+        data = b"".join(kept)
+        if data.lstrip().startswith(_GIT_LFS_POINTER):
+            return f"Git LFS pointer: {name}"
+        try:
+            tomllib.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return f"invalid TOML: {name}"
+    return None
+
+
+def native_pack_content_problems(files, opener):
+    """pack_file_problem over pack-relative files; opener(name) returns a binary stream.
+
+    Everything else about a pack (keys, versions, digests, references) is the
+    loader's own check when the game starts.
+    """
+    problems = []
+    for name in sorted(files):
+        with opener(name) as stream:
+            problem = pack_file_problem(name, stream)
+        if problem:
+            problems.append(problem)
+    if NATIVE_PACK_MANIFEST not in files:
+        problems.append(f"missing file: {NATIVE_PACK_MANIFEST}")
+    return problems
+
+
+def walk_entries(root):
+    """List (relative name, kind, executable) below root without entering links.
+
+    Links, junctions, dangling links and special files have kind other.
+    """
+    entries = []
+
+    def visit(directory, prefix):
+        for item in sorted(directory.iterdir()):
+            name = prefix + item.name
+            if is_link(item):
+                entries.append((name, "other", False))
+                continue
+            mode = item.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                entries.append((name, "dir", False))
+                visit(item, name + "/")
+            elif stat.S_ISREG(mode):
+                entries.append((name, "file", bool(mode & 0o111)))
+            else:
+                entries.append((name, "other", False))
+
+    visit(root, "")
+    return entries
+
+
+def expected_entries(platform, variant="xenos", launcher=False, native_pack=False):
     """Return the (directories, files) an archive holds, relative to its root.
 
-    launcher says whether a Windows archive carries the pinned launcher."""
-    files = set(BINARIES[platform])
+    native_pack adds the manifest of the variable-size native-shaders tree;
+    native_pack_member_ok vets the rest. launcher says whether a Windows
+    archive carries the pinned launcher.
+    """
+    if variant not in INVENTORY_VARIANTS:
+        raise ValueError(f"unknown variant: {variant}")
+    if variant == "native" and platform not in NATIVE_PLATFORMS:
+        raise ValueError(f"the native variant does not support {platform}")
+    if native_pack and variant != "xenos":
+        raise ValueError("the native shader pack requires the normal package")
+    if native_pack and platform not in NATIVE_PLATFORMS:
+        raise ValueError("the native shader pack is Windows-only")
+    files = set(binaries(platform, variant))
     files |= {"README.txt", "LICENSE.txt", "licenses/REXGLUE-LICENSE.txt"}
     if platform == "windows":
         files |= {
@@ -133,7 +324,9 @@ def expected_entries(platform, launcher=False):
             "host-manual.cmd",
         }
         if launcher:
-            files |= {LAUNCHER_EXE, LAUNCHER_LICENSES}
+            files |= {name for name, _ in launcher_files(platform)}
+    elif launcher:
+        files |= {name for name, _ in launcher_files(platform)}
     if platform == "macos":
         files |= {MACOS_ICD, *(f"licenses/{name}" for name in MACOS_LICENSES)}
     files |= {f"asset-overrides/{name}" for name in BUNDLED_ASSET_FILES}
@@ -147,6 +340,8 @@ def expected_entries(platform, launcher=False):
         files |= {f"maps/{map_id}/{name}" for name in MAP_FILES}
     files.add(DLC_README)
     files |= {RELEASE_MANIFEST, LAUNCHER_MANIFEST}
+    if variant == "native" or native_pack:
+        files.add(f"{NATIVE_PACK_DIR}/{NATIVE_PACK_MANIFEST}")
     directories = {"game"}
     for name in files:
         directories |= {str(parent) for parent in pathlib.PurePosixPath(name).parents}
@@ -163,7 +358,7 @@ def read_version():
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     default_platform = {
         "win32": "windows",
         "darwin": "macos",
@@ -191,6 +386,11 @@ def parse_args():
         help="rerevved-launcher.exe of the release pinned in rerevved-launcher.lock.json",
     )
     parser.add_argument(
+        "--launcher-binary",
+        type=pathlib.Path,
+        help="flat rerevved-launcher asset of the pinned launcher release",
+    )
+    parser.add_argument(
         "--launcher-licenses",
         type=pathlib.Path,
         help="rerevved-launcher-licenses.txt of the same launcher release",
@@ -207,8 +407,23 @@ def parse_args():
         required=True,
         help="bundled map packs assembled by scripts/assemble_mods.py",
     )
+    parser.add_argument(
+        "--variant",
+        choices=VARIANTS,
+        default="xenos",
+        help="retained for local compatibility; all packages retain Xenos",
+    )
+    parser.add_argument(
+        "--native-shader-pack",
+        type=pathlib.Path,
+        help="approved native shader pack directory for Windows x64",
+    )
     args = parser.parse_args()
     args.arch = args.arch or ("arm64" if args.platform == "macos" else "x64")
+    if args.native_shader_pack is not None and (
+        args.platform not in NATIVE_PLATFORMS or args.arch != "x64"
+    ):
+        parser.error("--native-shader-pack supports Windows x64 only")
     if args.platform == "macos" and args.arch != "arm64":
         parser.error("macOS packages support arm64 only")
     if args.platform == "macos" and args.macos_licenses is None:
@@ -218,20 +433,38 @@ def parse_args():
     args.launcher_lock, problems = read_launcher_lock(LAUNCHER_LOCK)
     if problems:
         parser.error("; ".join(problems))
-    given = (args.launcher_exe, args.launcher_licenses)
+    if args.launcher_exe is not None and args.launcher_binary is not None:
+        parser.error("--launcher-exe and --launcher-binary are mutually exclusive")
+    if args.platform == "windows" and args.launcher_binary is not None:
+        parser.error("--launcher-binary applies to Linux and macOS packages only")
+    if args.platform != "windows" and args.launcher_exe is not None:
+        parser.error("--launcher-exe applies to Windows packages only")
+    launcher_source = args.launcher_exe or args.launcher_binary
+    given = (launcher_source, args.launcher_licenses)
     if any(path is not None for path in given):
-        if args.platform != "windows":
-            parser.error("the launcher options apply to Windows packages only")
         if args.launcher_lock is None:
             parser.error(
                 "the launcher options need a launcher pinned in rerevved-launcher.lock.json"
             )
         if None in given:
-            parser.error("--launcher-exe and --launcher-licenses go together")
+            parser.error("the launcher binary and --launcher-licenses go together")
+        if launcher_hash_key(args.platform) not in args.launcher_lock:
+            parser.error(
+                f"the launcher lock has no {launcher_hash_key(args.platform)} for {args.platform}"
+            )
     elif args.platform == "windows" and args.launcher_lock is not None:
         parser.error(
             "Windows packages require --launcher-exe and --launcher-licenses: "
             "a launcher is pinned"
+        )
+    elif (
+        args.platform != "windows"
+        and args.launcher_lock is not None
+        and launcher_hash_key(args.platform) in args.launcher_lock
+    ):
+        parser.error(
+            f"{args.platform} packages require --launcher-binary and "
+            "--launcher-licenses: a launcher is pinned"
         )
     return args
 
@@ -254,7 +487,6 @@ def find_rexglue(build_dir, sdk_bin):
             re.M,
         )
         if match:
-            # The installed package lives at <sdk>/lib/cmake/rexglue.
             source = pathlib.Path(match.group(1)) / "../../../bin/rexglue.exe"
             if source.is_file():
                 return source.resolve()
@@ -293,7 +525,45 @@ def is_link(path):
     return path.is_symlink() or bool(attributes & 0x400)
 
 
+CANADA_VOICE_CODES = (
+    1,
+    10,
+    20,
+    100,
+    120,
+    500,
+    510,
+    600,
+    700,
+    710,
+    800,
+    810,
+    900,
+    910,
+    1000,
+    1010,
+    1100,
+    1110,
+    1200,
+    1220,
+)
+
+
 def mod_files(package_id):
+    if package_id == "canada":
+        return (
+            "mod.toml",
+            "civilization.toml",
+            "rules.lua",
+            "content/dlc.fpk",
+            "icon.dds",
+            "leader.dds",
+            "leader_large.dds",
+            "achievement_win.dds",
+            "music.mp3",
+            "music_short.mp3",
+            *(f"voice/can92vox{code}.mp3" for code in CANADA_VOICE_CODES),
+        )
     if package_id in MODS_WITH_ASSETS:
         return (*MOD_FILES, f"{MOD_ASSET_DIR}/{MOD_ASSET_FILE}")
     return MOD_FILES
@@ -314,17 +584,23 @@ def check_mod(source, package_id):
         if not (source / name).is_file():
             raise SystemExit(f"error: bundled mod {package_id} lacks {name}")
     # The SDK loads source text only; reject precompiled chunks and binaries.
-    script = (source / "main.lua").read_bytes()
+    entry = "rules.lua" if package_id == "canada" else "main.lua"
+    script = (source / entry).read_bytes()
     if script.startswith(b"\x1bLua") or b"\0" in script:
-        raise SystemExit(f"error: bundled mod {package_id} main.lua is not text")
+        raise SystemExit(f"error: bundled mod {package_id} {entry} is not text")
     manifest = tomllib.loads((source / "mod.toml").read_text(encoding="utf-8"))
+    if package_id == "canada" and manifest.get("content") != {
+        "kind": "civilization",
+        "definition": "civilization.toml",
+    }:
+        raise SystemExit("error: Canada must declare a civilization definition")
     mod = manifest.get("mod", {})
     payload = manifest.get("payload", {})
     if (
         manifest.get("manifest_version") != 2
         or mod.get("id") != package_id
         or payload.get("kind") != "lua"
-        or payload.get("entry") != "main.lua"
+        or payload.get("entry") != entry
         or payload.get("api") != "rerevved.rules"
     ):
         raise SystemExit(f"error: bundled mod {package_id} is not a Lua rules package")
@@ -376,6 +652,50 @@ def check_maps(maps_dir):
         )
     for map_id in BUNDLED_MAPS:
         check_map(maps_dir / map_id, map_id)
+
+
+def check_native_pack(pack_dir):
+    """Apply the native pack contract to a directory: layout, no links, file contents."""
+    if not pack_dir.exists() or is_link(pack_dir) or not pack_dir.is_dir():
+        raise SystemExit(f"error: --native-shader-pack is not a directory: {pack_dir}")
+    files = set()
+    for name, kind, _ in walk_entries(pack_dir):
+        if kind == "other":
+            raise SystemExit(
+                f"error: link or special entry in native shader pack: {name}"
+            )
+        if not native_pack_member_ok(name, kind):
+            raise SystemExit(f"error: unexpected entry in native shader pack: {name}")
+        if kind == "file":
+            files.add(name)
+    problems = native_pack_content_problems(
+        files, lambda name: (pack_dir / name).open("rb")
+    )
+    if problems:
+        raise SystemExit(f"error: native shader pack: {problems[0]}")
+
+
+def copy_native_pack(pack_dir, destination):
+    """Copy a pack file by file. The caller checks the staged copy, which is authoritative."""
+    destination.mkdir()
+    for name, kind, _ in walk_entries(pack_dir):
+        if kind == "dir":
+            (destination / name).mkdir()
+        elif kind == "file":
+            shutil.copyfile(pack_dir / name, destination / name)
+        else:
+            raise SystemExit(
+                f"error: link or special entry in native shader pack: {name}"
+            )
+
+
+def reject_native_pack_overlap(pack_dir, out_dir):
+    """The pack must not sit inside the output directory, nor the output inside the pack."""
+    pack, out = pack_dir.resolve(), out_dir.resolve()
+    if pack == out or pack.is_relative_to(out) or out.is_relative_to(pack):
+        raise SystemExit(
+            f"error: --native-shader-pack overlaps the output directory: {pack_dir}"
+        )
 
 
 def macos_tool(*command):
@@ -491,15 +811,24 @@ def sha256_of(path):
 
 def check_launcher(args):
     """Require the launcher to match the lock, or say that none ships."""
-    if args.platform != "windows":
-        return
-    if args.launcher_lock is None:
-        print(f"no {LAUNCHER_LOCK.name}: packaging without {LAUNCHER_EXE}")
+    source = args.launcher_exe or args.launcher_binary
+    if source is None:
+        name = LAUNCHER_EXE if args.platform == "windows" else LAUNCHER_BINARY
+        if args.launcher_lock is None:
+            print(f"no {LAUNCHER_LOCK.name}: packaging without {name}")
+        elif launcher_hash_key(args.platform) not in args.launcher_lock:
+            print(
+                f"no {launcher_hash_key(args.platform)} in {LAUNCHER_LOCK.name}: "
+                f"packaging without {LAUNCHER_BINARY}"
+            )
         return
     for option, path, (name, key) in zip(
-        ("--launcher-exe", "--launcher-licenses"),
-        (args.launcher_exe, args.launcher_licenses),
-        LAUNCHER_FILES,
+        (
+            "--launcher-exe" if args.platform == "windows" else "--launcher-binary",
+            "--launcher-licenses",
+        ),
+        (source, args.launcher_licenses),
+        launcher_files(args.platform),
     ):
         if not path.is_file():
             raise SystemExit(f"error: {option} is not a file: {path}")
@@ -515,9 +844,9 @@ def require_locked_hash(path, lock, name, key):
         )
 
 
-def check_launcher_entry(files, lock):
+def check_launcher_entry(files, lock, platform="windows"):
     """The manifest lists the launcher files exactly when pinned, with the locked hashes."""
-    for name, key in LAUNCHER_FILES:
+    for name, key in launcher_files(platform):
         entries = [entry for entry in files if entry["path"] == name]
         if lock is None:
             if entries:
@@ -569,13 +898,15 @@ def main():
     version = read_version()
     reject_developer_build(args.build_dir)
     name = f"rerevved-v{version}-{args.platform}-{args.arch}"
-    # Windows players host the private online server from the package.
     online = args.platform == "windows"
     if online:
         rexglue = find_rexglue(args.build_dir, args.sdk_bin)
     check_launcher(args)
     check_mods(args.mods_dir)
     check_maps(args.maps_dir)
+    if args.native_shader_pack is not None:
+        check_native_pack(args.native_shader_pack)
+        reject_native_pack_overlap(args.native_shader_pack, args.out_dir)
 
     stage = args.out_dir / "pkg" / name
     if stage.exists():
@@ -583,7 +914,7 @@ def main():
     stage.mkdir(parents=True)
 
     missing = []
-    for binary in BINARIES[args.platform]:
+    for binary in binaries(args.platform):
         source = args.build_dir / binary
         if not source.is_file():
             missing.append(str(source))
@@ -611,6 +942,15 @@ def main():
             require_locked_hash(
                 stage / LAUNCHER_EXE, args.launcher_lock, LAUNCHER_EXE, "sha256"
             )
+    elif args.launcher_binary is not None:
+        shutil.copy2(args.launcher_binary, stage / LAUNCHER_BINARY)
+        (stage / LAUNCHER_BINARY).chmod(0o755)
+        require_locked_hash(
+            stage / LAUNCHER_BINARY,
+            args.launcher_lock,
+            LAUNCHER_BINARY,
+            launcher_hash_key(args.platform),
+        )
     shutil.copy2(REPO / "LICENSE", stage / "LICENSE.txt")
 
     licenses = stage / "licenses"
@@ -637,7 +977,10 @@ def main():
         shutil.copy2(source, destination)
         prepare_macos_runtime(stage)
 
-    # Preserve the selector's target without staging retail content.
+    if args.native_shader_pack is not None:
+        copy_native_pack(args.native_shader_pack, stage / NATIVE_PACK_DIR)
+        check_native_pack(stage / NATIVE_PACK_DIR)
+
     (stage / "game").mkdir()
 
     bundled_assets = stage / "asset-overrides"
@@ -673,11 +1016,9 @@ def main():
             controller_db / filename, licenses / f"sdl-gamecontrollerdb-{filename}"
         )
 
-    # No mod_order.txt ships, so every bundled mod starts disabled.
     for package_id in BUNDLED_MODS:
         shutil.copytree(args.mods_dir / package_id, stage / "mods" / package_id)
 
-    # Omit map_order.txt so bundled map packs start disabled.
     for map_id in BUNDLED_MAPS:
         shutil.copytree(args.maps_dir / map_id, stage / "maps" / map_id)
 
@@ -690,7 +1031,13 @@ def main():
 
     write_json(stage / LAUNCHER_MANIFEST, LAUNCHER_PROFILE)
     files = release_files(stage)
-    check_launcher_entry(files, args.launcher_lock if online else None)
+    launcher_lock = None
+    if (
+        args.launcher_lock is not None
+        and launcher_hash_key(args.platform) in args.launcher_lock
+    ):
+        launcher_lock = args.launcher_lock
+    check_launcher_entry(files, launcher_lock, args.platform)
     manifest = {
         "schema": 1,
         "version": version,
@@ -712,8 +1059,15 @@ def main():
                     archive.write(path, relative)
     else:
         archive_path = args.out_dir / f"{name}.tar.gz"
+
+        def executable_filter(info):
+            relative = info.name.removeprefix(name + "/")
+            if relative in {binaries(args.platform)[0], LAUNCHER_BINARY}:
+                info.mode = 0o755
+            return info
+
         with tarfile.open(archive_path, "w:gz") as archive:
-            archive.add(stage, arcname=name)
+            archive.add(stage, arcname=name, filter=executable_filter)
 
     asset = {key: value for key, value in manifest.items() if key != "files"}
     asset["archive"] = {

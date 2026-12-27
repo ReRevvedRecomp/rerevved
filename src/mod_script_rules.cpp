@@ -43,8 +43,19 @@ const Schema schemas[] = {
     { "wonder_completion_technology", { "wonder", "technology" } },
     { "city_founding_unit", { "unit", "upgrades" } },
     { "naval_city_attack", {} },
+    { "shore_ship_attack", { "units" } },
+    { "unit_stealth", { "units", "detectors", "movement" } },
     { "naval_air_rank", {} },
     { "naval_air_upgrade", { "class", "slot", "name", "moniker", "description", "icon", "effect", "amount" } },
+    { "unit_body", { "identity", "body" } },
+    { "crossbow_archer_unit", { "attack", "defense", "production" } },
+    { "era_unit_ability", { "civilization", "unlock_era", "ability" } },
+    { "building_veteran", { "building", "class" } },
+    { "civilization_starting_building", { "civilization", "building" } },
+    { "civilization_terrain_yield", { "civilization", "unlock_era", "terrain", "component", "operation", "value" } },
+    { "civilization_building_cost", { "civilization", "unlock_era", "building", "percentage_delta" } },
+    { "civilization_unit_scalar", { "civilization", "unlock_era", "unit", "property", "operation", "value" } },
+    { "civilization_technology", { "civilization", "unlock_era", "technology" } },
 };
 
 struct EffectRequest
@@ -129,6 +140,37 @@ std::string_view upgradeField(const Value& table, const std::string& locator)
         fail(locator, "field upgrades: expected dense array containing one upgrade; supported values: " + SupportedRuleParameterValues("city_founding_unit", "upgrades"));
     }
     return value.entries[0].value.string;
+}
+
+std::vector<std::string_view> unitListField(const Value& table, std::string_view kind, std::string_view name, size_t minimum, size_t maximum, const std::string& locator)
+{
+    const auto  supported = SupportedRuleParameterValues(kind, name);
+    const auto  label     = "field " + std::string(name);
+    const auto  shape     = label + ": expected dense array of " + std::to_string(minimum) + " to " + std::to_string(maximum) + " distinct " + std::string(name == "classes" ? "classes" : "units") + "; supported values: " + supported;
+    const auto& value     = field(table, name, locator);
+    if (value.type != Type::kTable || value.entries.size() < minimum || value.entries.size() > maximum)
+    {
+        fail(locator, shape);
+    }
+    std::vector<std::string_view> units;
+    for (size_t i = 0; i < value.entries.size(); ++i)
+    {
+        const auto& entry = value.entries[i];
+        if (entry.key.type != Type::kInteger || entry.key.integer != static_cast<int64_t>(i + 1) || entry.value.type != Type::kString)
+        {
+            fail(locator, shape);
+        }
+        if (!IsContractToken(kind, name, entry.value.string))
+        {
+            fail(locator, label + ": unsupported value; supported values: " + supported);
+        }
+        if (std::find(units.begin(), units.end(), entry.value.string) != units.end())
+        {
+            fail(locator, label + ": duplicate value " + entry.value.string + "; supported values: " + supported);
+        }
+        units.push_back(entry.value.string);
+    }
+    return units;
 }
 
 int32_t integerField(const Value& table, std::string_view name, const std::string& locator)
@@ -498,30 +540,57 @@ private:
                     fail(locator, "field surface: invalid token");
                 }
             }
-            // Only a percent effect names its target, so `against` is optional.
-            const bool upgradeKind = kind == "naval_air_upgrade";
+            // Only a percent effect names its target, so `against` is optional; so is a Crossbow Archer `body`.
+            const bool upgradeKind  = kind == "naval_air_upgrade";
+            const bool crossbowKind = kind == "crossbow_archer_unit";
+            const bool rankKind     = kind == "naval_air_rank";
             for (const auto& item : record.entries)
             {
                 const auto& name = item.key.string;
-                if (name != "id" && name != "kind" && !(upgradeKind && name == "against") &&
+                if (name != "id" && name != "kind" && !(upgradeKind && name == "against") && !(crossbowKind && name == "body") && !(rankKind && name == "classes") &&
                     std::find(schema->fields.begin(), schema->fields.end(), name) == schema->fields.end() &&
                     std::find(textFields.begin(), textFields.end(), name) == textFields.end())
                 {
                     fail(locator, "field " + name + ": unknown field");
                 }
             }
-            const auto validate = [&](std::string_view name)
+            const auto unitList = [&](std::string_view name)
             {
-                if (name == "value" || name == "percentage_delta" || name == "amount" || name == "slot")
+                return unitListField(record, kind, name, name == "detectors" ? 0 : 1, rankKind ? 2 : kind == "unit_stealth" ? 14
+                                                                                                                            : 12,
+                                     locator);
+            };
+            const bool bonusKind = kind.starts_with("civilization_");
+            const auto validate  = [&](std::string_view name)
+            {
+                if (name == "value" || name == "percentage_delta" || name == "amount" || name == "slot" || name == "attack" || name == "defense" || name == "production" || name == "movement")
                 {
-                    integerField(record, name, locator);
+                    const auto number = integerField(record, name, locator);
+                    if (bonusKind)
+                    {
+                        const bool    delta = name == "percentage_delta";
+                        const int32_t low   = delta ? civilization_bonus::kMinPercentageDelta : civilization_bonus::kMinValue;
+                        const int32_t high  = delta ? civilization_bonus::kMaxPercentageDelta : civilization_bonus::kMaxValue;
+                        if (number < low || number > high)
+                        {
+                            fail(locator, "field " + std::string(name) + ": expected integer from " + std::to_string(low) + " to " + std::to_string(high));
+                        }
+                    }
+                }
+                else if (name == "units" || name == "detectors" || name == "classes")
+                {
+                    unitList(name);
                 }
                 else
                 {
                     const auto value    = name == "upgrades" ? upgradeField(record, locator) : stringField(record, name, locator);
-                    const bool freeText = name == "text" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
+                    const bool freeText = name == "text" || name == "body" || (upgradeKind && (name == "name" || name == "moniker" || name == "description"));
                     if (!freeText && !IsContractToken(kind, name, value))
                     {
+                        if (bonusKind && name == "civilization")
+                        {
+                            fail(locator, "field civilization: expected a civilization package ID of 1 to 63 lowercase letters, digits and single hyphens, with no hyphen at either end");
+                        }
                         const auto supported = SupportedRuleParameterValues(kind, name);
                         fail(locator, "field " + std::string(name) + (supported.empty() ? ": invalid token" : ": unsupported value; supported values: " + supported));
                     }
@@ -537,6 +606,18 @@ private:
                                                                });
             if (hasAgainst)
                 validate("against");
+            const bool hasBody = crossbowKind && std::any_of(record.entries.begin(), record.entries.end(), [](const auto& item)
+                                                             {
+                                                                 return item.key.string == "body";
+                                                             });
+            if (hasBody)
+                validate("body");
+            const bool hasClasses = rankKind && std::any_of(record.entries.begin(), record.entries.end(), [](const auto& item)
+                                                            {
+                                                                return item.key.string == "classes";
+                                                            });
+            if (hasClasses)
+                validate("classes");
             const auto s = [&](std::string_view name)
             {
                 return stringField(record, name, locator);
@@ -631,9 +712,30 @@ private:
                     status = BuildNavalCityAttackRule(ids, mapped.emplace<naval_city_attack::Rule>());
                     break;
                 case 12:
-                    status = BuildNavalAirRankRule(ids, mapped.emplace<naval_air_rank::Rule>());
+                {
+                    const auto units = unitList("units");
+                    status           = BuildShoreShipAttackRule(ids, units, mapped.emplace<shore_ship_attack::Rule>());
                     break;
+                }
                 case 13:
+                {
+                    const auto units     = unitList("units");
+                    const auto detectors = unitList("detectors");
+                    const auto movement  = n("movement");
+                    if (movement < 0 || movement > unit_stealth::kMaxMovement)
+                    {
+                        fail(locator, "field movement: expected integer 0 to 3");
+                    }
+                    status = BuildUnitStealthRule(ids, units, detectors, movement, mapped.emplace<unit_stealth::Rule>());
+                    break;
+                }
+                case 14:
+                {
+                    const auto classes = hasClasses ? unitList("classes") : std::vector<std::string_view>{};
+                    status             = BuildNavalAirRankRule(ids, classes, mapped.emplace<naval_air_rank::Rule>());
+                    break;
+                }
+                case 15:
                 {
                     const UpgradeFields fields{ s("class"), s("icon"), s("effect"), hasAgainst ? s("against") : std::string_view{}, s("name"), s("moniker"), s("description"), n("slot"), n("amount") };
                     const char*         reason = nullptr;
@@ -644,6 +746,51 @@ private:
                     }
                     break;
                 }
+                case 16:
+                    if (!unit_body_names::IsBodyNameValid(s("body")))
+                    {
+                        fail(locator, "field body: expected letters, digits and underscores followed by .xml, at most 63 characters");
+                    }
+                    status = BuildUnitBodyRule(ids, s("identity"), s("body"), mapped.emplace<unit_body_names::Rule>());
+                    break;
+                case 17:
+                {
+                    const int32_t attack     = n("attack");
+                    const int32_t defense    = n("defense");
+                    const int32_t production = n("production");
+                    if (attack < 0 || attack > crossbow_archer_unit::kMaximumStrength)
+                        fail(locator, "field attack: expected 0 to 127");
+                    if (defense < 0 || defense > crossbow_archer_unit::kMaximumStrength)
+                        fail(locator, "field defense: expected 0 to 127");
+                    if (production < crossbow_archer_unit::kMinimumProduction || production > crossbow_archer_unit::kMaximumProduction || production % crossbow_archer_unit::kProductionStep != 0)
+                        fail(locator, "field production: expected a multiple of 5 from 5 to 635");
+                    const std::string_view body = hasBody ? s("body") : std::string_view{};
+                    if (hasBody && !unit_body_names::IsBodyNameValid(body))
+                        fail(locator, "field body: expected letters, digits and underscores followed by .xml, at most 63 characters");
+                    status = BuildCrossbowArcherUnitRule(ids, attack, defense, production, body, mapped.emplace<crossbow_archer_unit::Rule>());
+                    break;
+                }
+                case 18:
+                    status = BuildEraUnitAbility(ids, s("civilization"), s("unlock_era"), s("ability"), mapped.emplace<EraAbilityReplacement>());
+                    break;
+                case 19:
+                    status = BuildBuildingVeteranRule(ids, s("building"), s("class"), mapped.emplace<building_veteran::Rule>());
+                    break;
+                case 20:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .building = s("building") }, 0, mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 21:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .terrain = s("terrain"), .component = s("component"), .operation = s("operation") }, n("value"), mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 22:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .building = s("building") }, n("percentage_delta"), mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 23:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .operation = s("operation"), .unit = s("unit"), .property = s("property") }, n("value"), mapped.emplace<civilization_bonus::Rule>());
+                    break;
+                case 24:
+                    status = BuildCivilizationBonusRule(ids, kind, { .civilization = s("civilization"), .unlockEra = s("unlock_era"), .technology = s("technology") }, 0, mapped.emplace<civilization_bonus::Rule>());
+                    break;
             }
             if (status != 0)
             {

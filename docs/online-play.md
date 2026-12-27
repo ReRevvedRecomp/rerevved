@@ -40,18 +40,17 @@ codes and start ReRevved yourself.
 
 ## Host or join with the launcher
 
-Windows downloads that include the optional
-[launcher](getting-started.md#optional-launcher) can do the same from its
-window, with the game closed:
+Close the game and open the optional
+[launcher](getting-started.md#optional-launcher).
 
 - **Host** starts the game as the host, like **F1 > Online > Host Game**.
 - **Join** takes the host's invite code. A Discord code is used for that launch
   only; a Friends' Code is saved as your invite code, as **F1 > Online >
   Invite Code** does.
-- **Check Network** tests whether your router can open the online port and
+- On Windows, **Check Network** tests whether your router can open the port and
   explains the result. It needs a game version whose `rexglue.exe` supports the
   network check; otherwise the launcher says so.
-- When the router cannot open the port, **Host with Script** starts
+- If that check fails on Windows, **Host with Script** starts
   `host-online.cmd` in its own window, and **Forwarded Port or VPN** starts
   `host-manual.cmd`. Both are the scripts described above.
 - **Export Logs** zips the newest game logs for a bug report. Review the zip
@@ -59,9 +58,12 @@ window, with the game closed:
 
 ## Lobby size
 
-A free-for-all lobby holds up to 7 players. Head-to-head holds 2, and team and
-scenario games hold 4. Every player in the lobby needs a version of the game
-with this limit.
+Before creating a free-for-all Player Match or System Link lobby, choose
+**F1 > Online > Max Players** and save. The limit includes the host. Choose
+**4 (Default)** for the original four-row layout or **5**, **6** or **7**
+for the expanded layout. The setting limits human players only.
+
+Head-to-Head holds 2 players. Ranked, team and scenario games hold 4.
 
 ## Gameplay settings and mods
 
@@ -103,10 +105,32 @@ differs from the host's stops it, and a message names the cause. That player
 can't ready up, so the host's countdown can't start until they match or leave.
 The match uses the loadout the host had when the lobby opened.
 
+Custom civilization packages must also load the same way. The game compares a
+fingerprint of the loaded civilizations in ID order. It covers each package's
+ID and version, its definition and the bytes of its images and music. A package
+that fails to load, a changed file or a different order differs even when the
+package list matches. A player with civilizations loaded also differs from a
+host with none. Both players need this version or later when either uses custom
+civilizations. Older builds send no fingerprint and cannot be checked.
+A player with custom civilizations must receive the host content before
+they can ready up.
+
+With the same custom civilizations loaded, a player chooses one in the lobby by
+moving the leader choice past the last retail leader. In the game, each player
+holding a custom civilization has its names, city names, colour, portraits, era
+text and rule bonuses on every player's screen. A player who leaves the choice
+on Random can also get a custom civilization. Each loaded one is one more equal
+entry beside the sixteen retail leaders. As in retail, two Random players never
+get the same one, and Random can give a player the civilization another player
+chose. AI civilizations in a multiplayer game are always retail. Players who
+share a civilization take the retail duplicate colours, rows 16 and 17. A third
+player sharing a civilization has the first custom civilization's colour when a
+player holds it.
+
 New-game setup waits up to 15 seconds for the host's verified settings for
 that game. Missing, old, invalid, incomplete, or incompatible settings block
-setup, as do different or unverified mod rules. The game shows **Can't start this game**
-and logs the reason. Correct the settings or loadout before retrying.
+setup, as do different or unverified mod rules or different custom
+civilizations. The game shows **Can't start this game** and logs the reason. Correct the settings or loadout before retrying.
 If the settings cannot be confirmed as current, create the game again. See
 [Mods](mods.md#enable-or-change-mods) to apply Lua changes after leaving a game.
 

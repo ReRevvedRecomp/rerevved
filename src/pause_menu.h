@@ -49,7 +49,6 @@ struct Choice
 {
     enum class Kind
     {
-        // Return retailRow (-1 cancels) to retail code.
         kRetail,
         kExitGame,
     };
@@ -65,7 +64,6 @@ Choice ResolveRow(Variant variant, int32_t row);
 // Disc lists have five full or three alternate rows after the header.
 size_t RetailRowCount(Variant variant);
 
-// Windows-1252 list, one newline-terminated row per line; nullopt keeps unexpected retail rows.
 std::optional<std::string> BuildList(Variant variant, std::string_view formattedRetail, uint32_t languageId);
 
 // Appended through the guest's printf-style formatter, so it carries no '%'.
@@ -78,9 +76,32 @@ uint32_t QuitText(uint32_t sessionMode, bool sessionPresent, bool ranked);
 struct HostActions
 {
     std::function<void()> quit;
+    std::function<bool()> nativeSession;
 };
 
 void SetHostActions(HostActions actions);
 void RequestQuit();
+bool NativeSessionActive();
+
+// The device critical section is embedded in G at G+0x3A60 (0x8268CFF8 passes G+14944). The SDK's
+// section stores the recursion count at +0x14 and the owner at +0x18, both big-endian.
+inline constexpr uint32_t kDeviceCriticalSectionOffset = 0x3A60;
+inline constexpr uint32_t kCriticalSectionRecursion    = 0x14;
+inline constexpr uint32_t kCriticalSectionOwner        = 0x18;
+
+struct QuitThreadObservation
+{
+    std::optional<uint32_t> guestThread;
+    bool                    csReadable      = false;
+    uint32_t                csOwner         = 0;
+    int32_t                 csRecursion     = 0;
+    int64_t                 hookDepthTotal  = -1;
+    bool                    hookDepthStable = false;
+};
+
+using WordReader = std::function<std::optional<uint32_t>(uint32_t address)>;
+
+void        ObserveDeviceCriticalSection(const WordReader& read, uint32_t device, QuitThreadObservation& out);
+std::string FormatQuitThreadReceipt(const QuitThreadObservation& observation);
 
 } // namespace rerevved::pause_menu

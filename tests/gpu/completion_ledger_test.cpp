@@ -1,5 +1,8 @@
 #include "gpu/completion/completion_ledger.h"
 
+#include "gpu/diagnostics/wait_windows.h"
+#include "gpu/guest_d3d/ring_stubs.h"
+
 #include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -7,9 +10,12 @@
 #include <condition_variable>
 #include <format>
 #include <functional>
+#include <future>
 #include <latch>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -42,14 +48,18 @@ struct FakeSink final : IGuestProgressSink
     std::function<void(FakeSink&)>         handler; // the guest's source-1 handler
     std::function<void()>                  raising; // runs before the handler, unlocked
     std::function<void()>                  copying;
-    std::optional<InterruptResult>         forcedResult; // the interrupt is not delivered; the handler does not run
-    std::optional<std::uint32_t>           failImageAt;  // WriteGuestImage fails at this address
-    std::vector<std::vector<std::uint8_t>> imageBytes;   // the bytes of every image write
+    std::optional<InterruptResult>         forcedResult;       // the interrupt is not delivered; the handler does not run
+    std::optional<std::uint32_t>           failImageAt;        // WriteGuestImage fails at this address
+    std::optional<std::uint32_t>           throwImageAt;       // WriteGuestImage throws at this address
+    bool                                   failWrites = false; // WritePhysical fails and logs nothing
+    std::vector<std::vector<std::uint8_t>> imageBytes;         // the bytes of every image write
 
     bool WriteGuestImage(std::uint32_t address, std::span<const std::uint8_t> bytes) override
     {
         if (copying)
             copying();
+        if (throwImageAt == address)
+            throw std::runtime_error("fixture_image_write_threw");
         if (failImageAt == address)
             return false;
         imageBytes.emplace_back(bytes.begin(), bytes.end());
@@ -59,6 +69,8 @@ struct FakeSink final : IGuestProgressSink
     bool WritePhysical(std::uint32_t address, std::uint32_t value) override
     {
         std::lock_guard lock(mutex);
+        if (failWrites)
+            return false;
         words[address] = value;
         writes.emplace_back(address, value);
         return true;
@@ -114,14 +126,35 @@ struct FakeDraws final : IDrawCompletion
     // Marks the source holds unencoded, and older held images a take writes first.
     std::vector<std::uint64_t>                                                                                  holds;
     std::map<std::uint64_t, std::vector<std::pair<std::uint64_t, rerevved::gpu::guest_d3d::GuestResolveImage>>> before;
+    // The debt the ledger bound, which a test retires from as the holder would.
+    std::shared_ptr<GuestImageDebt> debt;
+    // Held marks the holder had already dropped when the ledger's take reached it.
+    std::vector<std::uint64_t> droppedAtTake;
+
+    void BindGuestImageDebt(std::shared_ptr<GuestImageDebt> bound) override
+    {
+        debt = std::move(bound);
+    }
 
     GuestImageTake TakeGuestImage(std::uint64_t opMark) override
     {
         taken.push_back(opMark);
         if (closing)
-            return { std::nullopt, {}, true };
+        {
+            GuestImageTake closed{ std::nullopt, {}, true };
+            if (const auto found = before.find(opMark); found != before.end())
+                closed.before = found->second;
+            return closed;
+        }
         if (std::ranges::find(holds, opMark) != holds.end())
-            return { std::nullopt, {}, false, true };
+        {
+            GuestImageTake held{ std::nullopt, {}, false, true };
+            if (const auto found = before.find(opMark); found != before.end())
+                held.before = found->second;
+            if (std::ranges::find(droppedAtTake, opMark) != droppedAtTake.end() && debt)
+                debt->Retire(opMark);
+            return held;
+        }
         GuestImageTake take;
         if (const auto found = images.find(opMark); found != images.end())
             take = { found->second, {}, false };
@@ -155,6 +188,15 @@ struct FakeDraws final : IDrawCompletion
         return submitted;
     }
 
+    // Runs under the ledger lock as each guest write starts.
+    std::function<void()> writing;
+
+    void HostWriting(std::uint32_t, std::uint32_t) noexcept override
+    {
+        if (writing)
+            writing();
+    }
+
     std::vector<std::uint64_t> flushed;
     std::uint64_t              next = 0, completed = 0;
     bool                       refuse  = false;
@@ -173,10 +215,67 @@ struct FakeDraws final : IDrawCompletion
         return { ++next, false, {} };
     }
 
+    bool throwCompleted = false;
+    // While set, Completed() reports it was entered and waits for release, so a caller
+    // inside the ledger keeps the ledger mutex.
+    std::atomic<bool>         holdCompleted{ false };
+    mutable std::atomic<bool> inCompleted{ false };
+
+    // Models the source's try-locked poll: a Completed() that overlaps another one returns
+    // `staleValue`; a parked poll returns `parkedReturn` when it resumes.
+    bool                         modelSourceLock = false;
+    std::uint64_t                staleValue      = 0;
+    std::optional<std::uint64_t> parkedReturn;
+    mutable std::atomic<bool>    sourcePolling{ false };
+
     std::uint64_t Completed() const override
     {
+        struct Poll
+        {
+            const FakeDraws& draws;
+            bool             owner;
+
+            ~Poll()
+            {
+                if (owner)
+                    draws.sourcePolling.store(false);
+            }
+        } poll{ *this, false };
+
+        if (modelSourceLock)
+        {
+            if (sourcePolling.exchange(true))
+                return staleValue;
+            poll.owner = true;
+        }
+        if (holdCompleted.load())
+        {
+            inCompleted.store(true);
+            while (holdCompleted.load())
+                std::this_thread::yield();
+            if (parkedReturn)
+                return *parkedReturn;
+        }
+        if (throwCompleted)
+            throw std::runtime_error("fixture_completed_threw");
         return completed;
     }
+
+#if REREVVED_DEVELOPER
+    // The host legs a completed target reports: recorded 2 ms ahead of now, then
+    // 3 ms to reach, 1 ms to retire.
+    bool stamped = false;
+
+    bool HostStampsFor(std::uint64_t, HostStamps& out) const override
+    {
+        if (!stamped)
+            return false;
+        out.recorded = rerevved::gpu::diagnostics::WaitWindows::Now() + 2'000'000;
+        out.reached  = out.recorded + 3'000'000;
+        out.retired  = out.reached + 1'000'000;
+        return true;
+    }
+#endif
 };
 
 struct Harness
@@ -184,10 +283,11 @@ struct Harness
     FakeSink                   sink;
     FakeDraws                  draws;
     std::vector<LedgerFailure> failures;
-    std::vector<LedgerFailure> censused; // census reports, one per new form
+    std::vector<LedgerFailure> censused;  // census reports, one per new form
+    int                        wakes = 0; // completion-thread wakes the ledger asked for
     CompletionLedger           ledger;
 
-    explicit Harness(NativeDrawMode mode = NativeDrawMode::Strict, bool withDraws = true)
+    explicit Harness(NativeDrawMode mode = NativeDrawMode::Strict, bool withDraws = true, bool reservedDrawSlot = false, bool beginContention = false, bool pumpIdleSkip = false)
     : ledger(LedgerConfig{ mode, &sink, withDraws ? &draws : nullptr, [this](const LedgerFailure& failure)
                            {
                                failures.push_back(failure);
@@ -195,7 +295,14 @@ struct Harness
                            [this](const LedgerFailure& failure)
                            {
                                censused.push_back(failure);
-                           } })
+                           },
+                           [this]
+                           {
+                               ++wakes;
+                           },
+                           reservedDrawSlot,
+                           beginContention,
+                           pumpIdleSkip })
     {
         ledger.BeginRingEpoch();
         ledger.RegisterWriteback(kWriteback);
@@ -234,6 +341,18 @@ public:
                      {
                          return !task;
                      });
+    }
+
+    // Run, but give up waiting after `limit`; the task still finishes later.
+    bool RunWithin(std::function<void()> work, std::chrono::milliseconds limit)
+    {
+        std::unique_lock lock(mutex);
+        task = std::move(work);
+        changed.notify_all();
+        return changed.wait_for(lock, limit, [&]
+                                {
+                                    return !task;
+                                });
     }
 
     // The 0x826AB890 submit and the 0x8269B900 kick that follows it.
@@ -303,6 +422,31 @@ std::string failureDetail(const std::vector<LedgerFailure>& failures)
     return failures.empty() ? std::string("none") : failures.front().detail;
 }
 
+void testWakeHook()
+{
+    int          wakes = 0;
+    FakeSink     sink;
+    LedgerConfig config;
+    config.sink = &sink;
+    config.wake = [&]
+    {
+        ++wakes;
+    };
+    CompletionLedger ledger(std::move(config));
+    ledger.BeginRingEpoch();
+    ledger.RegisterWriteback(kWriteback);
+    const int registered = wakes;
+    ledger.InvalidateState(0x8269BCA8);
+    ledger.Fence(kBlock, 0x25, 0x00C0FFE1);
+    UNSCOPED_INFO("a record that closes no span does not wake the completion thread");
+    REQUIRE(wakes == registered);
+    ledger.Kick(0x1F);
+    UNSCOPED_INFO("the kick that closes a span wakes the completion thread once");
+    REQUIRE(wakes == registered + 1);
+    UNSCOPED_INFO("the span releases, and Pump does not wake itself");
+    REQUIRE((ledger.Pump() && wakes == registered + 1));
+}
+
 void testHeldHostFence()
 {
     Harness h;
@@ -342,6 +486,51 @@ void testHeldHostFence()
     UNSCOPED_INFO("an admitted span is not a failure");
     REQUIRE(h.failures.empty());
 }
+
+#if REREVVED_DEVELOPER
+void testFenceSpanCounters()
+{
+    using namespace rerevved::gpu::guest_d3d;
+    Harness h;
+    h.sink.handler  = clearCpuBit;
+    h.draws.stamped = true;
+    (void)TakeFenceWaitCounts();
+    h.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+    h.ledger.FinishDraw(7, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    h.ledger.InvalidateState(0x8269BCA8);
+    h.ledger.Fence(kBlock, 0x25, 0x00C0FFE1);
+    h.ledger.Kick(0x1F);
+    {
+        const RingWaitScope wait(RingWaitKind::Fence, 0x1000, 0x826A4B9C, 0x25);
+        for (int i = 0; i < 3; ++i)
+            h.ledger.Pump();
+    }
+    h.ledger.Pump();
+    h.draws.completed = 1;
+    REQUIRE(h.ledger.Pump());
+    const auto counts = TakeFenceWaitCounts();
+    UNSCOPED_INFO("one fence span, with host legs, released");
+    CHECK((counts.spans == 1 && counts.spansWithoutDraws == 0 && counts.spansUnstamped == 0 && counts.spanTotalNs > 0));
+    UNSCOPED_INFO("the host legs are the source's stamps");
+    CHECK((counts.legNs[static_cast<std::size_t>(FenceLeg::RecordReach)] == 3'000'000 && counts.legNs[static_cast<std::size_t>(FenceLeg::ReachRetire)] == 1'000'000));
+    UNSCOPED_INFO("passes blocked on the host count only while a guest wait is open");
+    CHECK((counts.blockPasses[0][static_cast<std::size_t>(FenceBlock::Host)] == 3 && counts.blockPasses[1][static_cast<std::size_t>(FenceBlock::Host)] == 0));
+}
+
+void testFenceSpanWithoutDraws()
+{
+    using namespace rerevved::gpu::guest_d3d;
+    Harness h;
+    h.sink.handler = clearCpuBit;
+    (void)TakeFenceWaitCounts();
+    h.ledger.Fence(kBlock, 0x27, 0x00C0FFE2);
+    h.ledger.Kick(0x20);
+    REQUIRE(h.ledger.Pump());
+    const auto counts = TakeFenceWaitCounts();
+    UNSCOPED_INFO("a span with no host work is counted apart and has no host legs");
+    CHECK((counts.spans == 1 && counts.spansWithoutDraws == 1 && counts.legNs[static_cast<std::size_t>(FenceLeg::RecordReach)] == 0));
+}
+#endif
 
 void testNoDrawSpanReleasesAtKick()
 {
@@ -576,6 +765,21 @@ void testGuestImageOrder()
     closing.ledger.Close();
     UNSCOPED_INFO("ledger close after a closing source stays quiet");
     REQUIRE((!closing.ledger.Pump() && closing.failures.empty()));
+    // The guest keeps running after the window close; its later refusals are the close.
+    for (const auto mode : { NativeDrawMode::Strict, NativeDrawMode::Census })
+    {
+        Harness late(mode);
+        late.ledger.BeginClose();
+        late.ledger.BeginDraw(NativeDrawHook::IndexedBuffer, kCaller);
+        late.ledger.FinishDraw(1, NativeDrawHook::IndexedBuffer, kCaller, NativeDrawReason::NoNativeRoute, "indexed_buffer_texture_extent");
+        late.ledger.Clear(0, "tiled_scanout_in_progress");
+        late.ledger.Resolve(kFrontbufferResolveCall, destination);
+        late.ledger.FinishResolve(0, false, true);
+        late.ledger.Kick(8);
+        late.draws.completed = 1;
+        UNSCOPED_INFO("refusals after BeginClose hold the span without a failure or census form");
+        REQUIRE((!late.ledger.Pump() && late.failures.empty() && !late.ledger.Failure() && late.censused.empty() && late.ledger.Census().empty() && late.sink.Writes().empty()));
+    }
     Harness partial(NativeDrawMode::Skip);
     partial.ledger.Resolve(kFrontbufferResolveCall, destination);
     partial.ledger.FinishResolve(1, false, true);
@@ -644,6 +848,244 @@ void testHeldGuestImages()
                                               ran = true;
                                           }) &&
              !ran));
+}
+
+// Takes each mark as a held image, one span each, and pumps them all.
+void holdImages(Harness& h, const std::vector<std::uint64_t>& marks)
+{
+    constexpr std::uint32_t destination = 0x1E3B0000;
+    h.draws.holds.insert(h.draws.holds.end(), marks.begin(), marks.end());
+    std::uint32_t pointer = 0;
+    for (const auto mark : marks)
+    {
+        h.ledger.Resolve(kFrontbufferResolveCall, destination);
+        h.ledger.FinishResolve(mark, false, false);
+        h.ledger.Kick(pointer += 0x10);
+    }
+    h.draws.completed = marks.size();
+    UNSCOPED_INFO("the held images release their spans");
+    REQUIRE((h.ledger.Pump() && h.failures.empty()));
+}
+
+// The final image tally counts the images held and not settled at close.
+void testImageDebt()
+{
+    using rerevved::gpu::guest_d3d::GuestResolveImage;
+    constexpr std::uint32_t destination = 0x1E3B0000;
+    const auto              finalImages = [](Harness& h)
+    {
+        h.ledger.Close();
+        return h.ledger.Snapshot().finalAbandoned.images;
+    };
+    {
+        Harness unsettled;
+        holdImages(unsettled, { 2, 3 });
+        UNSCOPED_INFO("held images nobody settled are all unsettled at close");
+        REQUIRE(finalImages(unsettled) == 2);
+    }
+    {
+        // Written: the holder reports each write; a gate write alone settles nothing.
+        Harness written;
+        holdImages(written, { 2, 3 });
+        REQUIRE(written.ledger.WithImageWrites([&](const GuestImageWriter& write)
+                                               {
+                                                   write(GuestResolveImage{ destination, { 1 } });
+                                               }));
+        UNSCOPED_INFO("a write the holder has not reported leaves its image unsettled");
+        REQUIRE(written.draws.debt->Held() == 2);
+        written.draws.debt->Retire(2);
+        UNSCOPED_INFO("the reported write settles that image only");
+        REQUIRE(written.draws.debt->Held() == 1);
+        UNSCOPED_INFO("a repeated or unknown report settles nothing more");
+        written.draws.debt->Retire(2);
+        written.draws.debt->Retire(77);
+        REQUIRE(finalImages(written) == 1);
+    }
+    {
+        // Dropped after its record applied.
+        Harness dropped;
+        holdImages(dropped, { 2, 3 });
+        dropped.draws.debt->Retire(3);
+        dropped.draws.debt->Retire(2);
+        UNSCOPED_INFO("held then dropped images are not owed at close");
+        REQUIRE((finalImages(dropped) == 0 && dropped.ledger.Snapshot().finalAbandoned.empty()));
+    }
+    {
+        // Bookkeeping that failed at Begin leaves the image counted, not omitted.
+        GuestImageDebt debt;
+        debt.End(9, true);
+        UNSCOPED_INFO("an untracked held image is counted and cannot be retired");
+        debt.Retire(9);
+        REQUIRE((debt.Held() == 1 && debt.Tracked() == 0));
+        debt.Begin(4);
+        debt.End(4, true);
+        debt.Retire(4);
+        UNSCOPED_INFO("a tracked image retires its entry in the held phase");
+        REQUIRE((debt.Held() == 1 && debt.Tracked() == 0));
+        debt.Begin(5);
+        debt.Retire(5);
+        debt.End(5, true);
+        UNSCOPED_INFO("a retire during the take erases its entry at End");
+        REQUIRE((debt.Held() == 1 && debt.Tracked() == 0));
+        debt.Begin(6);
+        debt.End(6, false);
+        UNSCOPED_INFO("a take that held nothing erases its entry");
+        REQUIRE((debt.Held() == 1 && debt.Tracked() == 0));
+    }
+    {
+        // Dropped before the take reached it: the take still answers held.
+        Harness early;
+        early.draws.droppedAtTake = { 2 };
+        holdImages(early, { 2, 3 });
+        UNSCOPED_INFO("an image dropped before its take is never counted");
+        REQUIRE(finalImages(early) == 1);
+    }
+    {
+        // Older held images land before a take's own image, each settling once.
+        Harness ordered;
+        holdImages(ordered, { 2, 3 });
+        ordered.draws.before = { { 5, { { 2, GuestResolveImage{ destination, { 1, 2 } } }, { 3, GuestResolveImage{ destination + 0x100, { 9 } } } } } };
+        ordered.draws.holds.push_back(5);
+        ordered.ledger.Resolve(kFrontbufferResolveCall, destination);
+        ordered.ledger.FinishResolve(5, false, false);
+        ordered.ledger.Kick(0x30);
+        ordered.draws.completed = 3;
+        REQUIRE((ordered.ledger.Pump() && ordered.failures.empty()));
+        UNSCOPED_INFO("the older images are written in op-mark order and reported");
+        REQUIRE(ordered.draws.written == std::vector<std::uint64_t>{ 2, 3 });
+        UNSCOPED_INFO("only the newer held image remains unsettled");
+        REQUIRE(ordered.draws.debt->Held() == 1);
+        ordered.draws.debt->Retire(2);
+        UNSCOPED_INFO("a holder report of an already written image does not retire another");
+        REQUIRE(finalImages(ordered) == 1);
+    }
+    {
+        // A failed older write settles that image as failed and fails the record.
+        Harness lost;
+        holdImages(lost, { 2 });
+        lost.draws.images     = { { 5, { destination, { 3 } } } };
+        lost.draws.before     = { { 5, { { 2, GuestResolveImage{ destination + 0x100, { 1 } } } } } };
+        lost.sink.failImageAt = destination + 0x100;
+        lost.ledger.Resolve(kFrontbufferResolveCall, destination);
+        lost.ledger.FinishResolve(5, false, false);
+        lost.ledger.Kick(0x30);
+        lost.draws.completed = 2;
+        UNSCOPED_INFO("the failed older write fails the record");
+        REQUIRE((!lost.ledger.Pump() && lost.ledger.Failure() == "resolve_readback_failed: held_image_unwritten: op mark 2"));
+        UNSCOPED_INFO("the failed image is settled and the take's own image was never held");
+        REQUIRE(finalImages(lost) == 0);
+        UNSCOPED_INFO("the failed older write is counted where the close proof reads");
+        REQUIRE(lost.draws.debt->Failures() == 1);
+    }
+    {
+        // Census mode skips the later resolve after the older write fails; the failure must still count.
+        Harness census(NativeDrawMode::Census);
+        holdImages(census, { 2 });
+        census.draws.images     = { { 5, { destination, { 3 } } } };
+        census.draws.before     = { { 5, { { 2, GuestResolveImage{ destination + 0x100, { 1 } } } } } };
+        census.sink.failImageAt = destination + 0x100;
+        census.ledger.Resolve(kFrontbufferResolveCall, destination);
+        census.ledger.FinishResolve(5, false, false);
+        census.ledger.Kick(0x30);
+        census.draws.completed = 2;
+        census.ledger.Pump();
+        UNSCOPED_INFO("a failed older write in census mode retires the debt and counts one failure");
+        REQUIRE((finalImages(census) == 0 && census.draws.debt->Failures() == 1));
+    }
+    {
+        // A sink that throws on an older image's write settles that image as failed.
+        Harness thrown;
+        holdImages(thrown, { 2, 3 });
+        thrown.draws.before      = { { 5, { { 2, GuestResolveImage{ destination + 0x100, { 1 } } }, { 3, GuestResolveImage{ destination + 0x200, { 1 } } } } } };
+        thrown.draws.images      = { { 5, { destination, { 3 } } } };
+        thrown.sink.throwImageAt = destination + 0x100;
+        thrown.ledger.Resolve(kFrontbufferResolveCall, destination);
+        thrown.ledger.FinishResolve(5, false, false);
+        thrown.ledger.Kick(0x30);
+        thrown.draws.completed = 3;
+        UNSCOPED_INFO("the throw fails the record");
+        REQUIRE((!thrown.ledger.Pump() && thrown.ledger.Failure() == "resolve_readback_failed: guest_image_threw"));
+        UNSCOPED_INFO("the image whose write threw is settled; the one never attempted stays owed");
+        REQUIRE(finalImages(thrown) == 1);
+        UNSCOPED_INFO("the thrown write is counted as a failure");
+        REQUIRE(thrown.draws.debt->Failures() == 1);
+    }
+    {
+        // A closing source writes nothing and leaves the older image held.
+        Harness closing;
+        holdImages(closing, { 2 });
+        closing.draws.closing = true;
+        closing.draws.before  = { { 5, { { 2, GuestResolveImage{ destination, { 1 } } } } } };
+        closing.ledger.Resolve(kFrontbufferResolveCall, destination);
+        closing.ledger.FinishResolve(5, false, false);
+        closing.ledger.Kick(0x30);
+        closing.draws.completed = 2;
+        closing.ledger.Pump();
+        UNSCOPED_INFO("a closing take leaves the older image owed");
+        REQUIRE((closing.draws.written.empty() && finalImages(closing) == 1));
+    }
+    {
+        // Close waits for a gate write in flight, which fails; its image settles failed.
+        Harness            racing;
+        std::promise<void> inside, release, closed;
+        std::atomic<bool>  closerRunning = false;
+        holdImages(racing, { 2, 3 });
+        racing.sink.failImageAt = destination;
+        bool        wrote = true, ran = false;
+        std::thread writer([&]
+                           {
+                               ran = racing.ledger.WithImageWrites([&](const GuestImageWriter& write)
+                                                                   {
+                                                                       inside.set_value();
+                                                                       release.get_future().wait();
+                                                                       wrote = write(GuestResolveImage{ destination, { 1 } });
+                                                                       racing.draws.debt->Retire(2);
+                                                                   });
+                           });
+        inside.get_future().wait();
+        std::thread closer([&]
+                           {
+                               closerRunning = true;
+                               racing.ledger.Close();
+                               closed.set_value();
+                           });
+        // The closer is running and the writer is blocked inside the gate; a Close that
+        // does not wait for the gate finishes here, before the write settles.
+        while (!closerRunning)
+            std::this_thread::yield();
+        UNSCOPED_INFO("the close waits while the write is in flight");
+        REQUIRE(closed.get_future().wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+        release.set_value();
+        writer.join();
+        closer.join();
+        UNSCOPED_INFO("the write failed, was settled, and the close saw the settled tally");
+        REQUIRE((ran && !wrote && racing.ledger.Snapshot().finalAbandoned.images == 1));
+        racing.draws.debt->Retire(3);
+        UNSCOPED_INFO("a settle after the close leaves the closed figure");
+        REQUIRE(racing.ledger.Snapshot().finalAbandoned.images == 1);
+    }
+    {
+        // Many frames, each image settled once by a write, a drop or a later image.
+        constexpr std::uint64_t    frames = 300;
+        Harness                    steady;
+        std::vector<std::uint64_t> marks, settle;
+        for (std::uint64_t i = 0; i < frames; ++i)
+        {
+            const auto mark = 2 + 2 * i;
+            marks.push_back(mark);
+            if (i % 3 == 2)
+                steady.draws.before[mark] = { { mark - 2, GuestResolveImage{ destination, { 1 } } } };
+            if (i % 3 != 1)
+                settle.push_back(mark);
+        }
+        holdImages(steady, marks);
+        UNSCOPED_INFO("the images the later takes wrote are settled, the rest are owed");
+        REQUIRE(steady.draws.debt->Held() == settle.size());
+        for (const auto mark : settle)
+            steady.draws.debt->Retire(mark);
+        UNSCOPED_INFO("every image settled leaves a zero tally, no tracked mark and an empty close");
+        REQUIRE((finalImages(steady) == 0 && steady.draws.debt->Tracked() == 0 && steady.ledger.Snapshot().finalAbandoned.empty()));
+    }
 }
 
 // An image with runs writes each run at physical + offset and nothing else.
@@ -1160,6 +1602,9 @@ void testRingEpochReset()
     REQUIRE(snapshot.fenceBlock == kNewBlock);
     UNSCOPED_INFO("dropped spans are counted, not failed");
     REQUIRE((snapshot.ringEpoch == 2 && snapshot.spansDropped == 2 && h.failures.empty()));
+    UNSCOPED_INFO("both abandoned spans are accounted as outstanding and abandoned, none settled");
+    REQUIRE((snapshot.epochCloses == 3 && snapshot.epochClosesAbandoning == 2 && snapshot.epochOutstanding.spans == 2 &&
+             snapshot.epochAbandoned.spans == 2 && snapshot.epochSettled.spans == 0));
     UNSCOPED_INFO("dropping spans without resolves discards no image");
     REQUIRE(h.draws.discarded.empty());
 }
@@ -1168,9 +1613,9 @@ void testRingEpochReset()
 void testDropDiscardsImages()
 {
     Harness h;
+    h.ledger.GpuWait(kFlip, 1, 0x826A419C);
     h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
     h.ledger.FinishResolve(2, false, false);
-    h.ledger.GpuWait(kFlip, 1, 0x826A419C);
     h.ledger.Kick(0x10);
     h.ledger.Resolve(kFrontbufferResolveCall, 0x1E400000);
     h.ledger.FinishResolve(5, false, false);
@@ -1190,6 +1635,283 @@ void testDropDiscardsImages()
     h.ledger.BeginRingEpoch();
     UNSCOPED_INFO("a new ring epoch discards the spans it drops, without taking or failing");
     REQUIRE((h.draws.discarded == std::vector<std::uint64_t>{ 5, 8 } && h.draws.taken.empty() && h.failures.empty()));
+    const auto snapshot = h.ledger.Snapshot();
+    UNSCOPED_INFO("every dropped resolve record is counted as abandoned");
+    REQUIRE((snapshot.epochOutstanding.resolves == 4 && snapshot.epochAbandoned.resolves == 4 && snapshot.epochSettled.resolves == 0));
+}
+
+// An epoch close with nothing outstanding drained; host-completed effects apply
+// in order and count as settled; the rest is abandoned and counted.
+void testEpochCloseAccounting()
+{
+    Harness drained;
+    drained.ledger.CloseEpochWrites();
+    auto snapshot = drained.ledger.Snapshot();
+    UNSCOPED_INFO("a close with nothing outstanding drained");
+    REQUIRE((snapshot.epochCloses == 2 && snapshot.epochClosesAbandoning == 0 && snapshot.epochOutstanding.empty() &&
+             snapshot.epochSettled.empty() && snapshot.epochAbandoned.empty() && !snapshot.closedFinal));
+
+    const auto buildSpan = [](Harness& h)
+    {
+        h.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+        h.ledger.FinishDraw(1, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+        h.ledger.Fence(kBlock, 3, 0x40);
+        h.ledger.Callback(kScratch, kCallback, 0x77, 4, std::nullopt);
+        h.ledger.Kick(0x10);
+        h.ledger.Pump(); // flushes; the host fence is not complete yet
+    };
+
+    Harness settled;
+    buildSpan(settled);
+    settled.draws.completed = 1;
+    settled.ledger.CloseEpochWrites();
+    snapshot = settled.ledger.Snapshot();
+    UNSCOPED_INFO("host-completed effects apply in record order, RPTR last");
+    REQUIRE(settled.sink.Writes() == std::vector<Write>{ { kBlock + kCursorOffset, 0x40 },
+                                                         { kBlock, 3 },
+                                                         { kScratch + kScratchCallbackOffset, kRetiredCallback },
+                                                         { kWriteback, 0x10 } });
+    UNSCOPED_INFO("the span and its callback are settled, nothing abandoned");
+    REQUIRE((snapshot.epochClosesAbandoning == 0 && snapshot.epochOutstanding.spans == 1 && snapshot.epochOutstanding.callbacks == 1 &&
+             snapshot.epochSettled.spans == 1 && snapshot.epochSettled.callbacks == 1 && snapshot.epochAbandoned.empty() &&
+             snapshot.spansReleased == 1 && snapshot.spansDropped == 0 && settled.failures.empty()));
+
+    Harness abandoned;
+    buildSpan(abandoned);
+    abandoned.ledger.CloseEpochWrites();
+    snapshot = abandoned.ledger.Snapshot();
+    UNSCOPED_INFO("host-incomplete effects are abandoned and counted");
+    REQUIRE((snapshot.epochClosesAbandoning == 1 && snapshot.epochOutstanding.spans == 1 && snapshot.epochOutstanding.callbacks == 1 &&
+             snapshot.epochSettled.empty() && snapshot.epochAbandoned.spans == 1 && snapshot.epochAbandoned.callbacks == 1 &&
+             snapshot.spansDropped == 1 && abandoned.failures.empty()));
+    abandoned.draws.completed = 1;
+    UNSCOPED_INFO("nothing is written for the abandoned span, before or after the host completes");
+    REQUIRE((!abandoned.ledger.Pump() && abandoned.sink.Writes().empty()));
+
+    Harness unflushed;
+    unflushed.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+    unflushed.ledger.FinishDraw(1, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    unflushed.ledger.Kick(0x10);
+    unflushed.draws.completed = 1;
+    unflushed.ledger.CloseEpochWrites();
+    UNSCOPED_INFO("a span whose host work was never flushed is not settled by the close");
+    REQUIRE((unflushed.draws.flushed.empty() && unflushed.sink.Writes().empty() && unflushed.ledger.Snapshot().epochAbandoned.spans == 1));
+
+    // A callback delivery waits for a host thread, so the close applies the
+    // prefix before it and abandons the rest.
+    Harness delivery;
+    delivery.ledger.Fence(kBlock, 3, 0x40);
+    delivery.ledger.Callback(kScratch, kCallback, 0x77, 0, std::nullopt);
+    delivery.ledger.Fence(kBlock, 5, 0x80);
+    delivery.ledger.Kick(0x10);
+    delivery.ledger.CloseEpochWrites();
+    snapshot = delivery.ledger.Snapshot();
+    UNSCOPED_INFO("only the effects before the callback delivery apply, and no interrupt is raised");
+    REQUIRE((delivery.sink.Writes() == std::vector<Write>{ { kBlock + kCursorOffset, 0x40 }, { kBlock, 3 } } && delivery.sink.interrupts.empty()));
+    UNSCOPED_INFO("the span and callback are abandoned");
+    REQUIRE((snapshot.epochAbandoned.spans == 1 && snapshot.epochAbandoned.callbacks == 1 && snapshot.epochSettled.empty() && delivery.failures.empty()));
+
+    // The settle pass never takes an image: a resolve at the front, and what follows
+    // it, is abandoned and discarded.
+    Harness image;
+    image.draws.image = rerevved::gpu::guest_d3d::GuestResolveImage{ 0x1E3B0000, { 255 } };
+    image.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+    image.ledger.FinishResolve(1, false, false);
+    image.ledger.Fence(kBlock, 3, 0x40);
+    image.ledger.Kick(8);
+    image.ledger.Pump();
+    image.draws.completed = 1;
+    image.ledger.CloseEpochWrites();
+    snapshot = image.ledger.Snapshot();
+    UNSCOPED_INFO("a resolve at the front is neither taken nor written, and nothing behind it applies");
+    REQUIRE((image.draws.taken.empty() && image.sink.Writes().empty() && image.failures.empty() && image.draws.discarded == std::vector<std::uint64_t>{ 1 }));
+    UNSCOPED_INFO("the span and its resolve are abandoned");
+    REQUIRE((snapshot.epochAbandoned.spans == 1 && snapshot.epochAbandoned.resolves == 1 && snapshot.epochSettled.empty()));
+
+    // A word the pass cannot write stops it and is counted, not reported as a session failure.
+    Harness fault;
+    fault.ledger.Fence(kBlock, 3, 0x40);
+    fault.ledger.Kick(0x10);
+    fault.sink.failWrites = true;
+    fault.ledger.CloseEpochWrites();
+    snapshot = fault.ledger.Snapshot();
+    UNSCOPED_INFO("a failed guest write stops the settle, counted as a fault and an abandoned span");
+    REQUIRE((snapshot.epochSettleFaults == 1 && snapshot.epochAbandoned.spans == 1 && snapshot.epochSettled.empty() && fault.failures.empty()));
+
+    // Held images applied this epoch are retained outside every span.
+    Harness retained;
+    retained.draws.holds = { 2 };
+    retained.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+    retained.ledger.FinishResolve(2, false, false);
+    retained.ledger.Kick(0x20);
+    retained.draws.completed = 1;
+    UNSCOPED_INFO("a held image releases its span");
+    REQUIRE(retained.ledger.Pump());
+    retained.ledger.CloseEpochWrites();
+    snapshot = retained.ledger.Snapshot();
+    UNSCOPED_INFO("a retained image keeps the close from reporting drained");
+    REQUIRE((snapshot.epochOutstanding.images == 1 && snapshot.epochAbandoned.images == 1 && snapshot.epochClosesAbandoning == 1));
+    retained.ledger.CloseEpochWrites();
+    UNSCOPED_INFO("the image stays tracked across the epoch close");
+    REQUIRE(retained.ledger.Snapshot().epochClosesAbandoning == 2);
+    retained.ledger.Close();
+    UNSCOPED_INFO("the final close still reports the retained image");
+    REQUIRE(retained.ledger.Snapshot().finalAbandoned.images == 1);
+
+    // Writing the held image through the gate retires it from the count.
+    Harness written;
+    written.draws.holds = { 2 };
+    written.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+    written.ledger.FinishResolve(2, false, false);
+    written.ledger.Kick(0x20);
+    written.draws.completed = 1;
+    written.ledger.Pump();
+    UNSCOPED_INFO("an image written through the gate and reported by its holder is no longer retained");
+    REQUIRE((written.ledger.WithImageWrites([&](const GuestImageWriter& write)
+                                            {
+                                                write(rerevved::gpu::guest_d3d::GuestResolveImage{ 0x1E3B0000, { 1 } });
+                                                written.draws.debt->Retire(2);
+                                            }) &&
+             (written.ledger.CloseEpochWrites(), written.ledger.Snapshot().epochOutstanding.images == 0)));
+
+    // A deferred EndTiling fence waits in a side buffer, in no span.
+    Harness deferred;
+    deferred.ledger.Fence(kBlock, 5, 0x80, kSideBuffer);
+    deferred.ledger.CloseEpochWrites();
+    snapshot = deferred.ledger.Snapshot();
+    UNSCOPED_INFO("a held deferred fence is outstanding and abandoned, so the close did not drain");
+    REQUIRE((snapshot.epochOutstanding.held >= 1 && snapshot.epochAbandoned.held == snapshot.epochOutstanding.held && snapshot.epochClosesAbandoning == 1));
+
+    // A held side-buffer callback is counted though no span holds it.
+    Harness side;
+    side.ledger.Callback(kScratch, kWorkerKick, 0x5000, 0x04000007, std::nullopt, kSideBuffer);
+    side.ledger.CloseEpochWrites();
+    snapshot = side.ledger.Snapshot();
+    UNSCOPED_INFO("a held side-buffer callback is outstanding and abandoned");
+    REQUIRE((snapshot.epochOutstanding.callbacks == 1 && snapshot.epochAbandoned.callbacks == 1 && snapshot.epochClosesAbandoning == 1));
+
+    // A replay pointer with no span is settled by the close's RPTR write.
+    Harness replay;
+    Worker  worker;
+    replay.sink.handler = clearCpuBit;
+    replay.ledger.BeginTiledList();
+    replay.ledger.TiledSegment(kTile0, 0x10);
+    startList(replay.ledger, kSideBuffer, 0x10);
+    while (replay.ledger.Pump())
+    {
+    }
+    worker.Submit(replay.ledger, kTile0, 0x10, 0x20);
+    replay.ledger.CloseEpochWrites();
+    snapshot = replay.ledger.Snapshot();
+    UNSCOPED_INFO("a replay-only kick is counted and its RPTR lands before the close");
+    REQUIRE((snapshot.epochOutstanding.replays == 1 && snapshot.epochSettled.replays == 1 && snapshot.epochAbandoned.empty() &&
+             readPointers(replay.sink).back() == 0x20));
+
+    // The same replay behind a span that cannot release is abandoned.
+    Harness heldReplay;
+    Worker  heldWorker;
+    heldReplay.sink.handler = clearCpuBit;
+    heldReplay.ledger.BeginTiledList();
+    heldReplay.ledger.TiledSegment(kTile0, 0x10);
+    heldReplay.ledger.GpuWait(kFlip, 1, 0x826A419C);
+    startList(heldReplay.ledger, kSideBuffer, 0x10);
+    heldWorker.Submit(heldReplay.ledger, kTile0, 0x10, 0x20);
+    heldReplay.ledger.CloseEpochWrites();
+    snapshot = heldReplay.ledger.Snapshot();
+    UNSCOPED_INFO("a replay no span released is abandoned and nothing is written");
+    REQUIRE((snapshot.epochAbandoned.replays == 1 && snapshot.epochAbandoned.spans >= 1 && heldReplay.sink.Writes().empty()));
+}
+
+// An epoch close never waits for a Pump, and a settle that throws still clears.
+void testEpochCloseGuards()
+{
+    const auto callbackSpan = [](Harness& h)
+    {
+        h.ledger.Callback(kScratch, kCallback, 0x77, 0, std::nullopt);
+        h.ledger.Fence(kBlock, 3, 0x40);
+        h.ledger.Kick(0x10);
+    };
+
+    Harness busy;
+    callbackSpan(busy);
+    std::latch entered(1), release(1);
+    busy.sink.raising = [&]
+    {
+        entered.count_down();
+        release.wait();
+    };
+    std::thread pump([&]
+                     {
+                         busy.ledger.Pump();
+                     });
+    entered.wait();
+    busy.ledger.CloseEpochWrites();
+    auto snapshot = busy.ledger.Snapshot();
+    UNSCOPED_INFO("a close behind a Pump blocked in interrupt delivery skips the settle and still drops");
+    REQUIRE((snapshot.epochSettleSkipped == 1 && snapshot.spansDropped == 1 && !snapshot.pending && snapshot.writebackPointer == 0));
+    release.count_down();
+    pump.join();
+    UNSCOPED_INFO("the released Pump writes nothing for the dropped span");
+    REQUIRE(busy.sink.Writes().size() == 3);
+
+    Harness reentrant;
+    callbackSpan(reentrant);
+    int closes             = 0;
+    reentrant.sink.raising = [&]
+    {
+        ++closes;
+        reentrant.ledger.CloseEpochWrites();
+    };
+    UNSCOPED_INFO("a close from inside the Pump's own callback returns without waiting for itself");
+    REQUIRE((!reentrant.ledger.Pump() && closes == 1));
+    snapshot = reentrant.ledger.Snapshot();
+    REQUIRE((snapshot.epochSettleSkipped == 1 && snapshot.spansDropped == 1 && !snapshot.pending));
+
+    Harness thrown;
+    thrown.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+    thrown.ledger.FinishDraw(1, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    thrown.ledger.Fence(kBlock, 3, 0x40);
+    thrown.ledger.Kick(0x10);
+    thrown.ledger.Pump();
+    thrown.draws.throwCompleted = true;
+    UNSCOPED_INFO("a throwing settle does not escape the close");
+    REQUIRE_NOTHROW(thrown.ledger.CloseEpochWrites());
+    thrown.draws.throwCompleted = false;
+    snapshot                    = thrown.ledger.Snapshot();
+    UNSCOPED_INFO("the old spans and writeback are cleared and the failure is counted");
+    REQUIRE((snapshot.epochSettleFailed == 1 && snapshot.spansDropped == 1 && !snapshot.pending && snapshot.writebackPointer == 0 && snapshot.epochCloses == 2));
+    thrown.draws.completed = 1;
+    UNSCOPED_INFO("nothing is written afterwards");
+    REQUIRE((!thrown.ledger.Pump() && thrown.sink.Writes().empty()));
+}
+
+// The final close counts the spans, callbacks and resolves it leaves unapplied.
+void testFinalCloseAccounting()
+{
+    Harness h;
+    h.ledger.Fence(kBlock, 3, 0x40);
+    h.ledger.Callback(kScratch, kCallback, 0x77, 0, std::nullopt);
+    h.ledger.Kick(0x10);
+    h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+    h.ledger.FinishResolve(1, false, false);
+    h.ledger.Kick(0x20);
+    UNSCOPED_INFO("nothing is final before the close");
+    REQUIRE((!h.ledger.Snapshot().closedFinal && h.ledger.Snapshot().finalAbandoned.empty()));
+    h.ledger.Close();
+    h.ledger.Close();
+    const auto snapshot = h.ledger.Snapshot();
+    UNSCOPED_INFO("pending spans are counted at the final close though dropped stays zero");
+    REQUIRE((snapshot.closedFinal && snapshot.finalAbandoned.spans == 2 && snapshot.finalAbandoned.callbacks == 1 &&
+             snapshot.finalAbandoned.resolves == 1 && snapshot.spansDropped == 0 && snapshot.pending));
+    h.ledger.CloseEpochWrites();
+    UNSCOPED_INFO("an epoch close after the final close counts nothing, but still clears the spans");
+    REQUIRE((h.ledger.Snapshot().epochCloses == 1 && h.ledger.Snapshot().finalAbandoned.spans == 2 && h.ledger.Snapshot().spansDropped == 0 &&
+             !h.ledger.Snapshot().pending));
+
+    Harness idle;
+    idle.ledger.Close();
+    UNSCOPED_INFO("a final close with nothing outstanding drained");
+    REQUIRE((idle.ledger.Snapshot().closedFinal && idle.ledger.Snapshot().finalAbandoned.empty()));
 }
 
 void testMidEpochFlush()
@@ -2461,16 +3183,2777 @@ void testDeviceHandoff()
     REQUIRE((foreign.failures.size() == 1 && foreign.failures[0].detail == "device_acquired_while_owned"));
 }
 
+// Everything a scripted run exposes: the debt view after the spans release,
+// guest writes, host flushes, failures and census forms.
+std::string observe(Harness& h)
+{
+    h.draws.completed = 100;
+    for (int i = 0; i < 4; ++i)
+        h.ledger.Pump();
+    const auto  s   = h.ledger.Snapshot();
+    std::string out = std::format("released {} partial {} dropped {} pending {} oldest {} closed {} wp {:#x} unowned [{}] record [{}] failure [{}] target {} completed {} emitter {:#x}\nskipped",
+                                  s.spansReleased,
+                                  s.partialSpans,
+                                  s.spansDropped,
+                                  s.pending,
+                                  s.oldestSpan,
+                                  s.oldestClosed,
+                                  s.writePointer,
+                                  s.unowned,
+                                  s.oldestRecord,
+                                  s.failure.value_or("none"),
+                                  s.hostTarget,
+                                  s.hostCompleted,
+                                  s.unmodeledEmitter);
+    for (const auto count : s.skipped)
+        out += std::format(" {}", count);
+    out += '\n';
+    for (const auto& [address, value] : h.sink.Writes())
+        out += std::format("write {:#x} {:#x}\n", address, value);
+    for (const auto sequence : h.draws.flushed)
+        out += std::format("flush {}\n", sequence);
+    for (const auto mark : h.draws.skipped)
+        out += std::format("image skipped {}\n", mark);
+    for (const auto mark : h.draws.written)
+        out += std::format("image written {}\n", mark);
+    for (const auto mark : h.draws.discarded)
+        out += std::format("image discarded {}\n", mark);
+    const auto form = [&](const char* label, const LedgerFailure& failure)
+    {
+        out += std::format("{} {} {} {:#x}\n", label, failure.detail, ProgressKindName(failure.kind), failure.address);
+    };
+    for (const auto& failure : h.failures)
+        form("failure", failure);
+    for (const auto& failure : h.censused)
+        form("reported", failure);
+    for (const auto& counted : h.ledger.Census())
+        form(std::format("form x{}", counted.count).c_str(), counted.failure);
+    return out;
+}
+
+struct DrawScenario
+{
+    const char*                          name;
+    std::function<std::string(Harness&)> run;           // returns notes for the transcript
+    const char*                          strictFailure; // text the strict transcript must hold; empty for none
+};
+
+// The open-draw slot option changes only where a thread's open draw is kept:
+// each script must give identical results with it off and on, in every mode.
+void testReservedDrawSlot()
+{
+    using Hook          = NativeDrawHook;
+    constexpr auto none = std::nullopt;
+    const auto     done = [](Harness& h)
+    {
+        h.ledger.Fence(kBlock, 3, 0x40);
+        h.ledger.Kick(0x10);
+    };
+
+    const std::vector<DrawScenario> scenarios{
+        { "one thread",
+          [&](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              h.ledger.BeginDraw(Hook::NonindexedUp, kCaller);
+              h.ledger.FinishDraw(2, Hook::NonindexedUp, kCaller, NativeDrawReason::NoNativeRoute, "family fixture");
+              for (std::uint64_t sequence = 3; sequence < 40; ++sequence)
+              {
+                  h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+                  h.ledger.FinishDraw(sequence, Hook::IndexedUp, kCaller, none);
+              }
+              done(h);
+              return std::string();
+          },
+          "no_native_route" },
+        { "detach and finish on another thread",
+          [&](Harness& h)
+          {
+              Worker decider;
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              const auto draw  = h.ledger.DetachDraw();
+              const auto again = h.ledger.DetachDraw();
+              h.ledger.Kick(0x10);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(2, Hook::IndexedUp, kCaller, none);
+              if (draw)
+              {
+                  decider.Run([&]
+                              {
+                                  h.ledger.FinishDraw(*draw, 1, Hook::IndexedUp, kCaller, none);
+                              });
+                  h.ledger.FinishDraw(*draw, 1, Hook::IndexedUp, kCaller, none);
+              }
+              // The detached slot is free again for this thread's next draw.
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(3, Hook::IndexedUp, kCaller, none);
+              return std::format("detached {} again {}", draw.has_value(), again.has_value());
+          },
+          "" },
+        { "begin without finish, then begin",
+          [&](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(2, Hook::IndexedUp, kCaller, none);
+              done(h);
+              return std::string();
+          },
+          "draw_abandoned" },
+        { "finish without begin",
+          [&](Harness& h)
+          {
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(2, Hook::IndexedUp, kCaller, none);
+              h.ledger.FinishDraw(3, Hook::NonindexedUp, kCaller, NativeDrawReason::NoNativeRoute);
+              done(h);
+              return std::string();
+          },
+          "no_native_route" },
+        { "mismatched hook or caller at finish",
+          [&](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(1, Hook::NonindexedUp, kCaller, none);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(2, Hook::IndexedUp, kCaller + 4, none);
+              done(h);
+              return std::string();
+          },
+          "draw_abandoned" },
+        { "two threads with interleaved open draws",
+          [&](Harness& h)
+          {
+              Worker     other;
+              const auto handOff = [&](Hook hook)
+              {
+                  h.ledger.AcquireDevice();
+                  h.ledger.BeginDraw(hook, kCaller);
+                  h.ledger.ReleaseDevice();
+              };
+              handOff(Hook::IndexedUp);
+              other.Run([&]
+                        {
+                            h.ledger.AcquireDevice();
+                            h.ledger.BeginDraw(Hook::NonindexedUp, kCaller);
+                            h.ledger.ReleaseDevice();
+                        });
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              other.Run([&]
+                        {
+                            h.ledger.FinishDraw(2, Hook::NonindexedUp, kCaller, none);
+                        });
+              // Both slots again, finished in the opposite order.
+              handOff(Hook::IndexedUp);
+              other.Run([&]
+                        {
+                            h.ledger.AcquireDevice();
+                            h.ledger.BeginDraw(Hook::NonindexedUp, kCaller);
+                            h.ledger.ReleaseDevice();
+                        });
+              other.Run([&]
+                        {
+                            h.ledger.FinishDraw(4, Hook::NonindexedUp, kCaller, none);
+                        });
+              h.ledger.FinishDraw(3, Hook::IndexedUp, kCaller, none);
+              h.ledger.AcquireDevice();
+              done(h);
+              h.ledger.ReleaseDevice();
+              return std::string();
+          },
+          "" },
+        { "abandoned detached draw",
+          [&](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              const auto draw = h.ledger.DetachDraw();
+              if (draw)
+              {
+                  h.ledger.AbandonDraw(*draw);
+                  h.ledger.AbandonDraw(*draw);
+              }
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              done(h);
+              return std::format("detached {}", draw.has_value());
+          },
+          "draw_abandoned" },
+        { "draw between an open resolve and its copy",
+          [&](Harness& h)
+          {
+              h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishResolve(2, false, false);
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+              h.ledger.FinishResolve(3, false, false);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+              h.ledger.FinishDraw(4, Hook::IndexedUp, kCaller, none);
+              h.ledger.FinishResolve(5, false, false);
+              done(h);
+              return std::string();
+          },
+          "resolve_copy_not_captured" },
+        { "ring epoch reset with an open draw",
+          [&](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.BeginRingEpoch();
+              h.ledger.RegisterWriteback(kWriteback);
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(2, Hook::IndexedUp, kCaller, none);
+              done(h);
+              return std::string();
+          },
+          "" },
+        { "failed ledger",
+          [&](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.Fail("fixture_fatal", ProgressKind::Draw, 0, true);
+              const auto draw = h.ledger.DetachDraw();
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 2, Hook::IndexedUp, kCaller, none);
+              done(h);
+              return std::format("detached {}", draw.has_value());
+          },
+          "fixture_fatal" },
+        { "closed ledger",
+          [&](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.Close();
+              const auto draw = h.ledger.DetachDraw();
+              h.ledger.FinishDraw(1, Hook::IndexedUp, kCaller, none);
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 2, Hook::IndexedUp, kCaller, none);
+              h.ledger.AbandonDraw(draw.value_or(CompletionLedger::DetachedDraw{}));
+              done(h);
+              return std::format("detached {}", draw.has_value());
+          },
+          "" },
+    };
+
+    const NativeDrawMode modes[] = { NativeDrawMode::Strict, NativeDrawMode::Skip, NativeDrawMode::Census };
+    for (const auto mode : modes)
+    {
+        for (const auto& scenario : scenarios)
+        {
+            const auto run = [&](bool reserved)
+            {
+                Harness     h(mode, true, reserved);
+                std::string notes = scenario.run(h);
+                return notes + "\n" + observe(h);
+            };
+            const auto legacy   = run(false);
+            const auto reserved = run(true);
+            UNSCOPED_INFO(std::format("{} in mode {}\n{}--- reserved\n{}", scenario.name, static_cast<int>(mode), legacy, reserved));
+            REQUIRE(legacy == reserved);
+            if (mode == NativeDrawMode::Strict && *scenario.strictFailure)
+            {
+                UNSCOPED_INFO(std::format("{} exercises {}", scenario.name, scenario.strictFailure));
+                REQUIRE(legacy.find(scenario.strictFailure) != std::string::npos);
+            }
+        }
+    }
+}
+
+// BeginDetachedDraw is BeginDraw then DetachDraw: each script runs with either
+// form, in every mode and with the open-draw slot option off and on, and must
+// expose the same detached record, ledger state, writes and failures.
+void testBeginDetachedDraw()
+{
+    using Hook          = NativeDrawHook;
+    using Begin         = std::function<std::optional<CompletionLedger::DetachedDraw>(Harness&)>;
+    constexpr auto none = std::nullopt;
+
+    struct Scenario
+    {
+        const char*                                        name;
+        std::function<std::string(Harness&, const Begin&)> run;
+        const char*                                        strictFailure;
+    };
+
+    const auto describe = [](const std::optional<CompletionLedger::DetachedDraw>& draw)
+    {
+        return draw ? std::format("detached span {} index {}", draw->span, draw->index) : std::string("detached none");
+    };
+    const auto done = [](Harness& h)
+    {
+        h.ledger.Fence(kBlock, 3, 0x40);
+        h.ledger.Kick(0x10);
+    };
+
+    const std::vector<Scenario> scenarios{
+        { "settled on another thread",
+          [&](Harness& h, const Begin& begin)
+          {
+              Worker     decider;
+              const auto draw = begin(h);
+              h.ledger.Kick(0x10);
+              if (draw)
+                  decider.Run([&]
+                              {
+                                  h.ledger.FinishDraw(*draw, 1, Hook::IndexedUp, kCaller, none);
+                              });
+              // The thread's slot is free for its next draw.
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.FinishDraw(2, Hook::IndexedUp, kCaller, none);
+              return describe(draw) + " again " + describe(h.ledger.DetachDraw());
+          },
+          "" },
+        { "refused verdict",
+          [&](Harness& h, const Begin& begin)
+          {
+              const auto draw = begin(h);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 1, Hook::IndexedUp, kCaller, NativeDrawReason::NoNativeRoute, "family fixture");
+              done(h);
+              return describe(draw);
+          },
+          "no_native_route" },
+        { "mismatched finish",
+          [&](Harness& h, const Begin& begin)
+          {
+              const auto draw = begin(h);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 1, Hook::NonindexedUp, kCaller, none);
+              done(h);
+              return describe(draw);
+          },
+          "draw_abandoned" },
+        { "abandoned",
+          [&](Harness& h, const Begin& begin)
+          {
+              const auto draw = begin(h);
+              if (draw)
+                  h.ledger.AbandonDraw(*draw);
+              done(h);
+              return describe(draw);
+          },
+          "draw_abandoned" },
+        { "stale open draw",
+          [&](Harness& h, const Begin& begin)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              const auto draw = begin(h);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 1, Hook::IndexedUp, kCaller, none);
+              done(h);
+              return describe(draw);
+          },
+          "draw_abandoned" },
+        { "open resolve",
+          [&](Harness& h, const Begin& begin)
+          {
+              h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+              const auto draw = begin(h);
+              h.ledger.FinishResolve(2, false, false);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 1, Hook::IndexedUp, kCaller, none);
+              done(h);
+              return describe(draw);
+          },
+          "resolve_copy_not_captured" },
+        { "failed ledger after a draw was left open",
+          [&](Harness& h, const Begin& begin)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.Fail("fixture_fatal", ProgressKind::Draw, 0, true);
+              const auto draw = begin(h);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 2, Hook::IndexedUp, kCaller, none);
+              done(h);
+              return describe(draw);
+          },
+          "fixture_fatal" },
+        { "failed ledger, nothing open",
+          [&](Harness& h, const Begin& begin)
+          {
+              h.ledger.Fail("fixture_fatal", ProgressKind::Draw, 0, true);
+              const auto draw = begin(h);
+              done(h);
+              return describe(draw);
+          },
+          "fixture_fatal" },
+        { "closed ledger after a draw was left open",
+          [&](Harness& h, const Begin& begin)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              h.ledger.Close();
+              const auto draw = begin(h);
+              if (draw)
+                  h.ledger.FinishDraw(*draw, 2, Hook::IndexedUp, kCaller, none);
+              return describe(draw);
+          },
+          "" },
+        { "closed ledger, nothing open",
+          [&](Harness& h, const Begin& begin)
+          {
+              h.ledger.Close();
+              return describe(begin(h));
+          },
+          "" },
+    };
+
+    const NativeDrawMode modes[] = { NativeDrawMode::Strict, NativeDrawMode::Skip, NativeDrawMode::Census };
+    for (const auto mode : modes)
+    {
+        for (const auto reserved : { false, true })
+        {
+            for (const auto& scenario : scenarios)
+            {
+                const auto run = [&](bool combined)
+                {
+                    Harness     h(mode, true, reserved);
+                    const Begin begin = [&](Harness& target) -> std::optional<CompletionLedger::DetachedDraw>
+                    {
+                        if (combined)
+                            return target.ledger.BeginDetachedDraw(Hook::IndexedUp, kCaller);
+                        target.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+                        return target.ledger.DetachDraw();
+                    };
+                    const auto notes = scenario.run(h, begin);
+                    return std::format("{}\nwakes {}\n{}", notes, h.wakes, observe(h));
+                };
+                const auto twoCalls = run(false);
+                const auto combined = run(true);
+                UNSCOPED_INFO(std::format("{} in mode {} reserved {}\n{}--- combined\n{}", scenario.name, static_cast<int>(mode), reserved, twoCalls, combined));
+                REQUIRE(twoCalls == combined);
+                if (mode == NativeDrawMode::Strict && *scenario.strictFailure)
+                {
+                    UNSCOPED_INFO(std::format("{} exercises {}", scenario.name, scenario.strictFailure));
+                    REQUIRE(twoCalls.find(scenario.strictFailure) != std::string::npos);
+                }
+            }
+        }
+    }
+}
+
+// A detached record put back is the thread's open draw again, as if never detached.
+void testReopenDraw()
+{
+    Harness    reopened;
+    const auto draw = reopened.ledger.BeginDetachedDraw(NativeDrawHook::IndexedUp, kCaller);
+    REQUIRE(draw.has_value());
+    reopened.ledger.ReopenDraw(*draw);
+    reopened.ledger.FinishDraw(1, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    UNSCOPED_INFO("the reopened draw settles through the plain finish and leaves no open draw");
+    REQUIRE((!reopened.ledger.DetachDraw().has_value() && reopened.failures.empty()));
+
+    Harness    settled;
+    const auto done = settled.ledger.BeginDetachedDraw(NativeDrawHook::IndexedUp, kCaller);
+    REQUIRE(done.has_value());
+    settled.ledger.FinishDraw(*done, 1, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    settled.ledger.ReopenDraw(*done);
+    UNSCOPED_INFO("a settled record is not reopened");
+    REQUIRE(!settled.ledger.DetachDraw().has_value());
+}
+
+// Wakes the completion thread asked for while `body` ran, on `worker` or here.
+int wakesDuring(Harness& h, Worker* worker, const std::function<void()>& body)
+{
+    const int before = h.wakes;
+    if (worker)
+        worker->Run(body);
+    else
+        body();
+    return h.wakes - before;
+}
+
+struct WakeScenario
+{
+    const char*                                                      name;
+    NativeDrawMode                                                   mode;
+    std::function<std::string(Harness&, Worker&, std::vector<int>&)> run; // pushes the wakes of each step
+    std::vector<int>                                                 legacyWakes;
+    std::vector<int>                                                 reservedWakes;
+    std::vector<const char*>                                         holds; // text the transcript must hold
+};
+
+// With the slot option, a detached finish or abandon wakes the completion
+// thread only when Pump could act: a kicked or sealed span with nothing
+// pending, or a raised failure. Transcripts must not change, so every span
+// still releases through the kick's own wake or the next pump.
+void testReservedDetachedWake()
+{
+    using Hook          = NativeDrawHook;
+    constexpr auto none = std::nullopt;
+    const auto     seal = [&](Harness& h, std::vector<int>& wakes)
+    {
+        h.ledger.Fence(kBlock, 3, 0x40);
+        wakes.push_back(wakesDuring(h, nullptr, [&]
+                                    {
+                                        h.ledger.Kick(0x10);
+                                    }));
+    };
+    const auto detach = [&](Harness& h)
+    {
+        h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+        const auto draw = h.ledger.DetachDraw();
+        REQUIRE(draw.has_value());
+        return draw.value_or(CompletionLedger::DetachedDraw{});
+    };
+    const auto finish = [&](Harness& h, Worker& w, std::vector<int>& wakes, const CompletionLedger::DetachedDraw& draw, std::uint64_t sequence, std::optional<NativeDrawReason> verdict = std::nullopt, Hook hook = Hook::IndexedUp)
+    {
+        wakes.push_back(wakesDuring(h, &w, [&]
+                                    {
+                                        h.ledger.FinishDraw(draw, sequence, hook, kCaller, verdict);
+                                    }));
+    };
+    const auto abandon = [&](Harness& h, Worker& w, std::vector<int>& wakes, const CompletionLedger::DetachedDraw& draw)
+    {
+        wakes.push_back(wakesDuring(h, &w, [&]
+                                    {
+                                        h.ledger.AbandonDraw(draw);
+                                    }));
+    };
+    const char* const released = "released 1 partial 0";
+
+    const std::vector<WakeScenario> scenarios{
+        { "finish in an unkicked span",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              finish(h, w, wakes, draw, 1);
+              seal(h, wakes);
+              return std::string();
+          },
+          { 1, 1 },
+          { 0, 1 },
+          { released } },
+        { "finish that completes a kicked span",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              seal(h, wakes);
+              finish(h, w, wakes, draw, 1);
+              return std::string();
+          },
+          { 1, 1 },
+          { 1, 1 },
+          { released } },
+        { "finish that completes a sealed span",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              h.ledger.DirectSubmit(kSideBuffer, 0x20);
+              wakes.push_back(wakesDuring(h, nullptr, [&]
+                                          {
+                                              h.ledger.SilentSubmit();
+                                          }));
+              finish(h, w, wakes, draw, 1);
+              return std::string();
+          },
+          { 1, 1 },
+          { 1, 1 },
+          { released } },
+        { "two detached draws in a kicked span",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto first  = detach(h);
+              const auto second = detach(h);
+              seal(h, wakes);
+              finish(h, w, wakes, first, 1);
+              finish(h, w, wakes, second, 2);
+              return std::string();
+          },
+          { 1, 1, 1 },
+          { 1, 0, 1 },
+          { released } },
+        { "finish that raises a failure in an unkicked span",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              finish(h, w, wakes, draw, 1, NativeDrawReason::NoNativeRoute);
+              return std::string();
+          },
+          { 1 },
+          { 1 },
+          { "no_native_route", "released 0 partial 0" } },
+        { "finish after a failure: the earlier span releases, the failing one clears",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto early = detach(h);
+              h.ledger.Fence(kBlock, 3, 0x40);
+              h.ledger.Kick(0x10);
+              const auto late = detach(h);
+              h.ledger.Fail("fixture_fatal", ProgressKind::Draw, 0, true);
+              finish(h, w, wakes, early, 1);
+              finish(h, w, wakes, late, 2);
+              return std::string();
+          },
+          { 1, 0 },
+          { 1, 0 },
+          { "fixture_fatal", released } },
+        { "finish in a closing ledger, span kicked",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              seal(h, wakes);
+              h.ledger.BeginClose();
+              finish(h, w, wakes, draw, 1, NativeDrawReason::NoNativeRoute);
+              return std::string();
+          },
+          { 1, 1 },
+          { 1, 1 },
+          { "released 0 partial 0" } },
+        { "finish in a closing ledger, span unkicked",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              h.ledger.BeginClose();
+              finish(h, w, wakes, draw, 1, NativeDrawReason::NoNativeRoute);
+              return std::string();
+          },
+          { 1 },
+          { 0 },
+          { "released 0 partial 0" } },
+        { "finish and abandon in a closed ledger",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              h.ledger.Close();
+              finish(h, w, wakes, draw, 1);
+              abandon(h, w, wakes, draw);
+              return std::string();
+          },
+          { 0, 0 },
+          { 0, 0 },
+          { "released 0 partial 0" } },
+        { "skip mode finish with a skippable refusal in an unkicked span",
+          NativeDrawMode::Skip,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              finish(h, w, wakes, draw, 1, NativeDrawReason::NoNativeRoute);
+              seal(h, wakes);
+              return std::string();
+          },
+          { 1, 1 },
+          { 0, 1 },
+          { "released 1 partial 1" } },
+        { "census mode finish with a mismatched hook in an unkicked span",
+          NativeDrawMode::Census,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              finish(h, w, wakes, draw, 1, none, Hook::NonindexedUp);
+              seal(h, wakes);
+              return std::string();
+          },
+          { 1, 1 },
+          { 0, 1 },
+          { "reported draw_abandoned", "released 1 partial 1" } },
+        { "finish in a later span while the front span is ready to release",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              h.sink.Set(kFlip, 1);
+              h.ledger.GpuWait(kFlip, 0, 0x826A42BC);
+              seal(h, wakes);
+              const auto draw = detach(h);
+              REQUIRE(!h.ledger.Pump());
+              // The guest clears the word the front span polls; only the wake tells the pump.
+              h.sink.Set(kFlip, 0);
+              finish(h, w, wakes, draw, 1);
+              const bool pumped = wakes.back() > 0 && h.ledger.Pump();
+              return std::format("pump after the wake released {}", pumped);
+          },
+          { 1, 1 },
+          { 1, 1 },
+          { "pump after the wake released true", released } },
+        { "abandon in an unkicked span, strict",
+          NativeDrawMode::Strict,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              abandon(h, w, wakes, draw);
+              return std::string();
+          },
+          { 1 },
+          { 1 },
+          { "draw_abandoned" } },
+        { "abandon in an unkicked span, skip",
+          NativeDrawMode::Skip,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              abandon(h, w, wakes, draw);
+              seal(h, wakes);
+              return std::string();
+          },
+          { 1, 1 },
+          { 0, 1 },
+          { "released 0 partial 0" } },
+        { "abandon in an unkicked span, census, twice",
+          NativeDrawMode::Census,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              abandon(h, w, wakes, draw);
+              abandon(h, w, wakes, draw);
+              seal(h, wakes);
+              return std::string();
+          },
+          { 1, 0, 1 },
+          { 0, 0, 1 },
+          { "reported draw_abandoned", "released 1 partial 1" } },
+        { "abandon in a kicked span, census",
+          NativeDrawMode::Census,
+          [&](Harness& h, Worker& w, std::vector<int>& wakes)
+          {
+              const auto draw = detach(h);
+              seal(h, wakes);
+              abandon(h, w, wakes, draw);
+              return std::string();
+          },
+          { 1, 1 },
+          { 1, 1 },
+          { "reported draw_abandoned", "released 1 partial 1" } },
+    };
+
+    for (const auto& scenario : scenarios)
+    {
+        std::string      transcripts[2];
+        std::vector<int> wakes[2];
+        for (const bool reserved : { false, true })
+        {
+            Harness    h(scenario.mode, true, reserved);
+            Worker     worker;
+            const auto notes      = scenario.run(h, worker, wakes[reserved]);
+            transcripts[reserved] = notes + "\n" + observe(h);
+        }
+        UNSCOPED_INFO(std::format("{}\n{}--- reserved\n{}", scenario.name, transcripts[0], transcripts[1]));
+        UNSCOPED_INFO(std::format("{}: the transcript does not depend on the option", scenario.name));
+        REQUIRE(transcripts[0] == transcripts[1]);
+        UNSCOPED_INFO(std::format("{}: wakes with the option off", scenario.name));
+        REQUIRE(wakes[0] == scenario.legacyWakes);
+        UNSCOPED_INFO(std::format("{}: wakes with the option on", scenario.name));
+        REQUIRE(wakes[1] == scenario.reservedWakes);
+        for (const auto* text : scenario.holds)
+        {
+            UNSCOPED_INFO(std::format("{} exercises {}", scenario.name, text));
+            REQUIRE(transcripts[0].find(text) != std::string::npos);
+        }
+    }
+}
+
+// ---- Draw runs: one pending record for a run of detached draws ----
+
+constexpr std::uint32_t kRunDestination = 0x1E3B0000;
+
+// Every ledger event the file tests that can fall between two draws of one
+// thread, and whether it must stop a run from taking further draws.
+enum class Event : std::uint8_t
+{
+    Fence,
+    Kick,
+    ResolveRecord,
+    ResolveOpen,
+    SpanClose,
+    Defer,
+    Swap,
+    Handoff,
+    HandoffAway,
+    RingReset,
+    FailStrict,
+    SuspendResume,
+    SuspendOnly,
+    Invalidate,
+    ScratchWrite,
+    GpuWait,
+    Barrier,
+    Timestamp,
+    Callback,
+    CloseLedger,
+    BeginClose,
+    RequestFence,
+    TiledList,
+    PumpNow,
+};
+
+struct EventInfo
+{
+    Event       event;
+    const char* name;
+    bool        seals;
+};
+
+constexpr EventInfo kEvents[] = {
+    { Event::Fence, "fence", true },
+    { Event::Kick, "kick", true },
+    { Event::ResolveRecord, "resolve record", true },
+    { Event::ResolveOpen, "open resolve", true },
+    { Event::SpanClose, "silent span close", true },
+    { Event::Defer, "deferred span close", true },
+    { Event::Swap, "swap", true },
+    { Event::Handoff, "device handoff and back", true },
+    { Event::HandoffAway, "device handoff away", true },
+    { Event::RingReset, "ring epoch reset", true },
+    { Event::FailStrict, "session failure", true },
+    { Event::SuspendResume, "suspend and resume", true },
+    { Event::SuspendOnly, "suspend", true },
+    { Event::Invalidate, "invalidate state", true },
+    { Event::ScratchWrite, "scratch write", true },
+    { Event::GpuWait, "gpu wait", true },
+    { Event::Barrier, "barrier", true },
+    { Event::Timestamp, "gpu timestamp", true },
+    { Event::Callback, "callback", true },
+    { Event::CloseLedger, "close", true },
+    { Event::BeginClose, "begin close", true },
+    { Event::RequestFence, "request fence", false },
+    { Event::TiledList, "begin tiled list", false },
+    { Event::PumpNow, "pump", false },
+};
+
+bool needsOtherThread(Event event)
+{
+    return event == Event::Handoff || event == Event::HandoffAway;
+}
+
+void prepareRunHarness(Harness& h)
+{
+    h.draws.images[500] = rerevved::gpu::guest_d3d::GuestResolveImage{ kRunDestination, { 1, 2, 3, 4 } };
+    h.sink.handler      = clearCpuBit;
+}
+
+// Applies the event; the note is what it returned, for the transcript.
+std::string applyEvent(Harness& h, Worker* other, Event event)
+{
+    auto& ledger = h.ledger;
+    switch (event)
+    {
+        case Event::Fence:
+            ledger.Fence(kBlock, 3, 0x40);
+            break;
+        case Event::Kick:
+            ledger.Kick(0x10);
+            break;
+        case Event::ResolveRecord:
+            ledger.Resolve(kFrontbufferResolveCall, kRunDestination);
+            ledger.FinishResolve(500, false, false);
+            break;
+        case Event::ResolveOpen:
+            ledger.Resolve(kFrontbufferResolveCall, kRunDestination);
+            break;
+        case Event::SpanClose:
+            ledger.DirectSubmit(kSideBuffer, 0x20);
+            ledger.SilentSubmit();
+            break;
+        case Event::Defer:
+            ledger.Defer(kNextFrame, 0x20);
+            break;
+        case Event::Swap:
+            return std::format("swap partial {}", ledger.Swap(kRunDestination));
+        case Event::Handoff:
+            other->Run([&]
+                       {
+                           ledger.AcquireDevice();
+                           ledger.ReleaseDevice();
+                       });
+            ledger.AcquireDevice();
+            ledger.ReleaseDevice();
+            break;
+        case Event::HandoffAway:
+            other->Run([&]
+                       {
+                           ledger.AcquireDevice();
+                           ledger.ReleaseDevice();
+                       });
+            break;
+        case Event::RingReset:
+            ledger.BeginRingEpoch();
+            ledger.RegisterWriteback(kWriteback);
+            break;
+        case Event::FailStrict:
+            ledger.Fail("fixture_fatal", ProgressKind::Draw, 0, true);
+            break;
+        case Event::SuspendResume:
+            ledger.Suspend();
+            ledger.Resume();
+            break;
+        case Event::SuspendOnly:
+            ledger.Suspend();
+            break;
+        case Event::Invalidate:
+            ledger.InvalidateState(0x8269BCA8);
+            break;
+        case Event::ScratchWrite:
+            ledger.ScratchWrite(kScratch + 0x20, 7, 0x826A4150);
+            break;
+        case Event::GpuWait:
+            ledger.GpuWait(kFlip, 0, 0x826A42BC);
+            break;
+        case Event::Barrier:
+            ledger.Barrier(0x826A1000);
+            break;
+        case Event::Timestamp:
+            ledger.GpuTimestamp(kBlock + kTimestampOffset, kBlock);
+            break;
+        case Event::Callback:
+            ledger.Callback(kScratch, kCallback, 0x1234, 0x04000002, std::nullopt);
+            break;
+        case Event::CloseLedger:
+            ledger.Close();
+            break;
+        case Event::BeginClose:
+            ledger.BeginClose();
+            break;
+        case Event::RequestFence:
+            ledger.RequestFence(5, kBlock);
+            break;
+        case Event::TiledList:
+            ledger.BeginTiledList();
+            break;
+        case Event::PumpNow:
+            h.draws.completed = 100;
+            ledger.Pump();
+            break;
+    }
+    return {};
+}
+
+// One draw of a script and the verdict its worker reaches.
+struct RunDraw
+{
+    NativeDrawHook                  hook         = NativeDrawHook::IndexedUp;
+    std::uint32_t                   caller       = kCaller;
+    std::uint32_t                   settleCaller = kCaller; // the caller its verdict names
+    std::uint64_t                   mark         = 0;       // admitted: the operation mark
+    std::uint64_t                   sequence     = 0;       // refused: the dispatcher sequence
+    std::optional<NativeDrawReason> verdict;
+    bool                            abandon = false; // the root unwound with no verdict
+    std::string                     refusal;
+};
+
+// One draw per character, all of one group sharing a hook and caller:
+// a admitted; r refused with a skippable reason; n and d refused with reasons
+// a skip session cannot skip; s a skippable refusal whose sequence equals the
+// next draw's mark; x unwound; b admitted from another caller, so it cannot
+// join the run; m admitted but settled under another caller.
+std::vector<RunDraw> makeDraws(std::string_view kinds, std::size_t first, std::size_t group)
+{
+    std::vector<RunDraw> out;
+    for (std::size_t i = 0; i < kinds.size(); ++i)
+    {
+        const auto n = first + i;
+        RunDraw    draw;
+        draw.hook     = group % 2 ? NativeDrawHook::NonindexedUp : NativeDrawHook::IndexedUp;
+        draw.caller   = kCaller + 0x40 * static_cast<std::uint32_t>(group);
+        draw.mark     = 1000 + 10 * n;
+        draw.sequence = 100 + n;
+        switch (kinds[i])
+        {
+            case 'r':
+                draw.verdict = NativeDrawReason::NoNativeRoute;
+                draw.refusal = "family fixture";
+                draw.mark    = 0;
+                break;
+            case 's':
+                draw.verdict  = NativeDrawReason::NoNativeRoute;
+                draw.sequence = 1000 + 10 * (n + 1);
+                draw.mark     = 0;
+                break;
+            case 'n':
+                draw.verdict = NativeDrawReason::NestingMismatch;
+                draw.mark    = 0;
+                break;
+            case 'd':
+                draw.verdict = NativeDrawReason::DispatchFailure;
+                draw.refusal = "dispatch fixture";
+                draw.mark    = 0;
+                break;
+            case 'x':
+                draw.abandon = true;
+                draw.mark    = 0;
+                break;
+            case 'b':
+                draw.caller += 0x10;
+                break;
+            case 'm':
+                break;
+            default:
+                break;
+        }
+        draw.settleCaller = kinds[i] == 'm' ? draw.caller + 8 : draw.caller;
+        out.push_back(std::move(draw));
+    }
+    return out;
+}
+
+// The producer and the worker of a script. With `runs` off every draw is an
+// ordinary BeginDraw/DetachDraw record settled with FinishDraw. With it on,
+// draws join a run while ExtendDrawRun accepts them: a draw from another caller
+// opens a new run, and one refused because an event sealed the run is an
+// ordinary record, after which the next draw opens a new run. `producerSeals`
+// has the producer end each run it finds closed with SealDrawRun; without it
+// the producer never does, and only the events and the worker end a run.
+class DrawDriver
+{
+public:
+    DrawDriver(Harness& harness, bool useRuns, bool sealing)
+    : h(harness)
+    , runs(useRuns)
+    , producerSeals(sealing)
+    {
+    }
+
+    int Extended() const
+    {
+        return extended;
+    }
+
+    int Refused() const
+    {
+        return refused;
+    }
+
+    void Begin(const RunDraw& draw)
+    {
+        ++begun;
+        if (!runs)
+        {
+            Ordinary(draw);
+            return;
+        }
+        if (current >= 0)
+        {
+            auto& unit = units[static_cast<std::size_t>(current)];
+            if (unit.draws.front().hook == draw.hook && unit.draws.front().caller == draw.caller)
+            {
+                if (h.ledger.ExtendDrawRun(*unit.run, draw.hook, draw.caller))
+                {
+                    unit.draws.push_back(draw);
+                    h.ledger.PublishDrawRun(*unit.run);
+                    ++extended;
+                    return;
+                }
+                ++refused;
+                Close();
+                Ordinary(draw);
+                return;
+            }
+            Close();
+        }
+        Unit unit;
+        unit.draws = { draw };
+        unit.run   = h.ledger.BeginDrawRun(draw.hook, draw.caller);
+        if (unit.run)
+            h.ledger.PublishDrawRun(*unit.run);
+        units.push_back(std::move(unit));
+        if (units.back().run)
+            current = static_cast<int>(units.size()) - 1;
+    }
+
+    void Begin(const std::vector<RunDraw>& draws)
+    {
+        for (const auto& draw : draws)
+            Begin(draw);
+    }
+
+    // Settles the next `limit` unsettled draws in begin order (all when
+    // negative) from `worker`; the wakes it asked for.
+    int Settle(Worker& worker, int limit)
+    {
+        const int before = h.wakes;
+        worker.Run([&]
+                   {
+                       for (auto& unit : units)
+                       {
+                           const int left = static_cast<int>(unit.draws.size() - unit.settled);
+                           const int take = limit < 0 ? left : std::min(limit, left);
+                           if (take == 0)
+                               continue;
+                           if (limit >= 0)
+                               limit -= take;
+                           if (unit.run)
+                               SettleRun(unit, take);
+                           else if (unit.single)
+                               SettleOne(unit);
+                           unit.settled += static_cast<std::size_t>(take);
+                       }
+                   });
+        return h.wakes - before;
+    }
+
+private:
+    struct Unit
+    {
+        std::vector<RunDraw>                          draws;
+        std::size_t                                   settled = 0;
+        std::optional<CompletionLedger::DetachedDraw> single;
+        std::optional<CompletionLedger::DrawRun>      run;
+    };
+
+    void Ordinary(const RunDraw& draw)
+    {
+        h.ledger.BeginDraw(draw.hook, draw.caller);
+        Unit unit;
+        unit.draws  = { draw };
+        unit.single = h.ledger.DetachDraw();
+        units.push_back(std::move(unit));
+    }
+
+    // The producer finds the current run closed or its caller changed.
+    void Close()
+    {
+        const auto& unit = units[static_cast<std::size_t>(current)];
+        if (producerSeals)
+            h.ledger.SealDrawRun(*unit.run, unit.draws.size());
+        current = -1;
+    }
+
+    void SettleOne(const Unit& unit)
+    {
+        const auto& draw = unit.draws.front();
+        if (draw.abandon)
+            h.ledger.AbandonDraw(*unit.single);
+        else
+            h.ledger.FinishDraw(*unit.single, draw.verdict ? draw.sequence : draw.mark, draw.hook, draw.settleCaller, draw.verdict, draw.refusal);
+    }
+
+    void SettleRun(const Unit& unit, int take)
+    {
+        std::vector<CompletionLedger::DrawRunDraw> next;
+        for (int i = 0; i < take; ++i)
+        {
+            const auto& draw = unit.draws[unit.settled + static_cast<std::size_t>(i)];
+            next.push_back({ draw.verdict ? draw.sequence : draw.mark, draw.hook, draw.settleCaller, draw.verdict, draw.refusal, draw.abandon });
+        }
+        h.ledger.SettleDrawRunPrefix(*unit.run, next);
+    }
+
+    Harness&          h;
+    const bool        runs;
+    const bool        producerSeals;
+    std::vector<Unit> units;
+    int               current  = -1; // the run the producer may still extend
+    int               extended = 0, refused = 0, begun = 0;
+};
+
+struct RunPattern
+{
+    const char* before; // draws before the event, one character each
+    const char* after;
+};
+
+enum class RunSchedule : std::uint8_t
+{
+    SettleAtEnd,       // every draw settles after the last event
+    SettleBeforeEvent, // the first group settles before the event
+    SettleAfterEvent,  // ... after it
+    PrefixAroundEvent, // two draws settle before the event, one after it
+    SettleWhileOpen,   // each first-group draw settles as soon as it begins
+};
+
+// A fused run's record text names the verdicts its run still owes; the individual draw's says "its verdict". The
+// owed text is checked on its own (testDrawRunWiringOwedReported); everything else must match exactly.
+std::string withoutOwedText(std::string text)
+{
+    constexpr std::string_view kTail = " run draw verdicts";
+    constexpr std::string_view kHead = " awaiting ";
+    for (auto at = text.find(kTail); at != std::string::npos; at = text.find(kTail))
+    {
+        const auto head = text.rfind(kHead, at);
+        if (head == std::string::npos)
+            break;
+        text.replace(head, at + kTail.size() - head, " awaiting its verdict");
+    }
+    return text;
+}
+
+struct RunTally
+{
+    int extended = 0, refused = 0;
+};
+
+struct RunTranscript
+{
+    std::string      text;
+    std::vector<int> settleWakes; // the wakes of each settle step
+};
+
+// The transcript of one script: the wakes of each step but the settles', which
+// are compared as counts apart from it, and the observable state after each
+// settlement.
+RunTranscript runScript(bool runs, bool producerSeals, NativeDrawMode mode, bool reserved, const EventInfo& event, const RunPattern& pattern, RunSchedule schedule, bool flushRefused, RunTally& tally)
+{
+    Harness h(mode, true, reserved);
+    prepareRunHarness(h);
+    h.draws.refuse = flushRefused;
+    Worker                  settler;
+    std::unique_ptr<Worker> other;
+    if (needsOtherThread(event.event))
+        other = std::make_unique<Worker>();
+    DrawDriver    driver(h, runs, producerSeals);
+    RunTranscript out;
+    const auto    step = [&](const char* label, const std::function<std::string()>& body)
+    {
+        const int  before = h.wakes;
+        const auto note   = body();
+        out.text += std::format("{} {} wakes {}\n", label, note, h.wakes - before);
+    };
+    const auto settle = [&](int limit, bool observed)
+    {
+        const auto s = h.ledger.Snapshot();
+        out.text += std::format("peek pending {} span {} closed {} unowned [{}] record [{}]\n", s.pending, s.oldestSpan, s.oldestClosed, s.unowned, s.oldestRecord);
+        out.settleWakes.push_back(driver.Settle(settler, limit));
+        if (observed)
+        {
+            out.text += observe(h);
+            const auto after = h.ledger.Snapshot();
+            out.text += std::format("swaps {} partial swaps {}\n", after.swaps, after.partialSwaps);
+        }
+    };
+    const auto first  = makeDraws(pattern.before, 0, 0);
+    const auto second = makeDraws(pattern.after, first.size(), 1);
+    for (const auto& draw : first)
+    {
+        driver.Begin(draw);
+        if (schedule == RunSchedule::SettleWhileOpen)
+            settle(1, false);
+    }
+    if (schedule == RunSchedule::SettleBeforeEvent)
+        settle(-1, true);
+    if (schedule == RunSchedule::PrefixAroundEvent)
+        settle(2, true);
+    step(event.name, [&]
+         {
+             return applyEvent(h, other.get(), event.event);
+         });
+    if (schedule == RunSchedule::SettleAfterEvent)
+        settle(-1, true);
+    if (schedule == RunSchedule::PrefixAroundEvent)
+        settle(1, true);
+    for (const auto& draw : second)
+        driver.Begin(draw);
+    step("done", [&]
+         {
+             h.ledger.Fence(kBlock, 7, 0x80);
+             const auto note = std::format("swap partial {}", h.ledger.Swap(kRunDestination));
+             h.ledger.Kick(0x20);
+             return note;
+         });
+    settle(-1, true);
+    tally.extended += driver.Extended();
+    tally.refused += driver.Refused();
+    return out;
+}
+
+// A script of draws interleaved with each ledger event leaves the same ledger
+// state, guest writes, failures, census forms and swap results with draw runs
+// as with one detached record per draw, settled whole or by prefixes. The pump
+// is woken in the same steps; a run settle wakes it once where individual
+// settles wake it once per draw, which nothing observes, since a wake only
+// prompts the idempotent pump, so a settle step must wake in both or neither.
+void testDrawRunEquivalence()
+{
+    const RunPattern patterns[] = {
+        { "aaa", "aaa" }, // every draw admitted
+        { "ara", "aar" }, // a skippable refusal in each group
+        { "raa", "xaa" }, // the run's first draw refused, an unwound root
+        { "rrr", "rrr" }, // nothing admitted
+        { "aan", "aaa" }, // a refusal a skip session cannot skip
+        { "a", "" },      // a run of one draw
+        { "xa", "ad" },
+        { "aba", "aab" }, // another caller ends the run
+        { "asa", "aaa" }, // a refusal whose sequence is a later mark
+        { "ama", "mmm" }, // verdicts under another caller
+    };
+    const NativeDrawMode modes[]     = { NativeDrawMode::Strict, NativeDrawMode::Skip, NativeDrawMode::Census };
+    const RunSchedule    schedules[] = { RunSchedule::SettleAtEnd, RunSchedule::SettleBeforeEvent, RunSchedule::SettleAfterEvent, RunSchedule::PrefixAroundEvent, RunSchedule::SettleWhileOpen };
+    RunTally             tally;
+    bool                 flushFailure = false, refusal = false, abandoned = false, census = false, partial = false, swapPartial = false;
+    for (const auto mode : modes)
+    {
+        for (const auto& event : kEvents)
+        {
+            for (const auto& pattern : patterns)
+            {
+                for (const auto schedule : schedules)
+                {
+                    for (const bool flushRefused : { false, true })
+                    {
+                        if (flushRefused && schedule != RunSchedule::SettleAtEnd)
+                            continue;
+                        for (const bool reserved : { false, true })
+                        {
+                            // The slot option also decides whether the producer ends its runs.
+                            const auto individual = runScript(false, reserved, mode, reserved, event, pattern, schedule, flushRefused, tally);
+                            const auto fused      = runScript(true, reserved, mode, reserved, event, pattern, schedule, flushRefused, tally);
+                            bool       wakes      = individual.settleWakes.size() == fused.settleWakes.size();
+                            for (std::size_t i = 0; wakes && i < individual.settleWakes.size(); ++i)
+                                wakes = (individual.settleWakes[i] > 0) == (fused.settleWakes[i] > 0) && fused.settleWakes[i] <= individual.settleWakes[i];
+                            const auto fusedText = withoutOwedText(fused.text);
+                            if (individual.text != fusedText || !wakes)
+                            {
+                                UNSCOPED_INFO(std::format("{} {}|{} mode {} schedule {} reserved {} flush refused {}\n--- individual\n{}--- runs\n{}",
+                                                          event.name,
+                                                          pattern.before,
+                                                          pattern.after,
+                                                          static_cast<int>(mode),
+                                                          static_cast<int>(schedule),
+                                                          reserved,
+                                                          flushRefused,
+                                                          individual.text,
+                                                          fused.text));
+                            }
+                            REQUIRE(individual.text == fusedText);
+                            REQUIRE(wakes);
+                            flushFailure |= individual.text.find("draw_flush_failed") != std::string::npos;
+                            refusal |= individual.text.find("no_native_route") != std::string::npos;
+                            abandoned |= individual.text.find("draw_abandoned") != std::string::npos;
+                            census |= individual.text.find("form x") != std::string::npos;
+                            partial |= individual.text.find("partial 1") != std::string::npos;
+                            swapPartial |= individual.text.find("swap partial true") != std::string::npos;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    UNSCOPED_INFO("the scripts exercise a flush failure, refusals, an unwound root, census forms, partial spans and partial swaps");
+    REQUIRE((flushFailure && refusal && abandoned && census && partial && swapPartial));
+    UNSCOPED_INFO("the run scripts extend runs and meet refusals");
+    REQUIRE((tally.extended > 0 && tally.refused > 0));
+}
+
+// Each event that orders itself against draw records seals the run, so the
+// producer's next draw is a record of its own; the others leave it open.
+void testDrawRunSealingEvents()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (const auto& event : kEvents)
+    {
+        for (const bool reserved : { false, true })
+        {
+            Harness h(NativeDrawMode::Strict, true, reserved);
+            prepareRunHarness(h);
+            std::unique_ptr<Worker> other;
+            if (needsOtherThread(event.event))
+                other = std::make_unique<Worker>();
+            const auto run = h.ledger.BeginDrawRun(hook, kCaller);
+            REQUIRE(run.has_value());
+            h.ledger.PublishDrawRun(*run);
+            REQUIRE(h.ledger.ExtendDrawRun(*run, hook, kCaller));
+            h.ledger.PublishDrawRun(*run);
+            applyEvent(h, other.get(), event.event);
+            UNSCOPED_INFO(std::format("{} {} the run", event.name, event.seals ? "seals" : "leaves open"));
+            REQUIRE(h.ledger.ExtendDrawRun(*run, hook, kCaller) == !event.seals);
+        }
+    }
+}
+
+CompletionLedger::DrawRunDraw admittedDraw(std::uint64_t mark, NativeDrawHook hook = NativeDrawHook::IndexedUp, std::uint32_t caller = kCaller)
+{
+    return { mark, hook, caller, std::nullopt, {}, false };
+}
+
+void testDrawRunLifecycle()
+{
+    using Hook = NativeDrawHook;
+    for (const bool reserved : { false, true })
+    {
+        // A run opened and cancelled holds its span until then and leaves no work behind.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE(run.has_value());
+            h.ledger.PublishDrawRun(*run);
+            h.ledger.Fence(kBlock, 3, 0x40);
+            h.ledger.Kick(0x10);
+            UNSCOPED_INFO("an unsettled run holds its closed span like an unsettled detached draw");
+            REQUIRE((!h.ledger.Pump() && h.sink.Writes().empty()));
+            REQUIRE(h.ledger.Snapshot().oldestRecord == "draw indexed_up from 0x82303e40 awaiting 1 of 1 run draw verdicts");
+            const int before = h.wakes;
+            REQUIRE(h.ledger.CancelDrawRun(*run));
+            UNSCOPED_INFO("the cancel that frees a kicked span wakes the pump");
+            REQUIRE(h.wakes == before + 1);
+            h.draws.completed = 1;
+            REQUIRE((h.ledger.Pump() && h.draws.flushed.empty() && h.failures.empty()));
+            UNSCOPED_INFO("a cancelled run settles no more");
+            REQUIRE((!h.ledger.CancelDrawRun(*run) && !h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller)));
+            const CompletionLedger::DrawRunDraw one[] = { admittedDraw(1) };
+            REQUIRE(!h.ledger.SettleDrawRunPrefix(*run, one));
+        }
+        // A run a draw joined is no longer unused.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE((run && h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller)));
+            h.ledger.PublishDrawRun(*run);
+            UNSCOPED_INFO("a run with a joined draw cannot be cancelled and stays open");
+            REQUIRE((!h.ledger.CancelDrawRun(*run) && h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller)));
+            h.ledger.PublishDrawRun(*run);
+            REQUIRE(h.ledger.SealDrawRun(*run, 3));
+        }
+        // An event's seal fixes the run's size: the worker settles it with no
+        // call from the producer, which may have stopped for good.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            Worker     worker;
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE((run && h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller)));
+            h.ledger.PublishDrawRun(*run);
+            h.ledger.Kick(0x10);
+            const CompletionLedger::DrawRunDraw both[] = { admittedDraw(6), admittedDraw(7) };
+            UNSCOPED_INFO("the run holds its span until the worker settles the draws the kick counted");
+            REQUIRE(!h.ledger.Pump());
+            REQUIRE(h.ledger.Snapshot().oldestRecord == "draw indexed_up from 0x82303e40 awaiting 2 of 2 run draw verdicts");
+            bool settled = false;
+            worker.Run([&]
+                       {
+                           settled = h.ledger.SettleDrawRunPrefix(*run, both);
+                       });
+            REQUIRE(settled);
+            h.draws.completed = 7;
+            REQUIRE((h.ledger.Pump() && h.draws.flushed == std::vector<std::uint64_t>{ 7 } && h.failures.empty()));
+            UNSCOPED_INFO("a settled run settles once, and the producer's own seal still agrees");
+            REQUIRE((!h.ledger.SettleDrawRunPrefix(*run, both) && h.ledger.SealDrawRun(*run, 2) == false));
+        }
+        // The worker settles a run in prefixes while it is open; the hold goes with the seal.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE(run.has_value());
+            h.ledger.PublishDrawRun(*run);
+            const CompletionLedger::DrawRunDraw first[] = { admittedDraw(3) };
+            REQUIRE(h.ledger.SettleDrawRunPrefix(*run, first));
+            UNSCOPED_INFO("a fully settled open run holds nothing the debt view shows");
+            REQUIRE(h.ledger.Snapshot().oldestRecord == "awaiting CP_RB_WPTR kick");
+            REQUIRE((h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller)));
+            h.ledger.PublishDrawRun(*run);
+            REQUIRE(h.ledger.Snapshot().oldestRecord == "draw indexed_up from 0x82303e40 awaiting 1 of 2 run draw verdicts");
+            const CompletionLedger::DrawRunDraw second[] = { admittedDraw(4) };
+            REQUIRE(h.ledger.SettleDrawRunPrefix(*run, second));
+            UNSCOPED_INFO("the draws settled beyond those joined fail the session");
+            REQUIRE(h.ledger.SettleDrawRunPrefix(*run, second) == false);
+            REQUIRE((h.failures.size() == 1 && h.failures[0].detail.starts_with("draw_run_overrun")));
+        }
+        // The producer's count must agree with the draws that joined.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE(run.has_value());
+            UNSCOPED_INFO("a seal that miscounts the joined draws fails the session");
+            REQUIRE(!h.ledger.SealDrawRun(*run, 5));
+            REQUIRE((h.failures.size() == 1 && h.failures[0].detail.starts_with("draw_run_count_mismatch")));
+        }
+        // A strict refusal in a prefix fails the session at once, so a later draw cannot join.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE((run && h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller)));
+            h.ledger.PublishDrawRun(*run);
+            const CompletionLedger::DrawRunDraw refused[] = { admittedDraw(3), { 9, Hook::IndexedUp, kCaller, NativeDrawReason::NoNativeRoute, "fixture", false } };
+            REQUIRE(h.ledger.SettleDrawRunPrefix(*run, refused));
+            UNSCOPED_INFO("the refusal fails the session before the run's other draws settle");
+            REQUIRE((h.failures.size() == 1 && h.failures[0].detail.find("no_native_route") != std::string::npos));
+            REQUIRE(!h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller));
+        }
+        // A verdict under another caller is draw_abandoned, as for a detached record, and never releases the fence.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE(run.has_value());
+            h.ledger.PublishDrawRun(*run);
+            h.ledger.Fence(kBlock, 3, 0x40);
+            h.ledger.Kick(0x10);
+            const CompletionLedger::DrawRunDraw wrong[] = { admittedDraw(5, Hook::IndexedUp, kCaller + 4) };
+            REQUIRE(h.ledger.SettleDrawRunPrefix(*run, wrong));
+            h.draws.completed = 5;
+            UNSCOPED_INFO("the mismatched verdict fails the span");
+            REQUIRE((!h.ledger.Pump() && h.sink.Writes().empty() && h.failures.size() == 1 && h.failures[0].detail.find("draw_abandoned") != std::string::npos));
+            UNSCOPED_INFO("only the run's own hook and caller join it");
+            REQUIRE((!h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller + 4) && !h.ledger.ExtendDrawRun(*run, Hook::NonindexedUp, kCaller)));
+        }
+        // Only the producing thread of this ledger extends a run.
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            Harness    elsewhere(NativeDrawMode::Strict, true, reserved);
+            Worker     other;
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            REQUIRE(run.has_value());
+            h.ledger.PublishDrawRun(*run);
+            bool extended = true;
+            other.Run([&]
+                      {
+                          extended = h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller);
+                      });
+            UNSCOPED_INFO("another thread's draw is its own record, and another ledger's run is not this one's");
+            REQUIRE((!extended && !elsewhere.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller) && h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller)));
+        }
+        // BeginDraw records nothing in a failed or closed session, and neither does a run.
+        for (const bool closed : { false, true })
+        {
+            Harness h(NativeDrawMode::Strict, true, reserved);
+            if (closed)
+                h.ledger.Close();
+            else
+                h.ledger.Fail("fixture_fatal", ProgressKind::Draw, 0, true);
+            UNSCOPED_INFO((closed ? "closed" : "failed"));
+            REQUIRE(!h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller).has_value());
+        }
+        // A session failure the opening draw itself raises still records it, and no draw joins.
+        {
+            Harness h(NativeDrawMode::Strict, true, reserved);
+            Worker  other;
+            other.Run([&]
+                      {
+                          h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+                      });
+            const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+            UNSCOPED_INFO("a draw from a second thread fails the session but is recorded");
+            REQUIRE((run.has_value() && !h.ledger.ExtendDrawRun(*run, Hook::IndexedUp, kCaller) && h.failures.size() == 1 && h.failures[0].detail == "second_submit_thread"));
+        }
+    }
+}
+
+// A cancelled unused run leaves the ledger as if it never began: no record, no
+// thread ownership, no epoch work, so a suspended owner swap still opens.
+void testDrawRunCancelRestores()
+{
+    using Hook           = NativeDrawHook;
+    const auto ownerSwap = [](Harness& h)
+    {
+        h.ledger.Suspend();
+        h.ledger.BeginDeviceOwnerSwap();
+        h.ledger.Swap(kRunDestination);
+        h.ledger.Kick(0x30);
+        h.ledger.EndDeviceOwnerSwap();
+        h.ledger.Resume();
+    };
+    for (const bool reserved : { false, true })
+    {
+        for (const bool withRecord : { false, true })
+        {
+            const auto script = [&](bool run)
+            {
+                Harness h(NativeDrawMode::Strict, true, reserved);
+                if (run)
+                {
+                    const auto opened = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+                    REQUIRE(opened.has_value());
+                    h.ledger.PublishDrawRun(*opened);
+                    if (withRecord)
+                    {
+                        // A record after the run, then a kick, leave the run's own record in the middle.
+                        h.ledger.Fence(kBlock, 3, 0x40);
+                        h.ledger.Kick(0x10);
+                    }
+                    REQUIRE(h.ledger.CancelDrawRun(*opened));
+                }
+                else if (withRecord)
+                {
+                    h.ledger.Fence(kBlock, 3, 0x40);
+                    h.ledger.Kick(0x10);
+                }
+                ownerSwap(h);
+                return observe(h);
+            };
+            const auto never = script(false);
+            const auto spent = script(true);
+            UNSCOPED_INFO(std::format("reserved {} record {}\n--- never begun\n{}--- cancelled\n{}", reserved, withRecord, never, spent));
+            REQUIRE(never == spent);
+            REQUIRE(never.find("failure [none]") != std::string::npos);
+        }
+        // Another thread's first record in the span is not a second submit thread.
+        Harness h(NativeDrawMode::Strict, true, reserved);
+        Worker  producer;
+        producer.Run([&]
+                     {
+                         const auto run = h.ledger.BeginDrawRun(Hook::IndexedUp, kCaller);
+                         h.ledger.PublishDrawRun(*run);
+                         h.ledger.CancelDrawRun(*run);
+                     });
+        h.ledger.Fence(kBlock, 3, 0x40);
+        h.ledger.Fence(kBlock, 4, 0x44);
+        UNSCOPED_INFO("a cancelled run leaves no owner of its span");
+        REQUIRE(h.failures.empty());
+    }
+}
+
+// The ring epoch drops the spans: a run open or sealed but unsettled leaves them
+// as dropped individual records would, and nothing settles it afterwards.
+void testDrawRunRingEpochReset()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (const bool sealed : { false, true })
+    {
+        for (const bool reserved : { false, true })
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            const auto run = h.ledger.BeginDrawRun(hook, kCaller);
+            REQUIRE((run && h.ledger.ExtendDrawRun(*run, hook, kCaller)));
+            h.ledger.PublishDrawRun(*run);
+            if (sealed)
+                REQUIRE(h.ledger.SealDrawRun(*run, 2));
+            h.ledger.BeginRingEpoch();
+            h.ledger.RegisterWriteback(kWriteback);
+            UNSCOPED_INFO((sealed ? "sealed run" : "open run"));
+            REQUIRE((h.ledger.Snapshot().spansDropped == 1 && !h.ledger.Snapshot().pending && !h.ledger.ExtendDrawRun(*run, hook, kCaller)));
+            const int                           before = h.wakes;
+            const CompletionLedger::DrawRunDraw both[] = { admittedDraw(7), admittedDraw(8) };
+            REQUIRE((!h.ledger.SettleDrawRunPrefix(*run, both) && !h.ledger.CancelDrawRun(*run)));
+            UNSCOPED_INFO("the dropped run's settle does not wake the pump or count against the new epoch");
+            REQUIRE((h.wakes == before && h.failures.empty()));
+            // The new epoch's draws are the producer's own records.
+            h.ledger.BeginDraw(hook, kCaller);
+            h.ledger.FinishDraw(9, hook, kCaller, std::nullopt);
+            h.ledger.Fence(kBlock, 3, 0x40);
+            h.ledger.Kick(0x10);
+            h.draws.completed = 9;
+            REQUIRE((h.ledger.Pump() && h.draws.flushed == std::vector<std::uint64_t>{ 9 } && h.failures.empty()));
+        }
+    }
+}
+
+// Wakes of a run settle follow the detached finish rules: with the slot option,
+// only a kicked span with nothing pending, or a failure, can let the pump act.
+void testDrawRunWakes()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (const bool reserved : { false, true })
+    {
+        for (const bool kickFirst : { false, true })
+        {
+            Harness    h(NativeDrawMode::Strict, true, reserved);
+            Worker     worker;
+            const auto run = h.ledger.BeginDrawRun(hook, kCaller);
+            REQUIRE((run && h.ledger.ExtendDrawRun(*run, hook, kCaller)));
+            h.ledger.PublishDrawRun(*run);
+            REQUIRE(h.ledger.SealDrawRun(*run, 2));
+            if (kickFirst)
+                h.ledger.Kick(0x10);
+            const CompletionLedger::DrawRunDraw both[] = { admittedDraw(2), admittedDraw(3) };
+            const int                           woke   = wakesDuring(h, &worker, [&]
+                                                                     {
+                                             h.ledger.SettleDrawRunPrefix(*run, both);
+                                                                     });
+            UNSCOPED_INFO(std::format("reserved {} kicked first {}", reserved, kickFirst));
+            REQUIRE(woke == (reserved && !kickFirst ? 0 : 1));
+            if (!kickFirst)
+            {
+                const int kicked = wakesDuring(h, nullptr, [&]
+                                               {
+                                                   h.ledger.Kick(0x10);
+                                               });
+                REQUIRE(kicked == 1);
+            }
+            h.draws.completed = 3;
+            REQUIRE((h.ledger.Pump() && h.draws.flushed == std::vector<std::uint64_t>{ 3 }));
+        }
+    }
+}
+
+// Extending a run takes no ledger lock: the lock is held, as Pump holds it
+// while a guest write starts, and the producer still extends.
+void testDrawRunExtendWithoutLock()
+{
+    constexpr auto                           hook = NativeDrawHook::IndexedUp;
+    Harness                                  h;
+    Worker                                   producer;
+    std::optional<CompletionLedger::DrawRun> run;
+    h.ledger.Fence(kBlock, 3, 0x40);
+    h.ledger.Kick(0x10);
+    producer.Run([&]
+                 {
+                     run = h.ledger.BeginDrawRun(hook, kCaller);
+                     h.ledger.PublishDrawRun(*run);
+                 });
+    REQUIRE(run.has_value());
+    bool extended = false, finished = true;
+    int  writes     = 0;
+    h.draws.writing = [&]
+    {
+        ++writes;
+        finished = producer.RunWithin([&]
+                                      {
+                                          extended = h.ledger.ExtendDrawRun(*run, hook, kCaller);
+                                          h.ledger.PublishDrawRun(*run);
+                                      },
+                                      std::chrono::seconds(2));
+    };
+    h.draws.completed = 1;
+    REQUIRE(h.ledger.Pump());
+    h.draws.writing = nullptr;
+    UNSCOPED_INFO("the producer extends and publishes while the ledger lock is held by a pump releasing the earlier span");
+    REQUIRE((writes > 0 && finished && extended));
+}
+
+// A sealing event on another thread waits for a draw the producer counted but
+// has not published, then sees the run's final count.
+void testDrawRunPublicationBoundary()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (const bool reserved : { false, true })
+    {
+        Harness                                  h(NativeDrawMode::Strict, true, reserved);
+        Worker                                   producer;
+        std::optional<CompletionLedger::DrawRun> run;
+        producer.Run([&]
+                     {
+                         run = h.ledger.BeginDrawRun(hook, kCaller);
+                         h.ledger.PublishDrawRun(*run);
+                         h.ledger.ExtendDrawRun(*run, hook, kCaller); // counted, not yet published
+                     });
+        REQUIRE(run.has_value());
+        std::atomic<bool> sealed{ false };
+        std::thread       boundary([&]
+                                   {
+                                 h.ledger.AcquireDevice(); // another thread's event seals the run
+                                 sealed.store(true);
+                                   });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        UNSCOPED_INFO("the event waits for the producer to publish");
+        REQUIRE(!sealed.load());
+        bool joined = true;
+        producer.Run([&]
+                     {
+                         // The seal bit is already set: nothing more joins while the event waits.
+                         joined = h.ledger.ExtendDrawRun(*run, hook, kCaller);
+                     });
+        REQUIRE(!joined);
+        producer.Run([&]
+                     {
+                         h.ledger.PublishDrawRun(*run);
+                     });
+        boundary.join();
+        REQUIRE(sealed.load());
+        // The seal fixed two draws, so settling two releases the span's hold.
+        const CompletionLedger::DrawRunDraw one[] = { admittedDraw(5) }, two[] = { admittedDraw(5), admittedDraw(6) };
+        UNSCOPED_INFO("the event counted both draws, and settling fewer leaves the hold");
+        REQUIRE(h.ledger.SettleDrawRunPrefix(*run, one));
+        REQUIRE(h.ledger.Snapshot().oldestRecord == "draw indexed_up from 0x82303e40 awaiting 1 of 2 run draw verdicts");
+        REQUIRE(h.ledger.SettleDrawRunPrefix(*run, std::span(two).subspan(1)));
+        REQUIRE(h.ledger.Snapshot().oldestRecord == "awaiting CP_RB_WPTR kick");
+        // An event on the producing thread itself, between extend and publish, does not wait.
+        Harness own(NativeDrawMode::Strict, true, reserved);
+        Worker  alone;
+        bool    finished = false;
+        alone.Run([&]
+                  {
+                      const auto mine = own.ledger.BeginDrawRun(hook, kCaller);
+                      own.ledger.ExtendDrawRun(*mine, hook, kCaller);
+                      finished = true;
+                      own.ledger.Fence(kBlock, 3, 0x40);
+                  });
+        REQUIRE(finished);
+    }
+}
+
+// Draws join while another thread's event seals the run: the draws counted at
+// the seal are exactly those the producer saw accepted and published.
+void testDrawRunSealRace()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (int round = 0; round < 50; ++round)
+    {
+        Harness                                  h;
+        Worker                                   producer;
+        std::optional<CompletionLedger::DrawRun> run;
+        std::atomic<std::uint64_t>               joined{ 1 };
+        std::atomic<bool>                        started{ false };
+        producer.Run([&]
+                     {
+                         run = h.ledger.BeginDrawRun(hook, kCaller);
+                     });
+        REQUIRE(run.has_value());
+        std::thread sealer([&]
+                           {
+                               while (!started.load())
+                                   std::this_thread::yield();
+                               h.ledger.AcquireDevice();
+                           });
+        producer.Run([&]
+                     {
+                         h.ledger.PublishDrawRun(*run);
+                         started.store(true);
+                         while (h.ledger.ExtendDrawRun(*run, hook, kCaller))
+                         {
+                             joined.fetch_add(1);
+                             h.ledger.PublishDrawRun(*run);
+                         }
+                     });
+        sealer.join();
+        UNSCOPED_INFO("the ledger event sealed the run");
+        REQUIRE(!h.ledger.ExtendDrawRun(*run, hook, kCaller));
+        UNSCOPED_INFO("the producer's count matches the draws that joined");
+        REQUIRE(h.ledger.SealDrawRun(*run, joined.load()));
+    }
+}
+
+// ---- Lane wiring: the draws of a run settle through their shared record, each by its own handle.
+
+CompletionLedger::DetachedDraw runDraw(const CompletionLedger::DrawRun& run, std::uint64_t ordinal)
+{
+    return CompletionLedger::RunDrawHandle(run, ordinal);
+}
+
+// A run of `draws` draws, each published, opened on the calling thread as the lane opens one.
+std::optional<CompletionLedger::DrawRun> openPublishedRun(Harness& h, int draws, NativeDrawHook hook = NativeDrawHook::IndexedUp, std::uint32_t caller = kCaller)
+{
+    auto run = h.ledger.BeginDrawRun(hook, caller, true);
+    REQUIRE(run.has_value());
+    for (int i = 1; i < draws; ++i)
+    {
+        std::uint64_t ordinal = 0;
+        REQUIRE(h.ledger.ExtendDrawRun(*run, hook, caller, &ordinal));
+        REQUIRE(ordinal == static_cast<std::uint64_t>(i));
+        h.ledger.PublishDrawRun(*run);
+    }
+    return run;
+}
+
+std::string owedText(std::uint64_t owed, std::uint64_t joined, std::uint32_t caller = kCaller)
+{
+    return std::format("draw indexed_up from {:#010x} awaiting {} of {} run draw verdicts", caller, owed, joined);
+}
+
+// Runs `body` on a thread and says whether it returned within `limit`. A body that hangs leaves its thread
+// behind (detached), so the test reports the hang instead of waiting on it.
+bool returnsWithin(std::chrono::milliseconds limit, std::function<void()> body)
+{
+    auto        done   = std::make_shared<std::promise<void>>();
+    auto        result = done->get_future();
+    std::thread thread([done, body = std::move(body)]
+                       {
+                           body();
+                           done->set_value();
+                       });
+    if (result.wait_for(limit) == std::future_status::ready)
+    {
+        thread.join();
+        return true;
+    }
+    thread.detach();
+    return false;
+}
+
+// A ledger whose failure callback is counted, with the publish limit short enough for a test to pass it.
+struct TimeoutLedger
+{
+    FakeSink                   sink;
+    FakeDraws                  draws;
+    std::mutex                 mutex;
+    std::vector<LedgerFailure> failures;
+    CompletionLedger           ledger;
+
+    explicit TimeoutLedger(bool failing = true)
+    : ledger(LedgerConfig{ .mode   = NativeDrawMode::Strict,
+                           .sink   = &sink,
+                           .draws  = &draws,
+                           .failed = [this](const LedgerFailure& failure)
+                           {
+                               std::lock_guard lock(mutex);
+                               failures.push_back(failure);
+                           },
+                           .reservedDrawSlot      = true,
+                           .failRunPublishTimeout = failing,
+                           .runPublishLimit       = std::chrono::milliseconds(30) })
+    {
+        ledger.BeginRingEpoch();
+        ledger.RegisterWriteback(kWriteback);
+    }
+
+    // The failures that are the publish timeout.
+    std::vector<LedgerFailure> Failures()
+    {
+        std::lock_guard            lock(mutex);
+        std::vector<LedgerFailure> timeouts;
+        for (const auto& failure : failures)
+            if (failure.detail.starts_with("draw_run_publish_timeout"))
+                timeouts.push_back(failure);
+        return timeouts;
+    }
+
+    std::size_t AllFailures()
+    {
+        std::lock_guard lock(mutex);
+        return failures.size();
+    }
+};
+
+// A draw of a run fails alone: only it fails the session, a refused one by its verdict and an unwound one as
+// abandoned, whichever ordinal it holds, and the others still settle.
+void testDrawRunWiringFailureAtOrdinal()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    constexpr int  n    = 4;
+    for (const bool reserved : { false, true })
+    {
+        for (int k = 0; k < n; ++k)
+        {
+            for (const bool refused : { false, true })
+            {
+                Harness    h(NativeDrawMode::Strict, true, reserved);
+                const auto run = openPublishedRun(h, n);
+                h.ledger.Kick(0x10);
+                UNSCOPED_INFO(std::format("reserved {} ordinal {} refused {}", reserved, k, refused));
+                REQUIRE(h.ledger.Snapshot().oldestRecord == owedText(n, n));
+                for (int i = 0; i < n; ++i)
+                {
+                    if (i == k && !refused)
+                        h.ledger.AbandonDraw(runDraw(*run, i));
+                    else
+                        h.ledger.FinishDraw(runDraw(*run, i), static_cast<std::uint64_t>(i + 1), hook, kCaller, i == k ? std::optional<NativeDrawReason>(NativeDrawReason::NoNativeRoute) : std::nullopt);
+                }
+                REQUIRE(h.failures.size() == 1);
+                if (refused)
+                    REQUIRE(h.failures[0].detail.starts_with("draw indexed_up from"));
+                else
+                    REQUIRE(h.failures[0].detail == "draw_abandoned");
+                // Every draw settled, the failing one included: the run no longer holds anything.
+                REQUIRE((run->control->released && run->control->settled == n));
+            }
+        }
+        // Every draw settles with a verdict: no failure, and the run no longer holds the span.
+        Harness    h(NativeDrawMode::Strict, true, reserved);
+        const auto run = openPublishedRun(h, n);
+        h.ledger.Kick(0x10);
+        for (int i = 0; i < n; ++i)
+            h.ledger.FinishDraw(runDraw(*run, i), static_cast<std::uint64_t>(i + 1), hook, kCaller, std::nullopt);
+        REQUIRE(h.failures.empty());
+        REQUIRE(h.ledger.Snapshot().oldestRecord != owedText(n, n));
+    }
+}
+
+// A draw settled twice, or one that never joined, fails the session, whether or not the run's other draws are
+// settled: a duplicate neither counts toward the draws owed nor lets the hold go early, and a run that
+// finished still sees an extra settle.
+void testDrawRunWiringDuplicateAndOverrun()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    {
+        Harness    h;
+        const auto run = openPublishedRun(h, 2);
+        h.ledger.Kick(0x10);
+        h.ledger.FinishDraw(runDraw(*run, 0), 1, hook, kCaller, std::nullopt);
+        h.ledger.FinishDraw(runDraw(*run, 0), 2, hook, kCaller, std::nullopt);
+        REQUIRE(h.failures.size() == 1);
+        REQUIRE(h.failures[0].detail.starts_with("draw_run_overrun"));
+        UNSCOPED_INFO("the duplicate settled nothing: one draw is still owed");
+        REQUIRE((!run->control->released && run->control->settled == 1));
+    }
+    {
+        Harness    h;
+        const auto run = openPublishedRun(h, 1);
+        h.ledger.Kick(0x10);
+        h.ledger.FinishDraw(runDraw(*run, 0), 1, hook, kCaller, std::nullopt);
+        REQUIRE((h.failures.empty() && run->control->released));
+        UNSCOPED_INFO("a settle after the run released its hold is still counted against it");
+        h.ledger.FinishDraw(runDraw(*run, 0), 2, hook, kCaller, std::nullopt);
+        REQUIRE((h.failures.size() == 1 && h.failures[0].detail.starts_with("draw_run_overrun")));
+    }
+    {
+        // A draw beyond those joined, a run still open and one draw joined.
+        Harness    h;
+        const auto run = openPublishedRun(h, 1);
+        h.ledger.FinishDraw(runDraw(*run, 1), 1, hook, kCaller, std::nullopt);
+        REQUIRE((h.failures.size() == 1 && h.failures[0].detail.starts_with("draw_run_overrun")));
+        REQUIRE(run->control->settled == 0);
+    }
+}
+
+// A sealing event on another thread waits for a draw the producer counted and has not published, for each event
+// kind; it proceeds on the publish and sees the draw counted.
+void testDrawRunWiringSealWaitsForPublish()
+{
+    constexpr auto hook                          = NativeDrawHook::IndexedUp;
+    using Event                                  = std::function<void(Harness&)>;
+    const std::pair<const char*, Event> events[] = {
+        { "kick", [](Harness& h)
+          {
+              h.ledger.Kick(0x10);
+          } },
+        { "fence", [](Harness& h)
+          {
+              h.ledger.Fence(kBlock, 3, 0x40);
+          } },
+        { "draw", [](Harness& h)
+          {
+              h.ledger.BeginDraw(hook, kCaller + 4);
+          } },
+        { "begin close", [](Harness& h)
+          {
+              h.ledger.BeginClose();
+          } },
+    };
+    for (const auto& [name, event] : events)
+    {
+        Harness                                  h;
+        Worker                                   producer;
+        std::optional<CompletionLedger::DrawRun> run;
+        bool                                     extended = false;
+        producer.Run([&]
+                     {
+                         run      = h.ledger.BeginDrawRun(hook, kCaller, true);
+                         extended = h.ledger.ExtendDrawRun(*run, hook, kCaller);
+                     });
+        REQUIRE((run && extended));
+        std::atomic<bool> done{ false };
+        std::thread       sealer([&]
+                                 {
+                               event(h);
+                               done.store(true);
+                                 });
+        // Sealed means the sealer is inside the event, spinning on the draw that is counted and unpublished.
+        while (!(run->control->word.load(std::memory_order_acquire) & CompletionLedger::DrawRunControl::kSealed))
+            std::this_thread::yield();
+        UNSCOPED_INFO(name);
+        REQUIRE(!done.load());
+        producer.Run([&]
+                     {
+                         h.ledger.PublishDrawRun(*run);
+                     });
+        sealer.join();
+        REQUIRE(done.load());
+        REQUIRE((run->control->word.load() >> 2) == 2);
+    }
+}
+
+// The first draw is counted as published when BeginDrawRun returns: its caller can take the ledger lock while
+// delivering failures, so no sealing event may wait on it. A run opened without that is published by the
+// producer afterwards, and the event does wait.
+void testDrawRunWiringFirstDrawPublished()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    {
+        TimeoutLedger                            t;
+        Worker                                   producer;
+        std::optional<CompletionLedger::DrawRun> run;
+        producer.Run([&]
+                     {
+                         run = t.ledger.BeginDrawRun(hook, kCaller, true);
+                     });
+        REQUIRE(run.has_value());
+        REQUIRE(!(run->control->word.load() & CompletionLedger::DrawRunControl::kPublishing));
+        // The producer never calls the ledger again, as a producer blocked on the ledger lock would not: the
+        // events of another thread do not wait for it, and so do not time out.
+        std::thread([&]
+                    {
+                        t.ledger.Kick(0x10);
+                        t.ledger.BeginClose();
+                    })
+            .join();
+        REQUIRE(t.Failures().empty());
+    }
+    {
+        TimeoutLedger                            t;
+        Worker                                   producer;
+        std::optional<CompletionLedger::DrawRun> run;
+        producer.Run([&]
+                     {
+                         run = t.ledger.BeginDrawRun(hook, kCaller);
+                     });
+        REQUIRE((run && (run->control->word.load() & CompletionLedger::DrawRunControl::kPublishing)));
+        std::thread([&]
+                    {
+                        t.ledger.Kick(0x10);
+                    })
+            .join();
+        UNSCOPED_INFO("the unpublished first draw is waited for, and its absence is the timeout");
+        REQUIRE(t.Failures().size() == 1);
+    }
+}
+
+// With the failing option, a counted draw that is never published fails the session once the limit passes;
+// without it the event goes on, as before. The verdict is the session's one failure, whichever event sealed.
+void testDrawRunWiringPublishTimeout()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (const bool failing : { true, false })
+    {
+        TimeoutLedger                            t(failing);
+        Worker                                   producer;
+        std::optional<CompletionLedger::DrawRun> run;
+        bool                                     extended = false;
+        producer.Run([&]
+                     {
+                         run      = t.ledger.BeginDrawRun(hook, kCaller, true);
+                         extended = t.ledger.ExtendDrawRun(*run, hook, kCaller);
+                     });
+        REQUIRE(extended);
+        t.ledger.Kick(0x10);
+        producer.Run([&]
+                     {
+                         t.ledger.PublishDrawRun(*run);
+                     });
+        UNSCOPED_INFO((failing ? "failing option" : "default"));
+        const auto failures = t.Failures();
+        if (failing)
+        {
+            REQUIRE(failures.size() == 1);
+            REQUIRE(failures[0].detail.starts_with("draw_run_publish_timeout"));
+        }
+        else
+            REQUIRE(failures.empty());
+    }
+}
+
+// The timeout is delivered, once, by every event that seals, including the ones that raise no failure of their
+// own, and a failure the sealing event would raise itself does not replace or repeat it.
+void testDrawRunWiringTimeoutDelivery()
+{
+    constexpr auto hook                          = NativeDrawHook::IndexedUp;
+    using Event                                  = std::function<void(CompletionLedger&)>;
+    const std::pair<const char*, Event> events[] = {
+        { "MarkReplayThread", [](CompletionLedger& l)
+          {
+              l.MarkReplayThread();
+          } },
+        { "BeginClose", [](CompletionLedger& l)
+          {
+              l.BeginClose();
+          } },
+        { "Close", [](CompletionLedger& l)
+          {
+              l.Close();
+          } },
+        { "BeginRingEpoch", [](CompletionLedger& l)
+          {
+              l.BeginRingEpoch();
+          } },
+        { "CloseEpochWrites", [](CompletionLedger& l)
+          {
+              l.CloseEpochWrites();
+          } },
+        { "Kick", [](CompletionLedger& l)
+          {
+              l.Kick(0x10);
+          } },
+        { "Fail", [](CompletionLedger& l)
+          {
+              l.Fail("other_failure", ProgressKind::Draw, 0, true);
+          } },
+        { "Suspend", [](CompletionLedger& l)
+          {
+              l.Suspend();
+          } },
+    };
+    for (const auto& [name, event] : events)
+    {
+        TimeoutLedger                            t;
+        Worker                                   producer;
+        std::optional<CompletionLedger::DrawRun> run;
+        // Two draws counted, the second never published.
+        producer.Run([&]
+                     {
+                         run = t.ledger.BeginDrawRun(hook, kCaller, true);
+                         t.ledger.ExtendDrawRun(*run, hook, kCaller);
+                     });
+        Worker sealer;
+        sealer.Run([&]
+                   {
+                       event(t.ledger);
+                   });
+        UNSCOPED_INFO(name);
+        const auto failures = t.Failures();
+        REQUIRE(failures.size() == 1);
+        UNSCOPED_INFO("the timeout is the session's one failure: nothing replaces it or follows it");
+        REQUIRE(t.AllFailures() == 1);
+    }
+}
+
+// A failure the ledger raises for a settle is delivered after the ledger lock is released: a failure callback
+// that enters the ledger returns, whether the settle named a draw or a prefix.
+void testDrawRunWiringFailureOutsideLock()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (const bool byHandle : { true, false })
+    {
+        struct Fixture
+        {
+            FakeSink                          sink;
+            FakeDraws                         draws;
+            std::atomic<int>                  failures{ 0 };
+            std::unique_ptr<CompletionLedger> ledger;
+        };
+
+        auto fixture    = std::make_shared<Fixture>();
+        fixture->ledger = std::make_unique<CompletionLedger>(LedgerConfig{ .mode   = NativeDrawMode::Strict,
+                                                                           .sink   = &fixture->sink,
+                                                                           .draws  = &fixture->draws,
+                                                                           .failed = [raw = fixture.get()](const LedgerFailure&)
+                                                                           {
+                                                                               raw->ledger->Snapshot();
+                                                                               ++raw->failures;
+                                                                           },
+                                                                           .reservedDrawSlot = true });
+        fixture->ledger->BeginRingEpoch();
+        fixture->ledger->RegisterWriteback(kWriteback);
+        const bool returned = returnsWithin(std::chrono::seconds(5), [fixture, byHandle]
+                                            {
+                                                auto&      ledger = *fixture->ledger;
+                                                const auto run    = ledger.BeginDrawRun(hook, kCaller, true);
+                                                if (byHandle)
+                                                    ledger.FinishDraw(CompletionLedger::RunDrawHandle(*run, 1), 1, hook, kCaller, std::nullopt);
+                                                else
+                                                {
+                                                    const CompletionLedger::DrawRunDraw two[] = { admittedDraw(1), admittedDraw(2) };
+                                                    ledger.SettleDrawRunPrefix(*run, two);
+                                                }
+                                            });
+        UNSCOPED_INFO((byHandle ? "settle by handle" : "settle by prefix"));
+        REQUIRE(returned);
+        REQUIRE(fixture->failures.load() == 1);
+    }
+}
+
+// A callback that clears the hit and kicks before the run's first draw is bound: the draw becomes the thread's
+// open draw again where the run opened it, ahead of the kick, so the span it sits in waits for it.
+void testDrawRunWiringReopenKeepsOrder()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (const bool reserved : { false, true })
+    {
+        Harness    h(NativeDrawMode::Strict, true, reserved);
+        const auto run = h.ledger.BeginDrawRun(hook, kCaller, true);
+        REQUIRE(run.has_value());
+        h.ledger.Fence(kBlock, 3, 0x40);
+        h.ledger.Kick(0x10);
+        UNSCOPED_INFO((reserved ? "reserved slot" : "map slot"));
+        REQUIRE(h.ledger.ReopenDrawRun(*run));
+        UNSCOPED_INFO("the span is kicked and its draw is still owed: it does not release");
+        REQUIRE(!h.ledger.Pump());
+        REQUIRE(h.sink.Writes().empty());
+        // The thread's own finish settles that record, which is not a run's any more.
+        h.ledger.FinishDraw(1, hook, kCaller, std::nullopt);
+        h.draws.completed = 1;
+        REQUIRE(h.ledger.Pump());
+        REQUIRE(h.failures.empty());
+        REQUIRE(h.ledger.Snapshot().spansReleased == 1);
+        // No handle of the reopened run settles anything.
+        h.ledger.FinishDraw(runDraw(*run, 0), 2, hook, kCaller, std::nullopt);
+        REQUIRE(h.failures.empty());
+        // Once a draw joined the run it is not reopened; a run that is gone is not either.
+        Harness    other(NativeDrawMode::Strict, true, reserved);
+        const auto joined = openPublishedRun(other, 2);
+        REQUIRE(!other.ledger.ReopenDrawRun(*joined));
+        Harness    gone(NativeDrawMode::Strict, true, reserved);
+        const auto lost = openPublishedRun(gone, 1);
+        gone.ledger.BeginRingEpoch();
+        REQUIRE(!gone.ledger.ReopenDrawRun(*lost));
+    }
+}
+
+// N joins race one seal: the joined count is the published count, and nothing joins after the seal.
+void testDrawRunWiringJoinSealRace()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    for (int round = 0; round < 50; ++round)
+    {
+        Harness                                  h;
+        std::optional<CompletionLedger::DrawRun> run;
+        std::atomic<int>                         stage{ 0 };
+        std::uint64_t                            joins           = 0;
+        bool                                     joinedAfterSeal = false;
+        std::thread                              producer([&]
+                                                          {
+                                 run = h.ledger.BeginDrawRun(hook, kCaller, true);
+                                 stage.store(1);
+                                 while (h.ledger.ExtendDrawRun(*run, hook, kCaller))
+                                 {
+                                     h.ledger.PublishDrawRun(*run);
+                                     ++joins;
+                                 }
+                                 joinedAfterSeal = h.ledger.ExtendDrawRun(*run, hook, kCaller);
+                                                          });
+        while (stage.load() < 1)
+            std::this_thread::yield();
+        h.ledger.Kick(0x10);
+        producer.join();
+        const auto word = run->control->word.load();
+        UNSCOPED_INFO(std::format("round {} joins {}", round, joins));
+        REQUIRE((word & CompletionLedger::DrawRunControl::kSealed));
+        REQUIRE(!(word & CompletionLedger::DrawRunControl::kPublishing));
+        REQUIRE((word >> 2) == joins + 1);
+        REQUIRE(!joinedAfterSeal);
+    }
+}
+
+// Settles of draws already joined go ahead of the producer's later joins, a settle for each of two runs
+// arrives interleaved, and neither run's draws settle on the other.
+void testDrawRunWiringSettleAhead()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    {
+        Harness    h;
+        const auto run = openPublishedRun(h, 1);
+        h.ledger.FinishDraw(runDraw(*run, 0), 1, hook, kCaller, std::nullopt);
+        REQUIRE(h.ledger.ExtendDrawRun(*run, hook, kCaller));
+        h.ledger.PublishDrawRun(*run);
+        h.ledger.FinishDraw(runDraw(*run, 1), 2, hook, kCaller, std::nullopt);
+        REQUIRE(h.ledger.ExtendDrawRun(*run, hook, kCaller));
+        h.ledger.PublishDrawRun(*run);
+        h.ledger.Kick(0x10);
+        UNSCOPED_INFO("one joined draw is still owed after the kick sealed the run");
+        REQUIRE(h.ledger.Snapshot().oldestRecord == owedText(1, 3));
+        h.ledger.FinishDraw(runDraw(*run, 2), 3, hook, kCaller, std::nullopt);
+        REQUIRE(h.failures.empty());
+        REQUIRE(h.ledger.Snapshot().oldestRecord != owedText(1, 3));
+    }
+    {
+        // The hits of a run arrive in any order.
+        Harness    h;
+        const auto run = openPublishedRun(h, 3);
+        h.ledger.Kick(0x10);
+        h.ledger.FinishDraw(runDraw(*run, 2), 3, hook, kCaller, std::nullopt);
+        h.ledger.FinishDraw(runDraw(*run, 0), 1, hook, kCaller, std::nullopt);
+        REQUIRE(h.ledger.Snapshot().oldestRecord == owedText(1, 3));
+        h.ledger.FinishDraw(runDraw(*run, 1), 2, hook, kCaller, std::nullopt);
+        REQUIRE(h.failures.empty());
+        REQUIRE(h.ledger.Snapshot().oldestRecord != owedText(1, 3));
+    }
+    {
+        Harness    h;
+        const auto first  = openPublishedRun(h, 2);
+        const auto second = openPublishedRun(h, 3, hook, kCaller + 4);
+        REQUIRE((first->span != second->span || first->index != second->index));
+        h.ledger.Kick(0x10);
+        h.ledger.FinishDraw(runDraw(*second, 0), 3, hook, kCaller + 4, std::nullopt);
+        h.ledger.FinishDraw(runDraw(*first, 0), 1, hook, kCaller, std::nullopt);
+        h.ledger.FinishDraw(runDraw(*second, 1), 4, hook, kCaller + 4, std::nullopt);
+        h.ledger.FinishDraw(runDraw(*first, 1), 2, hook, kCaller, std::nullopt);
+        UNSCOPED_INFO("the first run is settled and the second still owes a draw");
+        REQUIRE(h.ledger.Snapshot().oldestRecord == owedText(1, 3, kCaller + 4));
+        h.ledger.FinishDraw(runDraw(*second, 2), 5, hook, kCaller + 4, std::nullopt);
+        REQUIRE(h.failures.empty());
+        REQUIRE(h.ledger.Snapshot().oldestRecord != owedText(1, 3, kCaller + 4));
+    }
+}
+
+// The outstanding view says how many verdicts a run owes.
+void testDrawRunWiringOwedReported()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    Harness        h;
+    const auto     run = openPublishedRun(h, 5);
+    h.ledger.Kick(0x10);
+    h.ledger.FinishDraw(runDraw(*run, 3), 1, hook, kCaller, std::nullopt);
+    UNSCOPED_INFO("a run owing four of five verdicts is not a single draw hold");
+    REQUIRE(h.ledger.Snapshot().oldestRecord == owedText(4, 5));
+    REQUIRE(h.ledger.Outstanding().blocking == "awaiting 4 of 5 run draw verdicts");
+}
+
+// A ring reset and a close with joined draws unsettled: the run's settles after it free the hit and touch
+// nothing, and the new epoch is the producer's own.
+void testDrawRunWiringResetAndClose()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    {
+        Harness    h;
+        const auto run = openPublishedRun(h, 3);
+        h.ledger.FinishDraw(runDraw(*run, 0), 1, hook, kCaller, std::nullopt);
+        h.ledger.BeginRingEpoch();
+        h.ledger.RegisterWriteback(kWriteback);
+        const int before = h.wakes;
+        h.ledger.FinishDraw(runDraw(*run, 1), 2, hook, kCaller, std::nullopt);
+        h.ledger.AbandonDraw(runDraw(*run, 2));
+        UNSCOPED_INFO("the dropped run's settles do not wake the pump or fail the new epoch");
+        REQUIRE((h.wakes == before && h.failures.empty()));
+        REQUIRE(!h.ledger.ExtendDrawRun(*run, hook, kCaller));
+        h.ledger.BeginDraw(hook, kCaller);
+        h.ledger.FinishDraw(9, hook, kCaller, std::nullopt);
+        REQUIRE(h.failures.empty());
+    }
+    {
+        Harness    h;
+        const auto run = openPublishedRun(h, 3);
+        h.ledger.BeginClose();
+        REQUIRE_NOTHROW(h.ledger.FinishDraw(runDraw(*run, 0), 1, hook, kCaller, std::nullopt));
+        REQUIRE_NOTHROW(h.ledger.AbandonDraw(runDraw(*run, 1)));
+        REQUIRE_NOTHROW(h.ledger.Close());
+        REQUIRE_NOTHROW(h.ledger.FinishDraw(runDraw(*run, 2), 3, hook, kCaller, std::nullopt));
+    }
+}
+
+// The same script as individual detached records and as runs: the same completion writes, flushes, releases and
+// failures. Variant 0 puts a callback, a fence and a swap between the draws, in two spans; variants 1 and 3 settle the
+// draws in reverse, one refused and one unwound, the refused one first in skip mode and the unwound one first in
+// strict mode; variant 2 adds a resolve with its image.
+void testDrawRunWiringEquivalence()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+
+    struct Outcome
+    {
+        std::vector<Write>         writes;
+        std::vector<std::uint64_t> flushed;
+        std::uint64_t              spansReleased = 0;
+        std::vector<std::string>   failures;
+        std::string                unowned;
+        bool                       pumped = false;
+    };
+
+    const auto play = [&](bool asRuns, int variant)
+    {
+        Harness                                     h(variant == 1 ? NativeDrawMode::Skip : NativeDrawMode::Strict);
+        std::vector<CompletionLedger::DetachedDraw> records;
+        std::vector<std::uint32_t>                  callers;
+        // The guest's callback handler clears its CPU bit, so a callback retires and the span goes on to its fence.
+        h.sink.handler   = clearCpuBit;
+        const auto draws = [&](int count, std::uint32_t caller)
+        {
+            std::optional<CompletionLedger::DrawRun> run;
+            for (int i = 0; i < count; ++i)
+            {
+                callers.push_back(caller);
+                if (!asRuns)
+                    records.push_back(*h.ledger.BeginDetachedDraw(hook, caller));
+                else if (!run)
+                {
+                    run = h.ledger.BeginDrawRun(hook, caller, true);
+                    records.push_back(runDraw(*run, 0));
+                }
+                else
+                {
+                    std::uint64_t ordinal = 0;
+                    REQUIRE(h.ledger.ExtendDrawRun(*run, hook, caller, &ordinal));
+                    h.ledger.PublishDrawRun(*run);
+                    records.push_back(runDraw(*run, ordinal));
+                }
+            }
+        };
+        std::uint64_t mark = variant == 2 ? 10 : 0;
+        if (variant == 2)
+        {
+            h.draws.image = rerevved::gpu::guest_d3d::GuestResolveImage{ 0x1E3B0000, { 255, 255, 255, 255 } };
+            h.ledger.Clear(1);
+            h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+            h.ledger.FinishResolve(2, false, false);
+        }
+        draws(3, kCaller);
+        if (variant != 1 && variant != 3)
+            h.ledger.Callback(kScratch, kCallback, 0x1234, 0, std::nullopt);
+        h.ledger.Fence(kBlock, 3, 0x40);
+        draws(2, kCaller + 4);
+        if (variant != 1 && variant != 3)
+            h.ledger.Swap(0x1000);
+        h.ledger.Kick(0x10);
+        draws(2, kCaller);
+        h.ledger.Kick(0x20);
+        // Variant 1 settles from the last draw to the first; the others in order.
+        std::vector<std::size_t> order(records.size());
+        for (std::size_t i = 0; i < order.size(); ++i)
+            order[i] = (variant == 1 || variant == 3) ? order.size() - 1 - i : i;
+        // Variant 1 (skip mode) settles the refused draw, then the unwound one, which fails; variant 3 (strict)
+        // settles the unwound draw first, which fails before the refused one is reached.
+        const std::size_t refused = variant == 1 ? 4 : 2, unwound = variant == 1 ? 2 : 4;
+        for (const auto i : order)
+        {
+            if ((variant == 1 || variant == 3) && i == unwound)
+                h.ledger.AbandonDraw(records[i]);
+            else if ((variant == 1 || variant == 3) && i == refused)
+                h.ledger.FinishDraw(records[i], ++mark, hook, callers[i], NativeDrawReason::NoNativeRoute);
+            else
+                h.ledger.FinishDraw(records[i], ++mark, hook, callers[i], std::nullopt);
+        }
+        h.draws.completed = mark;
+        Outcome out;
+        out.pumped        = h.ledger.Pump();
+        out.pumped        = h.ledger.Pump() || out.pumped;
+        out.writes        = h.sink.Writes();
+        out.flushed       = h.draws.flushed;
+        out.spansReleased = h.ledger.Snapshot().spansReleased;
+        out.unowned       = h.ledger.Snapshot().unowned;
+        for (const auto& failure : h.failures)
+            out.failures.push_back(failure.detail);
+        return out;
+    };
+    for (const int variant : { 0, 1, 2, 3 })
+    {
+        const auto individual = play(false, variant);
+        const auto runs       = play(true, variant);
+        UNSCOPED_INFO(std::format("variant {}", variant));
+        // Strict mode fails on the unwound draw; skip mode only leaves its span unowned.
+        if (variant == 3)
+            REQUIRE(!individual.failures.empty());
+        if (variant == 1)
+            REQUIRE(!individual.unowned.empty());
+        REQUIRE(runs.failures == individual.failures);
+        REQUIRE(runs.unowned == individual.unowned);
+        REQUIRE(runs.writes == individual.writes);
+        REQUIRE(runs.flushed == individual.flushed);
+        REQUIRE(runs.spansReleased == individual.spansReleased);
+        REQUIRE(runs.pumped == individual.pumped);
+    }
+}
+
+// A handle of a run that was cancelled settles nothing of the run that reused its record index.
+void testDrawRunWiringStaleHandle()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    Harness        h;
+    const auto     first = h.ledger.BeginDrawRun(hook, kCaller, true);
+    REQUIRE(first.has_value());
+    const auto stale = runDraw(*first, 0);
+    REQUIRE(h.ledger.CancelDrawRun(*first));
+    const auto second = h.ledger.BeginDrawRun(hook, kCaller, true);
+    REQUIRE(second.has_value());
+    UNSCOPED_INFO("the cancelled run's record index is the new run's");
+    REQUIRE((second->span == first->span && second->index == first->index));
+    h.ledger.Kick(0x10);
+    h.ledger.FinishDraw(stale, 1, hook, kCaller, std::nullopt);
+    h.ledger.AbandonDraw(stale);
+    UNSCOPED_INFO("the stale verdicts settled nothing and failed nothing");
+    REQUIRE((second->control->settled == 0 && !second->control->released && h.failures.empty()));
+    h.ledger.FinishDraw(runDraw(*second, 0), 1, hook, kCaller, std::nullopt);
+    REQUIRE((second->control->released && h.failures.empty()));
+}
+
+// A closed ledger still says how many verdicts each run owed.
+void testDrawRunWiringCloseKeepsOwed()
+{
+    constexpr auto hook = NativeDrawHook::IndexedUp;
+    Harness        h;
+    const auto     run = openPublishedRun(h, 3);
+    h.ledger.Kick(0x10);
+    h.ledger.FinishDraw(runDraw(*run, 1), 1, hook, kCaller, std::nullopt);
+    h.ledger.Close();
+    UNSCOPED_INFO("the shutdown snapshot keeps joined against settled");
+    REQUIRE(h.ledger.Snapshot().oldestRecord == owedText(2, 3));
+}
+
+// The failure for a lane draw the ledger could not track is delivered once, whole, and seals the open run.
+void testDrawRunWiringBookkeepingFailure()
+{
+    Harness    h;
+    const auto run = openPublishedRun(h, 2);
+    h.ledger.FailRunBookkeeping(kCaller);
+    h.ledger.FailRunBookkeeping(kCaller);
+    REQUIRE(h.failures.size() == 1);
+    REQUIRE(h.failures[0].detail == "draw_run_bookkeeping_failed: out of memory");
+    UNSCOPED_INFO("the run is sealed: no draw joins it after the failure");
+    REQUIRE(!h.ledger.ExtendDrawRun(*run, NativeDrawHook::IndexedUp, kCaller));
+}
+
+void testDrawRunWiring()
+{
+    testDrawRunWiringFailureAtOrdinal();
+    testDrawRunWiringDuplicateAndOverrun();
+    testDrawRunWiringSealWaitsForPublish();
+    testDrawRunWiringFirstDrawPublished();
+    testDrawRunWiringPublishTimeout();
+    testDrawRunWiringTimeoutDelivery();
+    testDrawRunWiringFailureOutsideLock();
+    testDrawRunWiringReopenKeepsOrder();
+    testDrawRunWiringJoinSealRace();
+    testDrawRunWiringSettleAhead();
+    testDrawRunWiringOwedReported();
+    testDrawRunWiringResetAndClose();
+    testDrawRunWiringEquivalence();
+    testDrawRunWiringStaleHandle();
+    testDrawRunWiringCloseKeepsOwed();
+    testDrawRunWiringBookkeepingFailure();
+}
+
+void testDrawRuns()
+{
+    testDrawRunLifecycle();
+    testDrawRunCancelRestores();
+    testDrawRunSealingEvents();
+    testDrawRunRingEpochReset();
+    testDrawRunWakes();
+    testDrawRunExtendWithoutLock();
+    testDrawRunPublicationBoundary();
+    testDrawRunSealRace();
+    testDrawRunEquivalence();
+    testDrawRunWiring();
+}
+
+// Outstanding reports what a close would tally and why the oldest owed work waits, and
+// changes nothing.
+void testOutstanding()
+{
+    {
+        Harness h;
+        h.sink.handler = clearCpuBit;
+        h.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+        h.ledger.FinishDraw(7, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+        h.ledger.Fence(kBlock, 0x25, 0x00C0FFE1);
+        h.ledger.Callback(kScratch, kCallback, 0x1234, 0, std::nullopt);
+        h.ledger.Kick(0x1F);
+        for (int i = 0; i < 3; ++i)
+            h.ledger.Pump();
+        const auto first  = h.ledger.Outstanding();
+        const auto second = h.ledger.Outstanding();
+        UNSCOPED_INFO("a span held on its host fence is owed with its callback, and says so");
+        REQUIRE((first.tally.spans == 1 && first.tally.callbacks == 1 && first.blocking == "awaiting host fence"));
+        UNSCOPED_INFO("reading it twice changes nothing and does not close the ledger");
+        REQUIRE((second.blocking == first.blocking && second.tally.spans == 1 && !h.ledger.Snapshot().closedFinal && h.sink.Writes().empty()));
+        h.draws.completed = 1;
+        h.ledger.Pump();
+        const auto done = h.ledger.Outstanding();
+        UNSCOPED_INFO("nothing is owed once the host fence completed and the writes ran");
+        REQUIRE((done.tally.empty() && done.blocking.empty() && readPointers(h.sink) == std::vector<std::uint32_t>{ 0x1F }));
+    }
+    {
+        Harness h;
+        h.ledger.Fence(kBlock, 0x25, 0x00C0FFE1);
+        const auto open = h.ledger.Outstanding();
+        UNSCOPED_INFO("a record without its kick waits for the guest kick");
+        REQUIRE((open.tally.spans == 1 && open.blocking == "awaiting guest kick"));
+        h.ledger.Kick(0x1F);
+        h.ledger.Pump();
+        UNSCOPED_INFO("the kick settles it");
+        REQUIRE(h.ledger.Outstanding().tally.empty());
+    }
+    {
+        Harness h;
+        h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+        const auto open = h.ledger.Outstanding();
+        UNSCOPED_INFO("a resolve whose copy hook has not run waits for the guest copy words");
+        REQUIRE((open.tally.resolves == 1 && open.blocking == "awaiting guest copy words"));
+    }
+    {
+        Harness h;
+        h.draws.debt->Begin(5);
+        h.draws.debt->End(5, true);
+        const auto held = h.ledger.Outstanding();
+        UNSCOPED_INFO("a held image is owed until its holder writes or drops it");
+        REQUIRE((held.tally.images == 1 && held.blocking == "held image"));
+        UNSCOPED_INFO("held images alone are owed to no guest work, so they are flagged as the only thing owed");
+        REQUIRE((held.imagesOnly && held.tally.guestWorkEmpty() && !held.tally.empty()));
+        h.draws.debt->Retire(5);
+        UNSCOPED_INFO("the release settles it");
+        const auto settled = h.ledger.Outstanding();
+        REQUIRE((settled.tally.empty() && !settled.imagesOnly));
+    }
+    {
+        // Held images beside unfinished guest work stay blocking: they are not the only thing owed.
+        Harness h;
+        h.draws.debt->Begin(5);
+        h.draws.debt->End(5, true);
+        h.ledger.Resolve(kFrontbufferResolveCall, 0x1E3B0000);
+        const auto mixed = h.ledger.Outstanding();
+        UNSCOPED_INFO("an image held beside an unfinished resolve is not images only");
+        REQUIRE((mixed.tally.images == 1 && mixed.tally.resolves == 1 && !mixed.imagesOnly && !mixed.tally.guestWorkEmpty()));
+    }
+    {
+        // A bookkeeping failure leaves the image counted; the ledger cannot tell it from a hold.
+        Harness h;
+        h.ledger.Fail("fixture_failure", ProgressKind::Draw, 0, true);
+        h.draws.debt->Begin(5);
+        h.draws.debt->End(5, true);
+        UNSCOPED_INFO("a failed ledger is never images only");
+        REQUIRE_FALSE(h.ledger.Outstanding().imagesOnly);
+    }
+    {
+        // A span deferred before it holds any record still waits for its worker submit. The
+        // close tally does not count it; the exit receipt does.
+        Harness h;
+        h.ledger.Defer(kSideBuffer, 0x20);
+        const auto deferred = h.ledger.Outstanding();
+        UNSCOPED_INFO("an empty deferred span is owed and says what it waits for");
+        REQUIRE((deferred.tally.spans == 1 && deferred.blocking == "awaiting worker submit"));
+        h.ledger.Close();
+        UNSCOPED_INFO("the final close tally has never counted such a span");
+        REQUIRE(h.ledger.Snapshot().finalAbandoned.spans == 0);
+    }
+    {
+        Harness h;
+        h.ledger.Fail("fixture_failure", ProgressKind::Draw, 0, true);
+        const auto failed = h.ledger.Outstanding();
+        UNSCOPED_INFO("a failed ledger with nothing left to count still names its failure");
+        REQUIRE((failed.tally.empty() && failed.blocking.find("fixture_failure") != std::string::npos));
+    }
+    {
+        Harness h;
+        Worker  worker;
+        h.sink.handler = clearCpuBit;
+        h.ledger.Fence(kBlock, 3, 0x40);
+        h.ledger.Kick(0x10);
+        h.ledger.Callback(kScratch, kWorkerKick, 0x5000, 0x04000006, kFirstPassPredicate);
+        h.ledger.Callback(kScratch, kWorkerKick, 0x5000, 0x04000007, std::nullopt, kSideBuffer);
+        h.ledger.Fence(kBlock, 9, 0x80, kEndFence);
+        h.ledger.Defer(kCoher, 0x10);
+        h.ledger.Defer(kSideBuffer, 0x20);
+        h.ledger.Defer(kEndFence, 0x8);
+        h.ledger.Fence(kBlock, 11, 0xC0);
+        h.ledger.Kick(0x30);
+        for (int i = 0; i < 4; ++i)
+            h.ledger.Pump();
+        const auto waiting = h.ledger.Outstanding();
+        UNSCOPED_INFO("a bracket without its worker submits waits for them and fabricates nothing");
+        REQUIRE((waiting.tally.spans != 0 && waiting.blocking == "awaiting worker submit" && h.sink.interrupts.empty()));
+        worker.Submit(h.ledger, kCoher, 0x10, 0x10);
+        worker.Submit(h.ledger, kSideBuffer, 0x20, 0x18);
+        worker.Submit(h.ledger, kEndFence, 0x8, 0x20);
+        for (int i = 0; i < 8; ++i)
+            h.ledger.Pump();
+        const auto settled = h.ledger.Outstanding();
+        UNSCOPED_INFO("the worker retirement settles every owed span in order");
+        REQUIRE((settled.tally.empty() && h.failures.empty() && readPointers(h.sink).front() == 0x10));
+    }
+}
+
+void testTryOutstanding()
+{
+    Harness h;
+    h.sink.handler = clearCpuBit;
+    h.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+    h.ledger.FinishDraw(7, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    h.ledger.Fence(kBlock, 0x25, 0x00C0FFE1);
+    h.ledger.Kick(0x1F);
+    for (int i = 0; i < 3; ++i)
+        h.ledger.Pump();
+
+    const auto free = h.ledger.TryOutstanding();
+    UNSCOPED_INFO("a free ledger answers the same as Outstanding");
+    REQUIRE((free.has_value() && free->blocking == h.ledger.Outstanding().blocking && free->tally.spans == 1));
+
+    h.draws.holdCompleted = true;
+    std::thread holder([&]
+                       {
+                           (void)h.ledger.Outstanding();
+                       });
+    while (!h.draws.inCompleted.load())
+        std::this_thread::yield();
+    const auto started    = std::chrono::steady_clock::now();
+    const auto busy       = h.ledger.TryOutstanding();
+    const auto elapsed    = std::chrono::steady_clock::now() - started;
+    h.draws.holdCompleted = false;
+    holder.join();
+    UNSCOPED_INFO("a ledger whose mutex another thread holds reports busy at once");
+    REQUIRE((!busy.has_value() && elapsed < std::chrono::milliseconds(20)));
+}
+
 TEST_CASE("completion_ledger", "[ctest][completion-ledger][timeout-60]")
 {
+    testOutstanding();
+    testTryOutstanding();
     testGuestImageOrder();
     testHeldGuestImages();
+    testImageDebt();
     testGuestImageRuns();
     testCloseDuringImage();
     testResolveCopyGuard();
     testUnsupportedClear();
     testCensusMode();
+    testWakeHook();
     testHeldHostFence();
+#if REREVVED_DEVELOPER
+    testFenceSpanCounters();
+    testFenceSpanWithoutDraws();
+#endif
     testNoDrawSpanReleasesAtKick();
     testUnownedSpan();
     testStrictDrawFailure();
@@ -2482,6 +5965,9 @@ TEST_CASE("completion_ledger", "[ctest][completion-ledger][timeout-60]")
     testFailures();
     testRingEpochReset();
     testDropDiscardsImages();
+    testEpochCloseAccounting();
+    testEpochCloseGuards();
+    testFinalCloseAccounting();
     testMidEpochFlush();
     testFailureBoundary();
     testCoherBarrier();
@@ -2503,4 +5989,484 @@ TEST_CASE("completion_ledger", "[ctest][completion-ledger][timeout-60]")
     testDeviceOwnerSwap();
     testDeviceOwnerSwapFailures();
     testDeviceHandoff();
+    testReservedDrawSlot();
+    testBeginDetachedDraw();
+    testReopenDraw();
+}
+
+TEST_CASE("completion_ledger_detached_wake", "[ctest][completion-ledger][timeout-60]")
+{
+    testReservedDetachedWake();
+}
+
+// A begin that finds the lock held by Pump is counted under Pump and still takes the ordinary lock.
+TEST_CASE("completion_ledger_begin_contention", "[ctest][completion-ledger][timeout-60]")
+{
+    Harness h(NativeDrawMode::Strict, true, false, true);
+    h.ledger.Fence(kBlock, 3, 0x40);
+    h.ledger.Kick(0x10);
+    std::latch entered(1), release(1);
+    bool       parked = false;
+    h.draws.writing   = [&]
+    {
+        if (parked)
+            return;
+        parked = true;
+        entered.count_down();
+        release.wait();
+    };
+    std::optional<CompletionLedger::DetachedDraw> draw;
+    std::thread                                   holder([&]
+                                                         {
+                           h.ledger.Pump();
+                                                         });
+    entered.wait();
+    std::thread recorder([&]
+                         {
+                             draw = h.ledger.BeginDetachedDraw(NativeDrawHook::IndexedUp, kCaller);
+                         });
+    // The begin counts itself before it blocks, so this waits for the failed try_lock.
+    while (h.ledger.BeginContended() == 0)
+        std::this_thread::yield();
+    release.count_down();
+    holder.join();
+    recorder.join();
+    h.draws.writing = nullptr;
+    REQUIRE(draw.has_value());
+    h.ledger.FinishDraw(*draw, 1, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    const auto s = h.ledger.Snapshot();
+    REQUIRE(s.beginContended == 1);
+    REQUIRE(s.beginContendedBySite[static_cast<std::size_t>(LedgerSite::Pump)] == 1);
+    REQUIRE(h.failures.empty());
+}
+
+// A kicked span with a settled draw, flushed on the first pass; the fixture host has not completed it.
+void idleWaitSetup(Harness& h, std::uint32_t fence = 3, std::uint64_t sequence = 1)
+{
+    h.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+    const auto draw = h.ledger.DetachDraw();
+    REQUIRE(draw.has_value());
+    h.ledger.FinishDraw(*draw, sequence, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    h.ledger.Fence(kBlock, fence, 0x40 + fence);
+    h.ledger.Kick(0x10);
+}
+
+std::uint64_t pumpSkips(Harness& h)
+{
+    return h.ledger.Snapshot().pumpPassesSkipped;
+}
+
+// A pass that ended on the host wait is skipped while the host is short of its target, and runs,
+// releasing the span, once it is reached.
+TEST_CASE("completion_ledger_pump_idle_skip", "[ctest][completion-ledger][timeout-60]")
+{
+    Harness h(NativeDrawMode::Strict, true, false, false, true);
+    idleWaitSetup(h);
+    REQUIRE_FALSE(h.ledger.Pump());
+    REQUIRE(pumpSkips(h) == 0);
+    REQUIRE_FALSE(h.ledger.Pump());
+    REQUIRE_FALSE(h.ledger.Pump());
+    REQUIRE(pumpSkips(h) == 2);
+    REQUIRE(h.draws.flushed.size() == 1);
+    REQUIRE(h.sink.Writes().empty());
+    // Draw begins and settles, and readers, do not end the wait.
+    h.ledger.BeginDraw(NativeDrawHook::IndexedUp, kCaller);
+    const auto open = h.ledger.DetachDraw();
+    REQUIRE(open.has_value());
+    h.ledger.FinishDraw(*open, 2, NativeDrawHook::IndexedUp, kCaller, std::nullopt);
+    h.ledger.Outstanding();
+    h.ledger.TrySnapshot();
+    h.ledger.Failure();
+    REQUIRE_FALSE(h.ledger.Pump());
+    REQUIRE(pumpSkips(h) == 3);
+    h.draws.completed = 1;
+    REQUIRE(h.ledger.Pump());
+    REQUIRE(pumpSkips(h) == 3);
+    REQUIRE_FALSE(h.sink.Writes().empty());
+    REQUIRE(h.failures.empty());
+}
+
+// Each entry that could change what the waiting pass saw bumps the idle record from its own site
+// (IdleTagBumps counts only those, not the bumps of fail(), unown() and drop()) and makes the
+// next Pump take the lock.
+TEST_CASE("completion_ledger_pump_idle_skip_invalidated", "[ctest][completion-ledger][timeout-60]")
+{
+    struct Context
+    {
+        std::optional<CompletionLedger::DrawRun> run;
+    };
+
+    using Step = std::function<void(Harness&, Context&)>;
+
+    struct Case
+    {
+        const char* name;
+        Step        prepare; // before the idle record is made
+        Step        run;     // the entry under test
+    };
+
+    const Step none = [](Harness&, Context&)
+    {
+    };
+    const auto drawRun = [](Harness& h, Context& c)
+    {
+        c.run = h.ledger.BeginDrawRun(NativeDrawHook::IndexedUp, kCaller);
+        REQUIRE(c.run.has_value());
+    };
+    const std::vector<Case> cases{
+        { "InvalidateState", none, [](Harness& h, Context&)
+          {
+              h.ledger.InvalidateState(0x8269BCA8);
+          } },
+        { "Fence", none, [](Harness& h, Context&)
+          {
+              h.ledger.Fence(kBlock, 4, 0x44);
+          } },
+        { "Callback", none, [](Harness& h, Context&)
+          {
+              h.ledger.Callback(kScratch, kCallback, 0x1234, 0, std::nullopt);
+          } },
+        { "ScratchWrite", none, [](Harness& h, Context&)
+          {
+              h.ledger.ScratchWrite(kScratch + 4, 1, 0x10);
+          } },
+        { "GpuTimestamp", none, [](Harness& h, Context&)
+          {
+              h.ledger.GpuTimestamp(kScratch + 8, kBlock);
+          } },
+        { "GpuWait", none, [](Harness& h, Context&)
+          {
+              h.ledger.GpuWait(kScratch + 8, 1, 0x10);
+          } },
+        { "Resolve", none, [](Harness& h, Context&)
+          {
+              h.ledger.Resolve(0x82511000, 0x1E000000);
+          } },
+        { "FinishResolve", [](Harness& h, Context&)
+          {
+              h.ledger.Resolve(0x82511000, 0x1E000000);
+          },
+          [](Harness& h, Context&)
+          {
+              h.ledger.FinishResolve(0, false, false, "resolve_form_unsupported");
+          } },
+        { "Clear", none, [](Harness& h, Context&)
+          {
+              h.ledger.Clear(7);
+          } },
+        { "Unmodeled", none, [](Harness& h, Context&)
+          {
+              h.ledger.Unmodeled(0x10);
+          } },
+        { "Barrier", none, [](Harness& h, Context&)
+          {
+              h.ledger.Barrier(0x10);
+          } },
+        { "Swap", none, [](Harness& h, Context&)
+          {
+              h.ledger.Swap(0x1000);
+          } },
+        { "Kick", none, [](Harness& h, Context&)
+          {
+              h.ledger.Kick(0x30);
+          } },
+        { "TiledProgress", none, [](Harness& h, Context&)
+          {
+              h.ledger.TiledProgress(ProgressKind::Callback, 0x10);
+          } },
+        { "TiledSegment", none, [](Harness& h, Context&)
+          {
+              h.ledger.TiledSegment(0x1000, 4);
+          } },
+        { "BeginTiledList", none, [](Harness& h, Context&)
+          {
+              h.ledger.BeginTiledList();
+          } },
+        { "Defer", none, [](Harness& h, Context&)
+          {
+              h.ledger.Defer(0x1000, 4);
+          } },
+        { "MarkReplayThread", none, [](Harness& h, Context&)
+          {
+              h.ledger.MarkReplayThread();
+          } },
+        { "Suspend", none, [](Harness& h, Context&)
+          {
+              h.ledger.Suspend();
+          } },
+        { "Resume", none, [](Harness& h, Context&)
+          {
+              h.ledger.Resume();
+          } },
+        { "AcquireDevice", none, [](Harness& h, Context&)
+          {
+              h.ledger.AcquireDevice();
+          } },
+        { "ReleaseDevice", none, [](Harness& h, Context&)
+          {
+              h.ledger.ReleaseDevice();
+          } },
+        { "BeginDeviceOwnerSwap", none, [](Harness& h, Context&)
+          {
+              h.ledger.BeginDeviceOwnerSwap();
+          } },
+        { "EndDeviceOwnerSwap", none, [](Harness& h, Context&)
+          {
+              h.ledger.EndDeviceOwnerSwap();
+          } },
+        { "ReplaySubmit", none, [](Harness& h, Context&)
+          {
+              h.ledger.ReplaySubmit(0x1000, 4, 0x2);
+          } },
+        { "DirectSubmit", none, [](Harness& h, Context&)
+          {
+              h.ledger.DirectSubmit(0x1000, 4);
+          } },
+        // A direct submit is pending, so the seal takes it and opens a new span.
+        { "SilentSubmit", [](Harness& h, Context&)
+          {
+              h.ledger.Fence(kBlock, 7, 0x70, kEndFence);
+              h.ledger.DirectSubmit(kEndFence, 0x20);
+          },
+          [](Harness& h, Context&)
+          {
+              h.ledger.SilentSubmit();
+          } },
+        { "RequestFence", none, [](Harness& h, Context&)
+          {
+              h.ledger.RequestFence(3, kBlock);
+          } },
+        { "Fail", none, [](Harness& h, Context&)
+          {
+              h.ledger.Fail("fixture_failure", ProgressKind::Draw, 0);
+          } },
+        { "RegisterWriteback", none, [](Harness& h, Context&)
+          {
+              h.ledger.RegisterWriteback(kWriteback);
+          } },
+        { "CloseEpochWrites", none, [](Harness& h, Context&)
+          {
+              h.ledger.CloseEpochWrites();
+          } },
+        { "BeginRingEpoch", none, [](Harness& h, Context&)
+          {
+              h.ledger.BeginRingEpoch();
+          } },
+        { "BeginClose", none, [](Harness& h, Context&)
+          {
+              h.ledger.BeginClose();
+          } },
+        { "Close", none, [](Harness& h, Context&)
+          {
+              h.ledger.Close();
+          } },
+        { "BeginDrawRun", none, [](Harness& h, Context& c)
+          {
+              c.run = h.ledger.BeginDrawRun(NativeDrawHook::IndexedUp, kCaller);
+          } },
+        { "SealDrawRun", drawRun, [](Harness& h, Context& c)
+          {
+              h.ledger.SealDrawRun(*c.run, 1);
+          } },
+        { "SettleDrawRunPrefix", [&](Harness& h, Context& c)
+          {
+              drawRun(h, c);
+              h.ledger.SealDrawRun(*c.run, 1);
+          },
+          [](Harness& h, Context& c)
+          {
+              const CompletionLedger::DrawRunDraw draws[]{ { 1, NativeDrawHook::IndexedUp, kCaller, std::nullopt, {}, false } };
+              h.ledger.SettleDrawRunPrefix(*c.run, draws);
+          } },
+        { "CancelDrawRun", drawRun, [](Harness& h, Context& c)
+          {
+              h.ledger.CancelDrawRun(*c.run);
+          } },
+    };
+    for (const auto& entry : cases)
+    {
+        Harness h(NativeDrawMode::Strict, true, false, false, true);
+        Context context;
+        idleWaitSetup(h);
+        entry.prepare(h, context);
+        h.ledger.Pump();
+        h.ledger.Pump();
+        UNSCOPED_INFO(std::format("{}: the idle record was made before the entry", entry.name));
+        REQUIRE(pumpSkips(h) == 1);
+        const auto bumps = h.ledger.IdleTagBumps();
+        entry.run(h, context);
+        UNSCOPED_INFO(std::format("{}: the entry bumps the idle record from its own site", entry.name));
+        REQUIRE(h.ledger.IdleTagBumps() > bumps);
+        h.ledger.Pump();
+        UNSCOPED_INFO(std::format("{}: the next Pump took the lock", entry.name));
+        REQUIRE(pumpSkips(h) == 1);
+    }
+}
+
+// The draw begin, reopen and settle entries do not end the wait and do not change what the pass that
+// finally runs releases.
+TEST_CASE("completion_ledger_pump_idle_skip_exempt", "[ctest][completion-ledger][timeout-60]")
+{
+    using Hook = NativeDrawHook;
+    using Step = std::function<void(Harness&)>;
+
+    struct Case
+    {
+        const char* name;
+        Step        entries;
+        // Pump calls that skip after the entries: an abandon unowns its record, and unown()
+        // bumps the idle record unconditionally, so the next Pump takes the lock.
+        std::uint64_t skipsAfter;
+    };
+
+    const std::vector<Case> cases{
+        { "BeginDetachedDraw then AbandonDraw", [](Harness& h)
+          {
+              const auto draw = h.ledger.BeginDetachedDraw(Hook::IndexedUp, kCaller);
+              REQUIRE(draw.has_value());
+              h.ledger.AbandonDraw(*draw);
+          },
+          1 },
+        { "BeginDetachedDraw then FinishDraw", [](Harness& h)
+          {
+              const auto draw = h.ledger.BeginDetachedDraw(Hook::IndexedUp, kCaller);
+              REQUIRE(draw.has_value());
+              h.ledger.FinishDraw(*draw, 2, Hook::IndexedUp, kCaller, std::nullopt);
+          },
+          2 },
+        { "BeginDetachedDraw, ReopenDraw, FinishDraw", [](Harness& h)
+          {
+              const auto draw = h.ledger.BeginDetachedDraw(Hook::IndexedUp, kCaller);
+              REQUIRE(draw.has_value());
+              h.ledger.ReopenDraw(*draw);
+              h.ledger.FinishDraw(2, Hook::IndexedUp, kCaller, std::nullopt);
+          },
+          2 },
+        { "BeginDraw, DetachDraw, FinishDraw", [](Harness& h)
+          {
+              h.ledger.BeginDraw(Hook::IndexedUp, kCaller);
+              const auto draw = h.ledger.DetachDraw();
+              REQUIRE(draw.has_value());
+              h.ledger.FinishDraw(*draw, 2, Hook::IndexedUp, kCaller, std::nullopt);
+          },
+          2 },
+    };
+    for (const auto& entry : cases)
+    {
+        std::string transcripts[2];
+        for (const bool skip : { false, true })
+        {
+            Harness h(NativeDrawMode::Strict, true, false, false, skip);
+            idleWaitSetup(h);
+            h.ledger.Pump();
+            h.ledger.Pump();
+            const auto bumps = h.ledger.IdleTagBumps();
+            entry.entries(h);
+            UNSCOPED_INFO(std::format("{}: no bump from the draw entries", entry.name));
+            REQUIRE(h.ledger.IdleTagBumps() == bumps);
+            h.ledger.Pump();
+            if (skip)
+            {
+                UNSCOPED_INFO(std::format("{}: the skip count after the entries", entry.name));
+                REQUIRE(pumpSkips(h) == entry.skipsAfter);
+            }
+            transcripts[skip] = observe(h);
+        }
+        UNSCOPED_INFO(entry.name);
+        REQUIRE(transcripts[0] == transcripts[1]);
+    }
+}
+
+// The skip changes no write, flush or failure.
+TEST_CASE("completion_ledger_pump_idle_skip_transcript", "[ctest][completion-ledger][timeout-60]")
+{
+    for (const auto mode : { NativeDrawMode::Strict, NativeDrawMode::Skip, NativeDrawMode::Census })
+    {
+        const auto run = [&](bool skip)
+        {
+            Harness h(mode, true, false, false, skip);
+            idleWaitSetup(h);
+            for (int i = 0; i < 3; ++i)
+                h.ledger.Pump();
+            h.draws.completed = 1;
+            h.ledger.Pump();
+            idleWaitSetup(h, 4, 2);
+            for (int i = 0; i < 3; ++i)
+                h.ledger.Pump();
+            const auto skipped = h.ledger.Snapshot().pumpPassesSkipped;
+            // Census mode never skips: its pass end drains census forms.
+            const bool expectSkips = skip && mode != NativeDrawMode::Census;
+            REQUIRE((expectSkips ? skipped > 0 : skipped == 0));
+            return observe(h);
+        };
+        REQUIRE(run(false) == run(true));
+    }
+}
+
+// A skipped poll parked inside the source keeps ledger-side polls out: an epoch settlement waits
+// for it and reads the current count, not the old one a lost source try-lock would give.
+TEST_CASE("completion_ledger_pump_idle_skip_poll_gate", "[ctest][completion-ledger][timeout-60]")
+{
+    Harness h(NativeDrawMode::Strict, true, false, false, true);
+    idleWaitSetup(h);
+    h.ledger.Pump();
+    h.ledger.Pump();
+    REQUIRE(pumpSkips(h) == 1);
+    h.draws.modelSourceLock = true;
+    h.draws.staleValue      = 0;
+    h.draws.parkedReturn    = 0;
+    h.draws.completed       = 1;
+    h.draws.holdCompleted   = true;
+    std::thread poll([&]
+                     {
+                         h.ledger.Pump();
+                     });
+    while (!h.draws.inCompleted.load())
+        std::this_thread::yield();
+    std::thread close([&]
+                      {
+                          h.ledger.CloseEpochWrites();
+                      });
+    // Released only once the settlement's poll is queued behind the parked one on the gate.
+    while (h.ledger.PollGateWaits() == 0)
+        std::this_thread::yield();
+    h.draws.holdCompleted = false;
+    poll.join();
+    close.join();
+    h.draws.modelSourceLock = false;
+    UNSCOPED_INFO("the settlement saw the host reach the target and wrote the span's RPTR");
+    REQUIRE(std::ranges::any_of(h.sink.Writes(),
+                                [](const auto& write)
+                                {
+                                    return write.first == kWriteback;
+                                }));
+    REQUIRE(pumpSkips(h) == 2);
+    REQUIRE(h.failures.empty());
+}
+
+// TryOutstanding never waits for a poll in progress: it reports busy, as for a held ledger mutex.
+TEST_CASE("completion_ledger_pump_idle_skip_try_outstanding_busy", "[ctest][completion-ledger][timeout-60]")
+{
+    Harness h(NativeDrawMode::Strict, true, false, false, true);
+    idleWaitSetup(h);
+    h.ledger.Pump();
+    h.ledger.Pump();
+    h.draws.parkedReturn  = 0;
+    h.draws.holdCompleted = true;
+    std::thread poll([&]
+                     {
+                         h.ledger.Pump();
+                     });
+    while (!h.draws.inCompleted.load())
+        std::this_thread::yield();
+    REQUIRE_FALSE(h.ledger.TryOutstanding().has_value());
+    REQUIRE(h.ledger.TrySnapshot().has_value());
+    h.draws.holdCompleted = false;
+    poll.join();
+    REQUIRE(h.ledger.TryOutstanding().has_value());
+}
+
+TEST_CASE("completion_ledger_draw_runs", "[ctest][completion-ledger][timeout-60]")
+{
+    testDrawRuns();
 }

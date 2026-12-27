@@ -1,5 +1,6 @@
 #include "rules_fixtures.hpp"
 #include "building_effect_rules_registry.h"
+#include "civilization_bonus_rules.h"
 #include "nation_select_text_registry.h"
 #include "rules_bundle.h"
 #include "terrain_yield_rules_registry.h"
@@ -145,8 +146,14 @@ void reset()
     wonder_effect_rules::ResetForTests();
     city_founding_unit::ResetForTests();
     naval_city_attack::ResetForTests();
+    shore_ship_attack::ResetForTests();
+    unit_stealth::ResetForTests();
     naval_air_rank::ResetForTests();
     naval_air_upgrade::ResetForTests();
+    unit_body_names::ResetForTests();
+    crossbow_archer_unit::ResetForTests();
+    building_veteran::ResetForTests();
+    civilization_bonus::ResetForTests();
 }
 
 template <typename Info, typename Count, typename Get>
@@ -194,14 +201,39 @@ std::string snapshot()
     const bool navalEnabled = naval_city_attack::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&navalCount), sizeof(navalCount));
     bytes.append(reinterpret_cast<const char*>(&navalEnabled), sizeof(navalEnabled));
+    const auto shoreCount = shore_ship_attack::RuleCount();
+    const auto shoreMask  = shore_ship_attack::EffectiveUnitMask();
+    bytes.append(reinterpret_cast<const char*>(&shoreCount), sizeof(shoreCount));
+    bytes.append(reinterpret_cast<const char*>(&shoreMask), sizeof(shoreMask));
+    const auto stealthCount     = unit_stealth::RuleCount();
+    const auto stealthUnits     = unit_stealth::EffectiveUnitMask();
+    const auto stealthDetectors = unit_stealth::EffectiveDetectorMask();
+    bytes.append(reinterpret_cast<const char*>(&stealthCount), sizeof(stealthCount));
+    bytes.append(reinterpret_cast<const char*>(&stealthUnits), sizeof(stealthUnits));
+    bytes.append(reinterpret_cast<const char*>(&stealthDetectors), sizeof(stealthDetectors));
+    for (int32_t type = 0; type < 32; ++type)
+    {
+        const auto movement = unit_stealth::MovementBonus(type);
+        bytes.append(reinterpret_cast<const char*>(&movement), sizeof(movement));
+    }
     const auto rankCount   = naval_air_rank::RuleCount();
-    const bool rankEnabled = naval_air_rank::IsEnabled();
+    const auto rankClasses = naval_air_rank::EnabledClasses();
     bytes.append(reinterpret_cast<const char*>(&rankCount), sizeof(rankCount));
-    bytes.append(reinterpret_cast<const char*>(&rankEnabled), sizeof(rankEnabled));
+    bytes.append(reinterpret_cast<const char*>(&rankClasses), sizeof(rankClasses));
     const auto upgradeCount   = naval_air_upgrade::RuleCount();
     const bool upgradeEnabled = naval_air_upgrade::IsEnabled();
     bytes.append(reinterpret_cast<const char*>(&upgradeCount), sizeof(upgradeCount));
     bytes.append(reinterpret_cast<const char*>(&upgradeEnabled), sizeof(upgradeEnabled));
+    const auto bodyCount = unit_body_names::RuleCount();
+    bytes.append(reinterpret_cast<const char*>(&bodyCount), sizeof(bodyCount));
+    const auto crossbowCount = crossbow_archer_unit::RuleCount();
+    bytes.append(reinterpret_cast<const char*>(&crossbowCount), sizeof(crossbowCount));
+    const auto veteranCount = building_veteran::RuleCount();
+    const auto veteranMasks = building_veteran::EffectiveMasks();
+    bytes.append(reinterpret_cast<const char*>(&veteranCount), sizeof(veteranCount));
+    bytes.append(reinterpret_cast<const char*>(&veteranMasks), sizeof(veteranMasks));
+    const auto bonusCount = civilization_bonus::RuleCount();
+    bytes.append(reinterpret_cast<const char*>(&bonusCount), sizeof(bonusCount));
     return bytes;
 }
 

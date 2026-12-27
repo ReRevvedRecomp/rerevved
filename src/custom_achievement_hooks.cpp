@@ -3,6 +3,7 @@
 #include "ai_civilizations.h"
 #include "ai_economy_settings.h"
 #include "custom_achievement_combat_hooks.h"
+#include "custom_civilization_definition.h"
 #include "gameplay_fixes.h"
 #include "map_packs.h"
 #include "occ_settings.h"
@@ -35,10 +36,12 @@ namespace achievements = rerevved::custom_achievements;
 namespace ai_civs      = rerevved::ai_civilizations;
 namespace combat       = rerevved::custom_achievement_combat;
 
-constexpr uint32_t kDifficulty = 0x82FFE7C8;
-constexpr uint32_t kNetwork    = 0x8314F10B; // rerevved::ai_civilizations::kNetworkGameByte
-constexpr uint32_t kYear       = 0x8312B8E0; // Current signed calendar year, negative for BC.
-constexpr uint32_t kScenario   = 0x8312B8D4; // Scenario id, -1 in an ordinary game.
+constexpr uint32_t kDifficulty    = 0x82FFE7C8;
+constexpr uint32_t kNetwork       = 0x8314F10B; // rerevved::ai_civilizations::kNetworkGameByte
+constexpr uint32_t kYear          = 0x8312B8E0; // Current signed calendar year, negative for BC.
+constexpr uint32_t kScenario      = 0x8312B8D4; // Scenario id, -1 in an ordinary game.
+constexpr uint32_t kCivilizations = 0x830ECD28;
+constexpr uint32_t kHumanMask     = 0x8312E608;
 
 bool readBytes(uint32_t address, uint32_t size, uint8_t* out) noexcept
 {
@@ -70,8 +73,7 @@ bool readWord(uint32_t address, uint32_t& value) noexcept
     return true;
 }
 
-// Calls a guest function on a copy of the caller's context, as the hooked bl
-// would. Mirrors callGuest in ai_civilizations_hooks.cpp.
+// Calls a guest function on a copy of the caller's context, as the hooked bl would.
 uint32_t callGuest(PPCContext& caller, uint8_t* base, PPCFunc* function, uint32_t r3)
 {
     PPCContext call = caller;
@@ -83,14 +85,12 @@ uint32_t callGuest(PPCContext& caller, uint8_t* base, PPCFunc* function, uint32_
     return call.r3.u32;
 }
 
-// Local player through the native accessor, or -1 when there is no session.
 int32_t localPlayer(PPCContext& ctx, uint8_t* base)
 {
     uint32_t session = 0;
     return readWord(ai_civs::kSessionGlobal, session) && session != 0 ? static_cast<int32_t>(callGuest(ctx, base, __imp__sub_82D8A3A0, session)) : -1;
 }
 
-// The map pack scenario of the running game, or null in an ordinary game.
 const rerevved::map_packs::ScenarioOwner* currentScenario() noexcept
 {
     uint32_t word = 0;
@@ -99,9 +99,8 @@ const rerevved::map_packs::ScenarioOwner* currentScenario() noexcept
                : nullptr;
 }
 
-// The four combat-defeat calls of the kill function sub_82D02390, identified
-// by return address. At hook entry r1 is the calling combat function's frame,
-// whose stack words hold the loser and the winner.
+// The four combat-defeat calls of the kill function sub_82D02390, identified by return address. At
+// hook entry r1 is the calling combat function's frame, whose stack words hold the loser and the winner.
 struct CombatSite
 {
     uint32_t    lr;
@@ -130,7 +129,6 @@ const CombatSite* findCombatSite(uint64_t lr) noexcept
     return nullptr;
 }
 
-// False for unreadable or out-of-range records. Reads the unit type byte (+1) when type is given.
 bool readUnitKilled(int32_t player, uint32_t unit, bool& killed, int32_t* type = nullptr) noexcept
 {
     uint32_t flags    = 0;
@@ -180,26 +178,30 @@ const char* resultName(achievements::AwardResult result) noexcept
 
 } // namespace
 
-// Native local-player victory handler (r3 = victory type). Every victory test
-// calls it only for the local winner. It unlocks the native per-type
-// achievements and records the result through sub_82D02AB8.
+// Every victory test calls this only for the local winner.
 REX_HOOK_RAW(sub_82D052C8)
 {
     const int32_t type = ctx.r3.s32;
     // State is read before the native handler runs. Unreadable difficulty or
     // network state never qualifies, and an unreadable year fails every
     // year-gated predicate.
-    uint32_t   difficultyWord = 0;
-    uint8_t    networkByte    = 0;
-    uint32_t   yearWord       = 0;
-    const bool readable       = readWord(kDifficulty, difficultyWord) && readBytes(kNetwork, 1, &networkByte);
-    const bool yearReadable   = readWord(kYear, yearWord);
-    const auto scenario       = currentScenario();
-    const auto policy         = rerevved::ai_economy::ForGame();
-    const bool nativeEconomy  = rerevved::ai_economy::NativeCostsRequired();
-    const auto occ            = rerevved::occ::ForGame();
-    const bool occEnabled     = occ && occ->enabled;
-    const auto game           = achievements::CurrentProgress();
+    uint32_t      difficultyWord = 0;
+    uint8_t       networkByte    = 0;
+    uint32_t      yearWord       = 0;
+    const bool    readable       = readWord(kDifficulty, difficultyWord) && readBytes(kNetwork, 1, &networkByte);
+    const bool    yearReadable   = readWord(kYear, yearWord);
+    const auto    scenario       = currentScenario();
+    const auto    policy         = rerevved::ai_economy::ForGame();
+    const bool    nativeEconomy  = rerevved::ai_economy::NativeCostsRequired();
+    const auto    occ            = rerevved::occ::ForGame();
+    const bool    occEnabled     = occ && occ->enabled;
+    const auto    game           = achievements::CurrentProgress();
+    const int32_t local          = localPlayer(ctx, base);
+    uint32_t      civilization   = 0;
+    uint32_t      humanMask      = 0;
+    const bool    playerStateReadable =
+        local >= 0 && local <= ai_civs::kMaxCivilizationPlayers &&
+        readWord(kCivilizations + static_cast<uint32_t>(local) * 4, civilization) && readWord(kHumanMask, humanMask);
 
     __imp__sub_82D052C8(ctx, base);
 
@@ -227,6 +229,13 @@ REX_HOOK_RAW(sub_82D052C8)
         context.alwaysAtWar        = rerevved::gameplay_fixes::AlwaysAtWarForGame();
         context.packId             = scenario ? scenario->pack : std::string{};
         context.mapName            = scenario ? scenario->map : std::string{};
+        if (playerStateReadable)
+        {
+            context.humanPlayer                = (humanMask & (uint32_t{ 1 } << static_cast<uint32_t>(local))) != 0;
+            context.civilizationPackage        = rerevved::custom_civilization::PackageId(static_cast<int32_t>(civilization));
+            const auto* definition             = rerevved::custom_civilization::Find(static_cast<int32_t>(civilization));
+            context.civilizationWinAchievement = definition && !definition->achievementWin.empty();
+        }
 
         const auto decisions = achievements::AwardVictory(context);
         if (REXCVAR_GET(custom_achievement_trace))
@@ -236,7 +245,7 @@ REX_HOOK_RAW(sub_82D052C8)
             {
                 decided += fmt::format(" {:X}={}/{}", decision.id, decision.qualifies, resultName(decision.result));
             }
-            REXLOG_INFO("Custom achievement trace: victory type={} difficulty={} network={} readable={} year={} year_read={} bonuses={}/{}/{}/{}/{} native_economy={} occ={} occ_from_setup={} history={} unit_built={} battle={} deep_ocean={} first_city_turn={} ai_opponents={} gotw={} week={} turn_limit={} always_at_war={} pack={} map={} decisions:{}",
+            REXLOG_INFO("Custom achievement trace: victory type={} difficulty={} network={} readable={} year={} year_read={} bonuses={}/{}/{}/{}/{} native_economy={} occ={} occ_from_setup={} history={} unit_built={} battle={} deep_ocean={} first_city_turn={} ai_opponents={} gotw={} week={} turn_limit={} always_at_war={} human={} civ_package={} civ_achievement={} pack={} map={} decisions:{}",
                         type,
                         context.difficulty,
                         networkByte,
@@ -261,6 +270,9 @@ REX_HOOK_RAW(sub_82D052C8)
                         game.gotwWeek,
                         context.turnLimit,
                         context.alwaysAtWar,
+                        context.humanPlayer,
+                        context.civilizationPackage,
+                        context.civilizationWinAchievement,
                         context.packId,
                         context.mapName,
                         decided);
@@ -278,7 +290,6 @@ REX_HOOK_RAW(sub_82D052C8)
     }
 }
 
-// Native victory record (r3 = winner, r4 = type). Observed only.
 REX_HOOK_RAW(sub_82D02AB8)
 {
     const int32_t winner = ctx.r3.s32;
@@ -303,8 +314,19 @@ REX_HOOK_RAW(sub_82D02AB8)
     }
 }
 
-// Native unit kill (r3 = player, r4 = unit, r5 = mode). It also serves many
-// non-combat removals, so a defeat counts only from the four combat call sites
+namespace
+{
+
+thread_local uint32_t bypassKillLauncher = 0;
+
+}
+
+void CaptureBypassKillLauncher(PPCRegister& launcher)
+{
+    bypassKillLauncher = launcher.u32;
+}
+
+// It also serves many non-combat removals, so a defeat counts only from the four combat call sites
 // and only when the unit goes from alive to killed.
 REX_HOOK_RAW(sub_82D02390)
 {
@@ -355,7 +377,7 @@ REX_HOOK_RAW(sub_82D02390)
             // Nuclear victims bypass the mode 0 combat observers. The launcher is the helper's
             // player argument: frame+276 in sub_82CF7428, still in r16 in sub_82CF78D8.
             uint32_t   launched = 0;
-            const bool known    = static_cast<uint32_t>(lr) == 0x82CF7818 ? readWord(callerFrame + 276, launched) : (launched = ctx.r16.u32, true);
+            const bool known    = static_cast<uint32_t>(lr) == 0x82CF7818 ? readWord(callerFrame + 276, launched) : (launched = bypassKillLauncher, true);
             combat::ObserveBypassKill(static_cast<uint32_t>(lr),
                                       loser,
                                       unit,
@@ -388,9 +410,8 @@ REX_HOOK_RAW(sub_82D02390)
         event.local             = local;
         event.barbarian         = barbarian;
         event.loserType         = loserType;
-        // An unreadable record never counts as a transition.
-        event.killedBefore = !beforeRead || before;
-        event.killedAfter  = afterRead && after;
+        event.killedBefore      = !beforeRead || before;
+        event.killedAfter       = afterRead && after;
 
         const bool counts = achievements::CountsAsBarbarianDefeat(event);
         auto       result = achievements::AwardResult::NotQualified;
@@ -430,7 +451,6 @@ REX_HOOK_RAW(sub_82D02390)
         {
             REXLOG_INFO("Custom achievement unlocked: Their Rage Is Within Your Control");
         }
-        // Last Stand: the two attacker-defeat sites, joined to the resolver token.
         if (site && match && mode == 0)
         {
             combat::ObserveAttackerDefeat({ static_cast<uint32_t>(lr), callerFrame, loser, unit, winner, local, beforeRead && !before, afterRead && after });

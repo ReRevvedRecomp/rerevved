@@ -81,7 +81,7 @@ bool IsMoviePixelShader(std::span<const std::uint8_t> pixelCode)
     return !pixelCode.empty() && pixelCode.size() % 4 == 0 && MovieMicrocodeWordDigest(pixelCode) == kMoviePixelWordDigest;
 }
 
-bool ReadMovieDrawInputs(const NativeDrawSubmission& submission, const ReadMemory& read, MovieDrawInputs& inputs, std::string& error)
+bool ReadMovieDrawInputs(const NativeDrawSubmission& submission, const ReadMemory& read, MovieDrawInputs& inputs, std::string& error, std::string_view pixelDigest, bool corpusInterface)
 {
     inputs = {};
     error.clear();
@@ -106,12 +106,11 @@ bool ReadMovieDrawInputs(const NativeDrawSubmission& submission, const ReadMemor
         const auto psMetadataAddress = std::uint64_t(inputs.pixelObject) + word(psHeader, 24) + 40;
         inputs.pixelMetadata         = read(psMetadataAddress, 32, false);
         inputs.pixelCode             = read(physical(std::uint64_t(word(inputs.pixelHeader, 24)) + word(inputs.pixelMetadata, 0), true), codeBytes(inputs.pixelMetadata), true);
-        if (MovieMicrocodeWordDigest(inputs.pixelCode) != kMoviePixelWordDigest)
+        if (MovieMicrocodeWordDigest(inputs.pixelCode) != pixelDigest)
             return false;
         inputs.movieCandidate = true;
         require(r[1] == kMoviePrimitive && r[2] == kMovieVertices, "movie_unsupported_nonindexed_up_tuple");
 
-        // With an active PS, 0x826ADD88 selects regular VS variant zero.
         inputs.variant      = 0;
         inputs.vertexHeader = read(inputs.vertexObject, 912, false);
         require(inputs.vertexHeader.size() == 912, "movie_shader_header_extent");
@@ -120,8 +119,6 @@ bool ReadMovieDrawInputs(const NativeDrawSubmission& submission, const ReadMemor
         inputs.vertexMetadata        = read(vsMetadataAddress, 32, false);
         inputs.vertexCode            = read(physical(std::uint64_t(word(inputs.vertexHeader, 32)) + word(inputs.vertexMetadata, 0)), codeBytes(inputs.vertexMetadata), true);
 
-        // The pixel stage loads c252..c255 from its literal table; the vertex
-        // stage has none.
         std::vector<ShaderLiteralRange>                      vertexRanges;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> vertexLiterals;
         std::string                                          literalError;
@@ -132,6 +129,17 @@ bool ReadMovieDrawInputs(const NativeDrawSubmission& submission, const ReadMemor
                     inputs.literalRanges[0].dwordCount == kMovieLiteralCount,
                 "movie_literal_shape");
         require(vertexRanges.empty(), "movie_vertex_literals");
+        if (corpusInterface)
+            if (const auto relative = word(inputs.vertexHeader, 872 + 20))
+            {
+                const auto address = std::uint64_t(inputs.vertexObject) + 872 + relative;
+                const auto head    = read(address, 20, false);
+                require(head.size() == 20, "movie_literal_table_extent");
+                const auto size = word(head, 16);
+                require(size % 4 == 0 && size <= kShaderLiteralMaxTableBytes, "movie_literal_table_extent");
+                inputs.vertexLiterals = read(address, 20 + size, false);
+                require(inputs.vertexLiterals.size() == 20 + size, "movie_literal_table_extent");
+            }
 
         const auto fetchCount = word(inputs.vertexMetadata, 28);
         require(fetchCount <= 32, "movie_fetch_record_extent");
@@ -141,14 +149,17 @@ bool ReadMovieDrawInputs(const NativeDrawSubmission& submission, const ReadMemor
         {
             inputs.fetchRecords   = read(vsMetadataAddress + recordsOffset, fetchCount * 4, false);
             inputs.fetchTemplates = read(std::uint64_t(inputs.vertexObject) + 68, fetchCount * 12, false);
+            require(!corpusInterface || (inputs.fetchRecords.size() == fetchCount * 4 && inputs.fetchTemplates.size() == fetchCount * 12), "movie_fetch_record_extent");
         }
         const bool link          = needsLinkage(inputs.vertexMetadata, inputs.pixelMetadata);
-        const auto vsCount       = link ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
-        const auto psCount       = link ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
+        const auto vsCount       = link || corpusInterface ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
+        const auto psCount       = link || corpusInterface ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
         const auto linkageOffset = recordsOffset + fetchCount * 4;
         require(linkageOffset + vsCount * 4 <= kMaxCodeBytes, "movie_linkage_metadata_extent");
-        inputs.vertexMetadata  = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
-        inputs.pixelMetadata   = read(psMetadataAddress, 32 + psCount * 4, false);
+        inputs.vertexMetadata = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
+        require(!corpusInterface || inputs.vertexMetadata.size() == std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), "movie_vertex_metadata_extent");
+        inputs.pixelMetadata = read(psMetadataAddress, 32 + psCount * 4, false);
+        require(!corpusInterface || inputs.pixelMetadata.size() == 32 + psCount * 4, "movie_pixel_metadata_extent");
         const auto listsOffset = linkageOffset + vsCount * 4;
         for (unsigned i = 0; i < vsCount; ++i)
         {

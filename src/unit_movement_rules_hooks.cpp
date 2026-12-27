@@ -1,4 +1,5 @@
 #include "unit_movement_rules_registry.h"
+#include "unit_stealth_rules.h"
 
 #include <cstdint>
 
@@ -48,11 +49,9 @@ bool tryReadCivilization(int32_t player, CivilizationId& civilization)
     return true;
 }
 
-} // namespace
-
-void ApplyUnitMovementBase(PPCRegister& player,
-                           PPCRegister& unitType,
-                           PPCRegister& movementResult)
+void applyUniqueUnitMovement(PPCRegister& player,
+                             PPCRegister& unitType,
+                             PPCRegister& movementResult)
 {
     CivilizationId civilization = CIVILIZATION_UNKNOWN;
     if (!tryReadCivilization(player.s32, civilization))
@@ -78,5 +77,19 @@ void ApplyUnitMovementBase(PPCRegister& player,
          UNIT_MOVEMENT_RULE_EVALUATION_OVERFLOW) == 0)
     {
         movementResult.s64 = evaluation.finalValue;
+    }
+}
+
+} // namespace
+
+void ApplyUnitMovementBase(PPCRegister& player,
+                           PPCRegister& unitType,
+                           PPCRegister& movementResult)
+{
+    applyUniqueUnitMovement(player, unitType, movementResult);
+    const int32_t bonus = rerevved::unit_stealth::MovementBonus(unitType.s32);
+    if (bonus != 0 && movementResult.s32 <= INT32_MAX - bonus)
+    {
+        movementResult.s64 = int64_t{ movementResult.s32 } + bonus;
     }
 }

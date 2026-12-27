@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -10,6 +12,7 @@
 #include <string>
 
 #include "gpu/d3d12/native_completion_source.h"
+#include "gpu/d3d12/native_gpu_timeline.h"
 #include "gpu/d3d12/native_renderer_d3d12.h"
 #include "native_app_drain.h"
 #include "native_presentation.h"
@@ -17,8 +20,9 @@
 namespace rerevved::gpu
 {
 
-// Receives the session's lifecycle events from any thread; the shipping app
-// installs none, and the smoke target installs a collector.
+class NativePlumeProducer;
+class NativePipelinePrecache;
+
 class NativeAppEventSink
 {
 public:
@@ -31,7 +35,6 @@ public:
 };
 
 #if REREVVED_DEVELOPER
-// A sink that appends each event to a new TOML file named by native_present_trace.
 std::shared_ptr<NativeAppEventSink> OpenNativeAppTraceFile(const std::filesystem::path& path, std::string& error);
 #endif
 
@@ -40,13 +43,8 @@ class NativeAppSession : public std::enable_shared_from_this<NativeAppSession>, 
 {
 public:
     using Tick = std::function<void(PresentResult)>;
-    // Without a frame the session starts no producer and presents an idle
-    // black canvas with overlays; it never reports a guest frame.
-    static std::shared_ptr<NativeAppSession> Create(void* window, std::optional<NativeRenderFrame> frame, std::shared_ptr<NativeAppEventSink> events, std::string& error);
-    // Guest boot: the producer runs on the session's device and guest frames
-    // arrive through INativeFrameProducer. The run loop only presents; until
-    // the first guest frame is published it shows the idle canvas.
-    static std::shared_ptr<NativeAppSession> CreateGuest(void* window, std::shared_ptr<NativeAppEventSink> events, std::string& error);
+    static std::shared_ptr<NativeAppSession> Create(void* window, std::optional<NativeRenderFrame> frame, std::shared_ptr<NativeAppEventSink> events, const std::filesystem::path& pipelineCacheFile, std::string& error);
+    static std::shared_ptr<NativeAppSession> CreateGuest(void* window, std::shared_ptr<NativeAppEventSink> events, const std::filesystem::path& pipelineCacheFile, std::string& error);
     ~NativeAppSession() override;
 
     bool                       QueueFrame(NativeRenderFrame frame, std::shared_future<NativeDrawReplayResult>& completion, std::string& error) override;
@@ -59,29 +57,38 @@ public:
     void                       RequestExtent(SurfaceExtent extent);
     void                       SetMinimized(bool minimized);
     void                       RequestRepaint();
-    NativeAppDrain::Completion Close(std::function<void(bool)> completed = {});
+    NativeAppDrain::Completion Close(std::function<void(bool)> completed = {}, std::optional<OperationDeadline> shared = std::nullopt);
     void                       Event(const char* name, std::uint64_t frame = 0, std::uint64_t value = 0);
     void                       FlushTrace();
 
+    // Called from the guest producer's threads when a request's result settles.
+    void SetCompletionNotify(std::function<void()> notify);
+    // With recording enabled and a cache path, an idle shutdown attempts one save.
+    bool                                          StartPipelinePrecache(std::shared_ptr<NativePipelinePrecache> precache, const std::filesystem::path& recordedFile, std::string& error);
+    std::shared_ptr<const NativePipelinePrecache> PipelinePrecache() const;
 #if REREVVED_DEVELOPER
-    // The guest producer's counters, readable from any thread.
     NativeDrawReplayTimingStats ProducerTiming() const noexcept;
     NativeDrawReplayCacheStats  ProducerCache() const noexcept;
-    // native_frame_timing: also time the producer's pipeline creations.
-    void EnableProducerTiming(bool enabled) noexcept;
+    void                        EnableProducerTiming(bool enabled) noexcept;
 #endif
-    // Whether the guest producer's device creates castable guest-word
-    // resolve textures; settled once the session is created.
     bool ProducerCastableGuestWords() const noexcept;
 
 private:
-    static std::shared_ptr<NativeAppSession> create(void* window, std::optional<NativeRenderFrame> frame, bool guest, std::shared_ptr<NativeAppEventSink> events, std::string& error);
+    static std::shared_ptr<NativeAppSession> create(void* window, std::optional<NativeRenderFrame> frame, bool guest, std::shared_ptr<NativeAppEventSink> events, const std::filesystem::path& pipelineCacheFile, std::string& error);
     void                                     run(Tick tick);
-    std::unique_ptr<NativePresentation>      session_;
-    NativeRendererD3D12                      producer_;
-    ID3D12Device*                            device_ = nullptr;
-    // The producer's queue fence, held so completion polls outlive the stream.
-    ID3D12Fence*                        fence_ = nullptr;
+    // False means the GPU was not proven idle, and the presentation host must then be leaked. saveBy
+    // limits only the key-file lock wait.
+    bool                                    ShutdownPlume(std::chrono::steady_clock::time_point saveBy);
+    std::atomic<bool>                       hostLeaked_{ false };
+    std::unique_ptr<NativePresentation>     session_;
+    NativeRendererD3D12                     producer_;
+    std::unique_ptr<NativePlumeProducer>    plume_;
+    std::shared_ptr<NativePipelinePrecache> precache_;
+    std::filesystem::path                   precacheFile_;
+    std::atomic<bool>                       precacheSaved_{ false };
+    NativeGraphicsDevice                    graphics_;
+    // The producer's queue timeline, held so completion polls outlive the stream.
+    std::shared_ptr<NativeGpuTimeline>  timeline_;
     std::optional<NativeRenderFrame>    frame_;
     bool                                guest_ = false;
     std::mutex                          mutex_;

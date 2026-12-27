@@ -1,5 +1,6 @@
 #include "set_predication_consume.h"
 
+#include "original_census.h"
 #include "ring_stubs.h"
 
 #include <rex/cvar.h>
@@ -10,7 +11,6 @@
 
 #include <atomic>
 #include <cstring>
-#include <exception>
 #include <format>
 
 REXCVAR_DEFINE_BOOL(native_consume_set_predication,
@@ -82,8 +82,6 @@ void noteConsumed(const SetPredicationConsumeState&, bool) noexcept
 }
 #endif
 
-// The checks and the big-endian access of a guest `lwz`, `stw` and `stb` over
-// the kernel's memory.
 rex::memory::Memory* kernelMemory() noexcept
 {
     auto* kernel = rex::system::kernel_state();
@@ -241,7 +239,6 @@ std::optional<SetPredicationFallback> SetPredicationConsumeVerdict(const SetPred
     const bool preSwap = state.caller == kSetPredicationPreSwapReturn;
     if (preSwap && (!state.preSwapEnabled || !state.trustedPreSwap || r4 != 0))
         return SetPredicationFallback::PreSwap;
-    // A device that wraps its span cannot be placed: unreadable, as in ReadSetPredicationWatch.
     if (g > 0xFFFFFFFFU - kSetPredicationDeviceSpan)
         return SetPredicationFallback::Unreadable;
     // Before any other guest word is read: a skipped Original's saves would change the words below.
@@ -287,7 +284,6 @@ std::optional<SetPredicationFallback> SetPredicationConsumeVerdict(const SetPred
         }
     }
     const auto writes = SetPredicationExitWrites(g, watch, exit, preSwap);
-    // A store that cannot land would leave a half-replayed call, so check them all first.
     for (std::size_t i = 0; i < writes.count; ++i)
         if (!writable(writes.list[i].address, writes.list[i].byte ? 1 : 4))
             return SetPredicationFallback::Unreadable;
@@ -317,6 +313,7 @@ bool ConsumeSetPredicationWith(const SetPredicationConsumeState& state,
         if (const auto verdict = SetPredicationConsumeVerdict(state, read, writable, g, r4, &plan))
         {
             noteFallback(*verdict, state);
+            CountCensusOriginal(CensusEntry::SetPredication, CensusCause::Refused);
             return false;
         }
         replaying = true;
@@ -328,13 +325,15 @@ bool ConsumeSetPredicationWith(const SetPredicationConsumeState& state,
                 *result = plan.watch.cursor + 8;
         }
         noteConsumed(state, r4 == 0);
+        CountCensusConsumed(CensusEntry::SetPredication);
         return true;
     }
     catch (...)
     {
         // The production writer is noexcept. Never run Original after a partial replay.
         if (replaying)
-            std::terminate();
+            FailStopAfterEffect(CensusEntry::SetPredication, 0x8269CD20);
+        CountCensusOriginal(CensusEntry::SetPredication, CensusCause::Exception);
         return false;
     }
 }
@@ -342,11 +341,14 @@ bool ConsumeSetPredicationWith(const SetPredicationConsumeState& state,
 bool ConsumeSetPredication(PPCContext& ctx, bool stubsReady, bool diagnostics) noexcept
 {
     if (!SetPredicationConsumeRequested()) [[likely]]
+    {
+        CountCensusOriginal(CensusEntry::SetPredication, CensusCause::Off);
         return false;
-    // Held until the decision (and any guest store) is done; a withdrawal waits for it.
+    }
     const RingStubLease lease;
     if (!lease) [[unlikely]]
     {
+        CountCensusOriginal(CensusEntry::SetPredication, CensusCause::Lease);
 #if REREVVED_DEVELOPER
         if (SetPredicationCallScope::TrustedPreSwap() && SetPredicationPreSwapReportingRequested())
             preSwapFallback[static_cast<std::size_t>(SetPredicationFallback::Stubs)].fetch_add(1, std::memory_order_relaxed);
@@ -436,7 +438,6 @@ std::optional<SetPredicationProbeEntry> BeginSetPredicationProbe(const GuestWord
             return std::nullopt;
         }
         entry.predicted = DeriveSetPredicationExit(r4, entry.before);
-        // The ring words the end of the probe reads, behind the cursor word just read.
         if (!entry.predicted.flush && SetPredicationRingOverlaps(reach, entry.before.cursor))
         {
             exitUnmodeledStackOverlap.fetch_add(1, std::memory_order_relaxed);
@@ -573,7 +574,6 @@ SetPredicationExitProbe::~SetPredicationExitProbe()
 {
     if (!entry)
         return;
-    // A call that unwound has no exit to compare.
     if (std::uncaught_exceptions() > exceptions)
     {
         if (entry->preSwap)

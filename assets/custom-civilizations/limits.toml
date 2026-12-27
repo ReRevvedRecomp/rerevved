@@ -1,0 +1,28 @@
+# Limits of a civilization package, as ReRevved enforces them.
+table_version = 1
+
+[text]
+# Characters no name or line may hold, besides anything outside printable ASCII.
+forbidden_characters = "@%"
+name_limit = 63
+line_limit = 120
+era_bonus_limit = 80
+city_count = 16
+
+[files]
+size_limit = 1048576
+icon = "icon.dds"
+leader = "leader.dds"
+leader_large = "leader_large.dds"
+# Optional greeting music. The short piece is ignored without the first.
+music = "music.mp3"
+music_short = "music_short.mp3"
+
+[images]
+small_side = 128
+large_height = 348
+large_max_width = 512
+
+[music]
+# The most bytes of either music file.
+size_limit = 71136

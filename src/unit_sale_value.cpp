@@ -39,7 +39,7 @@ Decision capture(Memory& memory, const Seam& seam, Snapshot& out)
         return Decision::Identity;
     }
     std::array<uint8_t, 84 * 256> units{};
-    std::array<uint8_t, 148 * 38> definitions{};
+    std::array<uint8_t, 148 * 39> definitions{};
     if (!memory.Read(kUnitBase + 84 * 256 * out.player, units.data(), units.size()) ||
         !memory.Read(kDefinitionBase, definitions.data(), definitions.size()))
     {
@@ -56,7 +56,7 @@ Decision capture(Memory& memory, const Seam& seam, Snapshot& out)
         out.definitions[i] = { static_cast<int8_t>(bytes[0x44]), word(bytes + 0x50) };
     }
     const auto& carrier = out.records[out.slot];
-    if (carrier.owner == 255 || (carrier.flags & 0x80000000) || carrier.type < 0 || carrier.type >= 38)
+    if (carrier.owner == 255 || (carrier.flags & 0x80000000) || carrier.type < 0 || carrier.type >= 39)
     {
         return Decision::Unsupported;
     }
@@ -74,7 +74,7 @@ Decision capture(Memory& memory, const Seam& seam, Snapshot& out)
             {
                 continue;
             }
-            if (record.type < 0 || record.type >= 38 || (out.definitions[record.type].flags & 0x10))
+            if (record.type < 0 || record.type >= 39 || (out.definitions[record.type].flags & 0x10))
             {
                 return Decision::Unsupported;
             }

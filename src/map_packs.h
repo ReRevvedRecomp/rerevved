@@ -67,6 +67,7 @@ std::string ReadEntryNames(std::string_view label, uint64_t size, const ReadAt& 
 
 inline constexpr std::string_view kModContentDirectory = "content";
 
+// Returns an empty string on success, otherwise why the mod archive is refused.
 std::string ParseModArchive(std::span<const uint8_t> archive, Contents& contents);
 
 struct ModContent
@@ -135,11 +136,11 @@ const std::vector<std::string>& StartupOrder();
 // Must run before the guest main thread starts; refused packs are logged by package ID.
 void RegisterSelected(std::span<const rex::system::AssetOverlayPackage> packages);
 
+// True when a mod archive registered at startup holds this entry. Names compare without case.
+bool IsModContentEntry(std::string_view name);
+
 // Must run before the guest main thread starts, after RegisterSelected and the mods' script dispatch.
 void RegisterModArchives(std::span<const ModContent> mods, const std::filesystem::path& gameDataRoot, std::span<const std::string> retailDlcNames);
-
-// Names compare without case.
-bool IsModContentEntry(std::string_view name);
 
 struct ScenarioOwner
 {

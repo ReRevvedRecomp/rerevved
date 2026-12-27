@@ -1,4 +1,5 @@
 #include "gpu/diagnostics/route_trace.h"
+#include "gpu/guest_d3d/leaf_setter_hooks.h"
 #include "gpu/guest_d3d/ring_stubs.h"
 #include "guest_import_doubles.hpp"
 
@@ -63,10 +64,16 @@ const RouteOverflowCount& countOnlyRow(const RouteSnapshot& snapshot, RouteFunct
 
 // The route wrappers under test.
 #define ORIGINAL_New(address) REX_EXTERN(sub_##address);
+#if REREVVED_HOOK_LEAF_SETTERS
+#define ORIGINAL_Leaf(address) REX_EXTERN(sub_##address);
+#else
+#define ORIGINAL_Leaf(address)
+#endif
 #define ORIGINAL_Existing(address)
 #define ROUTE_ENTRY(address, groups, mode) ORIGINAL_##mode(address)
 #include "gpu/guest_d3d/route_entries.inc"
 #undef ROUTE_ENTRY
+#undef ORIGINAL_Leaf
 #undef ORIGINAL_Existing
 #undef ORIGINAL_New
 
@@ -105,6 +112,7 @@ TEST_CASE("route_trace", "[ctest][route-trace]")
     originalCalls = 0;
     std::set<std::uint32_t> addresses;
     unsigned                readers = 0, producers = 0, draws = 0, existing = 0;
+    std::size_t             unhookedLeaves = 0;
     for (const auto& entry : kRouteEntries)
     {
         UNSCOPED_INFO("trace functions must have a single override/table row");
@@ -113,6 +121,7 @@ TEST_CASE("route_trace", "[ctest][route-trace]")
         producers += entry.groups.find("fixed_state_producer") != std::string_view::npos;
         draws += entry.groups.find("draw_entry") != std::string_view::npos;
         existing += entry.existingHook;
+        unhookedLeaves += LeafSetterUnhooked(entry.address);
     }
     UNSCOPED_INFO("census groups and shared hook ownership must be complete");
     REQUIRE((readers == 33 && producers == 102 && draws == 4 && existing == 6));
@@ -128,6 +137,11 @@ TEST_CASE("route_trace", "[ctest][route-trace]")
     auto recorder = std::make_unique<RouteRecorder>();
     routeTraceRecorder.store(recorder.get(), std::memory_order_release);
 #define CHECK_New(address) checkHook(sub_##address);
+#if REREVVED_HOOK_LEAF_SETTERS
+#define CHECK_Leaf(address) checkHook(sub_##address);
+#else
+#define CHECK_Leaf(address)
+#endif
 #define CHECK_Existing(address)
 #define ROUTE_ENTRY(address, groups, mode) CHECK_##mode(address)
 #include "gpu/guest_d3d/route_entries.inc"
@@ -142,12 +156,13 @@ TEST_CASE("route_trace", "[ctest][route-trace]")
 #define ROUTE_ENTRY(address, groups, mode) CHECK_##mode(address)
 #include "gpu/guest_d3d/route_entries.inc"
 #undef ROUTE_ENTRY
+#undef CHECK_Leaf
 #undef CHECK_Existing
 #undef CHECK_New
     routeTraceEnabled.store(false, std::memory_order_relaxed);
     const auto hooks = recorder->CloseSegment();
     UNSCOPED_INFO("caller-enabled overrides must record entry before Original changes LR");
-    REQUIRE(hooks.callers.size() == std::size(kRouteEntries) - 6 - std::size(kRouteCountOnlyFunctions));
+    REQUIRE(hooks.callers.size() == std::size(kRouteEntries) - 6 - std::size(kRouteCountOnlyFunctions) - unhookedLeaves);
     UNSCOPED_INFO("all five hot entries must retain count-only evidence");
     REQUIRE(hooks.countOnly.size() == 5);
     for (const auto& row : hooks.countOnly)

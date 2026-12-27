@@ -11,7 +11,6 @@
 namespace rerevved::gpu
 {
 
-// One bounded drain and one immutable result, shared by every close caller.
 class NativeAppDrain
 {
 public:
@@ -21,14 +20,15 @@ public:
         OperationDeadline        deadline;
     };
 
+    // `shared` is the close's overall deadline when the app already runs one; otherwise the drain starts a five-second one.
     template <typename CloseAdmission, typename RequestStop>
-    bool Start(CloseAdmission closeAdmission, RequestStop requestStop)
+    bool Start(CloseAdmission closeAdmission, RequestStop requestStop, std::optional<OperationDeadline> shared = std::nullopt)
     {
         std::lock_guard lock(mutex_);
         if (started_)
             return false;
         started_  = true;
-        deadline_ = OperationDeadline::After(std::chrono::seconds(5));
+        deadline_ = shared ? *shared : OperationDeadline::After(std::chrono::seconds(5));
         closeAdmission(deadline_);
         requestStop();
         return true;

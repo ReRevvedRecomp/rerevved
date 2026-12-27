@@ -132,14 +132,74 @@ struct NativeRenderFrameTestAccess
         return renderer.versionTextureForTesting(version);
     }
 
-    static void SetVersionTextureCap(NativeRendererD3D12& renderer, std::uint64_t bytes)
+    static void SeamAttachmentBytes(NativeRendererD3D12& renderer, std::uint64_t bytes)
     {
-        renderer.setVersionTextureCapForTesting(bytes);
+        renderer.seamAttachmentBytesForTesting(bytes);
+    }
+
+    static void SeamOwnedBytes(NativeRendererD3D12& renderer, std::uint64_t bytes)
+    {
+        renderer.seamOwnedBytesForTesting(bytes);
+    }
+
+    static void SeamHeapBytes(NativeRendererD3D12& renderer, std::uint64_t bytes)
+    {
+        renderer.seamHeapBytesForTesting(bytes);
+    }
+
+    static void SeamRetiredDeleter(NativeRendererD3D12& renderer, bool paused)
+    {
+        renderer.seamRetiredDeleterForTesting(paused);
+    }
+
+    static std::pair<std::size_t, std::uint64_t> RetiredBacklog(const NativeRendererD3D12& renderer)
+    {
+        return renderer.retiredBacklogForTesting();
+    }
+
+    static void SetVersionTextureEntryLimit(NativeRendererD3D12& renderer, std::size_t entries)
+    {
+        renderer.setVersionTextureEntryLimitForTesting(entries);
+    }
+
+    static void SeamVersionTextureBytes(NativeRendererD3D12& renderer, std::uint64_t bytes)
+    {
+        renderer.seamVersionTextureBytesForTesting(bytes);
     }
 
     static void SetVersionTextureStore(NativeRendererD3D12& renderer, bool enabled)
     {
         renderer.setVersionTextureStoreForTesting(enabled);
+    }
+
+    static void SetTextureTableTrace(NativeRendererD3D12& renderer, bool enabled)
+    {
+        renderer.setTextureTableTraceForTesting(enabled);
+    }
+
+    static std::vector<NativeTextureTableTraceEntry> TextureTableTrace(const NativeRendererD3D12& renderer)
+    {
+        return renderer.textureTableTraceForTesting();
+    }
+
+    static std::vector<std::pair<std::uint64_t, std::uint64_t>> TextureUploadTrace(const NativeRendererD3D12& renderer)
+    {
+        return renderer.textureUploadTraceForTesting();
+    }
+
+    static std::vector<std::pair<const void*, std::uint64_t>> VersionTextureUse(const NativeRendererD3D12& renderer)
+    {
+        return renderer.versionTextureUseForTesting();
+    }
+
+    static std::shared_ptr<const void> StoredSurface(const NativeRendererD3D12& renderer, std::uint64_t key, ID3D12Resource*& resource)
+    {
+        return renderer.storedSurfaceForTesting(key, resource);
+    }
+
+    static void SetSurfacePoison(NativeRendererD3D12& renderer, bool poison)
+    {
+        renderer.setSurfacePoisonForTesting(poison);
     }
 
     static void SetCastableGuestWords(NativeRendererD3D12& renderer, bool castable)

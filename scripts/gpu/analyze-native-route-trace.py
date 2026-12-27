@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 TABLE = REPO / "src/gpu/guest_d3d/route_entries.inc"
+API_TABLE = REPO / "src/gpu/guest_d3d/guest_api_entries.inc"
 CALLS = REPO / "src/gpu/diagnostics/route_trace_calls.inc"
 COUNT_ONLY = REPO / "src/gpu/diagnostics/route_trace_count_only.inc"
 EXISTING = {0x826A3568, 0x826A3000, 0x826A39F8, 0x826AD150, 0x826A7040, 0x826A7138}
@@ -137,10 +138,32 @@ def census_tables(text):
     return dict(sorted(entries.items())), sorted(calls)
 
 
+def leaf_setters():
+    """Route rows the hook inventory marks as unhooked-by-default leaf setters."""
+    rows = re.findall(
+        r'^GUEST_API_ENTRY\(([0-9A-F]{8}), \w+, "\w+", RouteLeaf\)$',
+        API_TABLE.read_text(encoding="ascii"),
+        re.M,
+    )
+    return {int(address, 16) for address in rows}
+
+
 def render_tables(entries, calls):
-    table = "// Census entry/owner columns. Check with analyze-native-route-trace.py --check.\n"
+    leaves = leaf_setters()
+    table = (
+        "// Route hook table: one REX_HOOK_RAW per New row (route_hooks.cpp). The groups\n"
+        "// column is the owner label the route trace reports. A Leaf row is a leaf setter\n"
+        "// marked RouteLeaf in guest_api_entries.inc: hooked only with\n"
+        "// REREVVED_HOOK_LEAF_SETTERS. Check with analyze-native-route-trace.py --check.\n"
+    )
     for address, groups in entries.items():
-        mode = "Existing" if address in EXISTING else "New"
+        mode = (
+            "Existing"
+            if address in EXISTING
+            else "Leaf"
+            if address in leaves
+            else "New"
+        )
         table += f'ROUTE_ENTRY({address:08X}, "{"|".join(sorted(groups))}", {mode})\n'
     callers = "// Exact guest LR values: direct call instruction + 4.\n"
     for entry, caller, owner in calls:
@@ -199,6 +222,8 @@ def write_report(path, result):
 
 def analyze(snapshots, entries, calls, tail_entries=None, indirect_tails=0):
     tail_entries = tail_entries or {}
+    # Marked leaf setters have no hook in a default build, so a trace cannot say they did not run.
+    leaves = leaf_setters() & set(entries)
     count_only = count_only_functions()
     known = defaultdict(set)
     known_returns = {lr for _, lr, _ in calls}
@@ -295,17 +320,20 @@ def analyze(snapshots, entries, calls, tail_entries=None, indirect_tails=0):
                     f"Draw caller frontier 0x{entry:08X} <- 0x{lr:08X} needs owner/disassembly attribution."
                 )
             elif lr not in known_returns:
-                # Entry addresses alone do not establish an owning function's extent.
                 lines.append(
                     f"  Caller 0x{lr:08X} is not an exact census return site; owning function is unclassified."
                 )
                 open_items.add(
                     "Non-draw caller LR ownership requires generated-function extent/disassembly attribution; census owner addresses alone do not prove membership."
                 )
-        missing = sorted(set(entries) - executed)
+        missing = sorted(set(entries) - executed - leaves)
         lines.append(
             "Census candidates never executed in this segment: "
             + ", ".join(f"0x{x:08X}" for x in missing)
+        )
+        lines.append(
+            "Leaf setters unhooked by default (not traced, execution unknown): "
+            + ", ".join(f"0x{x:08X}" for x in sorted(leaves - executed))
         )
         for address, label in (
             (0x826A3608, "automatic-index"),
@@ -349,10 +377,14 @@ def analyze(snapshots, entries, calls, tail_entries=None, indirect_tails=0):
             "Entries executed in the whole session: "
             + ", ".join(f"0x{x:08X}" for x in sorted(seen))
         )
-        never = sorted(set(entries) - seen)
+        never = sorted(set(entries) - seen - leaves)
         lines.append(
             "Census candidates never executed in the whole session: "
             + ", ".join(f"0x{x:08X}" for x in never)
+        )
+        lines.append(
+            "Leaf setters unhooked by default (not traced, execution unknown): "
+            + ", ".join(f"0x{x:08X}" for x in sorted(leaves - seen))
         )
     open_items.update(
         {

@@ -114,12 +114,10 @@ def run_app(executable, base, catalog):
         "script_overlay_close",
         "overlay_cleared",
         "script_close",
-        "close_veto",
+        "close_accept",
         "close_admission",
         "producer_stopped",
         "shutdown",
-        "overlays_shutdown",
-        "close_accept",
     ]
     cursor = 0
     for name in expected:
@@ -206,10 +204,10 @@ def run_app(executable, base, catalog):
         "shutdown did not drain successfully",
     ):
         return 1
-    if not check(
-        names.count("close_veto") >= 2 and names.count("close_admission") == 1,
-        "repeated close did not share one drain",
-    ):
+    # Bounded close accepts the first request. The second may never be delivered.
+    if not check("close_veto" not in names, "bounded close was vetoed"):
+        return 1
+    if not check(names.count("close_admission") == 1, "expected one close admission"):
         return 1
     print(
         f"PASS: {len(published)} native fixture frames occluded or presented, resize, "

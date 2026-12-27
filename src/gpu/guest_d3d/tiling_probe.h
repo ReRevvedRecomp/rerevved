@@ -9,12 +9,11 @@
 #include <string>
 #include <vector>
 
+struct PPCContext;
+
 namespace rerevved::gpu::guest_d3d
 {
 
-// Tiling probe follows EndTiling 0x826AC218, submits 0x8269BD98, worker
-// G+0x2AC0, queues G+0x2C3C+80*i, interpreter 0x826ABB90 and token handler
-// 0x826AB740.
 inline constexpr std::uint32_t kTilingWorker      = 0x2AC0; // W
 inline constexpr std::uint32_t kTilingWindowBase  = 0x2AC0;
 inline constexpr std::uint32_t kTilingWindowEnd   = 0x2D00;
@@ -27,10 +26,8 @@ inline constexpr std::size_t   kQuiesceLogWords   = 8;      // differing words k
 inline constexpr std::size_t   kTilingLogLimit    = 8;      // first-N limit for every log line family
 inline constexpr std::size_t   kTilingDistinctCap = 64;     // distinct values tracked per family
 
-// G[0x2AC0, 0x2D00) as host-order words.
 using TilingWindow = std::array<std::uint32_t, kTilingWindowWords>;
 
-// Replay window tracks G+0x2AC8, W+0x2C, G+0x2B00/G+0x2B04 and Q_i+0x38/+0x3C.
 bool IsExpectedQuiesceOffset(std::uint32_t offset) noexcept;
 
 struct QuiesceWord
@@ -50,8 +47,7 @@ struct QuiesceDiff
 
 QuiesceDiff CompareQuiesceWindow(const TilingWindow& before, const TilingWindow& after) noexcept;
 
-// The worker state that says no list is in flight: the lock W+0 free, no list in
-// progress (W+0x3C), no pending list (W+0x48), and every queue's pushed count
+// No list in flight: the lock W+0 free, W+0x3C and W+0x48 zero, and every queue's pushed count
 // (Q_i+0x38) equal to its consumed count (Q_i+0x3C).
 struct TilingWorkerState
 {
@@ -92,12 +88,10 @@ enum class TilingToken : std::uint8_t
 inline constexpr std::size_t kTilingTokenKinds = static_cast<std::size_t>(TilingToken::Other) + 1;
 
 TilingToken ClassifyTilingToken(std::uint32_t word) noexcept;
-// The timing-line name of a kind: "record", "80", "8c", "end", "other".
 const char* TilingTokenName(TilingToken token) noexcept;
 
-// The call sites of 0x8269BD98 inside EndTiling, by the return address the
-// callee finds in lr: the optional coherency submit, the middle submit that
-// carries the worker-kick callback (r7 = 1) and the final fence submit (r7 = 0).
+// The call sites of 0x8269BD98 inside EndTiling, by the lr the callee finds: the optional coherency
+// submit, the middle submit that carries the worker-kick callback (r7 = 1) and the final fence submit (r7 = 0).
 enum class TilingSubmitSite : std::uint8_t
 {
     Optional, // 0x826AC364, returns to 0x826AC368
@@ -110,8 +104,6 @@ inline constexpr std::size_t kTilingSubmitSites = static_cast<std::size_t>(Tilin
 TilingSubmitSite ClassifyTilingSubmitSite(std::uint32_t lr) noexcept;
 const char*      TilingSubmitSiteName(TilingSubmitSite site) noexcept;
 
-// Which arm of 0x8269BD98 served a call: the deferred chain onto the worker's
-// list, or a direct submit (the Original's or the ring stub's).
 enum class TilingArm : std::uint8_t
 {
     None,
@@ -119,7 +111,6 @@ enum class TilingArm : std::uint8_t
     Direct,
 };
 
-// The four stores whose destination the replay list selects.
 enum class TilingWriteSite : std::uint8_t
 {
     B120, // 0x826AB120, P+8
@@ -133,12 +124,11 @@ enum class TilingWriteClass : std::uint8_t
 {
     Device, // inside G .. G+0x5E00
     Ring,   // inside the registered command ring allocation
+    Chunk,  // inside the fixed command chunk allocation
     Other,
 };
 inline constexpr std::size_t kTilingWriteClasses = static_cast<std::size_t>(TilingWriteClass::Other) + 1;
 
-// Where a four-byte store at `address` lands. `physical` is its physical alias
-// and `ringBytes` is zero while no ring is registered.
 TilingWriteClass ClassifyTilingWrite(std::uint32_t address, std::uint32_t device, std::uint32_t physical, std::uint32_t ringPhysical, std::uint32_t ringBytes) noexcept;
 const char*      TilingWriteSiteName(TilingWriteSite site) noexcept;
 const char*      TilingWriteClassName(TilingWriteClass kind) noexcept;
@@ -149,6 +139,199 @@ struct TilingSubmitCounts
     std::uint64_t deferred = 0, direct = 0, noArm = 0;
     std::uint64_t beforeNonzero = 0, afterNonzero = 0;
     std::uint64_t addsR7 = 0, addsOther = 0; // G+0x2B00 after minus before: r7, or anything else
+};
+
+enum class TilingErrorSite : std::uint8_t
+{
+    Exception,
+    SubmitUnreadable,
+    ListWord,
+    Install8C,
+    Callback,
+    IdleWorkerAddress,
+    IdleUnreadable,
+    Publisher,
+    InterpreterExit,
+    IdleWindow,
+    RootUnreadable,
+};
+inline constexpr std::size_t kTilingErrorSites = static_cast<std::size_t>(TilingErrorSite::RootUnreadable) + 1;
+const char*                  TilingErrorSiteName(TilingErrorSite site) noexcept;
+
+enum class TilingBeginField : std::uint8_t
+{
+    Flag,       // G+0x33B4
+    Tiling,     // G+0x33B0
+    Previous,   // G+0x344C, the old descriptor G+0x3438
+    Saved,      // G+0x3460, the publication words after 0x8269C588
+    Descriptor, // the seven lists
+    Head,       // the record's first three words
+    Rectangle,  // the record's rebased rectangles
+    Cursor,     // G+0x3440
+    Result,     // full64 r3
+    Abi,        // r1, r30, r31 and lr
+};
+inline constexpr std::size_t kTilingBeginFields     = static_cast<std::size_t>(TilingBeginField::Abi) + 1;
+inline constexpr std::size_t kTilingBeginRectangles = 15; // what the 252-byte record holds
+
+struct TilingBeginEntry
+{
+    std::uint64_t                r1 = 0, r30 = 0, r31 = 0, lr = 0;
+    std::uint32_t                device     = 0;
+    std::uint32_t                flagSource = 0, tilingSource = 0;
+    std::array<std::uint32_t, 5> list{};
+    std::array<std::uint32_t, 6> published{};
+    bool                         inputsRead = false;
+};
+
+struct TilingBeginExit
+{
+    std::uint32_t                                                    flag = 0, tiling = 0, flags = 0, count = 0, originX = 0, originY = 0;
+    std::array<std::uint32_t, 5>                                     previous{};
+    std::array<std::uint32_t, 6>                                     saved{};
+    std::array<std::array<std::uint32_t, 5>, 7>                      lists{}; // in kEndTilingLists order
+    std::array<std::uint32_t, 3>                                     head{};
+    std::array<std::array<std::uint32_t, 4>, kTilingBeginRectangles> source{}, stored{};
+    std::uint64_t                                                    result = 0, r1 = 0, r30 = 0, r31 = 0, lr = 0;
+};
+
+std::uint32_t CompareTilingBegin(const TilingBeginEntry& entry, const TilingBeginExit& exit) noexcept;
+const char*   TilingBeginFieldName(TilingBeginField field) noexcept;
+
+enum class TilingEndField : std::uint8_t
+{
+    Cleared,   // G+0x33B0 and G+0x33B4
+    Result,    // full64 r3: 1 only after the restore 0x8269B118
+    Mode,      // G+0x2ABD: only the failure bit may change, and it ends clear
+    Restore,   // the failure arm's seven publication words
+    List,      // each list's link, terminator and cleared limit
+    Callback,  // 0x8269BF40's arguments
+    Fence,     // 0x8269BCA8, after the callback
+    Submit,    // the 0x8269BD98 calls, their order, arguments and token chain
+    Coherency, // G+0x2E30 empty on success; a failed 0x8269BAE8 allocation leaves it
+    Abi,       // r1, r24..r31 and lr
+};
+inline constexpr std::size_t kTilingEndFields = static_cast<std::size_t>(TilingEndField::Abi) + 1;
+
+enum class TilingEndCall : std::uint8_t
+{
+    Callback,
+    Fence,
+    Optional,
+    Middle,
+    Final,
+};
+inline constexpr std::size_t kTilingEndCalls = static_cast<std::size_t>(TilingEndCall::Final) + 1;
+
+struct TilingEndCallRecord
+{
+    std::uint32_t count = 0, order = 0, r4 = 0, r5 = 0, r6 = 0, r7 = 0, r8 = 0, result = 0;
+};
+
+struct TilingEndEntry
+{
+    std::uint64_t                                    r1 = 0, lr = 0;
+    std::array<std::uint64_t, 8>                     saved{}; // r24..r31
+    std::uint32_t                                    device = 0, flags = 0, calls = 0;
+    std::uint8_t                                     mode = 0;
+    std::array<std::uint32_t, 6>                     published{}; // G+0x3460.., what the restore reads
+    bool                                             inputsRead = false, restored = false;
+    std::array<TilingEndCallRecord, kTilingEndCalls> call{};
+    // Read at the callback: a deferred final submit then moves G+0x3438's tail to its token.
+    std::array<std::array<std::uint32_t, 4>, 7> lists{}; // in kEndTilingLists order
+    std::array<std::uint32_t, 7>                links{}, terminators{};
+    bool                                        listsRead = false;
+};
+
+struct TilingEndExit
+{
+    std::uint32_t                tiling = 0, tilingNext = 0, sink = 0;
+    std::uint8_t                 mode = 0;
+    std::array<std::uint32_t, 7> published{}; // G+0x30, 0x34, 0x3A50, 0x3A4C, 0x3A44, 0x3A48, 0x38
+    std::array<std::uint64_t, 8> saved{};
+    std::uint64_t                coherency = 0, result = 0, r1 = 0, lr = 0;
+};
+
+std::uint32_t CompareTilingEnd(const TilingEndEntry& entry, const TilingEndExit& exit) noexcept;
+const char*   TilingEndFieldName(TilingEndField field) noexcept;
+
+enum class TilingRoot : std::uint8_t
+{
+    Emitted,
+    EmittedNull,
+    Added,
+    AddZero,
+    AddUnbound,
+    ReuseLive,
+    Delivered,
+    DeliveredUnknown,
+    DeliveredNull,
+    SelectedFresh,
+    SelectedResume,
+    SelectedPending,
+    SelectedUnknown,
+    ExitParticipant,
+    ExitFinalPending,
+    ExitFinal,
+    ExitStoreMismatch,
+    Underflow,
+    Retired,
+    RetiredUndelivered,
+    RetiredUnknown,
+    DeviceChange,
+    Reset,
+    Overflow,
+};
+inline constexpr std::size_t kTilingRootKinds   = static_cast<std::size_t>(TilingRoot::Overflow) + 1;
+inline constexpr std::size_t kTilingRootEntries = 64;
+const char*                  TilingRootName(TilingRoot kind) noexcept;
+
+enum class TilingDependency : std::uint8_t
+{
+    SinkDispatch,        // 0x826A9810 entered
+    SinkSet,             // with selector 34, which stores r4 to G+0x5B0C
+    SinkSetNonnull,      // and a nonnull r4
+    SinkInitChecks,      // 0x8268CC88 returned
+    SinkInitNonnull,     // with G+0x541C or G+0x5B0C nonnull
+    PoolReselect,        // 0x8269B618 advanced G+0x3A48, reusing pool storage
+    PoolReselectPending, // with G+0x2B00 nonzero at entry, before its guard can wait
+    PoolReselectActive,  // with W+0x3C nonzero at entry
+    GuardCalls,          // 0x8269B158 entered
+    GuardWaited,         // with its endpoint predicate false
+    GuardWaitedPending,  // and G+0x2B00 nonzero
+    GuardWaitedActive,   // and W+0x3C nonzero
+    GuardUnsatisfied,    // returned with the predicate still false
+    RingInit,            // 0x8269C8E0 entered
+    RingInitUnequal,     // with W+0x28 != W+0x2C
+    WorkerStop,          // 0x826AC578 entered
+    WorkerStopThreads,   // the nonzero Q+0x30 handles it found
+    WorkerStopped,       // 0x826AC578 returned, so every join returned
+    Suspend,             // 0x8268CF60 returned
+    SuspendToWorker,     // with G+0x2A88 the selected worker's Q+0x34
+    SuspendPending,      // with G+0x2B00 nonzero
+    Unreadable,          // a guest read for one of these failed
+};
+inline constexpr std::size_t kTilingDependencies = static_cast<std::size_t>(TilingDependency::Unreadable) + 1;
+const char*                  TilingDependencyName(TilingDependency field) noexcept;
+
+constexpr bool TilingGuardSatisfied(std::uint32_t endpoint, std::uint32_t generation, std::uint32_t address) noexcept
+{
+    const std::uint32_t lag = (generation - endpoint) & 3;
+    return lag == 0 || (lag == 1 && address <= (endpoint & ~std::uint32_t(3)));
+}
+
+struct TilingRootEntry
+{
+    std::uint32_t root = 0, added = 0, delivered = 0, selected = 0;
+    std::uint64_t generation = 0;
+    bool          live       = false;
+};
+
+using TilingRootLog = std::uint32_t;
+
+struct TilingRootGauges
+{
+    std::uint32_t live = 0, liveMax = 0, nFirst = 0, nLast = 0;
 };
 
 struct TilingProbeCounts
@@ -166,9 +349,15 @@ struct TilingProbeCounts
     std::uint64_t                                                                 publisher = 0, sink541C = 0, sink5B0C = 0;
     std::uint64_t                                                                 watchdogEnter = 0, watchdogGlobal = 0, watchdogReset = 0, watchdogZero = 0;
     std::uint64_t                                                                 errors = 0;
+    std::array<std::uint64_t, kTilingErrorSites>                                  errorSite{};
+    std::array<std::uint64_t, kTilingRootKinds>                                   root{};
+    std::uint64_t                                                                 beginChecked = 0, beginCount0 = 0, beginOver = 0, beginAllocationFailure = 0, beginUnreadable = 0;
+    std::array<std::uint64_t, kTilingBeginFields>                                 beginMismatch{};
+    std::uint64_t                                                                 endStub = 0, endGuest = 0, endFailure = 0, endBypass = 0, endOptional = 0, endRootZero = 0, endUnreadable = 0;
+    std::array<std::array<std::uint64_t, kTilingEndFields>, 2>                    endMismatch{}; // the stub, then the guest's body
+    std::array<std::uint64_t, kTilingDependencies>                                dependency{};
 };
 
-// What a worker-idle observation did to the pending bracket.
 struct IdleVerdict
 {
     enum class Kind : std::uint8_t
@@ -184,12 +373,10 @@ struct IdleVerdict
     QuiesceDiff diff{};
 };
 
-// Tiling counters log first differing words, callbacks, write targets, and
-// sinks; each returns true only for its log event.
+// Each Note* returns true only for the first kTilingLogLimit events of its log family.
 class TilingProbe
 {
 public:
-    // The bracket and list counts an idle observation is sampled under.
     struct Generation
     {
         std::uint64_t bracket     = 0; // snapshots taken
@@ -199,57 +386,61 @@ public:
 
     Generation Sample();
 
-    // EndTiling was entered. Returns the interpreter entries so far, for NoteBracketEnd.
     std::uint64_t NoteBracketStart();
     // EndTiling receives prior started token; r3!=0 leaves pending snapshot
     // unchanged, unreadable device gives empty window. True means replacing a
     // snapshot never reported idle.
     bool NoteBracketEnd(bool dropped, const TilingWindow* window, std::uint64_t started);
-    // The interpreter 0x826ABB90 started a list run, and returned from it.
     void NoteInterpreterEntry();
     void NoteInterpreterExit();
-    // Park samples before guest reads; pendingNonzero=G+0x2B00!=0. Stale if
-    // list ran in flight at sample or bracket/list began since; no run then/no
-    // entry since proves none ran during guest reads.
+    // Park samples before guest reads. Stale if a list was in flight at sample or a bracket or list
+    // began since: no run then and no entry since proves none ran during guest reads.
     IdleVerdict NoteWorkerIdle(const Generation& sampled, const TilingWorkerState& state, const TilingWindow* current, bool pendingNonzero);
 
     void NoteGuard(bool nonzero);
-    // The call of 0x8269BD98 at `site` returned: r7 and G+0x2B00 before and after.
     void NoteSubmit(TilingSubmitSite site, std::uint32_t r7, std::uint32_t before, std::uint32_t after, TilingArm arm);
 
     // Count interpreter records, 0x8C/0x8D, end/link only there; count other
     // controls only at handler. Seeing a word at the other site counts nothing,
     // once total. Log first kTilingLogLimit unknown controls.
     bool NoteToken(std::uint32_t word, bool handler);
-    // The 0x8C token's payload, and the W+0x10/W+0x14 pair at a callback call.
     bool NoteInstalled(std::uint32_t function, std::uint32_t context);
     bool NoteCallback(std::uint32_t function, std::uint32_t context);
 
-    // A list-selected store. Returns true for the first kTilingLogLimit distinct other targets.
-    bool NoteWrite(TilingWriteSite site, TilingWriteClass kind, std::uint32_t address);
+    bool          NoteBegin(std::uint32_t mismatch, std::uint32_t count, bool allocationFailure);
+    void          NoteBeginUnreadable();
+    bool          NoteEnd(bool stub, std::uint32_t mismatch, bool failure, bool bypass, bool optional, bool rootZero);
+    void          NoteEndUnreadable();
+    std::uint64_t NoteDependency(TilingDependency field);
+    bool          NoteWrite(TilingWriteSite site, TilingWriteClass kind, std::uint32_t address);
 
     void NoteRing(std::uint32_t physical, std::uint32_t log2);
-    // The extent of the latest registered ring, bytes zero before the first.
     void RingExtent(std::uint32_t& physical, std::uint32_t& bytes);
 
-    // The publisher 0x8269B900 found the sinks G+0x541C / G+0x5B0C: a distinct
-    // nonnull value pair returns true, up to kTilingLogLimit pairs.
     bool NotePublisher(std::uint32_t sink, std::uint32_t callback);
-    // 0 entered, 1 returned at the global gate, 2 reset path, 3 reread zero. Returns
-    // true for the first kTilingLogLimit resets or zeros.
+    // 0 entered, 1 returned at the global gate, 2 reset path, 3 reread zero.
     bool NoteWatchdog(int kind);
 
-    void              NoteError() noexcept;
+    bool              NoteError(TilingErrorSite site) noexcept;
     TilingProbeCounts Take();
 
+    // Root ledger: one device at a time; a differing device counts device_change and its event is
+    // dropped. Each returns the anomalies the caller should log.
+    void                         NoteRootEmit(std::uint32_t device, std::uint32_t root);
+    TilingRootLog                NoteRootAdd(std::uint32_t device, std::uint32_t amount, std::uint32_t nAfter, std::optional<std::uint32_t> root);
+    TilingRootLog                NoteRootDelivered(std::uint32_t device, std::uint32_t root);
+    TilingRootLog                NoteRootSelected(std::uint32_t device, std::uint32_t root, std::uint32_t cursor, std::uint32_t w3c);
+    TilingRootLog                NoteRootExit(std::uint32_t device, std::uint32_t w3c, std::uint32_t w48, std::uint32_t w4c, bool begun, std::uint32_t stored);
+    std::vector<TilingRootEntry> LiveRoots();
+    TilingRootGauges             RootGauges();
+
 private:
-    std::mutex        mutex_;
-    TilingProbeCounts counts_;
-    std::uint64_t     interpreterTotal_ = 0;
-    std::uint64_t     inFlight_         = 0;
-    std::uint64_t     errors_           = 0;
-    // The pending snapshot of the latest completed bracket.
-    bool                       pending_ = false;
+    std::mutex                 mutex_;
+    TilingProbeCounts          counts_;
+    std::uint64_t              interpreterTotal_ = 0;
+    std::uint64_t              inFlight_         = 0;
+    std::size_t                listWordLogged_   = 0;
+    bool                       pending_          = false;
     TilingWindow               snapshot_{};
     std::uint64_t              pendingInterpreter_ = 0;
     std::uint64_t              bracketTotal_       = 0;
@@ -258,34 +449,36 @@ private:
     std::size_t                otherLogged_        = 0;
     std::size_t                watchdogLogged_     = 0;
     std::uint32_t              ringPhysical_ = 0, ringBytes_ = 0;
+    std::size_t                beginMismatchLogs_ = 0, endMismatchLogs_ = 0;
     std::vector<std::uint64_t> callbacks_, installs_, writes_, sinks_;
     std::vector<std::uint32_t> otherWords_;
+
+    void                                            countError(TilingErrorSite site);
+    TilingRootLog                                   bumpRoot(TilingRoot kind, bool log = false);
+    bool                                            acceptDevice(std::uint32_t device);
+    TilingRootEntry*                                findRoot(std::uint32_t root);
+    std::array<TilingRootEntry, kTilingRootEntries> roots_{};
+    std::array<std::size_t, kTilingRootKinds>       rootLogged_{};
+    std::uint64_t                                   rootGeneration_ = 0;
+    std::uint32_t                                   rootDevice_ = 0, rootLive_ = 0, rootLiveMax_ = 0, rootNFirst_ = 0, rootNLast_ = 0;
+    bool                                            rootStarted_ = false;
 };
 
-// The cvar native_tiling_quiesce_check, read once: -1 until the first query.
 extern std::atomic<std::int8_t> tilingProbeState;
 bool                            RefreshTilingProbeRequested() noexcept;
 
-// One relaxed load once the cvar has been read.
 inline bool TilingProbeRequested() noexcept
 {
     const auto state = tilingProbeState.load(std::memory_order_relaxed);
     return state < 0 ? RefreshTilingProbeRequested() : state != 0;
 }
 
-// The process probe the hooks feed.
 TilingProbe& PublishedTilingProbe() noexcept;
 
-// Hook entries: read the guest, feed the process probe, and never throw or stop
-// the guest. All return at once without the cvar.
-
-// EndTiling 0x826AC218 on device `device`; the destructor reads `result`, the
-// r3 the call leaves (nonzero when the bracket was dropped), and snapshots the
-// window of a completed bracket.
+// The destructor reads `result`, the r3 the call leaves (nonzero when the bracket was dropped).
 class TilingBracketScope
 {
 public:
-    // The probe being off costs this flag test and the one in the destructor.
     TilingBracketScope(std::uint32_t device, const std::uint64_t& result) noexcept
     : device_(device)
     , result_(result)
@@ -314,7 +507,184 @@ private:
     std::uint64_t        started_ = 0;
 };
 
-// 0x8269BD98 on device `device` with the return address `lr` and incoming r7.
+class TilingBeginScope
+{
+public:
+    explicit TilingBeginScope(const PPCContext& context) noexcept
+    : context_(context)
+    , active_(TilingProbeRequested())
+    {
+        if (active_) [[unlikely]]
+            Begin();
+    }
+
+    ~TilingBeginScope()
+    {
+        if (active_) [[unlikely]]
+            End();
+    }
+
+    TilingBeginScope(const TilingBeginScope&)            = delete;
+    TilingBeginScope& operator=(const TilingBeginScope&) = delete;
+
+private:
+    void Begin() noexcept;
+    void End() noexcept;
+
+    const PPCContext& context_;
+    bool              active_;
+    TilingBeginEntry  entry_{};
+};
+
+void ObserveTilingBeginSave(std::uint32_t device) noexcept;
+
+class TilingEndScope
+{
+public:
+    explicit TilingEndScope(const PPCContext& context) noexcept
+    : context_(context)
+    , active_(TilingProbeRequested())
+    {
+        if (active_) [[unlikely]]
+            Begin();
+    }
+
+    ~TilingEndScope()
+    {
+        if (active_) [[unlikely]]
+            End();
+    }
+
+    TilingEndScope(const TilingEndScope&)            = delete;
+    TilingEndScope& operator=(const TilingEndScope&) = delete;
+
+    void Consumed() noexcept
+    {
+        stub_ = true;
+    }
+
+private:
+    void Begin() noexcept;
+    void End() noexcept;
+
+    const PPCContext& context_;
+    bool              active_;
+    bool              stub_ = false;
+    TilingEndEntry    entry_{};
+};
+
+class TilingEndCallScope
+{
+public:
+    explicit TilingEndCallScope(const PPCContext& context) noexcept
+    : context_(context)
+    {
+        if (TilingProbeRequested()) [[unlikely]]
+            Begin();
+    }
+
+    ~TilingEndCallScope()
+    {
+        if (record_) [[unlikely]]
+            End();
+    }
+
+    TilingEndCallScope(const TilingEndCallScope&)            = delete;
+    TilingEndCallScope& operator=(const TilingEndCallScope&) = delete;
+
+private:
+    void Begin() noexcept;
+    void End() noexcept;
+
+    const PPCContext&    context_;
+    TilingEndCallRecord* record_ = nullptr;
+};
+
+struct NoTilingEndCall
+{
+};
+
+void ObserveCensusWorkerKick(const PPCContext& context) noexcept;
+
+template <std::uint32_t Address>
+[[nodiscard]] auto ObserveTilingEndCall([[maybe_unused]] const PPCContext& context) noexcept
+{
+    if constexpr (Address == 0x8269BF40 || Address == 0x8269BCA8)
+        return TilingEndCallScope(context);
+    else
+    {
+        if constexpr (Address == 0x826AC020)
+            ObserveCensusWorkerKick(context);
+        return NoTilingEndCall{};
+    }
+}
+
+enum class TilingDependencySite : std::uint8_t
+{
+    SinkDispatch, // 0x826A9810
+    SinkInit,     // 0x8268CC88
+    PoolTake,     // 0x8269B618
+    Guard,        // 0x8269B158
+    RingInit,     // 0x8269C8E0
+    WorkerStop,   // 0x826AC578
+    Suspend,      // 0x8268CF60
+};
+
+class TilingDependencyScope
+{
+public:
+    TilingDependencyScope(TilingDependencySite site, const PPCContext& context) noexcept
+    : site_(site)
+    , active_(TilingProbeRequested())
+    {
+        if (active_) [[unlikely]]
+            Begin(context);
+    }
+
+    ~TilingDependencyScope()
+    {
+        if (active_) [[unlikely]]
+            End();
+    }
+
+    TilingDependencyScope(const TilingDependencyScope&)            = delete;
+    TilingDependencyScope& operator=(const TilingDependencyScope&) = delete;
+
+private:
+    void Begin(const PPCContext& context) noexcept;
+    void End() noexcept;
+
+    TilingDependencySite site_;
+    bool                 active_;
+    bool                 pending_ = false; // the guard will wait, or the pool generation read
+    std::uint32_t        device_ = 0, address_ = 0, generation_ = 0, workerPending_ = 0, workerActive_ = 0;
+};
+
+struct NoTilingDependency
+{
+};
+
+template <std::uint32_t Address>
+[[nodiscard]] auto ObserveTilingDependency([[maybe_unused]] const PPCContext& context) noexcept
+{
+    if constexpr (Address == 0x8268CC88)
+        return TilingDependencyScope(TilingDependencySite::SinkInit, context);
+    else if constexpr (Address == 0x8269B618)
+        return TilingDependencyScope(TilingDependencySite::PoolTake, context);
+    else if constexpr (Address == 0x8269B158)
+        return TilingDependencyScope(TilingDependencySite::Guard, context);
+    else if constexpr (Address == 0x8269C8E0)
+        return TilingDependencyScope(TilingDependencySite::RingInit, context);
+    else if constexpr (Address == 0x826AC578)
+        return TilingDependencyScope(TilingDependencySite::WorkerStop, context);
+    else
+        return NoTilingDependency{};
+}
+
+void ObserveTilingEndRestore(std::uint64_t lr) noexcept;
+
+bool TilingEndGuestTurn() noexcept;
+
 class TilingSubmitScope
 {
 public:
@@ -346,8 +716,6 @@ private:
     bool          readable_ = false;
 };
 
-// The arm the current thread's 0x8269BD98 call took, from the deferred-kick and
-// direct-submit observers and the ring stub's direct path.
 void NoteTilingSubmitArm(TilingArm arm) noexcept;
 
 void ObserveTilingGuard(std::uint32_t guard) noexcept;
@@ -363,7 +731,17 @@ void ObserveTilingPublisher(std::uint32_t device) noexcept;
 void ObserveTilingWatchdog(int kind, std::uint32_t device) noexcept;
 void ObserveTilingRing(std::uint32_t physical, std::uint32_t log2) noexcept;
 
-// The " tiling_<name>=N" fields, all of them, in a fixed order.
+// Root ledger events. Emission binds `root` (r7) to the thread's next counted add when `function`
+// (r6) is the worker kick 0x826AC020; Delivered and Selected follow the root through the queue;
+// ExitBegin and Exit are the worker's N decrement store and its exit, with `stored` in r11.
+void ObserveTilingRootEmit(std::uint32_t device, std::uint32_t function, std::uint32_t root) noexcept;
+void ObserveTilingRootAdd(std::uint32_t device, std::uint32_t amount, std::uint32_t nAfter) noexcept;
+void ObserveTilingRootDelivered(std::uint32_t queue, std::uint32_t root) noexcept;
+void ObserveTilingRootSelected(std::uint32_t worker, std::uint32_t queue, std::uint32_t root, std::uint32_t cursor) noexcept;
+void ObserveTilingRootExitBegin() noexcept;
+void ObserveTilingRootExit(std::uint32_t worker, std::uint32_t stored) noexcept;
+void ReportTilingProbeFinal() noexcept;
+
 std::string FormatTilingProbeCounts(const TilingProbeCounts& counts);
 
 } // namespace rerevved::gpu::guest_d3d

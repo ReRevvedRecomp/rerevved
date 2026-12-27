@@ -1,3 +1,4 @@
+#include "gpu/guest_d3d/original_census.h"
 #include "gpu/guest_d3d/present_swap.h"
 #include "gpu/guest_d3d/ring_stubs.h"
 #include "manual_cases.hpp"
@@ -34,6 +35,10 @@ using rex::system::IDetachedVideoDelegate;
 struct AdapterRecord
 {
     std::uint32_t observed = 0, notedStubbed = 0, notedOriginal = 0;
+#if REREVVED_DEVELOPER
+    // The replacement-call depth the hook showed when it reported.
+    std::int64_t depthAtNote = -1;
+#endif
 };
 
 AdapterRecord adapter;
@@ -57,6 +62,9 @@ void NoteRingStub(RingStub stub, bool stubbed, std::uint32_t, std::string_view) 
 {
     if (stub != RingStub::Present)
         return;
+#if REREVVED_DEVELOPER
+    adapter.depthAtNote = SnapshotHookDepths().depth[static_cast<std::size_t>(HookFamily::PresentReplace)];
+#endif
     ++(stubbed ? adapter.notedStubbed : adapter.notedOriginal);
 }
 
@@ -182,6 +190,7 @@ public:
     bool                                               throwServices = false, throwObserver = false, throwOther = false;
     std::vector<std::string>                           events;
     std::uint32_t                                      observed = 0, notedConsumed = 0, notedOriginal = 0;
+    std::size_t                                        readsAtObserve = 0;
     std::vector<std::pair<std::uint64_t, std::string>> logs;
 
     FakeHost()
@@ -204,6 +213,7 @@ public:
     void ObserveSource() override
     {
         events.push_back("observe");
+        readsAtObserve = memory.reads.size();
         ++observed;
         if (throwObserver)
             throw std::runtime_error("scripted observer failure");
@@ -293,6 +303,54 @@ void testConsume()
     CHECK(host.memory.writes == 0);
     UNSCOPED_INFO("the timing fields name the counts");
     CHECK(FormatRingStubCounts(counts) == " present_enter=1 present_consumed=1");
+}
+
+// The hook snapshots every guest word before its first host effect and
+// touches no guest memory afterwards, so a swap's flip, callback and RPTR
+// effects can only come from the completion ledger, never from this call.
+void testSnapshotBeforeEffects()
+{
+    FakeHost host;
+    UNSCOPED_INFO("the call consumes");
+    REQUIRE(ReplacePresentSwap(host, kArguments));
+    UNSCOPED_INFO("the six fetch dwords, format, color space and two size slots with their pointees are read before the observer");
+    CHECK(host.readsAtObserve == 12);
+    UNSCOPED_INFO("nothing is read once the observer and OnSwap ran");
+    CHECK(host.memory.reads.size() == host.readsAtObserve);
+    UNSCOPED_INFO("the consumed call writes no guest word");
+    CHECK(host.memory.writes == 0);
+    (void)drain();
+}
+
+// Two swaps in a row each reach the delegate once, in call order, with the
+// values read at their own call.
+void testEverySwapDelivered()
+{
+    FakeHost host;
+    (void)drain();
+    for (std::uint32_t i = 0; i < 3; ++i)
+    {
+        const std::uint32_t virtualPage    = kFrontVirtual + 0x1000 * i;
+        host.memory.words[kR4 + 4]         = virtualPage | 0xABC;
+        host.memory.physicals[virtualPage] = kFrontPhysical + 0x1000 * i;
+        const PresentSwapArguments arguments{ kR1, kR3 + 0x100 * i, kR4, kR9, kR10 };
+        UNSCOPED_INFO("each swap is consumed");
+        CHECK(ReplacePresentSwap(host, arguments));
+    }
+    const auto counts = drain();
+    UNSCOPED_INFO("every swap reaches OnSwap once, none coalesced or dropped");
+    REQUIRE(host.delegate->swaps.size() == 3);
+    for (std::uint32_t i = 0; i < 3; ++i)
+    {
+        UNSCOPED_INFO("swap " + std::to_string(i) + " carries its own reservation and frontbuffer");
+        CHECK((host.delegate->swaps[i].reservation == kR3 + 0x100 * i && host.delegate->swaps[i].frontbuffer_virtual == kFrontVirtual + 0x1000 * i &&
+               host.delegate->swaps[i].frontbuffer_physical == kFrontPhysical + 0x1000 * i));
+    }
+    UNSCOPED_INFO("each call runs preflight, observer and OnSwap in that order");
+    CHECK(host.events ==
+          std::vector<std::string>{ "services", "observe", "onswap", "services", "observe", "onswap", "services", "observe", "onswap" });
+    UNSCOPED_INFO("three enters, three consumed, nothing refused");
+    CHECK((at(counts, PresentOutcome::Enter) == 3 && at(counts, PresentOutcome::Consumed) == 3 && refusedTotal(counts) == 0));
 }
 
 void testDecode()
@@ -625,12 +683,19 @@ void testInactive()
     CHECK(onlyOutcome(active, PresentOutcome::RefusedRuntime));
     UNSCOPED_INFO("the missing runtime reports one Original and no observation");
     CHECK((adapter.observed == 0 && adapter.notedOriginal == 1 && adapter.notedStubbed == 0));
+#if REREVVED_DEVELOPER
+    UNSCOPED_INFO("the replacement call is counted while it reports, and not after it returns");
+    CHECK(adapter.depthAtNote == 1);
+    CHECK(SnapshotHookDepths().total == 0);
+#endif
 }
 
-using CaseTable = std::array<std::pair<const char*, void (*)()>, 8>;
+using CaseTable = std::array<std::pair<const char*, void (*)()>, 10>;
 
 const CaseTable kCases{
     CaseTable::value_type{ "testConsume", testConsume },
+    CaseTable::value_type{ "testSnapshotBeforeEffects", testSnapshotBeforeEffects },
+    CaseTable::value_type{ "testEverySwapDelivered", testEverySwapDelivered },
     CaseTable::value_type{ "testDecode", testDecode },
     CaseTable::value_type{ "testRefusals", testRefusals },
     CaseTable::value_type{ "testPreflightException", testPreflightException },

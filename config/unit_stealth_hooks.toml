@@ -1,0 +1,16 @@
+# Hidden unit types are removed from other players' visibility and the cursor.
+
+# Visibility rebuild sub_82D11AD8, second pass, before displaced lwz r31,112(r1). r29 is
+# the visible-to-players halfword inside the unit record.
+[[midasm_hook]]
+address = 0x82D12AD0
+name = "ApplyUnitStealthVisibility"
+registers = ["r29"]
+
+# Cursor classifier sub_82CF5D30, before displaced lwz r3,-4128(r27). r14 tile x, r21 tile y,
+# r22 cursor player. True resumes at the no-visible-enemy return 0x82CF61A0.
+[[midasm_hook]]
+address = 0x82CF5EE0
+name = "HideUnitStealthCursorTarget"
+registers = ["r14", "r21", "r22"]
+jump_address_on_true = 0x82CF61A0

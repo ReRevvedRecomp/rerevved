@@ -8,16 +8,31 @@
 #include <mutex>
 #include <utility>
 
+#if defined(_WIN32)
 #include <d3d12.h>
 #include <plume_d3d12.h>
+#endif
+#include <plume_vulkan.h>
 #include <rex/logging.h>
+#if defined(_WIN32)
 #include <wrl/client.h>
+#endif
 
+#include "gpu/d3d12/native_renderer_d3d12.h"
+#include "gpu/native_vulkan_parts.h"
+#include "native_present_output.h"
 #include "offer_gate.h"
 #include "plume_host.h"
 
+#if defined(_WIN32)
 #include "native_present_pixel.h"
 #include "native_present_vertex.h"
+#endif
+
+#if defined(REREVVED_NATIVE_PRESENT_SPIRV)
+#include "native_present_pixel_spirv.h"
+#include "native_present_vertex_spirv.h"
+#endif
 
 namespace rerevved::gpu
 {
@@ -25,17 +40,20 @@ namespace rerevved::gpu
 namespace
 {
 
+#if defined(_WIN32)
 using Microsoft::WRL::ComPtr;
+#endif
 
-constexpr std::size_t   kCopySlot           = 0;
-constexpr std::size_t   kFirstPresentSlot   = 1;
-constexpr std::uint32_t kPresentSlotCount   = 2;
-constexpr std::uint32_t kWorkSlotCount      = 1 + kPresentSlotCount;
-constexpr UINT64        kMaxSourceDimension = 8192;
-constexpr DXGI_FORMAT   kDisplayFormat      = DXGI_FORMAT_R10G10B10A2_UNORM;
+constexpr std::size_t   kCopySlot         = 0;
+constexpr std::size_t   kFirstPresentSlot = 1;
+constexpr std::uint32_t kPresentSlotCount = 2;
+constexpr std::uint32_t kWorkSlotCount    = 1 + kPresentSlotCount;
+#if defined(_WIN32)
+constexpr UINT64      kMaxSourceDimension = kNativePresentMaxSourceDimension;
+constexpr DXGI_FORMAT kDisplayFormat      = DXGI_FORMAT_R10G10B10A2_UNORM;
+#endif
 
-// Owners that the GPU may still reference after an unproved drain live here
-// until the process exits.
+// Owners the GPU may still reference after an unproved drain live here until the process exits.
 void retainForProcessLifetime(std::shared_ptr<const void> owner)
 {
     static auto*      retained = new std::vector<std::shared_ptr<const void>>();
@@ -44,9 +62,17 @@ void retainForProcessLifetime(std::shared_ptr<const void> owner)
     retained->push_back(std::move(owner));
 }
 
+#if defined(_WIN32)
 std::uint32_t alignUp(std::uint32_t value, std::uint32_t alignment) noexcept
 {
     return (value + alignment - 1) / alignment * alignment;
+}
+#endif
+
+// The type exists on every platform, so a Vulkan offer that carries one is rejected everywhere.
+bool isD3D12Timeline(const NativeGpuTimeline* timeline) noexcept
+{
+    return dynamic_cast<const D3D12GpuTimeline*>(timeline) != nullptr;
 }
 
 HostResult hostFailed(const char* operation, std::int32_t nativeCode = 0) noexcept
@@ -73,23 +99,31 @@ OutputLeaseFailure leaseFailureFor(HostStatus status) noexcept
 
 struct OutputPayload
 {
+#if defined(_WIN32)
     ComPtr<ID3D12Resource> resource;
-    ComPtr<ID3D12Fence>    fence;
-    std::uint64_t          fenceValue = 0;
-    SurfaceExtent          extent;
+#endif
+    // The Vulkan path's output is borrowed: the producer's slot owns it until the lease retires, after the copy that reads it.
+    plume::RenderTexture* plumeTexture = nullptr;
+#if defined(_WIN32)
+    ComPtr<ID3D12Fence> fence;
+#endif
+    std::uint64_t fenceValue = 0;
+    SurfaceExtent extent;
 };
 
-// Validates native publication before entering the CPU offer queue.
 struct ValidatedOfferGate : OfferGate
 {
-    IUnknown*         deviceIdentity = nullptr;
-    std::atomic<bool> deviceLostSeen{ false };
+#if defined(_WIN32)
+    IUnknown* deviceIdentity = nullptr;
+#endif
+    const plume::RenderDevice* plumeDevice = nullptr;
+    bool                       vulkan      = false;
+    std::atomic<bool>          deviceLostSeen{ false };
 
-    // Publication requires actual native completion; a removal sentinel is
-    // never a completed value.
-    bool validate(ID3D12Resource* resource, ID3D12Fence* fence, std::uint64_t value, SurfaceExtent& extent, bool& deviceLost) const
+#if defined(_WIN32)
+    bool validate(ID3D12Resource* resource, ID3D12Fence* fence, const NativeGpuTimeline* timeline, std::uint64_t value, SurfaceExtent& extent, bool& deviceLost) const
     {
-        if (!resource || !fence || value == 0 || value == UINT64_MAX)
+        if (!resource || !timeline || value == 0 || value == UINT64_MAX)
         {
             return false;
         }
@@ -104,13 +138,13 @@ struct ValidatedOfferGate : OfferGate
         ComPtr<ID3D12Device> fenceDevice;
         ComPtr<IUnknown>     resourceIdentity;
         ComPtr<IUnknown>     fenceIdentity;
-        if (FAILED(resource->GetDevice(IID_PPV_ARGS(&resourceDevice))) || FAILED(fence->GetDevice(IID_PPV_ARGS(&fenceDevice))) ||
-            FAILED(resourceDevice.As(&resourceIdentity)) || FAILED(fenceDevice.As(&fenceIdentity)) ||
-            resourceIdentity.Get() != deviceIdentity || fenceIdentity.Get() != deviceIdentity)
+        if (FAILED(resource->GetDevice(IID_PPV_ARGS(&resourceDevice))) || (fence && FAILED(fence->GetDevice(IID_PPV_ARGS(&fenceDevice)))) ||
+            FAILED(resourceDevice.As(&resourceIdentity)) || (fence && FAILED(fenceDevice.As(&fenceIdentity))) ||
+            resourceIdentity.Get() != deviceIdentity || (fence && fenceIdentity.Get() != deviceIdentity))
         {
             return false;
         }
-        const auto completed = fence->GetCompletedValue();
+        const auto completed = timeline->Completed();
         if (FAILED(resourceDevice->GetDeviceRemovedReason()) || completed == UINT64_MAX)
         {
             deviceLost = true;
@@ -124,12 +158,104 @@ struct ValidatedOfferGate : OfferGate
         extent.height = desc.Height;
         return true;
     }
+#endif
 
-    std::shared_ptr<NativeOutputLease> Offer(ID3D12Resource* resource, ID3D12Fence* fence, std::uint64_t value, std::optional<std::uint64_t> generation)
+    std::shared_ptr<NativeOutputLease> offerPlumeVulkan(NativeOutputHandle output, NativeOutputCompletion completion, std::optional<std::uint64_t> generation)
     {
+        const auto*                texture = output ? dynamic_cast<const plume::VulkanTexture*>(static_cast<const plume::RenderTexture*>(output)) : nullptr;
+        SurfaceExtent              extent;
+        NativePresentOutputVerdict verdict = NativePresentOutputVerdict::Invalid;
+        if (texture && static_cast<const plume::RenderDevice*>(texture->device) == plumeDevice && texture->vk != VK_NULL_HANDLE && completion.timeline &&
+            !isD3D12Timeline(completion.timeline))
+        {
+            const auto&                    desc = texture->desc;
+            const NativePresentOutputShape shape{ desc.dimension == plume::RenderTextureDimension::TEXTURE_2D,
+                                                  desc.format == plume::RenderFormat::R10G10B10A2_UNORM,
+                                                  desc.width,
+                                                  desc.height,
+                                                  desc.mipLevels,
+                                                  desc.arraySize,
+                                                  static_cast<std::uint32_t>(desc.multisampling.sampleCount) };
+            verdict = JudgeNativePresentOutput(shape, completion.timeline->Completed(), completion.value);
+            extent  = { desc.width, desc.height };
+        }
+        std::lock_guard lock(mutex);
+        if (verdict == NativePresentOutputVerdict::Lost)
+        {
+            deviceLostSeen.store(true, std::memory_order_release);
+            accepting = false;
+            terminateLocked(OutputLeaseFailure::DeviceLost);
+        }
+        if (verdict != NativePresentOutputVerdict::Ok)
+        {
+            ledger.OnRejected();
+            return nullptr;
+        }
+        auto payload          = std::make_shared<OutputPayload>();
+        payload->plumeTexture = const_cast<plume::RenderTexture*>(static_cast<const plume::RenderTexture*>(output));
+        payload->extent       = extent;
+        return offerLocked(std::move(payload), generation);
+    }
+
+    std::shared_ptr<NativeOutputLease> offerPlume(NativeOutputHandle output, NativeOutputCompletion completion, std::optional<std::uint64_t> generation)
+    {
+        if (vulkan)
+            return offerPlumeVulkan(output, completion, generation);
+#if !defined(_WIN32)
+        std::lock_guard lock(mutex);
+        ledger.OnRejected();
+        return nullptr;
+#else
+        ID3D12Resource* resource = nullptr;
+        const auto*     texture  = output ? dynamic_cast<const plume::D3D12Texture*>(static_cast<const plume::RenderTexture*>(output)) : nullptr;
+        if (texture && static_cast<const plume::RenderDevice*>(texture->device) == plumeDevice)
+            resource = texture->d3d;
         SurfaceExtent   extent;
         bool            deviceLost = false;
-        const bool      valid      = validate(resource, fence, value, extent, deviceLost);
+        const bool      valid      = completion.timeline && !dynamic_cast<const D3D12GpuTimeline*>(completion.timeline) &&
+                                     validate(resource, nullptr, completion.timeline, completion.value, extent, deviceLost);
+        std::lock_guard lock(mutex);
+        if (deviceLost)
+        {
+            deviceLostSeen.store(true, std::memory_order_release);
+            accepting = false;
+            terminateLocked(OutputLeaseFailure::DeviceLost);
+        }
+        if (!valid)
+        {
+            ledger.OnRejected();
+            return nullptr;
+        }
+        auto payload        = std::make_shared<OutputPayload>();
+        payload->resource   = resource;
+        payload->fenceValue = completion.value;
+        payload->extent     = extent;
+        return offerLocked(std::move(payload), generation);
+#endif
+    }
+
+    std::shared_ptr<NativeOutputLease> Offer(NativeOutputHandle output, NativeOutputCompletion completion, std::optional<std::uint64_t> generation)
+    {
+        if (completion.kind == NativeOutputKind::PlumeTexture)
+            return offerPlume(output, completion, generation);
+#if !defined(_WIN32)
+        std::lock_guard lock(mutex);
+        ledger.OnRejected();
+        return nullptr;
+#else
+        if (completion.kind != NativeOutputKind::D3D12Resource)
+        {
+            std::lock_guard lock(mutex);
+            ledger.OnRejected();
+            return nullptr;
+        }
+        auto*           resource = static_cast<ID3D12Resource*>(output);
+        const auto*     d3dTime  = dynamic_cast<const D3D12GpuTimeline*>(completion.timeline);
+        ID3D12Fence*    fence    = d3dTime ? d3dTime->Fence() : nullptr;
+        const auto      value    = completion.value;
+        SurfaceExtent   extent;
+        bool            deviceLost = false;
+        const bool      valid      = (!d3dTime || fence) && validate(resource, fence, completion.timeline, value, extent, deviceLost);
         std::lock_guard lock(mutex);
         if (deviceLost)
         {
@@ -148,11 +274,10 @@ struct ValidatedOfferGate : OfferGate
         payload->fenceValue = value;
         payload->extent     = extent;
         return offerLocked(std::move(payload), generation);
+#endif
     }
 };
 
-// Destruction runs in reverse declaration order, so the host and its device
-// outlive every object created from them.
 struct GpuState
 {
     std::unique_ptr<PlumeHost>                   host;
@@ -163,21 +288,27 @@ struct GpuState
     std::unique_ptr<plume::RenderDescriptorSet>  descriptorSet;
     std::unique_ptr<plume::RenderPipelineLayout> pipelineLayout;
     std::unique_ptr<plume::RenderPipeline>       pipeline;
-    ComPtr<ID3D12Resource>                       display;
-    SurfaceExtent                                displayExtent;
-    D3D12_RESOURCE_STATES                        displayState           = D3D12_RESOURCE_STATE_COPY_DEST;
-    bool                                         displayValid           = false;
-    bool                                         idlePresented          = false;
-    std::uint64_t                                idleOverlaySequence    = 0;
-    std::uint64_t                                displayFrameId         = 0;
-    std::uint64_t                                displayGammaGeneration = 0;
-    std::uint64_t                                copySubmissions        = 0;
-    std::uint32_t                                nextPresentSlot        = 0;
-    bool                                         captureArmed           = false;
-    std::vector<std::uint8_t>                    capturedBackbuffer;
-    SurfaceExtent                                capturedExtent;
+    std::unique_ptr<plume::RenderTexture>        plumeDisplay;
+#if defined(_WIN32)
+    ComPtr<ID3D12Resource> display;
+#endif
+    SurfaceExtent displayExtent;
+#if defined(_WIN32)
+    D3D12_RESOURCE_STATES displayState = D3D12_RESOURCE_STATE_COPY_DEST;
+#endif
+    bool                      displayValid           = false;
+    bool                      idlePresented          = false;
+    std::uint64_t             idleOverlaySequence    = 0;
+    std::uint64_t             displayFrameId         = 0;
+    std::uint64_t             displayGammaGeneration = 0;
+    std::uint64_t             copySubmissions        = 0;
+    std::uint32_t             nextPresentSlot        = 0;
+    bool                      captureArmed           = false;
+    std::vector<std::uint8_t> capturedBackbuffer;
+    SurfaceExtent             capturedExtent;
 };
 
+#if defined(_WIN32)
 void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
 {
     if (before == after)
@@ -230,8 +361,8 @@ void recordTextureToBuffer(ID3D12GraphicsCommandList* list, ID3D12Resource* buff
     list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
 }
 
-// Plume's own texture-to-buffer copy dereferences a null destination texture,
-// so readbacks and the interop copy use the native list behind the Plume one.
+// Plume's own texture-to-buffer copy dereferences a null destination texture, so readbacks and the
+// interop copy use the native list behind the Plume one.
 ID3D12GraphicsCommandList* nativeList(plume::RenderCommandList& list) noexcept
 {
     auto* d3dList = dynamic_cast<plume::D3D12CommandList*>(&list);
@@ -253,14 +384,14 @@ bool mapRows(ID3D12Resource* buffer, std::uint32_t rowBytes, std::uint32_t rowPi
     buffer->Unmap(0, nullptr);
     return true;
 }
+#endif
 
 } // namespace
 
 struct NativePresentation::Impl
 {
-    NativePresentationConfig            config;
-    std::shared_ptr<ValidatedOfferGate> gate = std::make_shared<ValidatedOfferGate>();
-    // Mirrors gate->surfaceGeneration so a pump result can carry it without the gate lock.
+    NativePresentationConfig              config;
+    std::shared_ptr<ValidatedOfferGate>   gate = std::make_shared<ValidatedOfferGate>();
     std::atomic<std::uint64_t>            appliedSurfaceGeneration{ 0 };
     std::mutex                            surfaceMutex;
     SurfaceModel                          surface;
@@ -299,7 +430,6 @@ struct NativePresentation::Impl
         return result;
     }
 
-    // Stops admission and ends every pending lease truthfully.
     void terminateAdmission()
     {
         const auto      health = gpu->host->Health();
@@ -326,9 +456,22 @@ struct NativePresentation::Impl
 
     bool createPipeline(std::string& error)
     {
-        auto& device      = gpu->host->Device();
-        gpu->vertexShader = device.createShader(kNativePresentVertexDxil, sizeof(kNativePresentVertexDxil), "VSMain", plume::RenderShaderFormat::DXIL);
-        gpu->pixelShader  = device.createShader(kNativePresentPixelDxil, sizeof(kNativePresentPixelDxil), "PSMain", plume::RenderShaderFormat::DXIL);
+        auto&      device = gpu->host->Device();
+        const bool vulkan = config.api == NativeApi::Vulkan;
+        if (!vulkan)
+        {
+#if defined(_WIN32)
+            gpu->vertexShader = device.createShader(kNativePresentVertexDxil, sizeof(kNativePresentVertexDxil), "VSMain", plume::RenderShaderFormat::DXIL);
+            gpu->pixelShader  = device.createShader(kNativePresentPixelDxil, sizeof(kNativePresentPixelDxil), "PSMain", plume::RenderShaderFormat::DXIL);
+#endif
+        }
+        else
+        {
+#if defined(REREVVED_NATIVE_PRESENT_SPIRV)
+            gpu->vertexShader = device.createShader(kNativePresentVertexSpirv, sizeof(kNativePresentVertexSpirv), "VSMain", plume::RenderShaderFormat::SPIRV);
+            gpu->pixelShader  = device.createShader(kNativePresentPixelSpirv, sizeof(kNativePresentPixelSpirv), "PSMain", plume::RenderShaderFormat::SPIRV);
+#endif
+        }
 
         plume::RenderSamplerDesc samplerDesc;
         samplerDesc.minFilter  = config.nearestScaling ? plume::RenderFilter::NEAREST : plume::RenderFilter::LINEAR;
@@ -351,14 +494,34 @@ struct NativePresentation::Impl
             error = "Plume could not create the presentation shaders, sampler or descriptor set";
             return false;
         }
+        if (vulkan)
+        {
+            // Plume hands back Vulkan wrappers with null native handles when creation failed.
+            const auto* vs  = dynamic_cast<const plume::VulkanShader*>(gpu->vertexShader.get());
+            const auto* ps  = dynamic_cast<const plume::VulkanShader*>(gpu->pixelShader.get());
+            const auto* smp = dynamic_cast<const plume::VulkanSampler*>(gpu->sampler.get());
+            const auto* set = dynamic_cast<const plume::VulkanDescriptorSet*>(gpu->descriptorSet.get());
+            if (!(vs && vs->vk != VK_NULL_HANDLE && ps && ps->vk != VK_NULL_HANDLE && smp && smp->vk != VK_NULL_HANDLE && set && set->vk != VK_NULL_HANDLE))
+            {
+                error = "Plume created a Vulkan presentation shader, sampler or descriptor set without a native handle";
+                return false;
+            }
+        }
         gpu->descriptorSet->setSampler(1, gpu->sampler.get());
 
         plume::RenderPipelineLayoutDesc layoutDesc;
         layoutDesc.descriptorSetDescs      = &setDesc;
         layoutDesc.descriptorSetDescsCount = 1;
         gpu->pipelineLayout                = device.createPipelineLayout(layoutDesc);
-        const auto* d3dLayout              = dynamic_cast<plume::D3D12PipelineLayout*>(gpu->pipelineLayout.get());
-        if (!d3dLayout || !d3dLayout->rootSignature)
+#if defined(_WIN32)
+        const auto* d3dLayout = vulkan ? nullptr : dynamic_cast<plume::D3D12PipelineLayout*>(gpu->pipelineLayout.get());
+#endif
+        const auto* vkLayout = vulkan ? dynamic_cast<plume::VulkanPipelineLayout*>(gpu->pipelineLayout.get()) : nullptr;
+#if defined(_WIN32)
+        if (vulkan ? !(vkLayout && vkLayout->vk != VK_NULL_HANDLE) : !(d3dLayout && d3dLayout->rootSignature))
+#else
+        if (!(vkLayout && vkLayout->vk != VK_NULL_HANDLE))
+#endif
         {
             error = "Plume could not create the presentation pipeline layout";
             return false;
@@ -372,10 +535,19 @@ struct NativePresentation::Impl
         pipelineDesc.renderTargetBlend[0]  = plume::RenderBlendDesc::Copy();
         pipelineDesc.renderTargetCount     = 1;
         pipelineDesc.primitiveTopology     = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
-        gpu->pipeline                      = device.createGraphicsPipeline(pipelineDesc);
-        // Plume leaves a null native state when pipeline creation fails.
-        const auto* d3dPipeline = dynamic_cast<plume::D3D12GraphicsPipeline*>(gpu->pipeline.get());
-        if (!d3dPipeline || !d3dPipeline->d3d)
+        // Plume maps "no depth clip" to Vulkan depth clamp, an optional device feature, and this pass
+        // draws no depth. D3D12 keeps its default.
+        pipelineDesc.depthClipEnabled = vulkan;
+        gpu->pipeline                 = device.createGraphicsPipeline(pipelineDesc);
+#if defined(_WIN32)
+        const auto* d3dPipeline = vulkan ? nullptr : dynamic_cast<plume::D3D12GraphicsPipeline*>(gpu->pipeline.get());
+#endif
+        const auto* vkPipeline = vulkan ? dynamic_cast<plume::VulkanGraphicsPipeline*>(gpu->pipeline.get()) : nullptr;
+#if defined(_WIN32)
+        if (vulkan ? !(vkPipeline && vkPipeline->vk != VK_NULL_HANDLE) : !(d3dPipeline && d3dPipeline->d3d))
+#else
+        if (!(vkPipeline && vkPipeline->vk != VK_NULL_HANDLE))
+#endif
         {
             error = "Plume could not create the presentation pipeline";
             return false;
@@ -383,13 +555,44 @@ struct NativePresentation::Impl
         return true;
     }
 
-    // Replaces the display texture when the producer extent changes. The
-    // device is idle before the old texture and its descriptor are replaced.
-    HostResult ensureDisplay(SurfaceExtent extent, OperationDeadline& deadline)
+    HostResult ensurePlumeDisplay(SurfaceExtent extent, OperationDeadline& deadline)
     {
         HostResult ok;
         ok.status    = HostStatus::Ok;
         ok.operation = "ensure display texture";
+        if (gpu->plumeDisplay && gpu->displayExtent == extent)
+            return ok;
+        auto& host = *gpu->host;
+        if (auto drained = host.Drain(deadline); !drained.Ok())
+            return drained;
+        auto        display   = host.Device().createTexture(plume::RenderTextureDesc::Texture2D(extent.width, extent.height, 1, plume::RenderFormat::R10G10B10A2_UNORM));
+        const auto* displayVk = dynamic_cast<const plume::VulkanTexture*>(display.get());
+        if (!display || !display->isValid() || !displayVk || displayVk->imageView == VK_NULL_HANDLE)
+        {
+            host.NoteFailed();
+            host.PollDeviceLost();
+            return hostFailed("create display texture");
+        }
+        gpu->descriptorSet->setTexture(0, display.get(), plume::RenderTextureLayout::SHADER_READ);
+        gpu->plumeDisplay   = std::move(display);
+        gpu->displayExtent  = extent;
+        gpu->displayValid   = false;
+        gpu->displayFrameId = 0;
+        return ok;
+    }
+
+    HostResult ensureDisplay(SurfaceExtent extent, OperationDeadline& deadline)
+    {
+#if defined(_WIN32)
+        HostResult ok;
+        ok.status    = HostStatus::Ok;
+        ok.operation = "ensure display texture";
+#endif
+        if (config.api == NativeApi::Vulkan)
+            return ensurePlumeDisplay(extent, deadline);
+#if !defined(_WIN32)
+        return hostFailed("ensure display texture");
+#else
         if (gpu->display && gpu->displayExtent == extent)
         {
             return ok;
@@ -436,13 +639,21 @@ struct NativePresentation::Impl
         gpu->displayValid   = false;
         gpu->displayFrameId = 0;
         return ok;
+#endif
     }
 
-    // Copy source to display and retire lease after copy fence. Any error fails
-    // a claimed lease; after submission also retain its payload. Return failure
-    // terminal result, or nothing on success.
     std::optional<PresentResult> copyFrame(const std::shared_ptr<NativeOutputLease>& lease, OperationDeadline& deadline)
     {
+        if (config.api == NativeApi::Vulkan)
+            return copyFramePlume(lease, deadline);
+#if !defined(_WIN32)
+        lease->Fail(OutputLeaseFailure::SubmitFailed);
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->ledger.OnCopyFailed();
+        }
+        return failure(hostFailed("D3D12 copy off Windows"), lease->Token());
+#else
         auto&       host    = *gpu->host;
         const auto* payload = static_cast<const OutputPayload*>(lease->Payload().get());
         const auto  failed  = [&](const HostResult& cause)
@@ -454,7 +665,7 @@ struct NativePresentation::Impl
             }
             return std::optional<PresentResult>(failure(cause, lease->Token()));
         };
-        const auto completed = payload->fence->GetCompletedValue();
+        const auto completed = payload->fence ? payload->fence->GetCompletedValue() : payload->fenceValue;
         if (completed == UINT64_MAX || FAILED(host.NativeDevice()->GetDeviceRemovedReason()))
         {
             host.NoteDeviceLost();
@@ -466,7 +677,6 @@ struct NativePresentation::Impl
         }
         if (completed < payload->fenceValue)
         {
-            // The producer published before native completion; nothing was used.
             {
                 std::lock_guard lock(gate->mutex);
                 gate->ledger.OnStale();
@@ -499,7 +709,6 @@ struct NativePresentation::Impl
         const auto submitted = host.SubmitSlot(kCopySlot, nullptr, nullptr);
         if (!submitted.Ok())
         {
-            // A rejected submission may still have issued earlier steps.
             lease->Fail(leaseFailureFor(submitted.status));
             retainForProcessLifetime(lease->Payload());
             {
@@ -509,6 +718,89 @@ struct NativePresentation::Impl
             return failure(submitted, lease->Token());
         }
         gpu->displayState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->ledger.OnCopySubmitted();
+        }
+        const auto waited = host.WaitSlot(kCopySlot, deadline, DeadlinePhase::Copy);
+        if (!waited.Ok())
+        {
+            lease->Fail(leaseFailureFor(waited.status));
+            retainForProcessLifetime(lease->Payload());
+            {
+                std::lock_guard lock(gate->mutex);
+                gate->ledger.OnCopyFailed();
+            }
+            return failure(waited, lease->Token());
+        }
+        if (!lease->Retire())
+        {
+            host.NoteFailed();
+            return failed(hostFailed("retire copy"));
+        }
+        gpu->displayValid           = true;
+        gpu->displayFrameId         = lease->Token();
+        gpu->displayGammaGeneration = lease->GammaGeneration();
+        std::lock_guard lock(gate->mutex);
+        gate->ledger.OnCopyRetired(lease->Token());
+        return std::nullopt;
+#endif
+    }
+
+    std::optional<PresentResult> copyFramePlume(const std::shared_ptr<NativeOutputLease>& lease, OperationDeadline& deadline)
+    {
+        auto&       host    = *gpu->host;
+        const auto* payload = static_cast<const OutputPayload*>(lease->Payload().get());
+        const auto  failed  = [&](const HostResult& cause)
+        {
+            lease->Fail(leaseFailureFor(cause.status));
+            {
+                std::lock_guard lock(gate->mutex);
+                gate->ledger.OnCopyFailed();
+            }
+            return std::optional<PresentResult>(failure(cause, lease->Token()));
+        };
+        if (host.PollDeviceLost())
+        {
+            lease->Fail(OutputLeaseFailure::DeviceLost);
+            HostResult lost;
+            lost.status    = HostStatus::DeviceLost;
+            lost.operation = "producer fence";
+            return failure(lost, lease->Token());
+        }
+        if (!payload->plumeTexture)
+        {
+            host.NoteFailed();
+            return failed(hostFailed("source texture"));
+        }
+        if (auto ensured = ensureDisplay(payload->extent, deadline); !ensured.Ok())
+            return failed(ensured);
+        if (auto begun = host.BeginSlot(kCopySlot, deadline); !begun.Ok())
+            return failed(begun);
+        auto& list = host.SlotList(kCopySlot);
+        // The Vulkan producer records on this host's own queue (NativeGraphicsDevice::plumeQueue), so its
+        // batches and this list reach one VkQueue in submission order. The barrier makes the producer's
+        // writes visible to the copy; the lease keeps the slot from reuse until it retires.
+        list.barriers(plume::RenderBarrierStage::COPY, plume::RenderTextureBarrier(payload->plumeTexture, plume::RenderTextureLayout::COPY_SOURCE));
+        list.barriers(plume::RenderBarrierStage::COPY, plume::RenderTextureBarrier(gpu->plumeDisplay.get(), plume::RenderTextureLayout::COPY_DEST));
+        list.copyTexture(gpu->plumeDisplay.get(), payload->plumeTexture);
+        list.barriers(plume::RenderBarrierStage::GRAPHICS, plume::RenderTextureBarrier(gpu->plumeDisplay.get(), plume::RenderTextureLayout::SHADER_READ));
+        if (!lease->MarkCopySubmitted(++gpu->copySubmissions))
+        {
+            host.NoteFailed();
+            return failed(hostFailed("mark copy submitted"));
+        }
+        const auto submitted = host.SubmitSlot(kCopySlot, nullptr, nullptr);
+        if (!submitted.Ok())
+        {
+            lease->Fail(leaseFailureFor(submitted.status));
+            retainForProcessLifetime(lease->Payload());
+            {
+                std::lock_guard lock(gate->mutex);
+                gate->ledger.OnCopyFailed();
+            }
+            return failure(submitted, lease->Token());
+        }
         {
             std::lock_guard lock(gate->mutex);
             gate->ledger.OnCopySubmitted();
@@ -553,10 +845,21 @@ struct NativePresentation::Impl
         }
         auto& list       = host.SlotList(slot);
         auto* backbuffer = host.SwapChain().getTexture(index);
+        // Overlay uploads are recorded before the backbuffer is bound: on Vulkan their copies end the
+        // render pass, which must not interrupt the present pass's color writes.
+        const bool vulkan  = config.api == NativeApi::Vulkan;
+        const auto overlay = overlays ? overlays->Latest() : nullptr;
+        const auto backend = vulkan ? NativeOverlayBackend::Vulkan : NativeOverlayBackend::D3D12;
+        if ((overlays && overlays->Failed()) || !gpu->overlays.Prepare(host.Device(), list, slot, overlay, extent.width, extent.height, backend))
+        {
+            host.NoteFailed();
+            if (overlays)
+                overlays->Fail();
+            return failure({ HostStatus::Failed, 0, "record overlay" }, gpu->displayFrameId);
+        }
         list.barriers(plume::RenderBarrierStage::GRAPHICS, plume::RenderTextureBarrier(backbuffer, plume::RenderTextureLayout::COLOR_WRITE));
         list.setFramebuffer(host.Framebuffer(index));
         list.clearColor(0, plume::RenderColor(0.0F, 0.0F, 0.0F, 1.0F));
-        // An idle canvas has no display texture; the clear is the whole image.
         if (gpu->displayValid)
         {
             const auto box = ComputeLetterbox(gpu->displayExtent, extent);
@@ -568,8 +871,7 @@ struct NativePresentation::Impl
             list.drawInstanced(3, 1, 0, 0);
         }
 
-        const auto overlay = overlays ? overlays->Latest() : nullptr;
-        if ((overlays && overlays->Failed()) || !gpu->overlays.Record(host.Device(), list, slot, overlay, extent.width, extent.height))
+        if (!gpu->overlays.Draw(list, slot, extent.width, extent.height))
         {
             host.NoteFailed();
             if (overlays)
@@ -577,9 +879,10 @@ struct NativePresentation::Impl
             return failure({ HostStatus::Failed, 0, "record overlay" }, gpu->displayFrameId);
         }
 
+#if defined(_WIN32)
         ComPtr<ID3D12Resource> capture;
         const auto             capturePitch = alignUp(extent.width * 4U, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-        if (gpu->captureArmed)
+        if (!vulkan && gpu->captureArmed)
         {
             gpu->captureArmed = false;
             auto* d3dTexture  = dynamic_cast<plume::D3D12Texture*>(backbuffer);
@@ -595,11 +898,14 @@ struct NativePresentation::Impl
                 capture.Reset();
             }
         }
+#endif
         list.barriers(plume::RenderBarrierStage::NONE, plume::RenderTextureBarrier(backbuffer, plume::RenderTextureLayout::PRESENT));
         const auto submitted = host.SubmitSlot(slot, host.AcquireSemaphore(), host.ReleaseSemaphore(index));
         if (!submitted.Ok())
         {
+#if defined(_WIN32)
             (void)capture.Detach();
+#endif
             return failure(submitted, gpu->displayFrameId);
         }
         if (gpu->displayValid)
@@ -607,6 +913,7 @@ struct NativePresentation::Impl
             std::lock_guard lock(gate->mutex);
             gate->ledger.OnHostSubmitted();
         }
+#if defined(_WIN32)
         if (capture)
         {
             if (auto waited = host.WaitSlot(slot, deadline, DeadlinePhase::Host); !waited.Ok())
@@ -625,6 +932,7 @@ struct NativePresentation::Impl
                 gpu->capturedBackbuffer.clear();
             }
         }
+#endif
         const auto presented = host.Present(index);
         bool       repeat    = false;
         if (gpu->displayValid)
@@ -781,25 +1089,47 @@ std::unique_ptr<NativePresentation> NativePresentation::Create(const NativePrese
         error = "native presentation requires a window and a nonzero offer capacity";
         return nullptr;
     }
+    const bool vulkan = config.api == NativeApi::Vulkan;
+    if (vulkan && !kNativePresentSpirvBuilt)
+    {
+        error = "native presentation has no SPIR-V present shaders in this build";
+        return nullptr;
+    }
+#if !defined(_WIN32)
+    if (!vulkan)
+    {
+        error = "native presentation cannot use D3D12 off Windows";
+        return nullptr;
+    }
+#endif
     std::unique_ptr<NativePresentation> session(new NativePresentation);
     auto&                               impl = *session->impl_;
     impl.config                              = config;
     impl.gate->capacity                      = config.maxQueuedOffers;
     impl.gpu                                 = std::make_unique<GpuState>();
     PlumeHost::Config hostConfig;
-    hostConfig.nativeWindow    = config.nativeWindow;
-    hostConfig.bufferCount     = config.bufferCount;
-    hostConfig.maxFrameLatency = config.maxFrameLatency;
-    hostConfig.workSlots       = kWorkSlotCount;
-    hostConfig.vsync           = config.vsync;
-    hostConfig.waitCap         = config.waitCap;
-    impl.gpu->host             = PlumeHost::Create(hostConfig, error);
+    hostConfig.nativeWindow      = config.nativeWindow;
+    hostConfig.bufferCount       = config.bufferCount;
+    hostConfig.maxFrameLatency   = config.maxFrameLatency;
+    hostConfig.workSlots         = kWorkSlotCount;
+    hostConfig.vsync             = config.vsync;
+    hostConfig.waitCap           = config.waitCap;
+    hostConfig.transferSource    = vulkan;
+    hostConfig.pipelineCacheFile = config.pipelineCacheFile;
+    impl.gpu->host               = PlumeHost::Create(hostConfig, error, vulkan ? PlumeApi::Vulkan : PlumeApi::D3D12);
     if (!impl.gpu->host)
     {
         impl.gpu.reset();
         return nullptr;
     }
+    if (vulkan)
     {
+        impl.gate->vulkan      = true;
+        impl.gate->plumeDevice = &impl.gpu->host->Device();
+    }
+    else
+    {
+#if defined(_WIN32)
         ComPtr<ID3D12Device> nativeDevice(impl.gpu->host->NativeDevice());
         ComPtr<IUnknown>     identity;
         if (FAILED(nativeDevice.As(&identity)))
@@ -808,8 +1138,9 @@ std::unique_ptr<NativePresentation> NativePresentation::Create(const NativePrese
             impl.gpu.reset();
             return nullptr;
         }
-        // The gate compares identity pointers only; the host owns the device.
         impl.gate->deviceIdentity = identity.Get();
+        impl.gate->plumeDevice    = &impl.gpu->host->Device();
+#endif
     }
     if (!impl.createPipeline(error))
     {
@@ -831,17 +1162,26 @@ ID3D12Device* NativePresentation::Device() const noexcept
     return impl_->gpu ? impl_->gpu->host->NativeDevice() : nullptr;
 }
 
+NativeGraphicsDevice NativePresentation::GraphicsDevice() const noexcept
+{
+    return impl_->gpu ? impl_->gpu->host->GraphicsDevice() : NativeGraphicsDevice{};
+}
+
 ID3D12CommandQueue* NativePresentation::commandQueueForTesting() const
 {
+#if defined(_WIN32)
     auto* queue = dynamic_cast<plume::D3D12CommandQueue*>(&impl_->gpu->host->Queue());
     return queue ? queue->d3d : nullptr;
+#else
+    return nullptr;
+#endif
 }
 
 NativeTitleOutputPublisher NativePresentation::Publisher(std::optional<std::uint64_t> gammaGeneration) const
 {
-    return [gate = impl_->gate, gammaGeneration](ID3D12Resource* resource, ID3D12Fence* fence, std::uint64_t value)
+    return [gate = impl_->gate, gammaGeneration](NativeOutputHandle output, NativeOutputCompletion completion)
     {
-        return gate->Offer(resource, fence, value, gammaGeneration);
+        return gate->Offer(output, completion, gammaGeneration);
     };
 }
 
@@ -979,6 +1319,15 @@ bool NativePresentation::CaptureDisplay(std::vector<std::uint32_t>& packed, Surf
         error = "no displayed frame to capture";
         return false;
     }
+    if (impl.config.api == NativeApi::Vulkan)
+    {
+        error = "display capture exists only on D3D12";
+        return false;
+    }
+#if !defined(_WIN32)
+    error = "D3D12 display capture exists only on Windows";
+    return false;
+#else
     auto& gpu         = *impl.gpu;
     auto& host        = *gpu.host;
     extent            = gpu.displayExtent;
@@ -1024,6 +1373,7 @@ bool NativePresentation::CaptureDisplay(std::vector<std::uint32_t>& packed, Surf
         return false;
     }
     return true;
+#endif
 }
 
 void NativePresentation::ArmBackbufferCapture()

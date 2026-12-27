@@ -5,6 +5,7 @@
 #include "gpu/d3d12/native_render_frame.h"
 #include "gpu/d3d12/native_renderer_d3d12.h"
 #include "gpu/d3d12/native_texture_upload.h"
+#include "native_plume_fixture_frames.h"
 #include "native_render_frame_test_access.h"
 #include "stream_queue_fixture.h"
 
@@ -42,70 +43,7 @@ using namespace rerevved::gpu;
 namespace
 {
 
-constexpr std::uint32_t kWidth = 1280, kHeight = 720;
-
-NativeRenderFramePass::Target mrtTarget(std::uint32_t width = kWidth, std::uint32_t height = kHeight)
-{
-    // The post-ESRB pass: RT0 k_8_8_8_8 at EDRAM 0, RT1 k_2_10_10_10 at 0x21C, depth at 0x5E4.
-    NativeRenderFramePass::Target target{ width, height, 4, NativeDrawReplayTargetFormat::Rgba8, 0, 0x5E4 };
-    target.extraColorTargets  = 1;
-    target.extraFormats[0]    = NativeDrawReplayTargetFormat::Rgb10a2;
-    target.extraEdramBases[0] = 0x21C;
-    return target;
-}
-
-// Validation needs only well-formed byte sizes; the D3D12 mode compiles real shaders.
-NativeDrawReplayRecipe mrtDraw(std::uint32_t width = kWidth, std::uint32_t height = kHeight)
-{
-    NativeDrawReplayRecipe draw;
-    draw.schemaVersion    = 2;
-    draw.width            = width;
-    draw.height           = height;
-    draw.sampleCount      = 4;
-    draw.sampleMask       = 9;
-    draw.vertexShaderHash = 1;
-    draw.pixelShaderHash  = 2;
-    draw.vertexShaderDxil.assign(4, 0);
-    draw.pixelShaderDxil.assign(4, 0);
-    draw.vertexAttributeCount                           = 1;
-    draw.vertexStrideBytes                              = 16;
-    const std::array<std::array<float, 4>, 3> positions = { { { -1, -1, 0, 1 }, { -1, 3, 0, 1 }, { 3, -1, 0, 1 } } };
-    draw.vertexData.resize(sizeof(positions));
-    std::memcpy(draw.vertexData.data(), positions.data(), sizeof(positions));
-    draw.indices    = { 0, 1, 2 };
-    draw.indexCount = 3;
-    draw.vertexConstants.resize(4096);
-    draw.pixelConstants.resize(3584);
-    draw.sharedConstants.resize(336);
-    draw.viewport               = { 0, 0, float(width), float(height), 0, 1 };
-    draw.scissor                = { 0, 0, std::int32_t(width), std::int32_t(height) };
-    draw.extraTargetCount       = 1;
-    draw.extraTargets[0].format = NativeDrawReplayTargetFormat::Rgb10a2;
-    return draw;
-}
-
-NativeRenderFramePass::Clear colorClear(NativeDrawReplayScissor rect, std::uint8_t targets, std::array<float, 4> value)
-{
-    NativeRenderFramePass::Clear clear;
-    clear.rectangle    = rect;
-    clear.color        = true;
-    clear.colorTargets = targets;
-    clear.colorValue   = value;
-    return clear;
-}
-
-NativeRenderFrameResolve guestResolve(std::uint64_t texture, bool depth, std::uint32_t colorTarget, NativeGuestWordPacking packing, std::array<std::uint32_t, 2> samples, std::uint32_t width = kWidth, std::uint32_t height = kHeight)
-{
-    NativeRenderFrameResolve resolve;
-    resolve.textureId   = texture;
-    resolve.depth       = depth;
-    resolve.colorTarget = colorTarget;
-    resolve.width       = width;
-    resolve.height      = height;
-    resolve.samples     = samples;
-    resolve.guestWords  = packing;
-    return resolve;
-}
+using namespace rerevved::tests::mrt_frames;
 
 // One producer frame: per-slot clears, one MRT draw, guest-word resolves of RT0, RT1 and depth.
 NativeRenderFrame acceptedFrame()

@@ -33,6 +33,13 @@ address = 0x82D15B84
 name = "ApplyUnitEffectCreationGrants"
 registers = ["r26", "r28", "r30"]
 
+# When a map unit is created, replace the completed body manifest name before
+# the unit group loads it. r30 is the unit record and r31 the name.
+[[midasm_hook]]
+address = 0x82D801F4
+name = "ApplyUnitBodyName"
+registers = ["r30", "r31"]
+
 # Join Forest combat percentages selected by identity immediately before native
 # CombatResolve modifier calls; codegen preserves each displaced call.
 [[midasm_hook]]

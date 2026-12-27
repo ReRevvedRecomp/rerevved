@@ -10,6 +10,19 @@ requested a copy from the default profile. The
 [storage profile contract](rexglue-runtime.md#storage-profiles) explains which
 state belongs to each profile and which marketplace content is shared.
 
+## Reporting native rendering issues
+
+1. In the Windows launcher, open **Play > Launch Options**. Select **Native
+   Rendering (Experimental)** and **Detailed Native Logging**.
+2. Reproduce the issue and note the map, camera position, action and approximate
+   time of the slowdown or glitch. If possible, try the same save and route
+   with Xenos and describe the difference.
+3. Close the game and select **Settings > Logs > Export**. Unzip the archive
+   and find the relevant run by looking for `Native performance:`. Include
+   the GPU driver version, resolution and reproduction steps in your issue.
+4. [Review the log](#sharing-a-log) before attaching it. Export saves a local
+   archive. Nothing is uploaded automatically.
+
 ## Sharing a log
 
 For a crash or freeze, use **F1 > General > Open Log Folder** to

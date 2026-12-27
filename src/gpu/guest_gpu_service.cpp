@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include <fmt/format.h>
@@ -27,6 +28,7 @@
 #include <rex/thread.h>
 
 #include "gpu/completion/guest_progress_hooks.h"
+#include "gpu/guest_d3d/original_census.h"
 #include "gpu/guest_d3d/ring_stubs.h"
 
 namespace rerevved::gpu
@@ -64,7 +66,6 @@ bool isPhysicalRangeSafe(uint32_t ptr, uint32_t length)
     return length <= kPhysicalMemorySize - physicalPtr;
 }
 
-// Census mode repeats its summary at this swap interval and at shutdown.
 constexpr uint64_t kCensusSummarySwaps = 600;
 
 void logCensus(const completion::CompletionLedger& ledger, uint64_t swaps, std::string_view when)
@@ -168,6 +169,59 @@ private:
     State*      boundService = nullptr;
 };
 
+// The counter is read before Pump runs, so a notify that lands during Pump is never lost.
+class CompletionWake
+{
+public:
+    // Notifies from the worker's own loop do not count: they come from work
+    // it already did, and counting them would keep it spinning.
+    void BindWorker() noexcept
+    {
+        worker.store(std::this_thread::get_id());
+    }
+
+    void Notify() noexcept
+    {
+        if (std::this_thread::get_id() == worker.load())
+            return;
+        sequence.fetch_add(1);
+        if (sleeping.load())
+        {
+            std::lock_guard lock(mutex);
+            ready.notify_one();
+        }
+    }
+
+    uint64_t Sequence() const noexcept
+    {
+        return sequence.load();
+    }
+
+    bool Wait(uint64_t seen, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(mutex);
+        sleeping.store(true);
+        const bool notified = ready.wait_for(lock, timeout, [&]
+                                             {
+                                                 return sequence.load() != seen;
+                                             });
+        sleeping.store(false);
+        return notified;
+    }
+
+private:
+    std::mutex                   mutex;
+    std::condition_variable      ready;
+    std::atomic<uint64_t>        sequence{ 0 };
+    std::atomic<bool>            sleeping{ false };
+    std::atomic<std::thread::id> worker{};
+};
+
+std::string formatDrain(const completion::DrainTally& tally)
+{
+    return fmt::format("{}/{}/{}/{}/{}/{}", tally.spans, tally.callbacks, tally.resolves, tally.held, tally.replays, tally.images);
+}
+
 } // namespace
 
 VblankStep AdvanceVblank(uint64_t now, uint64_t lastFrameTime, uint64_t intervalTicks)
@@ -189,8 +243,7 @@ VblankStep AdvanceVblank(uint64_t now, uint64_t lastFrameTime, uint64_t interval
     return step;
 }
 
-// Ledger effects as aligned big-endian words in committed physical pages. The
-// memory pointer is atomic so the ledger never takes the service mutex.
+// The memory pointer is atomic so the ledger never takes the service mutex.
 class ProgressSink final : public completion::IGuestProgressSink
 {
 public:
@@ -220,22 +273,20 @@ struct GuestVideoServices::State
     rex::system::KernelState*         kernelState        = nullptr;
     rex::memory::Memory*              memory             = nullptr;
 
-    // Set by Start before any thread or hook can reach it.
-    std::shared_ptr<completion::CompletionLedger>         ledger;
-    ProgressSink                                          progressSink{ *this };
-    std::mutex                                            failureMutex;
-    std::function<void(const completion::LedgerFailure&)> reportFailure;
-    bool                                                  progressPublished = false;
-    // Guarded by mutex; cleared when producers stop.
+    std::shared_ptr<completion::CompletionLedger>                                    ledger;
+    ProgressSink                                                                     progressSink{ *this };
+    std::mutex                                                                       failureMutex;
+    std::function<void(const completion::LedgerFailure&)>                            reportFailure;
+    bool                                                                             progressPublished = false;
     std::function<std::optional<std::string>(const rex::system::DetachedVideoSwap&)> assembleSwap;
     std::function<std::optional<DrawFailure>()>                                      pollDrawFailure;
 
     rex::system::object_ref<rex::system::XHostThread> completionThread;
     std::atomic<bool>                                 completionRunning{ false };
+    std::shared_ptr<CompletionWake>                   completionWake   = std::make_shared<CompletionWake>();
     bool                                              completionExited = true;
     std::condition_variable                           completionExit;
 
-    // One source-1 request at a time, served on the vblank thread.
     bool                        interruptPending   = false;
     uint32_t                    interruptCpu       = 0;
     uint64_t                    interruptRequest   = 0;
@@ -258,8 +309,7 @@ struct GuestVideoServices::State
     std::array<uint32_t, 0x10000 / 4> registerValues{};
     uint32_t                          lastWritePointer         = 0;
     uint64_t                          writePointerPublications = 0;
-    // Publications before the current writeback generation started.
-    uint64_t writebackPublicationBase = 0;
+    uint64_t                          writebackPublicationBase = 0;
 
     std::atomic<uint64_t> vblankCount{ 0 };
 
@@ -271,8 +321,8 @@ struct GuestVideoServices::State
     CompletionDebtMonitor::Clock::duration debtThreshold = std::chrono::seconds(2);
     guest_d3d::NativeDrawMode              drawMode      = guest_d3d::NativeDrawMode::Strict;
     std::atomic<uint64_t>                  censusSummarySwap{ 0 };
-    // A ledger span waiting for a writeback that was never registered has no
-    // WPTR/RPTR pair for debtMonitor; it is timed here, once per registration.
+    // A ledger span waiting for a writeback that was never registered has no WPTR/RPTR pair for
+    // debtMonitor; it is timed here, once per registration.
     std::optional<CompletionDebtMonitor::Clock::time_point> registrationWaitSince;
     bool                                                    registrationDebtReported = false;
     std::function<void(const CompletionDebt&)>              reportDebt;
@@ -287,6 +337,17 @@ struct GuestVideoServices::State
     bool mmioRegistered  = false;
     bool shutdownStarted = false;
 
+    // Set once by FenceAdmission: MMIO, source-1 requests, swaps and ring kicks are refused.
+    std::atomic<bool> hostFenced{ false };
+    // Guest interrupt callbacks (source 0 and 1) that began and have not returned, under `mutex`;
+    // the fence waits for them and no callback begins after it.
+    int                     interruptsInFlight = 0;
+    std::condition_variable interruptIdle;
+    std::mutex              drainMutex;
+    std::condition_variable drainChanged;
+    uint64_t                drainPasses = 0;
+    std::atomic<int>        drainWaiters{ 0 };
+
     bool unknownMmioLogged   = false;
     bool firstWriteLogged    = false;
     bool missingThreadLogged = false;
@@ -297,10 +358,30 @@ struct GuestVideoServices::State
     int      runVblankWorker();
     int      runCompletionWorker();
     void     markVblank();
-    void     serviceCallbackInterrupt();
-    bool     executeInterrupt(uint64_t source, uint32_t cpu, uint32_t callback, uint32_t userData, rex::runtime::FunctionDispatcher* dispatch);
-    void     checkCompletionDebt();
-    void     checkRegistrationDebt();
+    void     endInterrupt();
+
+    struct InterruptFlight
+    {
+        State& owner;
+
+        explicit InterruptFlight(State& owner) noexcept
+        : owner(owner)
+        {
+        }
+
+        ~InterruptFlight()
+        {
+            owner.endInterrupt();
+        }
+
+        InterruptFlight(const InterruptFlight&)            = delete;
+        InterruptFlight& operator=(const InterruptFlight&) = delete;
+    };
+
+    void serviceCallbackInterrupt();
+    bool executeInterrupt(uint64_t source, uint32_t cpu, uint32_t callback, uint32_t userData, rex::runtime::FunctionDispatcher* dispatch);
+    void checkCompletionDebt();
+    void checkRegistrationDebt();
 #if REREVVED_DEVELOPER
     void checkRingConsumeWaits();
 #endif
@@ -313,7 +394,6 @@ uint8_t* ProgressSink::word(uint32_t address) const
     {
         return nullptr;
     }
-    // Released or never-committed pages are not guest progress targets.
     if (target->GetPhysicalHeap()->QueryRangeAccess(address, address + 3) == rex::memory::PageAccess::kNoAccess)
     {
         return nullptr;
@@ -347,7 +427,6 @@ bool ProgressSink::WritePhysical(uint32_t address, uint32_t value)
         return false;
     }
     rex::memory::store_and_swap<uint32_t>(destination, value);
-    // Each record's stores are visible before the next record's.
     std::atomic_thread_fence(std::memory_order_release);
     return true;
 }
@@ -367,7 +446,7 @@ std::optional<uint32_t> ProgressSink::ReadPhysical(uint32_t address)
 completion::InterruptResult ProgressSink::RaiseCallbackInterrupt(uint32_t cpu)
 {
     std::unique_lock lock(owner.mutex);
-    if (!owner.completionRunning.load(std::memory_order_acquire) || !owner.active)
+    if (owner.hostFenced.load(std::memory_order_acquire) || !owner.completionRunning.load(std::memory_order_acquire) || !owner.active)
     {
         return completion::InterruptResult::Stopped;
     }
@@ -389,8 +468,6 @@ completion::InterruptResult ProgressSink::RaiseCallbackInterrupt(uint32_t cpu)
 namespace
 {
 
-// What the ring stubs reach: the CP_RB_WPTR store 0x8269B900 would make,
-// applied as the MMIO write applies it.
 class RingStubServices final : public guest_d3d::IRingStubServices
 {
 public:
@@ -411,7 +488,9 @@ private:
 
 uint32_t readRegisterThunk(void*, void* callbackContext, uint32_t addr)
 {
-    MmioCallbackLease lease(callbackContext);
+    // A guest thread parks only after the register access returns.
+    [[maybe_unused]] const guest_d3d::HookStopDeferral hookStop;
+    MmioCallbackLease                                  lease(callbackContext);
     if (!lease.service())
     {
         return 0;
@@ -421,7 +500,8 @@ uint32_t readRegisterThunk(void*, void* callbackContext, uint32_t addr)
 
 void writeRegisterThunk(void*, void* callbackContext, uint32_t addr, uint32_t value)
 {
-    MmioCallbackLease lease(callbackContext);
+    [[maybe_unused]] const guest_d3d::HookStopDeferral hookStop;
+    MmioCallbackLease                                  lease(callbackContext);
     if (lease.service())
     {
         lease.service()->writeRegister(addr, value);
@@ -452,8 +532,8 @@ struct HostThreadSlot
     std::condition_variable State::* exit;
 };
 
-// The worker owns a state reference, so a thread that misses its join
-// deadline never outlives the fields it reads. Caller holds the mutex.
+// The worker owns a state reference, so a thread that misses its join deadline never outlives
+// the fields it reads. Caller holds the mutex.
 X_STATUS startHostThread(const std::shared_ptr<State>& state, rex::system::KernelState* kernelState, HostThreadSlot slot, ThreadBody body, const char* name)
 {
     State& owner       = *state;
@@ -528,9 +608,16 @@ X_STATUS GuestVideoServices::Start(rex::Runtime& runtime, Options options)
     state->progressSink.memory.store(memory, std::memory_order_release);
 
     completion::LedgerConfig ledger;
-    ledger.mode   = options.drawMode;
-    ledger.sink   = &state->progressSink;
-    ledger.draws  = options.draws;
+    ledger.mode             = options.drawMode;
+    ledger.sink             = &state->progressSink;
+    ledger.draws            = options.draws;
+    ledger.reservedDrawSlot = options.reservedDrawSlot;
+    ledger.beginContention  = options.ledgerBeginContention;
+    ledger.pumpIdleSkip     = options.ledgerPumpIdleSkip;
+    ledger.wake             = [wake = state->completionWake]
+    {
+        wake->Notify();
+    };
     ledger.failed = [weak = std::weak_ptr<State>(state)](const completion::LedgerFailure& failure)
     {
         REXGPU_ERROR("GuestVideoServices: GPU completion failed: {} ({} at {:08X}); no new records are taken, closed spans before the failing one still release when fully owned, the failing span and every later one never release",
@@ -560,7 +647,6 @@ X_STATUS GuestVideoServices::Start(rex::Runtime& runtime, Options options)
                      failure.address);
     };
     state->ledger = std::make_shared<completion::CompletionLedger>(std::move(ledger));
-    // Registrations that arrived before Start open the first epoch.
     if (state->ringGeneration)
     {
         state->ledger->BeginRingEpoch();
@@ -631,8 +717,6 @@ X_STATUS GuestVideoServices::Start(rex::Runtime& runtime, Options options)
     state->active            = true;
     state->progressPublished = true;
     completion::PublishGuestProgress(state->ledger);
-    // native_ring_stubs: the guest writes no ring word or PM4 packet; the
-    // ledger, published as always, completes what the stubs record.
     const bool ringStubs = guest_d3d::RingStubsRequested();
     if (ringStubs)
         guest_d3d::PublishRingStubServices(std::make_shared<RingStubServices>(state));
@@ -648,6 +732,196 @@ X_STATUS GuestVideoServices::Start(rex::Runtime& runtime, Options options)
     return X_STATUS_SUCCESS;
 }
 
+void GuestVideoServices::BeginCompletionClose()
+{
+    std::shared_ptr<completion::CompletionLedger> ledger;
+    {
+        std::lock_guard lock(state->mutex);
+        ledger = state->ledger;
+    }
+    if (ledger)
+        ledger->BeginClose();
+}
+
+ExitSnapshot GuestVideoServices::TakeExitSnapshot() const
+{
+    ExitSnapshot                                  snapshot;
+    std::shared_ptr<completion::CompletionLedger> ledger;
+    {
+        std::unique_lock lock(state->mutex, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            snapshot.result = ExitSnapshot::Result::Busy;
+            snapshot.reason = "service busy";
+            return snapshot;
+        }
+        ledger = state->ledger;
+        if (!ledger || !state->active || !state->completionRunning.load(std::memory_order_acquire))
+        {
+            snapshot.reason = "no running completion";
+            return snapshot;
+        }
+    }
+    const auto owed = ledger->TryOutstanding();
+    if (!owed)
+    {
+        snapshot.result = ExitSnapshot::Result::Busy;
+        snapshot.reason = "ledger busy";
+        return snapshot;
+    }
+    snapshot.result      = ExitSnapshot::Result::Unparked;
+    snapshot.outstanding = *owed;
+#if REREVVED_DEVELOPER
+    const auto depths        = guest_d3d::SnapshotHookDepths();
+    snapshot.hookDepthTotal  = depths.total;
+    snapshot.hookDepthStable = depths.stable;
+#endif
+    return snapshot;
+}
+
+const char* ExitSnapshotResultName(ExitSnapshot::Result result)
+{
+    switch (result)
+    {
+        case ExitSnapshot::Result::Unparked:
+            return "unparked";
+        case ExitSnapshot::Result::Busy:
+            return "busy";
+        case ExitSnapshot::Result::Skipped:
+            return "skipped";
+    }
+    return "skipped";
+}
+
+std::string FormatExitDrainReceipt(const ExitSnapshot& snapshot)
+{
+    const auto& tally  = snapshot.outstanding.tally;
+    std::string reason = snapshot.outstanding.blocking.empty() ? std::string(snapshot.reason) : snapshot.outstanding.blocking;
+    if (reason.empty())
+        reason = "none";
+    return fmt::format("Native exit drain: result={} phase=snapshot ms=0 parked=0 spans={} callbacks={} resolves={} held={} replays={} images={} "
+                       "hook_depth_total={} hook_depth_stable={} blocking={}",
+                       ExitSnapshotResultName(snapshot.result),
+                       tally.spans,
+                       tally.callbacks,
+                       tally.resolves,
+                       tally.held,
+                       tally.replays,
+                       tally.images,
+                       snapshot.hookDepthTotal,
+                       snapshot.hookDepthStable ? 1 : 0,
+                       reason);
+}
+
+void LogExitSnapshotOnce(const GuestVideoServices* services) noexcept
+{
+    static std::atomic<bool> logged{ false };
+    if (logged.exchange(true))
+        return;
+    try
+    {
+        ExitSnapshot snapshot;
+        if (services)
+            snapshot = services->TakeExitSnapshot();
+        else
+            snapshot.reason = "no video service";
+        REXGPU_INFO("{}", FormatExitDrainReceipt(snapshot));
+    }
+    catch (...)
+    {
+        try
+        {
+            ExitSnapshot failed;
+            failed.reason = "exception";
+            REXGPU_INFO("{}", FormatExitDrainReceipt(failed));
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+namespace
+{
+
+void logLedgerSummary(const completion::LedgerSnapshot& snapshot, bool closed)
+{
+    const char* label      = closed ? "closed" : "not closed";
+    const char* drainLabel = closed ? "" : " (not closed)";
+    REXGPU_INFO("GuestVideoServices: GPU completion {}: ring_epoch={} spans_released={} partial_spans={} dropped={} "
+                "callbacks={} deferred={} replays={} lists_started={} max_lists={} swaps={} partial_swaps={} suspends={} deferred_swaps={} "
+                "last_fence={} failure={}",
+                label,
+                snapshot.ringEpoch,
+                snapshot.spansReleased,
+                snapshot.partialSpans,
+                snapshot.spansDropped,
+                snapshot.callbacksReleased,
+                snapshot.deferredSpans,
+                snapshot.replaySubmits,
+                snapshot.tiledListsStarted,
+                snapshot.maxTiledLists,
+                snapshot.swaps,
+                snapshot.partialSwaps,
+                snapshot.deviceSuspends,
+                snapshot.deferredSwaps,
+                snapshot.fenceReleased ? fmt::format("{:08X}", snapshot.lastReleasedFence) : std::string("none"),
+                snapshot.failure.value_or("none"));
+    REXGPU_INFO("GuestVideoServices: GPU completion drain{}: pending={} epoch_closes={} epoch_abandoning={} epoch_outstanding={} "
+                "epoch_settled={} epoch_abandoned={} settle_skipped={} settle_failed={} settle_faults={} final_closed={} final_abandoned={} pump_skipped={}",
+                drainLabel,
+                snapshot.pending,
+                snapshot.epochCloses,
+                snapshot.epochClosesAbandoning,
+                formatDrain(snapshot.epochOutstanding),
+                formatDrain(snapshot.epochSettled),
+                formatDrain(snapshot.epochAbandoned),
+                snapshot.epochSettleSkipped,
+                snapshot.epochSettleFailed,
+                snapshot.epochSettleFaults,
+                snapshot.closedFinal,
+                formatDrain(snapshot.finalAbandoned),
+                snapshot.pumpPassesSkipped);
+    if (snapshot.beginContended)
+    {
+        std::string sites;
+        for (std::size_t i = 0; i < completion::kLedgerSiteCount; ++i)
+            if (snapshot.beginContendedBySite[i])
+                sites += fmt::format(" {}={}/{}us", completion::LedgerSiteName(i), snapshot.beginContendedBySite[i], snapshot.beginWaitNsBySite[i] / 1000);
+        REXGPU_INFO("GuestVideoServices: GPU completion begin contention{}: begins_blocked={} by_holder (count/wait):{}", drainLabel, snapshot.beginContended, sites);
+    }
+}
+
+// The body's exit flag precedes XThread::Exit, which still writes guest and kernel state; the
+// join ends only when the native thread has ended. `lock` is held on entry and on return.
+bool joinHostThread(std::unique_lock<std::mutex>&                      lock,
+                    rex::system::object_ref<rex::system::XHostThread>& slot,
+                    bool                                               flagged,
+                    std::chrono::steady_clock::time_point              deadline)
+{
+    if (!flagged)
+    {
+        return false;
+    }
+    if (!slot)
+    {
+        return true;
+    }
+    auto       thread    = slot;
+    const auto remaining = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()),
+                                    std::chrono::milliseconds::zero());
+    lock.unlock();
+    const bool ended = !thread->thread() || rex::thread::Wait(thread->thread(), false, remaining) == rex::thread::WaitResult::kSuccess;
+    lock.lock();
+    if (ended)
+    {
+        slot.reset();
+    }
+    return ended;
+}
+
+} // namespace
+
 bool GuestVideoServices::StopProducers(std::chrono::milliseconds timeout)
 {
     const auto                                    deadline = std::chrono::steady_clock::now() + timeout;
@@ -659,15 +933,15 @@ bool GuestVideoServices::StopProducers(std::chrono::milliseconds timeout)
         ledger    = state->ledger;
         withdraw  = std::exchange(state->progressPublished, false);
         summarize = withdraw;
-        // Refuse and drop source-1 requests before the ledger closes, so no
-        // callback interrupt is raised for a closed ledger.
+        // Refuse and drop source-1 requests before the ledger closes, so no callback interrupt is raised for a closed ledger.
         state->completionRunning.store(false, std::memory_order_release);
         state->interruptPending = false;
         state->assembleSwap     = {};
     }
     state->interruptDone.notify_all();
-    // The consumes stop first and the ones in flight finish against an open
-    // ledger, before it closes and before the services go.
+    state->completionWake->Notify();
+    // The consumes stop first and the ones in flight finish against an open ledger, before it closes
+    // and before the services go.
     if (withdraw)
         guest_d3d::WithdrawRingStubServices();
     if (ledger)
@@ -679,24 +953,7 @@ bool GuestVideoServices::StopProducers(std::chrono::milliseconds timeout)
     if (ledger && summarize)
     {
         const auto snapshot = ledger->Snapshot();
-        REXGPU_INFO("GuestVideoServices: GPU completion closed: ring_epoch={} spans_released={} partial_spans={} dropped={} "
-                    "callbacks={} deferred={} replays={} lists_started={} max_lists={} swaps={} partial_swaps={} suspends={} deferred_swaps={} "
-                    "last_fence={} failure={}",
-                    snapshot.ringEpoch,
-                    snapshot.spansReleased,
-                    snapshot.partialSpans,
-                    snapshot.spansDropped,
-                    snapshot.callbacksReleased,
-                    snapshot.deferredSpans,
-                    snapshot.replaySubmits,
-                    snapshot.tiledListsStarted,
-                    snapshot.maxTiledLists,
-                    snapshot.swaps,
-                    snapshot.partialSwaps,
-                    snapshot.deviceSuspends,
-                    snapshot.deferredSwaps,
-                    snapshot.fenceReleased ? fmt::format("{:08X}", snapshot.lastReleasedFence) : std::string("none"),
-                    snapshot.failure.value_or("none"));
+        logLedgerSummary(snapshot, true);
         if (state->drawMode == guest_d3d::NativeDrawMode::Census)
         {
             logCensus(*ledger, snapshot.swaps, "shutdown");
@@ -711,36 +968,12 @@ bool GuestVideoServices::StopProducers(std::chrono::milliseconds timeout)
                                                                        return state->completionExited;
                                                                    });
     state->vblankWorkerRunning.store(false, std::memory_order_release);
-    const bool vblankExited = state->vblankWorkerExit.wait_until(lock, deadline, [this]
-                                                                 {
+    const bool vblankExited      = state->vblankWorkerExit.wait_until(lock, deadline, [this]
+                                                                      {
                                                                      return state->vblankWorkerExited;
-                                                                 });
-    // The body's exit flag precedes XThread::Exit, which still writes guest
-    // and kernel state; the join ends only when the native thread has ended.
-    const auto joinNative = [&](rex::system::object_ref<rex::system::XHostThread>& slot, bool flagged)
-    {
-        if (!flagged)
-        {
-            return false;
-        }
-        if (!slot)
-        {
-            return true;
-        }
-        auto       thread    = slot;
-        const auto remaining = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()),
-                                        std::chrono::milliseconds::zero());
-        lock.unlock();
-        const bool ended = !thread->thread() || rex::thread::Wait(thread->thread(), false, remaining) == rex::thread::WaitResult::kSuccess;
-        lock.lock();
-        if (ended)
-        {
-            slot.reset();
-        }
-        return ended;
-    };
-    const bool completionStopped = joinNative(state->completionThread, completionExited);
-    const bool vblankStopped     = joinNative(state->vblankWorkerThread, vblankExited);
+                                                                      });
+    const bool completionStopped = joinHostThread(lock, state->completionThread, completionExited, deadline);
+    const bool vblankStopped     = joinHostThread(lock, state->vblankWorkerThread, vblankExited, deadline);
     if (!completionStopped || !vblankStopped)
     {
         if (timeout.count() == 0)
@@ -758,6 +991,141 @@ bool GuestVideoServices::StopProducers(std::chrono::milliseconds timeout)
         }
     }
     return completionStopped && vblankStopped;
+}
+
+void GuestVideoServices::LogLedgerNotClosed() const noexcept
+{
+    try
+    {
+        std::shared_ptr<completion::CompletionLedger> ledger;
+        {
+            std::unique_lock lock(state->mutex, std::try_to_lock);
+            if (!lock.owns_lock())
+            {
+                REXGPU_INFO("GuestVideoServices: GPU completion not closed: summary unavailable (service busy)");
+                return;
+            }
+            ledger = state->ledger;
+        }
+        if (!ledger)
+        {
+            REXGPU_INFO("GuestVideoServices: GPU completion not closed: summary unavailable (no ledger)");
+            return;
+        }
+        if (const auto snapshot = ledger->TrySnapshot())
+            logLedgerSummary(*snapshot, false);
+        else
+            REXGPU_INFO("GuestVideoServices: GPU completion not closed: summary unavailable (ledger busy)");
+    }
+    catch (...)
+    {
+    }
+}
+
+std::optional<completion::LedgerOutstanding> GuestVideoServices::TryOutstanding() const
+{
+    const auto ledger = Ledger();
+    if (!ledger)
+    {
+        return std::nullopt;
+    }
+    return ledger->TryOutstanding();
+}
+
+bool GuestVideoServices::WaitForOutstandingEmpty(std::chrono::steady_clock::time_point deadline, bool endOnImagesOnly, bool* imagesOnly)
+{
+    const auto ledger = Ledger();
+    if (!ledger)
+    {
+        return false;
+    }
+
+    struct Waiter
+    {
+        State& owner;
+
+        explicit Waiter(State& owner)
+        : owner(owner)
+        {
+            owner.drainWaiters.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        ~Waiter()
+        {
+            owner.drainWaiters.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } waiter(*state);
+
+    state->completionWake->Notify();
+    for (;;)
+    {
+        uint64_t seen;
+        {
+            std::lock_guard lock(state->drainMutex);
+            seen = state->drainPasses;
+        }
+        const auto owed = ledger->TryOutstanding();
+        if (owed && owed->tally.empty() && owed->blocking.empty())
+        {
+            return true;
+        }
+        if (owed && endOnImagesOnly && owed->imagesOnly)
+        {
+            *imagesOnly = true;
+            return false;
+        }
+        std::unique_lock lock(state->drainMutex);
+        if (!state->drainChanged.wait_until(lock, deadline, [&]
+                                            {
+                                                return state->drainPasses != seen;
+                                            }))
+        {
+            return false;
+        }
+    }
+}
+
+bool GuestVideoServices::FenceAdmission(std::chrono::steady_clock::time_point deadline)
+{
+    bool callbacksIdle;
+    {
+        std::unique_lock lock(state->mutex);
+        state->hostFenced.store(true, std::memory_order_release);
+        state->interruptPending = false;
+        state->completionRunning.store(false, std::memory_order_release);
+        // No new guest callback begins after this lock is released; one that began may outlast the deadline.
+        callbacksIdle = state->interruptIdle.wait_until(lock, deadline, [this]
+                                                        {
+                                                            return state->interruptsInFlight == 0;
+                                                        });
+    }
+    state->interruptDone.notify_all();
+    state->completionWake->Notify();
+    auto&            bridge = getMmioBridge();
+    std::unique_lock lock(bridge.mutex);
+    const bool       mmioIdle = bridge.idle.wait_until(lock, deadline, [&bridge]
+                                                       {
+                                                     return bridge.callbacksInFlight == 0;
+                                                       });
+    return callbacksIdle && mmioIdle;
+}
+
+GuestVideoServices::HostJoin GuestVideoServices::JoinHostThreads(std::chrono::steady_clock::time_point deadline)
+{
+    std::unique_lock lock(state->mutex);
+    const bool       completionExited = state->completionExit.wait_until(lock, deadline, [this]
+                                                                         {
+                                                                       return state->completionExited;
+                                                                         });
+    state->vblankWorkerRunning.store(false, std::memory_order_release);
+    const bool vblankExited = state->vblankWorkerExit.wait_until(lock, deadline, [this]
+                                                                 {
+                                                                     return state->vblankWorkerExited;
+                                                                 });
+    HostJoin   join;
+    join.completion = joinHostThread(lock, state->completionThread, completionExited, deadline);
+    join.vblank     = joinHostThread(lock, state->vblankWorkerThread, vblankExited, deadline);
+    return join;
 }
 
 bool GuestVideoServices::Shutdown(std::chrono::milliseconds timeout)
@@ -837,7 +1205,6 @@ void GuestVideoServices::InitializeRingBuffer(uint32_t ptr, uint32_t sizeLog2)
         }
         else
         {
-            // The guest re-initializes its ring during boot; each registration starts a ledger epoch.
             const uint32_t previousPointer  = state->ringPointer;
             const uint32_t previousSizeLog2 = state->ringSizeLog2;
             state->ringPointer              = ptr;
@@ -861,6 +1228,27 @@ void GuestVideoServices::InitializeRingBuffer(uint32_t ptr, uint32_t sizeLog2)
     if (accepted)
     {
         ledger->BeginRingEpoch();
+        // The report is diagnostic only: a snapshot polls the completion provider, and ring registration
+        // must not fail because that threw.
+        try
+        {
+            const auto snapshot = ledger->Snapshot();
+            REXGPU_INFO("GuestVideoServices: ring epoch opened: ring_epoch={} epoch_closes={} epoch_abandoning={} epoch_outstanding={} "
+                        "epoch_settled={} epoch_abandoned={} settle_skipped={} settle_failed={} settle_faults={} dropped={}",
+                        snapshot.ringEpoch,
+                        snapshot.epochCloses,
+                        snapshot.epochClosesAbandoning,
+                        formatDrain(snapshot.epochOutstanding),
+                        formatDrain(snapshot.epochSettled),
+                        formatDrain(snapshot.epochAbandoned),
+                        snapshot.epochSettleSkipped,
+                        snapshot.epochSettleFailed,
+                        snapshot.epochSettleFaults,
+                        snapshot.spansDropped);
+        }
+        catch (...)
+        {
+        }
     }
     else
     {
@@ -902,7 +1290,6 @@ void GuestVideoServices::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block
             accepted                         = true;
             state->registrationWaitSince.reset();
             state->registrationDebtReported = false;
-            // Each generation gets its own debt observation and report.
             state->writebackPublicationBase = state->writePointerPublications;
             state->debtMonitor.Reset();
             REXGPU_INFO("GuestVideoServices: writeback generation {} ptr={:08X} block_size_log2={} (previous ptr={:08X} block_size_log2={}); "
@@ -934,10 +1321,9 @@ void GuestVideoServices::OnSwap(const rex::system::DetachedVideoSwap& swap)
     epoch.reservation         = swap.reservation;
     epoch.frontbufferPhysical = swap.frontbuffer_physical;
     std::copy(std::begin(swap.fetch), std::end(swap.fetch), epoch.fetch.begin());
-    epoch.textureFormat = swap.texture_format;
-    epoch.width         = swap.width;
-    epoch.height        = swap.height;
-    // Fetch dword 2 stores the 2D size minus one in 13-bit fields.
+    epoch.textureFormat        = swap.texture_format;
+    epoch.width                = swap.width;
+    epoch.height               = swap.height;
     const uint32_t fetchWidth  = (swap.fetch[2] & 0x1FFF) + 1;
     const uint32_t fetchHeight = ((swap.fetch[2] >> 13) & 0x1FFF) + 1;
     epoch.sizeMatchesFetch     = fetchWidth == swap.width && fetchHeight == swap.height;
@@ -946,7 +1332,7 @@ void GuestVideoServices::OnSwap(const rex::system::DetachedVideoSwap& swap)
     std::function<std::optional<std::string>(const rex::system::DetachedVideoSwap&)> assemble;
     {
         std::lock_guard lock(state->mutex);
-        if (state->shutdownStarted)
+        if (state->shutdownStarted || state->hostFenced.load(std::memory_order_acquire))
         {
             return;
         }
@@ -971,14 +1357,12 @@ void GuestVideoServices::OnSwap(const rex::system::DetachedVideoSwap& swap)
             ledger->Fail("native frame at VdSwap: " + *failure, completion::ProgressKind::Swap, swap.frontbuffer_physical);
         }
     }
-    // The swap record keeps its place among this thread's progress records.
     if (ledger)
     {
         epoch.partial = ledger->Swap(swap.frontbuffer_physical);
     }
     if (ledger && state->drawMode == guest_d3d::NativeDrawMode::Census)
     {
-        // A swap the ledger refused leaves the count unchanged; log each multiple once.
         if (const auto swaps = ledger->Snapshot().swaps; swaps % kCensusSummarySwaps == 0 && state->censusSummarySwap.exchange(swaps) != swaps)
         {
             logCensus(*ledger, swaps, "periodic");
@@ -1021,7 +1405,6 @@ void GuestVideoServices::OnSwap(const rex::system::DetachedVideoSwap& swap)
                     epoch.height,
                     epoch.textureFormat);
     }
-    // Bounded diagnostic: pairs with the first frontbuffer resolves the ledger logs.
     if (epoch.sequence <= kLoggedSwaps)
     {
         REXGPU_INFO("GuestVideoServices: VdSwap {} frontbuffer physical {:08X} fetch base {:08X} partial={}",
@@ -1105,7 +1488,6 @@ std::vector<SwapEpoch> GuestVideoServices::SwapEpochs() const
 bool GuestVideoServices::ProducersRunning() const
 {
     std::lock_guard lock(state->mutex);
-    // A thread counts until its native thread has ended and its handle is released.
     return !state->vblankWorkerExited || !state->completionExited || state->vblankWorkerThread || state->completionThread;
 }
 
@@ -1127,6 +1509,14 @@ bool GuestVideoServices::CallbackInterruptPending() const
     return state->interruptPending;
 }
 
+std::function<void()> GuestVideoServices::CompletionWakeHook() const
+{
+    return [wake = state->completionWake]
+    {
+        wake->Notify();
+    };
+}
+
 std::shared_ptr<completion::CompletionLedger> GuestVideoServices::Ledger() const
 {
     std::lock_guard lock(state->mutex);
@@ -1135,6 +1525,10 @@ std::shared_ptr<completion::CompletionLedger> GuestVideoServices::Ledger() const
 
 uint32_t GuestVideoServices::State::readRegister(uint32_t addr)
 {
+    if (hostFenced.load(std::memory_order_acquire))
+    {
+        return 0;
+    }
     const uint32_t reg = (addr & 0xFFFF) / 4;
 
     switch (reg)
@@ -1183,6 +1577,10 @@ uint32_t GuestVideoServices::State::readRegister(uint32_t addr)
 
 void GuestVideoServices::State::writeRegister(uint32_t addr, uint32_t value)
 {
+    if (hostFenced.load(std::memory_order_acquire))
+    {
+        return;
+    }
     const uint32_t                                reg           = (addr & 0xFFFF) / 4;
     bool                                          reportUnknown = false;
     bool                                          reportFirst   = false;
@@ -1192,7 +1590,6 @@ void GuestVideoServices::State::writeRegister(uint32_t addr, uint32_t value)
         registerValues[reg] = value;
         if (reg == kCpRbWptr)
         {
-            // No command execution: the kick only closes the ledger's open span.
             lastWritePointer = value;
             ++writePointerPublications;
             kicked = ledger;
@@ -1212,7 +1609,6 @@ void GuestVideoServices::State::writeRegister(uint32_t addr, uint32_t value)
         }
     }
 
-    // The kick runs on the publishing guest thread, after its span's records.
     if (kicked)
     {
         kicked->Kick(value);
@@ -1260,22 +1656,42 @@ int GuestVideoServices::State::runCompletionWorker()
 {
     completion::LedgerSnapshot logged;
     bool                       drawFailureReported = false;
+    completionWake->BindWorker();
     while (completionRunning.load(std::memory_order_acquire))
     {
+        const auto seen       = completionWake->Sequence();
         const bool progressed = ledger && ledger->Pump();
         if (ledger && pollDrawFailure && !drawFailureReported)
         {
-            if (auto failure = pollDrawFailure())
+            // The source poll shares the ledger's poll gate, so it cannot overlap an epoch settlement's poll;
+            // the failure is delivered to the ledger after the gate.
+            std::optional<DrawFailure> failure;
+            ledger->WithPollGate([&]
+                                 {
+                                     failure = pollDrawFailure();
+                                 });
+            if (failure)
             {
-                // Census mode keeps polling: each skipped host failure is
-                // counted, until a fatal one fails the ledger.
                 drawFailureReported = drawMode != guest_d3d::NativeDrawMode::Census || failure->fatal;
                 ledger->Fail(std::move(failure->detail), completion::ProgressKind::Draw, 0, failure->fatal);
             }
         }
+        if (drainWaiters.load(std::memory_order_acquire) > 0)
+        {
+            {
+                std::lock_guard lock(drainMutex);
+                ++drainPasses;
+            }
+            drainChanged.notify_all();
+        }
         if (!progressed)
         {
-            rex::thread::Sleep(std::chrono::milliseconds(1));
+            const bool notified = completionWake->Wait(seen, std::chrono::milliseconds(1));
+#if REREVVED_DEVELOPER
+            guest_d3d::CountCompletionWake(notified);
+#else
+            static_cast<void>(notified);
+#endif
             continue;
         }
         const auto snapshot = ledger->Snapshot();
@@ -1342,21 +1758,31 @@ void GuestVideoServices::State::markVblank()
             return;
         }
         vblankCount.fetch_add(1, std::memory_order_acq_rel);
-        if (interruptCallback && functionDispatcher)
+        if (interruptCallback && functionDispatcher && !hostFenced.load(std::memory_order_acquire))
         {
             callback = interruptCallback;
             userData = interruptUserData;
             dispatch = functionDispatcher;
+            ++interruptsInFlight;
         }
     }
 
     if (callback && dispatch)
     {
+        const InterruptFlight flight(*this);
         executeInterrupt(0, kDefaultCpu, callback, userData, dispatch);
     }
 }
 
-// Source 1 runs on this thread too, so the guest never sees two interrupts at once.
+void GuestVideoServices::State::endInterrupt()
+{
+    {
+        std::lock_guard lock(mutex);
+        --interruptsInFlight;
+    }
+    interruptIdle.notify_all();
+}
+
 void GuestVideoServices::State::serviceCallbackInterrupt()
 {
     uint64_t                          request  = 0;
@@ -1374,18 +1800,25 @@ void GuestVideoServices::State::serviceCallbackInterrupt()
         interruptPending = false;
         request          = interruptRequest;
         cpu              = interruptCpu;
-        if (active)
+        if (active && !hostFenced.load(std::memory_order_acquire))
         {
             callback = interruptCallback;
             userData = interruptUserData;
             dispatch = functionDispatcher;
         }
+        // The guest may have cleared the callback since the request; only a callback that is going to run is counted.
+        if (callback && dispatch)
+            ++interruptsInFlight;
     }
 
     auto result = completion::InterruptResult::NoHandler;
-    if (callback && dispatch && executeInterrupt(1, cpu, callback, userData, dispatch))
+    if (callback && dispatch)
     {
-        result = completion::InterruptResult::Raised;
+        const InterruptFlight flight(*this);
+        if (executeInterrupt(1, cpu, callback, userData, dispatch))
+        {
+            result = completion::InterruptResult::Raised;
+        }
     }
     {
         std::lock_guard lock(mutex);
@@ -1473,8 +1906,6 @@ void GuestVideoServices::State::checkCompletionDebt()
         {
             return;
         }
-        // The guest frees and reallocates its writeback block during boot; a
-        // released page is unknown and never read.
         std::optional<uint32_t> writebackWord;
         const uint32_t          physicalAddress = writebackPointer & kPhysicalAddressMask;
         if (memory->GetPhysicalHeap()->QueryRangeAccess(physicalAddress, physicalAddress + 3) !=
@@ -1505,7 +1936,6 @@ void GuestVideoServices::State::checkCompletionDebt()
         debt.configurationFrozen      = configurationFrozen;
         report                        = reportDebt;
     }
-    // Taken outside the service lock: the ledger never waits on it.
     if (ledger)
     {
         debt.ledger = ledger->Snapshot();
@@ -1538,7 +1968,6 @@ void GuestVideoServices::State::checkCompletionDebt()
                  ledgerState.oldestRecord,
                  ledgerState.unowned,
                  ledgerState.fenceRequested ? fmt::format("{:08X}", ledgerState.requestedFence) : std::string("none"),
-                 // No B is known before the first fence record or fence wait.
                  !ledgerState.fenceBlock ? std::string("unknown")
                  : debt.completedFence   ? fmt::format("{:08X}", *debt.completedFence)
                                          : std::string("unreadable"),
@@ -1555,9 +1984,6 @@ void GuestVideoServices::State::checkCompletionDebt()
 }
 
 #if REREVVED_DEVELOPER
-// native_ring_consume_publish: a fence wait or drain scope open past the debt bound is
-// reported once, from this loop so a wait that never returns is still seen. It reads
-// the monitor's table, then the device and the ledger snapshot for the line.
 void GuestVideoServices::State::checkRingConsumeWaits()
 {
     if (!guest_d3d::RingConsumePublishRequested())

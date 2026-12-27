@@ -1,0 +1,39 @@
+# Land units attack adjacent enemy ships. The gate overrides run in the naval city attack
+# hooks, which own those addresses.
+
+# Advance tail of sub_82CD7A60, before displaced lwz r11,144(r1). r1 resolver frame, r22
+# attacker unit offset. True returns 0 at 0x82CD9960, so the winner stays on land.
+[[midasm_hook]]
+address = 0x82CD9904
+name = "SkipShoreShipAttackAdvance"
+registers = ["r1", "r22"]
+jump_address_on_true = 0x82CD9960
+
+# Attack check sub_82CF3398(attacker player, slot, defender player, slot), before displaced
+# mr r9,r3. Records the attacker for the ship-defender test below.
+[[midasm_hook]]
+address = 0x82CF33A4
+name = "NoteShoreShipAttackChecker"
+registers = ["r3", "r4"]
+
+# Its non-city arm, before displaced rlwinm r10,r9,0,29,30: a ship defender refuses an
+# attacker without flag 0x6. r30 defender unit offset. True resumes at 0x82CF3560.
+[[midasm_hook]]
+address = 0x82CF3554
+name = "AllowShoreShipAttackTarget"
+registers = ["r30"]
+jump_address_on_true = 0x82CF3560
+
+# Resolver weighted attack r26 = core times percent scalar, before displaced
+# stw r26,156(r1). r1 resolver frame.
+[[midasm_hook]]
+address = 0x82CDB394
+name = "HalveShoreShipAttacker"
+registers = ["r1", "r26"]
+
+# Resolver, after both support amounts are scaled and the naval city hook at 0x82CDA200,
+# before displaced lwz r26,1572(r1). r21 attacker support amount, r20 defender amount.
+[[midasm_hook]]
+address = 0x82CDA204
+name = "ClearShoreShipAttackSupport"
+registers = ["r1", "r21", "r20"]

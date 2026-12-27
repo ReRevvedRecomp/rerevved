@@ -1,5 +1,6 @@
 #include "rules_bundle.h"
 #include "building_effect_rules_registry.h"
+#include "custom_civilization_probe.h"
 #include "nation_select_text_registry.h"
 #include "terrain_yield_rules_registry.h"
 #include "unique_era_abilities_registry.h"
@@ -11,7 +12,9 @@
 #include "wonder_effect_rules_registry.h"
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <new>
+#include <span>
 #include <tuple>
 #include <type_traits>
 
@@ -173,6 +176,28 @@ struct Registry<naval_city_attack::Rule>
 };
 
 template <>
+struct Registry<shore_ship_attack::Rule>
+{
+    static constexpr Domain  domain        = Domain::ShoreShipAttackRule;
+    static constexpr int32_t internalError = shore_ship_attack::kInternalError;
+    static constexpr auto    normalize     = shore_ship_attack::NormalizeRequest;
+    static constexpr auto    lock          = shore_ship_attack::AcquirePublicationLock;
+    static constexpr auto    build         = shore_ship_attack::BuildCandidate;
+    static constexpr auto    commit        = shore_ship_attack::CommitCandidate;
+};
+
+template <>
+struct Registry<unit_stealth::Rule>
+{
+    static constexpr Domain  domain        = Domain::UnitStealthRule;
+    static constexpr int32_t internalError = unit_stealth::kInternalError;
+    static constexpr auto    normalize     = unit_stealth::NormalizeRequest;
+    static constexpr auto    lock          = unit_stealth::AcquirePublicationLock;
+    static constexpr auto    build         = unit_stealth::BuildCandidate;
+    static constexpr auto    commit        = unit_stealth::CommitCandidate;
+};
+
+template <>
 struct Registry<naval_air_rank::Rule>
 {
     static constexpr Domain  domain        = Domain::NavalAirRankRule;
@@ -192,6 +217,50 @@ struct Registry<naval_air_upgrade::Rule>
     static constexpr auto    lock          = naval_air_upgrade::AcquirePublicationLock;
     static constexpr auto    build         = naval_air_upgrade::BuildCandidate;
     static constexpr auto    commit        = naval_air_upgrade::CommitCandidate;
+};
+
+template <>
+struct Registry<unit_body_names::Rule>
+{
+    static constexpr Domain  domain        = Domain::UnitBodyRule;
+    static constexpr int32_t internalError = unit_body_names::kInternalError;
+    static constexpr auto    normalize     = unit_body_names::NormalizeRequest;
+    static constexpr auto    lock          = unit_body_names::AcquirePublicationLock;
+    static constexpr auto    build         = unit_body_names::BuildCandidate;
+    static constexpr auto    commit        = unit_body_names::CommitCandidate;
+};
+
+template <>
+struct Registry<crossbow_archer_unit::Rule>
+{
+    static constexpr Domain  domain        = Domain::CrossbowArcherUnitRule;
+    static constexpr int32_t internalError = crossbow_archer_unit::kInternalError;
+    static constexpr auto    normalize     = crossbow_archer_unit::NormalizeRequest;
+    static constexpr auto    lock          = crossbow_archer_unit::AcquirePublicationLock;
+    static constexpr auto    build         = crossbow_archer_unit::BuildCandidate;
+    static constexpr auto    commit        = crossbow_archer_unit::CommitCandidate;
+};
+
+template <>
+struct Registry<building_veteran::Rule>
+{
+    static constexpr Domain  domain        = Domain::BuildingVeteranRule;
+    static constexpr int32_t internalError = building_veteran::kInternalError;
+    static constexpr auto    normalize     = building_veteran::NormalizeRequest;
+    static constexpr auto    lock          = building_veteran::AcquirePublicationLock;
+    static constexpr auto    build         = building_veteran::BuildCandidate;
+    static constexpr auto    commit        = building_veteran::CommitCandidate;
+};
+
+template <>
+struct Registry<civilization_bonus::Rule>
+{
+    static constexpr Domain  domain        = Domain::CivilizationBonusRule;
+    static constexpr int32_t internalError = civilization_bonus::kInternalError;
+    static constexpr auto    normalize     = civilization_bonus::NormalizeRequest;
+    static constexpr auto    lock          = civilization_bonus::AcquirePublicationLock;
+    static constexpr auto    build         = civilization_bonus::BuildCandidate;
+    static constexpr auto    commit        = civilization_bonus::CommitCandidate;
 };
 
 template <typename T>
@@ -293,27 +362,41 @@ bool mapToken(std::string_view name, const Token (&table)[N], int32_t& out) noex
 // Contract tokens use public constants; native consumer fixtures verify every mapping.
 constexpr Token terrains[]      = { { "hill", TERRAIN_HILL }, { "forest", TERRAIN_FOREST } };
 constexpr Token civilizations[] = {
-    { "aztec", CIVILIZATION_AZTEC }, { "roman", CIVILIZATION_ROMAN }, { "greek", CIVILIZATION_GREEK }, { "mongolian", CIVILIZATION_MONGOLIAN }
+    { "aztec", CIVILIZATION_AZTEC }, { "roman", CIVILIZATION_ROMAN }, { "greek", CIVILIZATION_GREEK }, { "mongolian", CIVILIZATION_MONGOLIAN }, { "chinese", CIVILIZATION_CHINESE }
 };
 constexpr Token unitTypes[] = {
-    { "warrior", UNIT_TYPE_WARRIOR }, { "knights", UNIT_TYPE_KNIGHTS }, { "horsemen", UNIT_TYPE_HORSEMEN }, { "phalanx", UNIT_TYPE_PHALANX }
+    { "warrior", UNIT_TYPE_WARRIOR }, { "knights", UNIT_TYPE_KNIGHTS }, { "horsemen", UNIT_TYPE_HORSEMEN }, { "phalanx", UNIT_TYPE_PHALANX }, { "archer", UNIT_TYPE_ARCHER }
 };
 constexpr Token identities[] = {
-    { "jaguar_warrior", UNIT_IDENTITY_JAGUAR_WARRIOR }, { "cataphract", UNIT_IDENTITY_CATAPHRACT }, { "keshik", UNIT_IDENTITY_KESHIK }, { "hoplite", UNIT_IDENTITY_HOPLITE }
+    { "jaguar_warrior", UNIT_IDENTITY_JAGUAR_WARRIOR }, { "cataphract", UNIT_IDENTITY_CATAPHRACT }, { "keshik", UNIT_IDENTITY_KESHIK }, { "hoplite", UNIT_IDENTITY_HOPLITE }, { "chu_ko_nu", UNIT_IDENTITY_CHU_KO_NU }
 };
 constexpr Token eras[]              = { { "ancient", UNLOCK_ERA_ANCIENT } };
-constexpr Token abilities[]         = { { "knowledge_of_horseback_riding", ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING } };
+constexpr Token abilities[]         = { { "knowledge_of_horseback_riding", ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING }, { "archers_plus_one_attack", ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK } };
 constexpr Token components[]        = { { "production", TERRAIN_YIELD_PRODUCTION } };
 constexpr Token terrainOperations[] = { { "add", TERRAIN_YIELD_ADD } };
 constexpr Token scalarOperations[]  = { { "add", UNIQUE_UNIT_SCALAR_ADD } };
 constexpr Token combatProperties[]  = { { "attack", UNIT_COMBAT_ATTACK }, { "defense", UNIT_COMBAT_DEFENSE } };
-constexpr Token scalarProperties[]  = { { "base_defense", UNIQUE_UNIT_SCALAR_BASE_DEFENSE } };
+constexpr Token scalarProperties[]  = { { "base_attack", UNIQUE_UNIT_SCALAR_BASE_ATTACK }, { "base_defense", UNIQUE_UNIT_SCALAR_BASE_DEFENSE } };
 constexpr Token effects[]           = { { "creation_loyalty", UNIT_EFFECT_CREATION_LOYALTY } };
 constexpr Token surfaces[]          = {
     { "unique_unit", NATION_SELECT_TEXT_SURFACE_UNIQUE_UNIT },
     { "era_ability", NATION_SELECT_TEXT_SURFACE_ERA_ABILITY }
 };
 constexpr Token displayForms[] = { { "unit", UNIT_DISPLAY_FORM_UNIT } };
+
+constexpr Token shoreUnits[] = {
+    { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 }
+};
+
+constexpr Token stealthUnits[] = {
+    { "warrior", 6 }, { "legion", 8 }, { "archer", 9 }, { "riflemen", 10 }, { "modern_infantry", 11 }, { "horsemen", 12 }, { "knights", 13 }, { "tank", 14 }, { "phalanx", 15 }, { "catapult", 16 }, { "cannon", 17 }, { "artillery", 18 }, { "submarine", 19 }, { "battleship", 23 }
+};
+
+constexpr Token rankClasses[] = { { "ship", naval_air_rank::kClassShip }, { "plane", naval_air_rank::kClassPlane } };
+
+// The value is the bit in the city building word, the building item ID minus 100.
+constexpr Token veteranBuildings[] = { { "harbor", 13 } };
+constexpr Token veteranClasses[]   = { { "ship", building_veteran::kClassShip }, { "plane", building_veteran::kClassPlane } };
 
 constexpr Token upgradeClasses[] = { { "ship", naval_air_upgrade::kClassShip }, { "plane", naval_air_upgrade::kClassPlane } };
 // The nine native upgrade icon keys, in native index order. Any other valid key is a package key.
@@ -324,7 +407,8 @@ constexpr Token upgradeEffects[] = {
     { "attack_percent", naval_air_upgrade::kEffectAttackPercent },
     { "defense_percent", naval_air_upgrade::kEffectDefensePercent },
     { "movement", naval_air_upgrade::kEffectMovement },
-    { "naval_support_percent", naval_air_upgrade::kEffectNavalSupportPercent }
+    { "naval_support_percent", naval_air_upgrade::kEffectNavalSupportPercent },
+    { "capture_percent", naval_air_upgrade::kEffectCapturePercent }
 };
 constexpr Token upgradeTargets[] = {
     { "city", naval_air_upgrade::kAgainstCity }, { "ship", naval_air_upgrade::kAgainstShip }, { "air", naval_air_upgrade::kAgainstAir }, { "land", naval_air_upgrade::kAgainstLand }, { "any", naval_air_upgrade::kAgainstAny }
@@ -335,6 +419,48 @@ bool containsToken(const Token (&table)[N], std::string_view value) noexcept
 {
     int32_t mapped = 0;
     return mapToken(value, table, mapped);
+}
+
+namespace probe                     = custom_civilization_probe;
+constexpr Token bonusEras[]         = { { "ancient", probe::kEraAncient }, { "medieval", probe::kEraMedieval }, { "industrial", probe::kEraIndustrial }, { "modern", probe::kEraModern } };
+constexpr Token bonusBuildings[]    = { { "temple", probe::kBuildingTemple }, { "market", probe::kBuildingMarket } };
+constexpr Token bonusTerrains[]     = { { "plains", probe::kTerrainPlains }, { "forest", probe::kTerrainForest } };
+constexpr Token bonusComponents[]   = { { "production", civilization_bonus::kComponentProduction }, { "food", civilization_bonus::kComponentFood } };
+constexpr Token bonusOperations[]   = { { "add", civilization_bonus::kOperationAdd } };
+constexpr Token bonusUnits[]        = { { "riflemen", probe::kUnitRiflemen } };
+constexpr Token bonusProperties[]   = { { "defense", civilization_bonus::kPropertyDefense }, { "attack", civilization_bonus::kPropertyAttack } };
+constexpr Token bonusTechnologies[] = { { "railroad", probe::kTechnologyRailroad } };
+
+static_assert(civilization_bonus::kComponentFood == TERRAIN_YIELD_FOOD);
+static_assert(civilization_bonus::kComponentProduction == TERRAIN_YIELD_PRODUCTION);
+static_assert(civilization_bonus::kOperationAdd == TERRAIN_YIELD_ADD);
+
+constexpr std::string_view bonusKinds[] = { "civilization_starting_building", "civilization_terrain_yield", "civilization_building_cost", "civilization_unit_scalar", "civilization_technology" };
+
+bool isBonusKind(std::string_view kind) noexcept
+{
+    return std::find(std::begin(bonusKinds), std::end(bonusKinds), kind) != std::end(bonusKinds);
+}
+
+std::span<const Token> bonusTokens(std::string_view field) noexcept
+{
+    if (field == "unlock_era")
+        return bonusEras;
+    if (field == "building")
+        return bonusBuildings;
+    if (field == "terrain")
+        return bonusTerrains;
+    if (field == "component")
+        return bonusComponents;
+    if (field == "operation")
+        return bonusOperations;
+    if (field == "unit")
+        return bonusUnits;
+    if (field == "property")
+        return bonusProperties;
+    if (field == "technology")
+        return bonusTechnologies;
+    return {};
 }
 
 struct ParameterMapping
@@ -349,6 +475,7 @@ constexpr ParameterMapping parameterMappings[] = {
     { "building_yield", { { "civilization", "china" }, { "building", "library" }, { "yield", "gold" } }, BUILDING_EFFECT_CHINESE_LIBRARY_FIXED_GOLD },
     { "wonder_completion_technology", { { "wonder", "stonehenge" }, { "technology", "religion" } }, WONDER_EFFECT_STONEHENGE_RELIGION },
     { "era_technology_ability", { { "technology", "horseback_riding" } }, ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING },
+    { "era_unit_ability", { { "ability", "archers_plus_one_attack" } }, ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK },
 };
 
 template <size_t N>
@@ -407,8 +534,8 @@ namespace
 struct PreparedBundle final : PreparedRulesBundle
 {
     // Registry acquisition order stays terrain, combat, scalar, movement,
-    // effect, production, era, text, building, wonder, founding units, naval attacks, then naval and air rank, then naval and air upgrades.
-    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>> stages;
+    // effect, production, era, text, building, wonder, founding units, naval attacks, shore attacks, unit stealth, then naval and air rank, then naval and air upgrades, then unit bodies, building veteran, and civilization bonuses.
+    std::tuple<Stage<TerrainYieldRule>, Stage<UnitCombatRule>, Stage<UniqueUnitScalarRule>, Stage<UnitMovementRule>, Stage<UnitEffectRule>, Stage<UnitProductionCostRule>, Stage<EraAbilityReplacement>, Stage<NationSelectTextRule>, Stage<BuildingEffectRuleV2>, Stage<WonderEffectRuleV2>, Stage<city_founding_unit::Rule>, Stage<naval_city_attack::Rule>, Stage<shore_ship_attack::Rule>, Stage<unit_stealth::Rule>, Stage<naval_air_rank::Rule>, Stage<naval_air_upgrade::Rule>, Stage<unit_body_names::Rule>, Stage<crossbow_archer_unit::Rule>, Stage<building_veteran::Rule>, Stage<civilization_bonus::Rule>> stages;
 
     bool committed = false;
 
@@ -548,12 +675,68 @@ int32_t BuildNavalCityAttackRule(RuleIdentity ids, naval_city_attack::Rule& out)
     return naval_city_attack::NormalizeRequest(&rule, out);
 }
 
-int32_t BuildNavalAirRankRule(RuleIdentity ids, naval_air_rank::Rule& out) noexcept
+int32_t BuildShoreShipAttackRule(RuleIdentity ids, std::span<const std::string_view> units, shore_ship_attack::Rule& out) noexcept
+{
+    shore_ship_attack::Rule rule{};
+    if (!initialize(ids, rule))
+    {
+        return shore_ship_attack::kInvalidArgument;
+    }
+    for (const auto unit : units)
+    {
+        int32_t type = 0;
+        if (!mapToken(unit, shoreUnits, type) || (rule.unitMask & (1u << type)) != 0)
+        {
+            return shore_ship_attack::kInvalidArgument;
+        }
+        rule.unitMask |= 1u << type;
+    }
+    return shore_ship_attack::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildUnitStealthRule(RuleIdentity ids, std::span<const std::string_view> units, std::span<const std::string_view> detectors, int32_t movement, unit_stealth::Rule& out) noexcept
+{
+    unit_stealth::Rule rule{};
+    if (!initialize(ids, rule))
+    {
+        return unit_stealth::kInvalidArgument;
+    }
+    const auto addAll = [](std::span<const std::string_view> names, uint32_t& mask)
+    {
+        for (const auto name : names)
+        {
+            int32_t type = 0;
+            if (!mapToken(name, stealthUnits, type) || (mask & (1u << type)) != 0)
+            {
+                return false;
+            }
+            mask |= 1u << type;
+        }
+        return true;
+    };
+    if (!addAll(units, rule.unitMask) || !addAll(detectors, rule.detectorMask))
+    {
+        return unit_stealth::kInvalidArgument;
+    }
+    rule.movement = movement;
+    return unit_stealth::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildNavalAirRankRule(RuleIdentity ids, std::span<const std::string_view> classes, naval_air_rank::Rule& out) noexcept
 {
     naval_air_rank::Rule rule{};
     if (!initialize(ids, rule))
     {
         return naval_air_rank::kInvalidArgument;
+    }
+    for (const auto name : classes)
+    {
+        int32_t bit = 0;
+        if (!mapToken(name, rankClasses, bit) || (rule.classMask & bit) != 0)
+        {
+            return naval_air_rank::kInvalidArgument;
+        }
+        rule.classMask |= bit;
     }
     return naval_air_rank::NormalizeRequest(&rule, out);
 }
@@ -593,8 +776,116 @@ int32_t BuildNavalAirUpgradeRule(RuleIdentity ids, const UpgradeFields& fields, 
     return naval_air_upgrade::NormalizeRequest(&rule, out);
 }
 
+int32_t BuildUnitBodyRule(RuleIdentity ids, std::string_view identity, std::string_view body, unit_body_names::Rule& out) noexcept
+{
+    unit_body_names::Rule rule{};
+    if (!initialize(ids, rule) || !mapToken(identity, identities, rule.identity) ||
+        !copyString(body, rule.body))
+    {
+        return unit_body_names::kInvalidArgument;
+    }
+    return unit_body_names::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildCrossbowArcherUnitRule(RuleIdentity ids, int32_t attack, int32_t defense, int32_t production, std::string_view body, crossbow_archer_unit::Rule& out) noexcept
+{
+    crossbow_archer_unit::Rule rule{};
+    if (!initialize(ids, rule) || (!body.empty() && !copyString(body, rule.body)))
+    {
+        return crossbow_archer_unit::kInvalidArgument;
+    }
+    rule.attack     = attack;
+    rule.defense    = defense;
+    rule.production = production;
+    return crossbow_archer_unit::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildBuildingVeteranRule(RuleIdentity ids, std::string_view building, std::string_view unitClass, building_veteran::Rule& out) noexcept
+{
+    building_veteran::Rule rule{};
+    int32_t                bit = 0;
+    if (!initialize(ids, rule) || !mapToken(building, veteranBuildings, bit) || !mapToken(unitClass, veteranClasses, rule.classMask))
+    {
+        return building_veteran::kInvalidArgument;
+    }
+    rule.buildingMask = 1u << bit;
+    return building_veteran::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildCivilizationBonusRule(RuleIdentity ids, std::string_view kind, BonusSelectors selectors, int32_t value, civilization_bonus::Rule& out) noexcept
+{
+    using civilization_bonus::Kind;
+    civilization_bonus::Rule rule{};
+    const auto               empty = [](auto... fields)
+    {
+        return (fields.empty() && ...);
+    };
+    bool valid = initialize(ids, rule) && civilization_bonus::IsPackageId(selectors.civilization) &&
+                 copyString(selectors.civilization, rule.civilization);
+    if (valid && kind == bonusKinds[0])
+    {
+        rule.kind = Kind::StartingBuilding;
+        valid     = value == 0 && empty(selectors.unlockEra, selectors.terrain, selectors.component, selectors.operation, selectors.unit, selectors.property, selectors.technology) &&
+                    mapToken(selectors.building, bonusBuildings, rule.target);
+    }
+    else if (valid && kind == bonusKinds[1])
+    {
+        rule.kind  = Kind::TerrainYield;
+        rule.value = value;
+        valid      = empty(selectors.building, selectors.unit, selectors.property, selectors.technology) &&
+                     mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.terrain, bonusTerrains, rule.target) &&
+                     mapToken(selectors.component, bonusComponents, rule.attribute) && mapToken(selectors.operation, bonusOperations, rule.operation);
+    }
+    else if (valid && kind == bonusKinds[2])
+    {
+        rule.kind  = Kind::BuildingCost;
+        rule.value = value;
+        valid      = empty(selectors.terrain, selectors.component, selectors.operation, selectors.unit, selectors.property, selectors.technology) &&
+                     mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.building, bonusBuildings, rule.target);
+    }
+    else if (valid && kind == bonusKinds[3])
+    {
+        rule.kind  = Kind::UnitScalar;
+        rule.value = value;
+        valid      = empty(selectors.building, selectors.terrain, selectors.component, selectors.technology) &&
+                     mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.unit, bonusUnits, rule.target) &&
+                     mapToken(selectors.property, bonusProperties, rule.attribute) && mapToken(selectors.operation, bonusOperations, rule.operation);
+    }
+    else if (valid && kind == bonusKinds[4])
+    {
+        rule.kind = Kind::Technology;
+        valid     = value == 0 && empty(selectors.building, selectors.terrain, selectors.component, selectors.operation, selectors.unit, selectors.property) &&
+                    mapToken(selectors.unlockEra, bonusEras, rule.unlockEra) && mapToken(selectors.technology, bonusTechnologies, rule.target);
+    }
+    else
+    {
+        valid = false;
+    }
+    if (!valid)
+    {
+        return civilization_bonus::kInvalidArgument;
+    }
+    return civilization_bonus::NormalizeRequest(&rule, out);
+}
+
 bool IsContractToken(std::string_view kind, std::string_view field, std::string_view value) noexcept
 {
+    if (kind == "building_veteran")
+    {
+        return (field == "building" && containsToken(veteranBuildings, value)) || (field == "class" && containsToken(veteranClasses, value));
+    }
+    if (kind == "shore_ship_attack")
+    {
+        return field == "units" && containsToken(shoreUnits, value);
+    }
+    if (kind == "unit_stealth")
+    {
+        return (field == "units" || field == "detectors") && containsToken(stealthUnits, value);
+    }
+    if (kind == "naval_air_rank")
+    {
+        return field == "classes" && containsToken(rankClasses, value);
+    }
     if (kind == "naval_air_upgrade")
     {
         if (field == "class")
@@ -604,6 +895,16 @@ bool IsContractToken(std::string_view kind, std::string_view field, std::string_
         if (field == "effect")
             return containsToken(upgradeEffects, value);
         return field == "against" && containsToken(upgradeTargets, value);
+    }
+    if (isBonusKind(kind))
+    {
+        if (field == "civilization")
+            return civilization_bonus::IsPackageId(value);
+        const auto tokens = bonusTokens(field);
+        return std::any_of(tokens.begin(), tokens.end(), [&](const Token& token)
+                           {
+                               return token.name == value;
+                           });
     }
     bool parameterField = false;
     for (const auto& mapping : parameterMappings)
@@ -678,6 +979,47 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             values += ", ";
         values += value;
     };
+    if (kind == "building_veteran")
+    {
+        if (field == "building")
+        {
+            for (const auto& token : veteranBuildings)
+                append(token.name);
+        }
+        else if (field == "class")
+        {
+            for (const auto& token : veteranClasses)
+                append(token.name);
+        }
+        return values;
+    }
+    if (kind == "shore_ship_attack")
+    {
+        if (field == "units")
+        {
+            for (const auto& token : shoreUnits)
+                append(token.name);
+        }
+        return values;
+    }
+    if (kind == "unit_stealth")
+    {
+        if (field == "units" || field == "detectors")
+        {
+            for (const auto& token : stealthUnits)
+                append(token.name);
+        }
+        return values;
+    }
+    if (kind == "naval_air_rank")
+    {
+        if (field == "classes")
+        {
+            for (const auto& token : rankClasses)
+                append(token.name);
+        }
+        return values;
+    }
     if (kind == "naval_air_upgrade")
     {
         const auto list = [&](const auto& table)
@@ -693,6 +1035,11 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             list(upgradeEffects);
         else if (field == "against")
             list(upgradeTargets);
+    }
+    if (isBonusKind(kind))
+    {
+        for (const auto& token : bonusTokens(field))
+            append(token.name);
         return values;
     }
     for (const auto& mapping : parameterMappings)
@@ -706,7 +1053,7 @@ std::string SupportedRuleParameterValues(std::string_view kind, std::string_view
             }
         }
     }
-    if (values.empty() && kind == "era_technology_ability")
+    if (values.empty() && (kind == "era_technology_ability" || kind == "era_unit_ability"))
     {
         if (field == "civilization")
         {
@@ -799,6 +1146,20 @@ int32_t BuildEraTechnologyAbility(RuleIdentity ids, std::string_view civilizatio
 {
     EraAbilityReplacement rule{};
     rule.replacementAbility = MapRuleParameters("era_technology_ability", { { "technology", technology } });
+    if (!initialize(ids, rule) || !mapToken(civilization, civilizations, rule.civilization) ||
+        !mapToken(unlockEra, eras, rule.unlockEra) ||
+        rule.replacementAbility == 0)
+    {
+        return ERA_ABILITIES_ERR_INVALID_ARGUMENT;
+    }
+
+    return unique_era_abilities::NormalizeRequest(&rule, out);
+}
+
+int32_t BuildEraUnitAbility(RuleIdentity ids, std::string_view civilization, std::string_view unlockEra, std::string_view ability, EraAbilityReplacement& out) noexcept
+{
+    EraAbilityReplacement rule{};
+    rule.replacementAbility = MapRuleParameters("era_unit_ability", { { "ability", ability } });
     if (!initialize(ids, rule) || !mapToken(civilization, civilizations, rule.civilization) ||
         !mapToken(unlockEra, eras, rule.unlockEra) ||
         rule.replacementAbility == 0)

@@ -5,6 +5,7 @@
 #include "gpu/guest_d3d/clear_derive.h"
 #include "gpu/guest_d3d/guest_render_capture.h"
 #include "gpu/guest_d3d/native_draw_dispatch.h"
+#include "gpu/guest_d3d/original_census.h"
 #include "gpu/guest_d3d/resolve_consume.h"
 #include "gpu/guest_d3d/resolve_derive.h"
 #include "gpu/guest_d3d/ring_stubs.h"
@@ -44,14 +45,12 @@ struct ResolveDraft
     guest_d3d::GuestTarget      target;
     std::uint32_t               g = 0, flags = 0;
     bool                        valid = false;
-    bool                        open  = false; // the ledger awaits this copy hook
-    std::string                 detail;        // why the source set did not decode
+    bool                        open  = false;
+    std::string                 detail;
 };
 
 thread_local ResolveDraft resolveDraft;
 
-// Diagnostics for the first tiled scanouts: the per-tile copies as the guest
-// issued them, and the logical clear that the resolve-time clear should equal.
 struct TiledScanoutLog
 {
     std::uint32_t received = 0, depthClear = 0, colorClear = 0;
@@ -66,7 +65,6 @@ constexpr std::uint32_t                          kTiledScanoutLogLimit = 4;
 void logTiledScanout(const guest_d3d::GuestTiling& tiling, const guest_d3d::GuestResolveCopy& copy)
 {
     auto& log = tiledScanoutLog;
-    // Tile 0 starts a set, so an incomplete earlier one is dropped.
     if (copy.rectX == tiling.rects[0].x0 && copy.rectY == tiling.rects[0].y0)
         log = {};
     const auto separator = log.received ? ";" : "";
@@ -127,7 +125,6 @@ bool readable(rex::memory::Memory* memory, std::uint32_t address, std::uint32_t 
            (static_cast<unsigned>(heap->QueryRangeAccess(address, last)) & static_cast<unsigned>(rex::memory::PageAccess::kReadOnly));
 }
 
-// The guest reads the hooks have attempted on this thread (GuestProgressReadCount).
 thread_local std::uint64_t guestReads = 0;
 
 bool readWord(std::uint32_t address, std::uint32_t& value)
@@ -152,7 +149,6 @@ bool readByte(std::uint32_t address, std::uint8_t& value)
     return true;
 }
 
-// True when every byte of [address, address + size) is writable guest memory.
 bool writable(rex::memory::Memory* memory, std::uint32_t address, std::uint32_t size)
 {
     if (!memory || address < 0x10000 || address > 0xFFFFFFFFU - (size - 1))
@@ -163,7 +159,6 @@ bool writable(rex::memory::Memory* memory, std::uint32_t address, std::uint32_t 
     return heap && memory->LookupHeap(last) == heap && (static_cast<unsigned>(heap->QueryRangeAccess(address, last)) & needed) == needed;
 }
 
-// The big-endian word or byte store a guest `stw` or `stb` makes.
 bool writeGuest(const guest_d3d::ResolveWrite& write)
 {
     auto* memory = guestMemory();
@@ -197,7 +192,6 @@ std::uint32_t guestPhysical(std::uint32_t address)
     return (address & 0x1FFFFFFFU) + ((((address >> 20) & 0xFFF) + 0x200) & 0x1000);
 }
 
-// The device G through the global 0x820009F0, as 0x8269BF40 reads it.
 std::optional<std::uint32_t> globalDevice()
 {
     std::uint32_t global = 0, device = 0;
@@ -206,9 +200,6 @@ std::optional<std::uint32_t> globalDevice()
     return device;
 }
 
-// G+0x33B0 is set by BeginTiling 0x826AC0A8 and cleared by 0x826AC218. Segments
-// closed meanwhile are replayed once per tile by the worker, after the
-// EndTiling callback starts it, so progress packets in them have no model.
 std::optional<bool> tiling(std::uint32_t g)
 {
     std::uint32_t value = 0;
@@ -217,7 +208,6 @@ std::optional<bool> tiling(std::uint32_t g)
     return value != 0;
 }
 
-// True when the record was refused as tiled or the tiling state is unreadable.
 bool refuseTiled(CompletionLedger& ledger, std::uint32_t g, ProgressKind kind, std::uint32_t site)
 {
     const auto active = tiling(g);
@@ -228,8 +218,6 @@ bool refuseTiled(CompletionLedger& ledger, std::uint32_t g, ProgressKind kind, s
     return !active || *active;
 }
 
-// 0x8269BCA8 is a leaf that loads every value it emits at entry: B from
-// G+0x2A90, the fence from G+0x2A9C and the cursor from G+0x30 | (G+0x3A48 & 3).
 void observeFence(CompletionLedger& ledger, const PPCContext& ctx)
 {
     constexpr std::uint32_t kEmitter = 0x8269BCA8;
@@ -266,9 +254,6 @@ void observeFence(CompletionLedger& ledger, const PPCContext& ctx)
     ledger.Fence(*physicalBlock, fence, position | (low & 3));
 }
 
-// 0x8269BF40 reads S2 through the device global at 0x820009F0 and ORs the
-// predicate at G+0x31AC into its wait and interrupt packets; G+0x31A4 is the
-// bin mask that predicate tests.
 void observeCallback(CompletionLedger& ledger, const PPCContext& ctx)
 {
     constexpr std::uint32_t kEmitter = 0x8269BF40;
@@ -311,8 +296,6 @@ std::optional<std::uint32_t> physicalBase(std::uint32_t base)
     return std::nullopt;
 }
 
-// Resolve probes stack entry observations through return 0x8269F360, retaining
-// derived copy and clear words.
 thread_local guest_d3d::ResolveProbeStack resolveProbes;
 #if REREVVED_DEVELOPER
 std::atomic<std::uint32_t> resolveDeriveLogged{ 0 }, resolveDeriveUnsupportedLogged{ 0 }, resolveClearStaleLogged{ 0 };
@@ -320,8 +303,6 @@ std::atomic<std::uint32_t> resolveEffectLogged{ 0 }, resolveEffectUnsupportedLog
 constexpr std::uint32_t    kResolveDeriveLogLimit = 8, kResolveClearStaleLogLimit = 4;
 #endif
 
-// Unadmitted Resolve calls get placeholder probes so nested hooks cannot attach
-// to an outer call.
 void beginResolveProbe(const PPCContext& ctx, bool admitted)
 {
     guest_d3d::ResolveProbe probe;
@@ -333,8 +314,6 @@ void beginResolveProbe(const PPCContext& ctx, bool admitted)
     if (admitted)
     {
         probe.entry = { ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32 };
-        // Before any guest word of the probe is read: the skipped Original of the consume the exit model describes
-        // would store where the model reads.
         if (probe.effects)
             probe.stackOverlap = guest_d3d::ResolveStackOverlaps(readWord, { ctx.r13.u32, ctx.r1.u32 }, probe.entry);
         if (probe.deriveCopy)
@@ -360,8 +339,6 @@ void beginResolveProbe(const PPCContext& ctx, bool admitted)
 }
 
 #if REREVVED_DEVELOPER
-// At 0x8269F360: reads the watched words again and compares them with the
-// entry reading and the prediction.
 void compareResolveEffects(const guest_d3d::ResolveProbe& probe)
 {
     const auto& r = probe.entry;
@@ -435,9 +412,6 @@ void compareResolveEffects(const guest_d3d::ResolveProbe& probe)
                 r[7]);
 }
 
-// At 0x8269E8A0 with the body's r1 `frame`: compares the words the guest stored
-// with the derivation and keeps the clear words, which the body stores only
-// after this hook.
 void compareResolveDerive(std::uint32_t g, std::uint32_t frame)
 {
     unsigned                     dropped = 0;
@@ -487,8 +461,6 @@ void compareResolveDerive(std::uint32_t g, std::uint32_t frame)
 }
 #endif
 
-// Clear probes use entry r1-368 as body frame for per-target hook 0x826A1D90
-// and exit 0x826A2960 of body 0x826A22F8; both hooks find their call by frame.
 thread_local guest_d3d::ClearProbeStack clearProbes;
 #if REREVVED_DEVELOPER
 std::atomic<std::uint32_t> clearDeriveLogged{ 0 }, clearDeriveUnsupportedLogged{ 0 };
@@ -497,8 +469,6 @@ constexpr std::uint32_t    kClearDeriveLogLimit = 8;
 #endif
 
 #if REREVVED_DEVELOPER
-// The exact exit state of the consume model for a probe with its prediction and
-// entry reading, or the reason there is none.
 void deriveClearProbeExit(guest_d3d::ClearProbe& probe, const guest_d3d::ClearCalls& calls)
 {
     const auto&                 effects = *probe.predicted;
@@ -517,16 +487,12 @@ void deriveClearProbeExit(guest_d3d::ClearProbe& probe, const guest_d3d::ClearCa
     probe.exit = guest_d3d::DeriveClearExitState(effects, sides, probe.entryWatch, &probe.exitRefusal);
 }
 
-// Derives at entry, before Original runs, and stacks the call.
 void beginClearDeriveProbe(const PPCContext& ctx)
 {
     guest_d3d::ClearProbe probe;
     probe.deriveCalls = guest_d3d::ClearDeriveCheckRequested();
     probe.effects     = guest_d3d::ClearEffectCheckRequested();
     probe.entry       = { ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.f1.f64, ctx.r8.u32, ctx.r13.u32 };
-    // Before any guest word of the probe is read: the skipped Original of the consume the exit model
-    // describes would store where the model reads. An overlap ends the effects probe there: it reads no
-    // further word (an unreadable one could not mask it) and the exit counts it alone.
     if (probe.effects)
         probe.stackOverlap = guest_d3d::ClearStackOverlaps(readWord, probe.entry);
     const bool effects = probe.effects && !probe.stackOverlap;
@@ -556,8 +522,6 @@ void beginClearDeriveProbe(const PPCContext& ctx)
 }
 #endif
 
-// Published ring services create a placeholder Clear probe; Original and
-// consumed exits close their own probe.
 void stackClearPlaceholder(const PPCContext& ctx)
 {
     guest_d3d::ClearProbe probe;
@@ -570,8 +534,6 @@ void stackClearPlaceholder(const PPCContext& ctx)
 }
 
 #if REREVVED_DEVELOPER
-// At the hook on 0x826A1D90 with the body's r1 `stack`: records the call the
-// guest made. A device other than the probe's drops the probe.
 void observeClearDerive(const std::array<std::uint32_t, 8>& arguments, std::uint32_t stack, double depth)
 {
     unsigned                   dropped = 0;
@@ -601,8 +563,6 @@ void observeClearDerive(const std::array<std::uint32_t, 8>& arguments, std::uint
     found->observed.Add(call);
 }
 #else
-// At the hook on 0x826A1D90 with the body's r1 `stack`: drops the probes stacked
-// above this call's, as a hook that finds its call by frame does.
 void observeClearDerive(const std::array<std::uint32_t, 8>&, std::uint32_t stack, double)
 {
     unsigned dropped = 0;
@@ -611,7 +571,6 @@ void observeClearDerive(const std::array<std::uint32_t, 8>&, std::uint32_t stack
 #endif
 
 #if REREVVED_DEVELOPER
-// At the exit of the body: compares the derived list with the recorded one.
 void compareClearDerive(const guest_d3d::ClearProbe& probe)
 {
     const auto  mask = guest_d3d::NoteClearDerive(probe.derived, probe.observed, !probe.observedUnreadable);
@@ -650,8 +609,6 @@ void compareClearDerive(const guest_d3d::ClearProbe& probe)
                 guest_d3d::FormatClearCalls(probe.observed));
 }
 
-// At the exit of the body: reads the watched words again and compares them with
-// the entry reading and the prediction.
 void compareClearEffects(const guest_d3d::ClearProbe& probe)
 {
     const auto& e           = probe.entry;
@@ -669,7 +626,6 @@ void compareClearEffects(const guest_d3d::ClearProbe& probe)
                         e.stencil,
                         std::bit_cast<std::uint64_t>(e.depth));
     };
-    // Counted before any guest word is read, so an unreadable one cannot mask it.
     if (probe.stackOverlap)
     {
         guest_d3d::NoteClearExitUnmodeled(guest_d3d::ClearExitRefusal::StackOverlap);
@@ -688,7 +644,6 @@ void compareClearEffects(const guest_d3d::ClearProbe& probe)
     }
     const auto result = guest_d3d::CompareClearEffects(*probe.predicted, probe.entryWatch, exit);
     guest_d3d::NoteClearEffect(*probe.predicted, result);
-    // The exit state the consume would write, against the real exit.
     if (probe.exit)
     {
         const auto mask = guest_d3d::ClearExitMismatches(*probe.exit, exit);
@@ -786,9 +741,6 @@ void compareClearEffects(const guest_d3d::ClearProbe& probe)
 std::atomic<std::uint32_t> frontbufferResolvesLogged{ 0 };
 constexpr std::uint32_t    kFrontbufferResolveLogLimit = 4;
 
-// The destination base is dword 1 of the fetch constant at r6+0x1C, as
-// ObserveRendererResolve reads it; the ledger compares its physical form with
-// the next VdSwap's frontbuffer.
 void observeResolve(CompletionLedger& ledger, const PPCContext& ctx)
 {
     const auto                   returnAddress = static_cast<std::uint32_t>(ctx.lr);
@@ -825,9 +777,6 @@ void observeResolve(CompletionLedger& ledger, const PPCContext& ctx)
 std::atomic<std::uint32_t> refusedClearsLogged{ 0 };
 constexpr std::uint32_t    kRefusedClearLogLimit = 8;
 
-// The raw words of a clear that did not decode, so a refusal names what the
-// guest bound: RT0..RT3 and depth (surface, +0x1C info, +0x18 surface info,
-// +0x24 extent) and the tiling byte, count, mask and predicate.
 void logRefusedClear(const std::array<std::uint32_t, 8>& r, const std::string& error)
 {
     if (refusedClearsLogged.fetch_add(1) >= kRefusedClearLogLimit)
@@ -865,8 +814,6 @@ void logRefusedClear(const std::array<std::uint32_t, 8>& r, const std::string& e
 std::atomic<std::uint32_t> tiledResolvesLogged{ 0 };
 constexpr std::uint32_t    kTiledResolveLogLimit = 16;
 
-// The copy words of a resolve from a tiled off-screen set, which no capture
-// records: the set's surfaces, the source slot and the tile its predicate selects.
 void logTiledResolve(const guest_d3d::GuestTarget& target, const guest_d3d::GuestResolveCopy& copy, std::uint64_t mark, const std::string& error)
 {
     if (tiledResolvesLogged.fetch_add(1) >= kTiledResolveLogLimit)
@@ -898,8 +845,6 @@ void logTiledResolve(const guest_d3d::GuestTarget& target, const guest_d3d::Gues
                 error);
 }
 
-// 0x8269BE70 waits for the fence in r4 by polling *(B+0), B = *(G+0x2A90);
-// the debt report reads the same word.
 void observeFenceWait(CompletionLedger& ledger, const PPCContext& ctx)
 {
     std::uint32_t block = 0;
@@ -907,10 +852,18 @@ void observeFenceWait(CompletionLedger& ledger, const PPCContext& ctx)
     if (ctx.r3.u32 <= 0xFFFFFFFFU - 0x2A90 && readWord(ctx.r3.u32 + 0x2A90, block))
         known = physicalAddress(block).value_or(0);
     ledger.RequestFence(ctx.r4.u32, known);
+#if REREVVED_DEVELOPER
+    // F, G+0x2A9C, is the fence the next emitter writes, so F - 2 is the newest
+    // issued. A zero fence is no wait.
+    std::uint32_t next = 0;
+    if (ctx.r4.u32 && ctx.r3.u32 <= 0xFFFFFFFFU - guest_d3d::ring_layout::kNextFence && readWord(ctx.r3.u32 + guest_d3d::ring_layout::kNextFence, next))
+    {
+        const auto behind = static_cast<std::int32_t>((next - 2 - ctx.r4.u32)) / 2;
+        guest_d3d::CountFenceWaitTarget(behind > 0 ? static_cast<std::uint64_t>(behind) : 0);
+    }
+#endif
 }
 
-// The suspend flag G+0x2ABE bit 0x2. The worker's bracket holds G+0x3A60,
-// which resume also takes, so the flag cannot change inside it.
 std::optional<bool> suspendFlag(std::uint32_t g)
 {
     std::uint8_t flags = 0;
@@ -919,9 +872,6 @@ std::optional<bool> suspendFlag(std::uint32_t g)
     return (flags & 2) != 0;
 }
 
-// Per-target 0x826A1D90 reads stencil/color from the body frame. Consumed Clear
-// never ran that body, so it supplies host-derived words to the shared renderer
-// observation.
 void settleClear(const std::array<std::uint32_t, 8>& arguments, std::uint32_t stack, double depth, const guest_d3d::GuestClearInputs* supplied) noexcept
 {
     auto ledger = currentLedger();
@@ -994,8 +944,7 @@ namespace detail
 
 void RecordGuestClear(const std::array<std::uint32_t, 8>& arguments, std::uint32_t stack, double depth) noexcept
 {
-    // Deferred draws before the clear reach the assembler first.
-    guest_d3d::DrainNativeDraws();
+    guest_d3d::DrainNativeDraws(guest_d3d::NativeDrawDrainSite::Clear);
     if (clearProbes.Size()) [[unlikely]]
     {
         try
@@ -1010,7 +959,6 @@ void RecordGuestClear(const std::array<std::uint32_t, 8>& arguments, std::uint32
     settleClear(arguments, stack, depth, nullptr);
 }
 
-// The seven device words ReadGuestResolveCopy reads.
 static void copyDeviceWords(guest_d3d::GuestResolveCopy& to, const guest_d3d::GuestResolveCopy& from) noexcept
 {
     to.copyControl   = from.copyControl;
@@ -1022,14 +970,8 @@ static void copyDeviceWords(guest_d3d::GuestResolveCopy& to, const guest_d3d::Gu
     to.colorClearLow = from.colorClearLow;
 }
 
-// Copy hook 0x8269E8A0 shares ledger/assembler work with consumed Resolve.
-// Hooked calls read device words; consumed calls use derived copy words and
-// entry clear words, before body clear stores.
 static void settleResolveCopy(std::uint32_t g, const guest_d3d::GuestResolveCopy* supplied) noexcept
 {
-    // The guest writes the copy's destination here whether or not the ledger
-    // settles it, so every resolve the assembler does not model is reported,
-    // as a write anywhere when its words are unread.
     std::shared_ptr<guest_d3d::IGuestRenderSink> assembler;
     try
     {
@@ -1069,8 +1011,6 @@ static void settleResolveCopy(std::uint32_t g, const guest_d3d::GuestResolveCopy
     try
     {
         auto draft = std::exchange(resolveDraft, {});
-        // Nothing to settle when the entry observer already did, or when the
-        // ledger stopped taking records or abandoned this resolve.
         if (!draft.open || !ledger->AwaitingResolveCopy())
         {
             unmodeled(g);
@@ -1091,8 +1031,6 @@ static void settleResolveCopy(std::uint32_t g, const guest_d3d::GuestResolveCopy
             frontbuffer             = assembler->ScanoutCandidate(draft.target, draft.copy);
             const bool    tiled     = !frontbuffer && draft.target.tiling.has_value();
             std::uint32_t predicate = 0, tiling = 0;
-            // A tiled off-screen source may carry its slot, fragment select and
-            // clear bits; the assembler checks them against the copy words.
             if (tiled && (draft.flags & ~0x377U))
                 error = std::format("resolve_flags_unsupported {:#x}", draft.flags);
             else if (!frontbuffer && !tiled && draft.flags != 0)
@@ -1102,7 +1040,6 @@ static void settleResolveCopy(std::uint32_t g, const guest_d3d::GuestResolveCopy
                 error = "resolve_predicate_unsupported";
             else
             {
-                // The tiling, with the predicate as read at entry, travels in the target.
                 routed = true;
                 mark   = assembler->Resolve(draft.target, draft.copy, frontbuffer, partial, error);
             }
@@ -1111,7 +1048,6 @@ static void settleResolveCopy(std::uint32_t g, const guest_d3d::GuestResolveCopy
             if (tiled)
                 logTiledResolve(draft.target, draft.copy, mark, error);
         }
-        // A resolve refused here still wrote guest memory, perhaps a frontbuffer.
         if (assembler && !routed)
             assembler->ResolveUnmodeled(copied ? std::optional(draft.copy) : std::nullopt);
         ledger->FinishResolve(mark, frontbuffer, partial, error);
@@ -1140,7 +1076,7 @@ static void settleResolveCopy(std::uint32_t g, const guest_d3d::GuestResolveCopy
 
 void RecordGuestResolveCopy(std::uint32_t g, std::uint32_t frame) noexcept
 {
-    guest_d3d::DrainNativeDraws();
+    guest_d3d::DrainNativeDraws(guest_d3d::NativeDrawDrainSite::ResolveCopyHook);
     if (resolveProbes.Size()) [[unlikely]]
     {
         try
@@ -1160,13 +1096,8 @@ void RecordGuestResolveCopy(std::uint32_t g, std::uint32_t frame) noexcept
     settleResolveCopy(g, nullptr);
 }
 
-// Resolve return 0x8269F360 sees body r1 after clear stores
-// 0x8269DF00/0x8269E448: changed clear words were previous-call values at copy
-// hook. All paths reach this return; higher stacked probes are stale.
 void RecordGuestResolveReturn(std::uint32_t frame) noexcept
 {
-    // Every Resolve path reaches 0x8269F360(g167:14640, 15116, 15126); anything
-    // stacked above its frame left another way.
     if (!resolveProbes.Size())
         return;
     try
@@ -1206,12 +1137,19 @@ void RecordGuestResolveReturn(std::uint32_t frame) noexcept
 
 bool ConsumeGuestResolve(const PPCContext& ctx, bool diagnostics) noexcept
 {
+    // The hook's gate passed, so only a withdrawal since then reaches this.
     if (!guest_d3d::ResolveConsumeRequested()) [[likely]]
+    {
+        guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Resolve, guest_d3d::CensusCause::Off);
         return false;
+    }
     // Held until the decision (and any guest store) is done; a withdrawal waits for it.
     const guest_d3d::RingStubLease lease;
     if (!lease) [[unlikely]]
+    {
+        guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Resolve, guest_d3d::CensusCause::Lease);
         return false;
+    }
     const std::array<std::uint32_t, 8>   r{ ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32 };
     const auto                           frame = ctx.r1.u32 - guest_d3d::kResolveFrameSize;
     guest_d3d::ResolvePlan               plan;
@@ -1224,8 +1162,6 @@ bool ConsumeGuestResolve(const PPCContext& ctx, bool diagnostics) noexcept
         state.pcr        = ctx.r13.u32;
         state.sp         = ctx.r1.u32;
         {
-            // The entry observer stacked this call's probe, so any other probe
-            // is a Resolve of this thread that has not returned.
             unsigned   dropped = 0;
             const bool own     = resolveProbes.Find(frame, dropped) != nullptr;
             state.nested       = own ? resolveProbes.Size() > 1 : resolveProbes.Size() > 0;
@@ -1241,6 +1177,7 @@ bool ConsumeGuestResolve(const PPCContext& ctx, bool diagnostics) noexcept
         if (verdict)
         {
             guest_d3d::NoteResolveFallback(*verdict);
+            guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Resolve, guest_d3d::CensusCause::Refused);
             return false;
         }
         writes = guest_d3d::ResolveExitWrites(r[0], r[3], plan.watch, plan.exit);
@@ -1250,33 +1187,39 @@ bool ConsumeGuestResolve(const PPCContext& ctx, bool diagnostics) noexcept
             if (!writable(memory, write.address, write.byte ? 1 : 4))
             {
                 guest_d3d::NoteResolveFallback(guest_d3d::ResolveFallback::Unreadable);
+                guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Resolve, guest_d3d::CensusCause::Refused);
                 return false;
             }
     }
     catch (...)
     {
+        guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Resolve, guest_d3d::CensusCause::Exception);
         return false;
     }
-    // From here on the call is replayed and Original is skipped; each step
-    // contains its own failures.
-    guest_d3d::DrainNativeDraws();
+    guest_d3d::DrainNativeDraws(guest_d3d::NativeDrawDrainSite::Resolve);
     const auto copy = guest_d3d::ResolvePlanCopy(plan);
     settleResolveCopy(r[0], &copy);
     RecordGuestResolveReturn(frame);
     for (const auto& write : writes)
         writeGuest(write);
     guest_d3d::NoteResolveConsumed(plan.tiled, plan.predicated);
+    guest_d3d::CountCensusConsumed(guest_d3d::CensusEntry::Resolve);
     return true;
 }
 
 bool ConsumeGuestClear(const PPCContext& ctx, bool diagnostics) noexcept
 {
     if (!guest_d3d::ClearConsumeRequested()) [[likely]]
+    {
+        guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Clear, guest_d3d::CensusCause::Off);
         return false;
-    // Held until the decision (and any guest store) is done; a withdrawal waits for it.
+    }
     const guest_d3d::RingStubLease lease;
     if (!lease) [[unlikely]]
+    {
+        guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Clear, guest_d3d::CensusCause::Lease);
         return false;
+    }
     const guest_d3d::ClearEntry        entry{ ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.f1.f64, ctx.r8.u32, ctx.r13.u32 };
     const auto                         frame = ctx.r1.u32 - guest_d3d::kClearFrameSize;
     guest_d3d::ClearPlan               plan;
@@ -1287,8 +1230,6 @@ bool ConsumeGuestClear(const PPCContext& ctx, bool diagnostics) noexcept
         state.stubsReady = guest_d3d::RingStubsReady(entry.g);
         state.tiled      = guest_d3d::ClearTiledConsumeRequested();
         {
-            // The entry observer stacked this call's placeholder (or its probe), so
-            // any other probe is a Clear of this thread that has not returned.
             unsigned   dropped = 0;
             const bool own     = clearProbes.Find(frame, dropped) != nullptr;
             state.entryState   = own;
@@ -1303,20 +1244,22 @@ bool ConsumeGuestClear(const PPCContext& ctx, bool diagnostics) noexcept
         if (verdict)
         {
             guest_d3d::NoteClearFallback(*verdict);
+            guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Clear, guest_d3d::CensusCause::Refused);
             return false;
         }
-        writes = guest_d3d::ClearExitWrites(entry.g, plan.watch, plan.exit);
-        // A store that cannot land would leave a half-replayed call, so check them all first.
+        writes       = guest_d3d::ClearExitWrites(entry.g, plan.watch, plan.exit);
         auto* memory = guestMemory();
         for (const auto& write : writes)
             if (!writable(memory, write.address, write.byte ? 1 : 4))
             {
                 guest_d3d::NoteClearFallback(guest_d3d::ClearFallback::Unreadable);
+                guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Clear, guest_d3d::CensusCause::Refused);
                 return false;
             }
     }
     catch (...)
     {
+        guest_d3d::CountCensusOriginal(guest_d3d::CensusEntry::Clear, guest_d3d::CensusCause::Exception);
         return false;
     }
     // From here on the call is replayed and Original is skipped; each step
@@ -1329,19 +1272,16 @@ bool ConsumeGuestClear(const PPCContext& ctx, bool diagnostics) noexcept
     for (std::size_t i = 0; i < plan.calls.count; ++i)
     {
         const auto inputs = guest_d3d::ClearPlanInputs(plan, i);
-        // Deferred draws before each clear reach the assembler first, as at the hook.
-        guest_d3d::DrainNativeDraws();
+        guest_d3d::DrainNativeDraws(guest_d3d::NativeDrawDrainSite::Clear);
         settleClear(guest_d3d::ClearPlanArguments(plan, i), frame, std::bit_cast<double>(plan.calls.calls[i].depthBits), &inputs);
     }
     for (const auto& write : writes)
         writeGuest({ write.address, write.value, write.byte });
     guest_d3d::NoteClearConsumed(plan.exit.shape);
+    guest_d3d::CountCensusConsumed(guest_d3d::CensusEntry::Clear);
     return true;
 }
 
-// Clear body 0x826A22F8 exits at 0x826A2960 with body r1; all paths branch
-// here(g158:13027, 13159, 13163). Probes above the matching call left another
-// way and are stale.
 void RecordGuestClearReturn(std::uint32_t frame) noexcept
 {
     if (!clearProbes.Size())
@@ -1371,9 +1311,6 @@ void RecordGuestClearReturn(std::uint32_t frame) noexcept
     }
 }
 
-// 0x826A4150 with no flip address: SCRATCH_REG1 = 1 written back to S2+4 and
-// a wait for it at 0x826A419C, then a wait for S2+4 == 0 at 0x826A42BC
-// after the flip callback. Both sites read S2 from G+0x2A94 (r31 = G).
 void RecordPresentFlip(std::uint32_t g, bool request) noexcept
 {
     try
@@ -1424,9 +1361,6 @@ void RecordUnmodeled(std::uint32_t site) noexcept
     }
 }
 
-// 0x826A9BA0(G, va) at 0x826A9BDC: EVENT_WRITE_SHD with initiator 0x80000003
-// stores the GPU counter at phys(va), a word in B+0x40..0x5F that the swap
-// path 0x826A4638 zeroed first.
 void RecordGpuTimestamp(std::uint32_t address, std::uint32_t g) noexcept
 {
     constexpr std::uint32_t kEmitter = 0x826A9BDC;
@@ -1548,9 +1482,6 @@ void MarkReplayWorker() noexcept
     }
 }
 
-// 0x8268CF60 stores G+0x2ABE |= 2 at 0x8268CFD4 and moves the device owner
-// G+0x2A88 to the worker. Each distinct caller is logged once; the saved lr
-// is its return address.
 void RecordDeviceSuspend(std::uint32_t stack) noexcept
 {
     try
@@ -1577,7 +1508,6 @@ void RecordDeviceSuspend(std::uint32_t stack) noexcept
     }
 }
 
-// 0x8268CFF8 clears G+0x2ABE bit 0x2 at 0x8268D05C and takes the device back.
 void RecordDeviceResume() noexcept
 {
     try
@@ -1592,7 +1522,7 @@ void RecordDeviceResume() noexcept
 
 void RecordDeviceAcquire() noexcept
 {
-    guest_d3d::DrainNativeDraws();
+    guest_d3d::DrainNativeDraws(guest_d3d::NativeDrawDrainSite::DeviceAcquire);
     try
     {
         if (auto ledger = currentLedger())
@@ -1637,8 +1567,6 @@ void BeginDeferredSwap(std::uint32_t g) noexcept
     }
 }
 
-// The worker also reaches 0x826ABF94 from every idle timeout that found the
-// flag clear; no bracket is open then.
 void EndDeferredSwap(std::uint32_t g) noexcept
 {
     try
@@ -1669,9 +1597,6 @@ void RecordBarrier(std::uint32_t site) noexcept
     }
 }
 
-// Swap 0x826A4638 calls 0x826A4458 after VdSwap: lock/unlock AVIVO_D1SCL_UPDATE
-// 0x1973, WAIT_REG_MEM until pending bit 0=0, then D1GRPH_FLIP_CONTROL 0x1852.
-// GPU-only wait, no guest poll/write: barrier.
 void RecordDisplayWait(std::uint32_t site) noexcept
 {
     try

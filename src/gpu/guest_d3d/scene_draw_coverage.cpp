@@ -1,5 +1,7 @@
 #include "scene_draw_coverage.h"
 
+#include "gpu/d3d12/native_gameplay_draw.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -29,8 +31,22 @@ constexpr std::array<std::pair<std::uint64_t, std::uint64_t>, 8> kQuadPrograms{ 
     { 0x66B6CC03F44ED9B7ULL, 0x645E162E54094FF6ULL },
 } };
 
-// The fog composite's pixel shader (caller 0x8230686C).
-constexpr std::uint64_t kCompositePixelHash = 0xF6CF41BEA360546BULL;
+// First 64 bits of each stage's original word digest, as pack recipes name them.
+// The last pair is derived from the pack.
+constexpr std::array<std::pair<std::uint64_t, std::uint64_t>, 8> kPackQuadPrograms{ {
+    { 0x0FD07CD6F2E74746ULL, 0x1C046167AA92FB00ULL },
+    { 0xC4B4C85AA085258CULL, 0x6A7938F9F2EA394FULL },
+    { 0xF9838BCE258965B7ULL, 0x40B916D27BB1017CULL },
+    { 0x10278C13CDFAE417ULL, 0x737D9A0DA5BCC14FULL },
+    { 0xC503298ECB938859ULL, 0x2F983022BA5E1F26ULL },
+    { 0x2DDE4D255297049AULL, 0xA934D729626FFA56ULL },
+    { 0xC325FCEB2829490CULL, 0xD421D05C1A43F5E3ULL },
+    { 0xAB6A6FCBBEDFA2F9ULL, 0x593AF8EDBDD62EF1ULL },
+} };
+
+// The fog composite's pixel shader (caller 0x8230686C), by catalog and pack hash.
+constexpr std::uint64_t kCompositePixelHash     = 0xF6CF41BEA360546BULL;
+constexpr std::uint64_t kPackCompositePixelHash = 0xA9D633FA440BCC78ULL;
 
 std::uint32_t littleWord(std::span<const std::uint8_t> bytes, std::size_t offset)
 {
@@ -43,19 +59,38 @@ float littleFloat(std::span<const std::uint8_t> bytes, std::size_t offset)
     return std::bit_cast<float>(littleWord(bytes, offset));
 }
 
+// A pack recipe carries each fetch's destination, swizzle and attribute as
+// per-draw constants (c33..). The proofs read attribute 0 as x, y, z from the
+// vertex bytes with w = 1, which holds only for the fetch with swizzle xyz1.
+bool packPositionFetchIsXyz1(const NativeDrawReplayRecipe& draw)
+{
+    const auto shared = std::span<const std::uint8_t>(draw.sharedConstants);
+    const auto count  = std::size_t(draw.vertexAttributeCount);
+    if (count == 0 || count > kNativeCorpusMaxFetchSites || shared.size() < kNativeCorpusFetchControlOffset + count * 16)
+        return false;
+    std::size_t position = count;
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        if (littleWord(shared, kNativeCorpusFetchControlOffset + index * 16 + 8) != 0)
+            continue;
+        if (position != count)
+            return false;
+        position = index;
+    }
+    if (position == count)
+        return false;
+    const auto base = kNativeCorpusFetchControlOffset + position * 16;
+    // Destination bit 8 marks a predicated fetch that may not run.
+    return !(littleWord(shared, base) & 0x100U) && littleWord(shared, base + 4) == 0xA88U;
+}
+
 } // namespace
 
 namespace
 {
 
-// Input points are snapped render-target coordinates of six indices splitting
-// an axis-aligned rectangle. Return whole pixel squares, or centers strictly
-// inside when centers selects single-sample coverage.
 std::optional<NativeDrawReplayScissor> splitRectangle(const NativeDrawReplayRecipe& draw, const std::array<std::array<float, 2>, 6>& points, bool centers);
 
-// Host render-target coordinates of each index, as the vertex shader and
-// viewport place them: `clipOf` maps attribute 0 to a clip position. Empty
-// when an index lies outside the vertices or the position would be clipped.
 template <typename ClipOf>
 std::optional<std::array<std::array<float, 2>, 6>> quadPoints(const NativeDrawReplayRecipe& draw, ClipOf clipOf)
 {
@@ -65,7 +100,7 @@ std::optional<std::array<std::array<float, 2>, 6>> quadPoints(const NativeDrawRe
     // whose bit 0 would reinterpret the position; 292 is g_HalfPixelOffset.
     const auto indices = draw.indexSpan();
     if (indices.size() != 6 || shared.size() < 328 || (littleWord(shared, 288) & 1) || (littleWord(shared, 324) & 1) || !(draw.viewport.width > 0) ||
-        !(draw.viewport.height > 0) || shared.size() > kNativeGameplayUserClipPlaneOffset) // a user clip plane could cut the quad
+        !(draw.viewport.height > 0) || draw.userClipPlane)
         return std::nullopt;
     const float                         halfX = littleFloat(shared, 292), halfY = littleFloat(shared, 296);
     std::array<std::array<float, 2>, 6> points{};
@@ -75,12 +110,10 @@ std::optional<std::array<std::array<float, 2>, 6>> quadPoints(const NativeDrawRe
         if (offset + 12 > vertices.size())
             return std::nullopt;
         const auto clip = clipOf(std::array<float, 4>{ littleFloat(vertices, offset), littleFloat(vertices, offset + 4), littleFloat(vertices, offset + 8), 1.0F });
-        // Clipping would cut the quad; without depth clip the depth clamps.
         if (!(clip[3] > 0) || !std::isfinite(clip[0]) || !std::isfinite(clip[1]) || !std::isfinite(clip[3]) ||
             (draw.rasterizer.depthClip && !(clip[2] >= 0 && clip[2] <= clip[3])))
             return std::nullopt;
         const auto x = (clip[0] + halfX * clip[3]) / clip[3], y = (clip[1] + halfY * clip[3]) / clip[3];
-        // The rasterizer snaps vertices to 1/256 pixel, rounding to nearest.
         const auto snap = [](float value)
         {
             return std::nearbyint(value * 256.0F) / 256.0F;
@@ -94,7 +127,10 @@ std::optional<std::array<std::array<float, 2>, 6>> quadPoints(const NativeDrawRe
 
 std::optional<NativeDrawReplayScissor> SceneQuadCoverage(const NativeDrawReplayRecipe& draw)
 {
-    if (std::ranges::find(kQuadPrograms, std::pair{ draw.vertexShaderHash, draw.pixelShaderHash }) == kQuadPrograms.end())
+    const std::pair program{ draw.vertexShaderHash, draw.pixelShaderHash };
+    const bool      catalog = std::ranges::find(kQuadPrograms, program) != kQuadPrograms.end();
+    const bool      pack    = std::ranges::find(kPackQuadPrograms, program) != kPackQuadPrograms.end();
+    if ((!catalog && !pack) || (pack && !packPositionFetchIsXyz1(draw)))
         return std::nullopt;
     const auto constants = std::span<const std::uint8_t>(draw.vertexConstants);
     if (draw.vertexAttributeCount != 2 || draw.vertexStrideBytes != 32 || constants.size() < 64)
@@ -112,8 +148,10 @@ std::optional<NativeDrawReplayScissor> SceneQuadCoverage(const NativeDrawReplayR
 
 std::optional<NativeDrawReplayScissor> SceneCompositeCoverage(const NativeDrawReplayRecipe& draw)
 {
-    if (draw.vertexShaderHash != kSceneCompositeVertexHash || draw.pixelShaderHash != kCompositePixelHash || draw.sampleCount != 1 || !draw.vertexAttributeCount ||
-        draw.vertexStrideBytes != draw.vertexAttributeCount * 16)
+    const bool catalog = draw.vertexShaderHash == kSceneCompositeVertexHash && draw.pixelShaderHash == kCompositePixelHash;
+    const bool pack    = draw.vertexShaderHash == kPackSceneCompositeVertexHash && draw.pixelShaderHash == kPackCompositePixelHash;
+    if ((!catalog && !pack) || draw.sampleCount != 1 || !draw.vertexAttributeCount ||
+        draw.vertexStrideBytes != draw.vertexAttributeCount * 16 || (pack && !packPositionFetchIsXyz1(draw)))
         return std::nullopt;
     const auto points = quadPoints(draw, [](const std::array<float, 4>& position)
                                    {
@@ -127,9 +165,6 @@ namespace
 
 std::optional<NativeDrawReplayScissor> splitRectangle(const NativeDrawReplayRecipe& draw, const std::array<std::array<float, 2>, 6>& points, bool centers)
 {
-    // Every index lies on a corner of one axis-aligned rectangle, and each
-    // triangle omits one corner, the two omitted corners being opposite: the
-    // triangles then split the rectangle along the other diagonal.
     float minX = points[0][0], maxX = minX, minY = points[0][1], maxY = minY;
     for (const auto& point : points)
     {
@@ -167,8 +202,6 @@ std::optional<NativeDrawReplayScissor> splitRectangle(const NativeDrawReplayReci
     if ((omitted[0] ^ omitted[1]) != 3)
         return std::nullopt;
 
-    // A pixel counts only when its whole square lies inside the viewport
-    // scissor under the top-left rule.
     const auto bound = [](float value)
     {
         return std::clamp(value, float(std::numeric_limits<std::int32_t>::min() / 2), float(std::numeric_limits<std::int32_t>::max() / 2));
@@ -193,57 +226,63 @@ std::optional<NativeDrawReplayScissor> splitRectangle(const NativeDrawReplayReci
 
 } // namespace
 
+std::optional<NativeFrameDrawCover> SceneDrawCoverageWords(const NativeDrawReplayRecipe& draw, std::uint32_t g, const GuestWordReader& read)
+{
+    const auto covered   = SceneQuadCoverage(draw);
+    const auto composite = covered ? std::nullopt : SceneCompositeCoverage(draw);
+    if (!covered && !composite)
+        return std::nullopt;
+    const auto guest = [&](std::uint32_t offset, std::uint32_t& out)
+    {
+        return read(g + offset, out);
+    };
+    // The scene family's admitted RB_COLORCONTROL form with ALPHA_TEST_ENABLE
+    // (bit 3) and ALPHA_TO_MASK_ENABLE (bit 4) clear; ALPHA_FUNC is inert.
+    std::uint32_t control = 0;
+    if (!guest(0x293C, control) || (control & ~7U) != 0x87000000U)
+        return std::nullopt;
+    if (covered)
+        return *covered;
+    // PS F6CF41BE:oC0.w=(c255.x-tf 2.w)*k+tf2.w, k in[0, 1]. With c255.x=1 and
+    // fetch 2 swizzle W=1 the alpha is 1 for every k; the pinned state must also hold.
+    static constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 8> kState{ {
+        { 0x2938, 0x07060706 },
+        { 0x28DC, 0xF },
+        { 0x2934, 0x24F00730 },
+        { 0x2954, 4 },
+        { 0x30A8, 0 },
+        { 0x28C0, 0 },
+        { 0x28C4, 0 },
+        { 0x28C8, 0x02D00500 },
+    } };
+    for (const auto [offset, value] : kState)
+        if (std::uint32_t word = 0; !guest(offset, word) || word != value)
+            return std::nullopt;
+    // Fetch 2 (G+0x480 + 2 * 24) dword 3 bits 10..12: the swizzle's W
+    // selector, 5 for constant 1.
+    std::uint32_t swizzle = 0;
+    if (!guest(0x480 + 2 * 24 + 12, swizzle) || ((swizzle >> 10) & 7) != 5)
+        return std::nullopt;
+    const auto constants = std::span<const std::uint8_t>(draw.pixelConstants);
+    if (constants.size() < 256 * 16 || littleWord(constants, 255 * 16) != 0x3F800000U || draw.width != 1280 || draw.height != 720 ||
+        draw.targetFormat != NativeDrawReplayTargetFormat::Rgba8)
+        return std::nullopt;
+    return NativeFrameDrawCover{ *composite, true };
+}
+
 NativeFrameDrawCoverage MakeSceneDrawCoverage(ReadMemory read)
 {
     return [read = std::move(read)](const NativeDrawSubmission& submission, const NativeDrawReplayRecipe& draw) -> std::optional<NativeFrameDrawCover>
     {
-        const auto covered   = SceneQuadCoverage(draw);
-        const auto composite = covered ? std::nullopt : SceneCompositeCoverage(draw);
-        if (!covered && !composite)
-            return std::nullopt;
-        const auto guest = [&](std::uint32_t offset, std::uint32_t& out)
+        const GuestWordReader words = [&](std::uint32_t address, std::uint32_t& out)
         {
-            const auto bytes = read(std::uint64_t(submission.Graphics()) + offset, 4, false);
+            const auto bytes = read(address, 4, false);
             if (bytes.size() != 4)
                 return false;
             out = (std::uint32_t(bytes[0]) << 24) | (std::uint32_t(bytes[1]) << 16) | (std::uint32_t(bytes[2]) << 8) | bytes[3];
             return true;
         };
-        // The scene family's admitted RB_COLORCONTROL form with ALPHA_TEST_ENABLE
-        // (bit 3) and ALPHA_TO_MASK_ENABLE (bit 4) clear; ALPHA_FUNC is inert.
-        std::uint32_t control = 0;
-        if (!guest(0x293C, control) || (control & ~7U) != 0x87000000U)
-            return std::nullopt;
-        if (covered)
-            return *covered;
-        // PS F6CF41BE:oC0.w=(c255.x-tf 2.w)*k+tf2.w, k in[0, 1]. Alpha is1 only
-        // with c252..c255 literal c255.x=1 and fetch 2 swizzle W=1; pinned
-        // harvested blend/mask/depth/mode/window state must also hold.
-        static constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 8> kState{ {
-            { 0x2938, 0x07060706 }, // RB_BLENDCONTROL0
-            { 0x28DC, 0xF },        // RB_COLOR_MASK
-            { 0x2934, 0x24F00730 }, // RB_DEPTHCONTROL
-            { 0x2954, 4 },          // RB_MODECONTROL (0x2208)
-            { 0x30A8, 0 },          // bound depth surface
-            { 0x28C0, 0 },          // PA_SC_WINDOW_OFFSET
-            { 0x28C4, 0 },          // window scissor top left
-            { 0x28C8, 0x02D00500 }, // window scissor bottom right, 1280x720
-        } };
-        for (const auto [offset, value] : kState)
-            if (std::uint32_t word = 0; !guest(offset, word) || word != value)
-                return std::nullopt;
-        // Fetch 2 (G+0x480 + 2 * 24) dword 3 bits 10..12: the swizzle's W
-        // selector, 5 for constant 1.
-        std::uint32_t swizzle = 0;
-        if (!guest(0x480 + 2 * 24 + 12, swizzle) || ((swizzle >> 10) & 7) != 5)
-            return std::nullopt;
-        // The recipe's pixel constants carry the literal records over the
-        // shadow; c255.x is bytes 4080..4083.
-        const auto constants = std::span<const std::uint8_t>(draw.pixelConstants);
-        if (constants.size() < 256 * 16 || littleWord(constants, 255 * 16) != 0x3F800000U || draw.width != 1280 || draw.height != 720 ||
-            draw.targetFormat != NativeDrawReplayTargetFormat::Rgba8)
-            return std::nullopt;
-        return NativeFrameDrawCover{ *composite, true };
+        return SceneDrawCoverageWords(draw, submission.Graphics(), words);
     };
 }
 

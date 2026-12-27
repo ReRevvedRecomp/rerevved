@@ -22,7 +22,10 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <rex/cvar.h>
 #include <rex/hook.h>
+
+REXCVAR_DECLARE(bool, native_consume_indexed_buffer_tiled_prepass);
 
 using namespace rerevved::gpu::guest_d3d;
 using namespace std::chrono_literals;
@@ -111,7 +114,9 @@ void testGate()
         { 0x21, IndexedBufferGate::TiledRecord },
         { 0x31, IndexedBufferGate::TilingSet },
         { 0x11, IndexedBufferGate::TilingSet },
-        { 0x61, IndexedBufferGate::TilingSet },
+        { 0x61, IndexedBufferGate::TiledPrepassRecord },
+        { 0x41, IndexedBufferGate::TilingSet },
+        { 0x69, IndexedBufferGate::TilingSet },
         { 0xA1, IndexedBufferGate::TilingSet },
         { 0xFF, IndexedBufferGate::TilingSet },
     };
@@ -129,6 +134,8 @@ void testGate()
         // The tiled-record byte is exactly 0x21, whatever the other bytes of the word hold.
         UNSCOPED_INFO("only the exact byte is a tiled record");
         REQUIRE((expected == IndexedBufferGate::TiledRecord) == (tile == kIndexedBufferTiledByte));
+        UNSCOPED_INFO("only the exact prepass byte is a tiled prepass record");
+        REQUIRE((expected == IndexedBufferGate::TiledPrepassRecord) == (tile == kIndexedBufferTiledPrepassByte));
     }
     guest[kTiling] = 0;
     UNSCOPED_INFO("no reader");
@@ -350,6 +357,24 @@ void testSampling()
     UNSCOPED_INFO("the gate skips tiled roots");
     REQUIRE((counts.roots == 10 && counts.selected == 10 && counts.gateSkipped == 5 && counts.sampled == 5));
     guest[kTiling] = 0;
+
+    // The prepass byte 0x61 is skipped as any other set byte until its consume option is on, and then a tiled record.
+    const bool savedPrepass = REXCVAR_GET(native_consume_indexed_buffer_tiled_prepass);
+    for (const bool option : { false, true })
+    {
+        REXCVAR_SET(native_consume_indexed_buffer_tiled_prepass, option);
+        DrawEffectProbe prepass(config(1, 1000));
+        guest[kTiling] = kIndexedBufferTiledPrepassByte;
+        root(prepass, kBlockReaders, guest, [](auto&)
+             {
+             });
+        guest[kTiling]           = 0;
+        const auto prepassCounts = prepass.Counts();
+        UNSCOPED_INFO("a 0x61 root is skipped with its option off and sampled as tiled with it on");
+        REQUIRE((option ? (prepassCounts.tiledSelected == 1 && prepassCounts.gateSkipped == 0 && prepassCounts.tiledSampled == 1)
+                        : (prepassCounts.tiledSelected == 0 && prepassCounts.gateSkipped == 1 && prepassCounts.tiledSampled == 0 && prepassCounts.sampled == 0)));
+    }
+    REXCVAR_SET(native_consume_indexed_buffer_tiled_prepass, savedPrepass);
 
     // A selected root with an unreadable tiling word is counted apart from a skip.
     failWords = true;

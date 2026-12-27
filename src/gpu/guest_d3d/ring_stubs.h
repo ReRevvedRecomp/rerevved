@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,13 +16,11 @@ struct PPCContext;
 namespace rerevved::gpu::guest_d3d
 {
 
-// Ring stubs preserve stores; G+0x2A90 is progress block and G+0x2A94 scratch
-// block.
 namespace ring_layout
 {
 
 inline constexpr std::uint32_t kCursor          = 0x30;   // last written ring dword
-inline constexpr std::uint32_t kHardLimit       = 0x34;   // the cursor stays below it between ring checks
+inline constexpr std::uint32_t kHardLimit       = 0x34;   // the cursor may reach it, never pass it
 inline constexpr std::uint32_t kCursorLimit     = 0x38;   // flush once the cursor passes it
 inline constexpr std::uint32_t kProgressBlock   = 0x2A90; // B
 inline constexpr std::uint32_t kScratchBlock    = 0x2A94; // S2
@@ -62,31 +61,42 @@ inline constexpr std::uint32_t kFenceOffset       = 0x00;
 inline constexpr std::uint32_t kFenceCursorOffset = 0x04;
 inline constexpr std::uint32_t kTimestampEnd      = 0x60;
 
-// The device the callback emitter reads S2 through: *(*0x820009F0).
-inline constexpr std::uint32_t kDeviceGlobal = 0x820009F0;
-// Nonzero makes 0x8269C588 switch the device to CPU fences.
-inline constexpr std::uint32_t kCpuFenceGlobal = 0x82F9B0A4;
-// The flip callback 0x826A4150 emits.
-inline constexpr std::uint32_t kFlipCallback = 0x826A3FB8;
-// 0x8269C8E0 initializes the ring through 0x8269B2A0; that call returns here.
+inline constexpr std::uint32_t kDeviceGlobal         = 0x820009F0;
+inline constexpr std::uint32_t kCpuFenceGlobal       = 0x82F9B0A4;
+inline constexpr std::uint32_t kFlipCallback         = 0x826A3FB8;
 inline constexpr std::uint32_t kRingInitWriterReturn = 0x8269CC68;
-// The worker-kick callback 0x826AC218 emits: it queues the list for the
-// replay worker and sets its event.
-inline constexpr std::uint32_t kWorkerKick = 0x826AC020;
+inline constexpr std::uint32_t kWorkerKick           = 0x826AC020;
 // The side buffers 0x826AC218 allocates through 0x8269B818, in dwords (the
 // allocator reserves four bytes each): the callback, the fence and the
 // 16-byte deferred-kick tokens.
-inline constexpr std::uint32_t kEndTilingCallbackDwords = 148;
-inline constexpr std::uint32_t kEndTilingFenceDwords    = 40;
-inline constexpr std::uint32_t kEndTilingTokenDwords    = 48;
-// The lists 0x826AC218 terminates through 0x8269B508, in its order.
+inline constexpr std::uint32_t                kEndTilingCallbackDwords = 148;
+inline constexpr std::uint32_t                kEndTilingFenceDwords    = 40;
+inline constexpr std::uint32_t                kEndTilingTokenDwords    = 48;
 inline constexpr std::array<std::uint32_t, 7> kEndTilingLists{ 0x3438, 0x33C0, 0x3424, 0x33D4, 0x33E8, 0x33FC, 0x3410 };
 
-// native_ring_consume_publish
+// The worker queues 0x826AC020 publishes into: Q = G + 0x2C3C + 0x50 * cpu, with the
+// CPU index the byte at 0x10C from the thread pointer r13. Q+0x38 counts pushes, Q+0x3C pops.
+inline constexpr std::uint32_t kWorkerQueueBase   = 0x2C3C;
+inline constexpr std::uint32_t kWorkerQueueStride = 0x50;
+inline constexpr std::uint32_t kWorkerQueuePushed = 0x38;
+inline constexpr std::uint32_t kWorkerQueuePopped = 0x3C;
+inline constexpr std::uint32_t kWorkerQueueEvent  = 0x20; // the event the worker thread waits on
+inline constexpr std::uint32_t kWorkerQueueSlots  = 0x40; // the four-word ring of pushed roots
+inline constexpr std::uint32_t kThreadCpuIndex    = 0x10C;
+
 inline constexpr std::uint32_t kSubmitLock = 0x2B04; // spin lock 0x8269BD98 takes while G+0x2B00 is nonzero
 inline constexpr std::uint32_t kTailStart  = 0x3A50; // S, where the unpublished dwords begin
 inline constexpr std::uint32_t kListEnd    = 0x3440; // tiled segment list cursor
 inline constexpr std::uint32_t kListLimit  = 0x3444; // and its capacity
+
+inline constexpr std::uint32_t kTileRectCount       = 0x31CC;
+inline constexpr std::uint32_t kTileRects           = 0x31D0; // 16-byte rectangles
+inline constexpr std::uint32_t kTileOriginX         = 0x32C0;
+inline constexpr std::uint32_t kTileOriginY         = 0x32C4;
+inline constexpr std::uint32_t kTileFlags           = 0x3384;
+inline constexpr std::uint32_t kBeginRecordBytes    = 252;
+inline constexpr std::uint32_t kBeginRecordRects    = 12; // where its rectangles start
+inline constexpr std::uint32_t kBeginRecordCapacity = 15;
 
 } // namespace ring_layout
 
@@ -104,9 +114,8 @@ enum class RingStub : std::uint8_t
     Drain,        // 0x8269C810
     PreSwap,      // 0x826A4150
     Present,      // the VdSwap call at 0x826A4884
-    // The tiling bracket. EndTiling is stubbed; BeginTiling, the worker-kick
-    // callback deliveries and the replay worker's token handler always run as
-    // guest code and count as served while the stubs serve a checked device.
+    // EndTiling is stubbed; BeginTiling, the worker-kick deliveries and the token handler run as guest
+    // code (the handler can run on the host) and count as served while the stubs serve a checked device.
     TilingBegin,     // BeginTiling 0x826AC0A8
     TilingEnd,       // EndTiling 0x826AC218
     TilingCallbacks, // 0x826AC020 deliveries
@@ -134,8 +143,6 @@ inline constexpr std::array<std::string_view, kRingStubCount> kRingStubNames{
     "tiling_tokens",
 };
 
-// VdSwap outcomes partition enter into consumed, commit failure, and refusals;
-// refused calls run Original once.
 enum class PresentOutcome : std::uint8_t
 {
     Enter,
@@ -160,24 +167,17 @@ inline constexpr std::array<std::string_view, kPresentOutcomeCount> kPresentOutc
 
 struct RingStubCounts
 {
-    std::array<std::uint64_t, kRingStubCount> stubbed{};
-    std::array<std::uint64_t, kRingStubCount> original{};
-    // Indexed by PresentOutcome.
+    std::array<std::uint64_t, kRingStubCount>       stubbed{};
+    std::array<std::uint64_t, kRingStubCount>       original{};
     std::array<std::uint64_t, kPresentOutcomeCount> present{};
 };
 
-void CountRingStub(RingStub stub, bool stubbed) noexcept;
-void CountPresentOutcome(PresentOutcome outcome) noexcept;
-// Returns the calls counted since the previous take and resets them.
+void           CountRingStub(RingStub stub, bool stubbed) noexcept;
+void           CountPresentOutcome(PresentOutcome outcome) noexcept;
 RingStubCounts TakeRingStubCounts() noexcept;
-// " stub_<name>=N" and " stub_<name>_original=N" for each nonzero count,
-// then " tiling_<name>=N" and " tiling_<name>_original=N", then
-// " present_<outcome>=N" for each nonzero outcome.
-std::string FormatRingStubCounts(const RingStubCounts& counts);
+std::string    FormatRingStubCounts(const RingStubCounts& counts);
 
 // Guest memory as the stubs see it: big-endian words and bytes at guest
-// virtual addresses. A false or empty result means unmapped or not writable.
-// The heap allocation that holds an address.
 struct RingAllocation
 {
     std::uint32_t base = 0;
@@ -192,18 +192,16 @@ public:
     virtual std::optional<std::uint8_t>  Read8(std::uint32_t address)                        = 0;
     virtual bool                         Write32(std::uint32_t address, std::uint32_t value) = 0;
     virtual bool                         Write8(std::uint32_t address, std::uint8_t value)   = 0;
-    // Atomically swaps an aligned big-endian doubleword and returns the old value.
+
     virtual std::optional<std::uint64_t> Exchange64(std::uint32_t address, std::uint64_t value) = 0;
     virtual std::optional<std::uint32_t> Physical(std::uint32_t address)                        = 0;
 
-    // True when a word at `address` is mapped writable. The default is readable.
     virtual bool Writable32(std::uint32_t address)
     {
         return Read32(address).has_value();
     }
 
-    // The allocation holding `address`; empty when unmapped or unknown, in which case
-    // the allocation checks of the entry invariants are skipped.
+    // Empty when unmapped or unknown, in which case the allocation checks of the entry invariants are skipped.
     virtual std::optional<RingAllocation> Allocation(std::uint32_t address)
     {
         (void)address;
@@ -211,48 +209,38 @@ public:
     }
 };
 
-// The guest video services behind the stubs, published while native_ring_stubs
-// is on and the producers run.
 class IRingStubServices
 {
 public:
-    virtual ~IRingStubServices() = default;
-    // The CP_RB_WPTR store 0x8269B900 would make: it closes the ledger's open
-    // span exactly as the MMIO write does, without the store.
+    virtual ~IRingStubServices()                  = default;
     virtual void Kick(std::uint32_t writePointer) = 0;
 };
 
-// Route trace entries whose raw wrapper calls RunRingStub after the progress
-// observers. The worker kick 0x826AC020 is only counted and logged.
+// The worker kick 0x826AC020 is only counted and logged.
 constexpr bool RingStubEntry(std::uint32_t address) noexcept
 {
     return address == 0x8269B1F0 || address == 0x8269B2A0 || address == 0x8269B900 || address == 0x8269BCA8 || address == 0x8269BF40 ||
            address == 0x8269C588 || address == 0x8269C810 || address == 0x826A4150 || address == 0x826AC020;
 }
 
-// The hooks' view of guest memory; null before the kernel exists.
 IRingStubMemory* GuestRingMemory() noexcept;
-// Counts a call and logs the first stubbed and the first Original call of each stub.
-void NoteRingStub(RingStub stub, bool stubbed, std::uint32_t site, std::string_view detail = {}) noexcept;
+void             NoteRingStub(RingStub stub, bool stubbed, std::uint32_t site, std::string_view detail = {}) noexcept;
 
-// True when the stub replaced Original. It forwards to the runner that
-// ring_stub_hooks.cpp registers, so test targets that link the route
-// wrappers without the guest hooks see no stubs.
+// Test targets that link the route wrappers without the guest hooks see no stubs.
 bool RunRingStub(std::uint32_t address, PPCContext& ctx, std::uint8_t* base) noexcept;
+enum class CensusEntry : std::uint8_t;
+// An exception followed a guest effect at `address`: counts the fault, logs it and
+// terminates, since Original would run over the partial work.
+[[noreturn]] void FailStopAfterEffect(CensusEntry entry, std::uint32_t address) noexcept;
 using RingStubRunner = bool (*)(std::uint32_t address, PPCContext& ctx, std::uint8_t* base) noexcept;
 void RegisterRingStubRunner(RingStubRunner runner) noexcept;
 
-// The cvar native_ring_stubs; read once when the guest video services start.
 bool RingStubsRequested() noexcept;
 
-// True while services are published and no layout mismatch disabled the
-// stubs; every hook runs Original otherwise.
-extern std::atomic<bool> ringStubsActive;
-// The device the stubs last checked; zero before the first check.
+// Every hook runs Original unless this is true.
+extern std::atomic<bool>          ringStubsActive;
 extern std::atomic<std::uint32_t> ringStubsValidatedDevice;
 
-// Requested helpers test ringStubsActive before their cvar; a proceeding
-// consume takes RingStubLease.
 inline bool RingStubsPublished() noexcept
 {
     return ringStubsActive.load(std::memory_order_relaxed);
@@ -263,9 +251,8 @@ inline bool RingStubsPublished() noexcept
 // leases; timeout logs error. Own leases never block own drain.
 bool AcquireRingStubLease() noexcept;
 void ReleaseRingStubLease() noexcept;
-// Test seam: a function that runs inside Acquire between the lease count and
-// the flag test, which is where a withdrawal that races a consume lands. Null
-// in production.
+// Test seam: runs inside Acquire between the lease count and the flag test, where a racing
+// withdrawal lands. Null in production.
 using RingStubLeaseProbe = void (*)() noexcept;
 void SetRingStubLeaseProbe(RingStubLeaseProbe probe) noexcept;
 
@@ -295,8 +282,6 @@ private:
     bool held;
 };
 
-// True while the stubs are active and have checked device `g`, so the stub
-// flush and publish paths serve a draw that leaves the ring untouched.
 inline bool RingStubsReady(std::uint32_t g) noexcept
 {
     return g != 0 && ringStubsActive.load(std::memory_order_acquire) &&
@@ -306,8 +291,7 @@ inline bool RingStubsReady(std::uint32_t g) noexcept
 void                               PublishRingStubServices(std::shared_ptr<IRingStubServices> services);
 void                               WithdrawRingStubServices();
 std::shared_ptr<IRingStubServices> CurrentRingStubServices();
-// Disables the stubs for the session. The ledger stays published and keeps
-// every record already made; nothing else writes guest progress.
+// The ledger stays published and keeps every record already made.
 void DisableRingStubs(std::string_view reason);
 
 enum class RingLayout : std::uint8_t
@@ -324,20 +308,14 @@ struct RingLayoutCheck
 };
 
 enum class OriginalResidueReadiness : std::uint8_t;
-// Test seam for the hooks' existing readiness decision over scripted memory.
 bool CheckRingStubReadinessForTesting(IRingStubMemory& memory, std::uint32_t g, RingStub stub, std::uint32_t site, OriginalResidueReadiness* diagnostic = nullptr);
 
-// Checks the fields the stubs rely on, as 0x8269C8E0 seeds them: the device
-// global names G, B and S2 are mapped, the ring mask is 2^n - 1 and F is odd.
 RingLayoutCheck CheckRingLayout(IRingStubMemory& memory, std::uint32_t g);
 
-// The CPU-side effects of each helper. Every function writes only the listed
-// guest fields, in the original's order; ring words are never written.
-
-// 0x8269BCA8 without its 10 PM4 dwords: G+0x33B8 = cursor, G+0x33BC = low,
-// in CPU fence mode (G+0x2ABD bit 0x2 without a sink) B+0 = F and
-// B+4 = cursor | (low & 3), then F += 2. B is otherwise the ledger's to write.
-bool ApplyFenceFields(IRingStubMemory& memory, std::uint32_t g);
+// 0x8269BCA8 without its 10 PM4 dwords: G+0x33B8 = cursor, G+0x33BC = low; in CPU fence mode (G+0x2ABD
+// bit 0x2, no sink) B+0 = F and B+4 = cursor | (low & 3), then F += 2. `stored` is set once any store
+// has landed, whether or not they all do.
+bool ApplyFenceFields(IRingStubMemory& memory, std::uint32_t g, bool* stored);
 
 enum class PublishBranch : std::uint8_t
 {
@@ -348,8 +326,6 @@ enum class PublishBranch : std::uint8_t
     Unreadable,
 };
 
-// The branch 0x8269C400 takes. Its own body writes no ring word, so it runs
-// as Original with its callees stubbed.
 struct PublishDiagnostic
 {
     std::uint8_t  valid = 0; // high=1, low=2, tiling=4; readable zero is valid
@@ -366,25 +342,15 @@ struct Coherency
     bool extra = false; // G+0x2ABE bit 0x4; barrier 0x8269BC54
 };
 
-// The coherency packets 0x8269BAE8 writes into a side buffer: the range swap
-// of 0x8269B3F8 and the two barriers they carry. Returns no value when a
-// field is unreadable.
 std::optional<Coherency> SwapCoherency(IRingStubMemory& memory, std::uint32_t g);
 
-// 0x8269C588 runs 0x8269BAE8 only when it neither records nor tiles; no value
-// when it skips it.
 std::optional<Coherency> TakeCoherency(IRingStubMemory& memory, std::uint32_t g);
 
-// The fence the tail of 0x8269C588 waits for (F - 2) before it sets the CPU
-// fence mode bit: only with neither recording nor CPU fences and a nonzero
-// 0x82F9B0A4.
 std::optional<std::uint32_t> CpuFenceSwitch(IRingStubMemory& memory, std::uint32_t g);
 bool                         SetCpuFenceMode(IRingStubMemory& memory, std::uint32_t g);
 
-// True when G+0x30 is past G+0x38, where every emitter flushes first.
 std::optional<bool> CursorPastLimit(IRingStubMemory& memory, std::uint32_t g);
 
-// 0x8269B1F0: (r4 + r5) & *(G+0x3A34), returned at once.
 std::optional<std::uint32_t> RingSpaceWait(IRingStubMemory& memory, std::uint32_t g, std::uint32_t start, std::uint32_t count);
 
 enum class PublisherPath : std::uint8_t
@@ -394,7 +360,6 @@ enum class PublisherPath : std::uint8_t
     Original, // a sink or ring callback is set
 };
 
-// 0x8269B900 and the publisher half of 0x8269BD98.
 struct PublisherDiagnostic
 {
     std::uint8_t  valid = 0; // sink=1, callback=2, high=4
@@ -405,9 +370,6 @@ struct PublisherDiagnostic
 
 PublisherPath ClassifyPublisher(IRingStubMemory& memory, std::uint32_t g, PublisherDiagnostic* diagnostic = nullptr);
 
-// 0x8269BD98 kicks directly while G+0x2B00 is zero: G+0x2B00 += raise, then
-// the ledger's direct submit and the publisher. Returns false when the worker
-// owns the ring (the deferred chain runs as Original) or a field is unreadable.
 struct RaiseDiagnostic
 {
     bool          pendingValid   = false;
@@ -417,7 +379,6 @@ struct RaiseDiagnostic
 
 bool RaiseForDirectSubmit(IRingStubMemory& memory, std::uint32_t g, std::uint32_t raise, RaiseDiagnostic* diagnostic = nullptr);
 
-// 0x8269B2A0 publishes nothing outside ring initialization, without sinks.
 bool DirectWriterIsStubbed(IRingStubMemory& memory, std::uint32_t g, std::uint32_t returnAddress);
 
 // Ring dwords 0x8269BF40 writes for normalized flags: 27 for the interrupt
@@ -438,14 +399,11 @@ constexpr std::uint32_t NormalizeCallbackFlags(std::uint32_t flags) noexcept
     return (flags & 6) == 0 ? flags | 6 : flags;
 }
 
-// The cursor 0x8269BF40(G, cursor, flags, function, parameter) returns. The
-// ledger already holds its callback: the observer recorded it at entry, and
-// models or fails it whichever path runs.
 std::optional<std::uint32_t> CallbackCursor(IRingStubMemory& memory, std::uint32_t g, std::uint32_t cursor, std::uint32_t flags);
 
 struct PreSwapPlan
 {
-    std::uint32_t parameter = 0; // the flip callback's argument
+    std::uint32_t parameter = 0;
     std::uint32_t interval  = 0; // the decoded interval code r11 holds at 0x826A4258
 };
 
@@ -454,7 +412,13 @@ struct PreSwapPlan
 // for which the original reads an uninitialized stack word.
 std::optional<PreSwapPlan> PlanPreSwap(IRingStubMemory& memory, std::uint32_t g, std::uint32_t flipAddress, std::string* refusal = nullptr);
 
-// The last store of 0x826A4150: the kModePreSwapDone bit.
+// 0x826A3FB8 holds a late flip for the next vblank once more than the parameter's low seven bits (a
+// percentage of the refresh period) has passed; at 100 it never waits.
+constexpr std::uint32_t LateFlipWithoutWait(std::uint32_t parameter) noexcept
+{
+    return (parameter & ~0x7FU) | 100;
+}
+
 bool FinishPreSwap(IRingStubMemory& memory, std::uint32_t g);
 
 // The guest's physical form of a command buffer address, as 0x826AC218 and
@@ -464,31 +428,23 @@ constexpr std::uint32_t CommandBufferPhysical(std::uint32_t address) noexcept
     return (address & 0x1FFFFFFFU) + ((((address >> 20) & 0xFFF) + 0x200) & 0x1000);
 }
 
-// The worker-kick callback's parameter, read after the lists are terminated:
-// the list head *(G+0x3438) in the 0xC0000000 view, or zero for no list.
 std::optional<std::uint32_t> EndTilingCallbackParameter(IRingStubMemory& memory, std::uint32_t g);
 
-// 0x826AC218 submits the callback buffer unless the device is in CPU fence
-// mode without a sink, the case the ledger fails.
+std::optional<std::uint32_t> WorkerQueueDepth(IRingStubMemory& memory, std::uint32_t threadPointer);
+
 std::optional<bool> EndTilingSubmitsCallback(IRingStubMemory& memory, std::uint32_t g);
 
-// G+0x33B0 = 0 and G+0x33B4 = 0, as 0x826AC218 stores them after its side
-// buffer allocations.
 bool EndTilingState(IRingStubMemory& memory, std::uint32_t g);
 
 #if REREVVED_DEVELOPER
 
-// Host path handles Publish 0x8269C400 and Submit 0x8269BD98, preserves CPU
-// store order, and drops PM4 bytes.
 bool RingConsumeCvar() noexcept;
 
-// The cvar with published ring stub services; every consume hook tests this first.
 inline bool RingConsumePublishRequested() noexcept
 {
     return RingStubsPublished() && RingConsumeCvar();
 }
 
-// Why an enabled call ran Original. Decided before the call's first guest mutation.
 enum class RingConsumeRefusal : std::uint8_t
 {
     None,
@@ -511,6 +467,8 @@ enum class RingConsumeRefusal : std::uint8_t
     CpuFence,          // the Publish fence would complete on the CPU before the host draws retire
     Count,
 };
+
+inline constexpr std::size_t kRingConsumeRefusalCount = static_cast<std::size_t>(RingConsumeRefusal::Count);
 
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(RingConsumeRefusal::Count)> kRingConsumeRefusalNames{
     "none",
@@ -535,7 +493,6 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(RingConsu
 
 #if REREVVED_DEVELOPER
 enum class OriginalResidueReason : std::uint8_t;
-// The R1 reason a Submit refusal reports; each unsupported population keeps its own.
 OriginalResidueReason SubmitRefusalResidueReason(RingConsumeRefusal refusal) noexcept;
 #endif
 
@@ -545,17 +502,14 @@ struct PublishConsumePlan
 {
     PublishBranch branch = PublishBranch::Unreadable;
     std::uint32_t cursor = 0, start = 0, physical = 0;
-    std::uint64_t next  = 0;
-    std::int32_t  count = 0;
-    // Tiling with q != 0: the list cursor E and its capacity.
+    std::uint64_t next    = 0;
+    std::int32_t  count   = 0;
     std::uint32_t listEnd = 0, listLimit = 0;
     bool          growth = false;
 };
 
-// Submit, Starved and Tiling only. Reads, never writes.
 RingConsumeRefusal PlanPublishConsume(IRingStubMemory& memory, std::uint32_t g, PublishBranch branch, PublishConsumePlan& plan);
 
-// A tiled segment: A(S) at E+4, U32(q) | 0x81000000 at E, then E+8 at G+0x3440.
 bool StoreTilingSegment(IRingStubMemory& memory, std::uint32_t g, std::uint32_t listEnd, std::uint32_t physical, std::int32_t count);
 
 enum class PublishTail : std::uint8_t
@@ -570,22 +524,202 @@ enum class PublishTail : std::uint8_t
 // otherwise only G+0x30 = U32(branchReturn - 4).
 PublishTail StorePublishTail(IRingStubMemory& memory, std::uint32_t g, std::uint64_t branchReturn);
 
-// Submit's refusals before it takes G+0x2B04. `p` is the token buffer r4 and `list`
-// the worker list r8. A nonzero entry N may end in either arm, so both are checked.
 RingConsumeRefusal PlanSubmitConsume(IRingStubMemory& memory, std::uint32_t g, std::uint32_t p, std::uint32_t list, std::uint32_t entryPending);
 
-// G+0x2B00 = U32(reread + add), stored even for an add of zero. Returns the stored
-// value; nothing when the read or the store failed.
 std::optional<std::uint32_t> StorePendingAdd(IRingStubMemory& memory, std::uint32_t g, std::uint32_t add);
 
-// The deferred token: U32(dwords) | 0x81000000 at P+4, the physical address at
-// P+8 and 0xC0000000 at P+0xC, unmasked.
 bool StoreDeferredToken(IRingStubMemory& memory, std::uint32_t p, std::uint32_t physical, std::uint32_t dwords);
 
-// True when the fence emitter would complete on the CPU (no sink, G+0x2ABD bit 0x2).
-// Those stores would complete the fence before the host draws recorded ahead of it,
-// so a Publish consume refuses the mode and runs Original.
+// Those stores would complete the fence before the host draws recorded ahead of it, so a Publish consume refuses the mode.
 bool FenceRunsInCpuMode(IRingStubMemory& memory, std::uint32_t g);
+
+bool TilingBeginConsumeCvar() noexcept;
+
+std::string_view BeginTilingRefusal(IRingStubMemory& memory, std::uint32_t g, std::uint32_t caller);
+
+bool StoreBeginTilingState(IRingStubMemory& memory, std::uint32_t g);
+
+bool StoreBeginTilingRecord(IRingStubMemory& memory, std::uint32_t g, std::uint32_t record);
+
+#endif
+
+// Guest address views and the backing each maps to: the SDK's map_info table (rerevved-sdk
+// src/system/xmemory.cpp, as at the pinned commit). Two addresses name the same bytes exactly when
+// their keys are equal. The last 0x1000 bytes of the 0xE view would map past the physical backing and have no key.
+struct GuestView
+{
+    std::uint64_t first, last, backing;
+};
+
+inline constexpr std::array<GuestView, 9> kGuestViews{ {
+    { 0x00000000, 0x3FFFFFFF, 0x0000000000000000ULL },
+    { 0x40000000, 0x7EFFFFFF, 0x0000000040000000ULL },
+    { 0x7F000000, 0x7FFFFFFF, 0x0000000100000000ULL },
+    { 0x80000000, 0x8FFFFFFF, 0x0000000080000000ULL },
+    { 0x90000000, 0x9FFFFFFF, 0x0000000080000000ULL },
+    { 0xA0000000, 0xBFFFFFFF, 0x0000000100000000ULL },
+    { 0xC0000000, 0xDFFFFFFF, 0x0000000100000000ULL },
+    { 0xE0000000, 0xFFFFEFFF, 0x0000000100001000ULL },
+    { 0x100000000, 0x11FFFFFFF, 0x0000000100000000ULL },
+} };
+
+constexpr std::optional<std::uint64_t> GuestSpanKey(std::uint32_t address, std::uint64_t bytes) noexcept
+{
+    if (bytes == 0)
+        return std::nullopt;
+    const std::uint64_t last = std::uint64_t{ address } + bytes - 1;
+    for (const auto& view : kGuestViews)
+        if (address >= view.first && address <= view.last)
+            return last <= view.last ? std::optional<std::uint64_t>(view.backing + (address - view.first)) : std::nullopt;
+    return std::nullopt;
+}
+
+constexpr bool GuestKeysOverlap(std::uint64_t a, std::uint64_t alen, std::uint64_t b, std::uint64_t blen) noexcept
+{
+    return a < b + blen && b < a + alen;
+}
+
+#if REREVVED_DEVELOPER
+
+namespace worker_layout
+{
+
+inline constexpr std::uint32_t kFlags       = 0x30; // bit 31 toggles; bits 30 and 29 mark loops
+inline constexpr std::uint32_t kTile        = 0x34; // tile index
+inline constexpr std::uint32_t kAlternate   = 0x48; // resume cursor of a masked list
+inline constexpr std::uint32_t kEmptyList   = 0x54; // the list a masked token jumps to
+inline constexpr std::uint32_t kRecord      = 0x6C; // copy of a 0x80 record
+inline constexpr std::uint32_t kRecordBytes = 0xF8;
+inline constexpr std::uint32_t kTileCount   = 0x70;
+inline constexpr std::uint32_t kMask        = 0x164; // 0x7FFFFFFF after a 0x80 record
+inline constexpr std::uint32_t kSelected    = 0x168; // 0xFFFFFFFF after a 0x80 record
+inline constexpr std::uint32_t kSavedBegin  = 0x16C; // set by 0x83
+inline constexpr std::uint32_t kSavedEnd    = 0x170; // set by 0x85
+inline constexpr std::uint32_t kSavedLoop   = 0x174; // set by 0x86
+
+} // namespace worker_layout
+
+inline constexpr std::uint32_t kTokenSubmitReturn  = 0x826AB894; // 0x8269B900
+inline constexpr std::uint32_t kTokenCopyReturn    = 0x826AB8AC; // 0x827F8550
+inline constexpr std::uint32_t kTokenRefreshReturn = 0x826AB870; // 0x826AB360
+inline constexpr std::uint32_t kTokenRangeReturn   = 0x826ABA28; // 0x826AB160
+inline constexpr std::uint32_t kTokenSubmitSite    = 0x826AB890;
+
+bool TokenHandlerConsumeCvar() noexcept;
+
+void LatchWorkerKickConsume() noexcept;
+bool WorkerKickConsumeRequested() noexcept;
+
+enum class WorkerCallee : std::uint8_t
+{
+    Submit,  // 0x8269B900
+    Copy,    // 0x827F8550
+    Refresh, // 0x826AB360
+    Range,   // 0x826AB160
+};
+
+struct WorkerLive
+{
+    std::uint64_t r31 = 0;
+    std::uint64_t r9  = 0;
+    std::uint64_t r10 = 0;
+    std::uint64_t r11 = 0;
+};
+
+class IWorkerTokenEffects
+{
+public:
+    virtual ~IWorkerTokenEffects()              = default;
+    virtual void Dispatch(std::uint32_t word)   = 0;
+    virtual void Link(std::uint32_t word)       = 0;
+    virtual bool Reachable(WorkerCallee callee) = 0;
+
+    virtual std::uint32_t Unreachable() const = 0;
+    // 0x8269B900(G, {dwords, physical}, 1) with the pair stored at 80(r1) and 84(r1).
+    virtual bool Submit(const WorkerLive& live, std::uint32_t dwords, std::uint32_t physical) = 0;
+    // 0x827F8550(W + 0x6C, record + 4, 0xF8).
+    virtual bool CopyRecord(const WorkerLive& live, std::uint64_t destination, std::uint64_t source, std::uint32_t bytes) = 0;
+    // 0x826AB360(W): only r3 is set, the other argument registers stay as the handler has them.
+    virtual bool Refresh(const WorkerLive& live)                                                                    = 0;
+    virtual bool NoteRange(const WorkerLive& live, std::uint64_t record, std::uint32_t first, std::uint32_t second) = 0;
+};
+
+enum class WorkerWalkEnd : std::uint8_t
+{
+    Returned, // the handler returns `cursor`
+    Refused,  // `cursor` is the word Original dispatches next; none of its effects ran
+    Faulted,  // a store or call failed after the token at `cursor` began
+};
+
+enum class WorkerRefusal : std::uint8_t
+{
+    None,
+    Unreadable, // a word the token reads or a field it writes is not accessible
+    Token82,    // loops at its own word
+    Token8A,    // constructor, readers and range lists not established
+    Token8B,
+    Token8C, // installer target and context not established
+    Token8D,
+    Token8E,
+    Bound,      // the prescan's step limit
+    Alias,      // a record copy, or a range store, whose words overlap another it depends on
+    Stack,      // a range store, or a list or range word, on the guest stack the handler and its callees use
+    Unmodelled, // a form the host does not model (an unaligned record copy)
+    Count,
+};
+
+inline constexpr std::array<std::string_view, static_cast<std::size_t>(WorkerRefusal::Count)> kWorkerRefusalNames{
+    "none",
+    "unreadable",
+    "token_82",
+    "token_8a",
+    "token_8b",
+    "token_8c",
+    "token_8d",
+    "token_8e",
+    "bound",
+    "alias",
+    "stack",
+    "unmodelled",
+};
+
+struct WorkerStep
+{
+    std::uint32_t cursor                              = 0;
+    std::uint32_t word                                = 0;
+    bool          operator==(const WorkerStep&) const = default;
+};
+
+// Memory the callees write during a call besides the stack: the device block and the ring. A nonzero
+// span must be one span inside one view and clear of the stack span, or the call is refused at walk start.
+struct WorkerRegions
+{
+    std::uint32_t deviceLow = 0, deviceBytes = 0;
+    std::uint32_t ringLow = 0, ringBytes = 0;
+};
+
+struct WorkerWalkOptions
+{
+    WorkerRegions            regions;
+    std::vector<WorkerStep>* record     = nullptr;
+    std::uint32_t            maxSteps   = 0; // 0 is unbounded; past it the walk is refused as Bound
+    std::uint32_t            stackLow   = 0;
+    std::uint32_t            stackBytes = 0;
+    std::set<std::uint64_t>* outputs    = nullptr;
+};
+
+struct WorkerWalk
+{
+    WorkerWalkEnd end     = WorkerWalkEnd::Returned;
+    std::uint64_t cursor  = 0;
+    WorkerRefusal refusal = WorkerRefusal::None;
+    std::uint32_t address = 0;
+    std::uint32_t word    = 0;
+};
+
+WorkerWalk WalkWorkerTokens(IRingStubMemory& memory, IWorkerTokenEffects& effects, std::uint64_t w, std::uint64_t cursor, const WorkerWalkOptions& options = {});
+
+WorkerWalk PrescanWorkerTokens(IRingStubMemory& memory, IWorkerTokenEffects& reachable, std::uint64_t w, std::uint64_t cursor, std::uint32_t maxSteps, std::vector<WorkerStep>* steps = nullptr, std::uint32_t stackLow = 0, std::uint32_t stackBytes = 0, const WorkerRegions& regions = {});
 
 #endif
 
@@ -598,12 +732,10 @@ constexpr bool RingFenceSatisfied(std::uint32_t next, std::uint32_t requested, s
 
 #if REREVVED_DEVELOPER
 
-// Entry state a consume reads before it acts; each violation counts under
-// rc_invariant_<field>. Detects invalid entry state, never an untraced writer.
 enum class RingInvariant : std::uint8_t
 {
     CursorOrder,       // S <= C + 4
-    CursorExtent,      // C is not mapped
+    CursorExtent,      // C is not mapped, is past G+0x34, or lies outside the command buffer
     StartExtent,       // S is not mapped
     FenceParity,       // F is unreadable or even
     PendingUnreadable, // G+0x2B00 is unreadable
@@ -621,15 +753,10 @@ inline constexpr std::array<std::string_view, kRingInvariants> kRingInvariantNam
     "list_capacity",
 };
 
-// Counts and logs the first few examples of each field.
-void NoteRingInvariant(RingInvariant field, std::uint32_t g, std::uint64_t first, std::uint64_t second = 0) noexcept;
-// The Publish plan's invariants plus F and N. Returns the number of violations.
+void     NoteRingInvariant(RingInvariant field, std::uint32_t g, std::uint64_t first, std::uint64_t second = 0) noexcept;
 unsigned CheckPublishEntry(IRingStubMemory& memory, std::uint32_t g, const PublishConsumePlan& plan) noexcept;
-// F and N for a Submit that no Publish consume made.
 unsigned CheckSubmitEntry(IRingStubMemory& memory, std::uint32_t g) noexcept;
 
-// Waits the monitor measures. A scope covers one call; the vblank service polls the
-// table, so a wait that never returns is still reported.
 enum class RingWaitKind : std::uint8_t
 {
     Fence,     // 0x8269BE70
@@ -641,13 +768,9 @@ inline constexpr std::size_t kRingWaitKinds = static_cast<std::size_t>(RingWaitK
 
 inline constexpr std::array<std::string_view, kRingWaitKinds> kRingWaitNames{ "fence", "ringspace", "drain" };
 
-// Microseconds on a monotonic clock, never zero.
 using RingConsumeClock = std::uint64_t (*)() noexcept;
-// Test seam; null restores the steady clock.
 void SetRingConsumeClock(RingConsumeClock clock) noexcept;
 
-// Inert unless RingConsumePublishRequested() when it is constructed. `requested` is
-// the fence a fence wait asks for; a drain waits for G+0x2B00 to reach zero.
 class RingWaitScope
 {
 public:
@@ -658,19 +781,21 @@ public:
     RingWaitScope& operator=(const RingWaitScope&) = delete;
 
 private:
-    std::uint64_t start_      = 0;
-    std::uint32_t generation_ = 0;
-    int           slot_       = -1;
-    RingWaitKind  kind_       = RingWaitKind::Fence;
-    bool          counted_    = false;
+    std::uint64_t start_       = 0;
+    std::uint32_t generation_  = 0;
+    int           slot_        = -1;
+    RingWaitKind  kind_        = RingWaitKind::Fence;
+    bool          counted_     = false;
+    bool          fence_       = false;
+    std::uint8_t  fenceCaller_ = 0;
+    std::size_t   fenceWindow_ = 0;
+    std::uint64_t fenceStart_  = 0;
 };
 
 struct NoRingWaitScope
 {
 };
 
-// The route trace wrappers of 0x8269B1F0 and 0x8269BE70 construct this as their first
-// statement, so the stubbed ring-space wait and every fallback Original are covered.
 constexpr bool RingWaitEntry(std::uint32_t address) noexcept
 {
     return address == 0x8269B1F0 || address == 0x8269BE70;
@@ -687,7 +812,20 @@ auto ObserveRingWait(std::uint32_t device, std::uint64_t caller, std::uint32_t r
         return NoRingWaitScope{};
 }
 
-// A wait scope still open past the bound, reported once.
+inline constexpr std::size_t kRetiredWaitRecords = 8;
+
+struct RetiredWait
+{
+    RingWaitKind  kind             = RingWaitKind::Fence;
+    std::uint32_t device           = 0;
+    std::uint32_t caller           = 0;
+    std::uint32_t hostThread       = 0; // the host thread id, not the guest thread
+    std::uint32_t requested        = 0;
+    std::uint64_t ageUs            = 0;
+    std::uint64_t completedAfterUs = 0;
+    bool          completed        = false;
+};
+
 struct RingWaitReport
 {
     RingWaitKind  kind       = RingWaitKind::Fence;
@@ -699,20 +837,14 @@ struct RingWaitReport
     std::uint64_t elapsedUs  = 0;
 };
 
-// Marks and returns the fence and drain scopes open for at least `thresholdUs` that
-// were not reported before, counting rc_watchdog_fence and rc_watchdog_drain. An idle
-// table reports nothing. It reads only the monitor's table.
 std::vector<RingWaitReport> PollRingWaits(std::uint64_t thresholdUs) noexcept;
-// Clears the table and the active counts and starts a new generation.
-void ResetRingConsumeMonitor() noexcept;
-// Withdrawing or disabling the services: notes an open wait or consume call for the
-// final report, then resets. The note is cleared by the final take.
-void RetireRingConsumeMonitor() noexcept;
-// Runs inside PollRingWaits between its checks of a slot and the claim to report it,
-// with the slot index. A test seam that lets a test reuse the slot at that point.
+void                        RetireRingConsumeMonitor() noexcept;
+// Test seam, run inside RetireRingConsumeMonitor with its lock held: point 0 after the generation
+// changed, point 1 after the open waits were recorded. It must not call retirement, the final take,
+// or end a later-generation wait synchronously.
+void SetRingRetireHookForTesting(void (*hook)(int point)) noexcept;
 void SetRingPollClaimHookForTesting(void (*hook)(std::size_t slot)) noexcept;
 
-// Brackets one consumed call, so a final report can tell that one was still running.
 class RingConsumeCall
 {
 public:
@@ -728,46 +860,143 @@ struct RingWaitStats
     std::uint64_t calls = 0, totalUs = 0, maxUs = 0, active = 0;
 };
 
-// Supplemental timing separates terminal R1 outcomes, CPU-fence Original calls,
-// and recording Original calls.
 struct RingConsumeCounts
 {
-    std::uint64_t                              fault = 0, publishOriginalCpuFence = 0, recordingOriginal = 0;
-    std::array<std::uint64_t, kRingInvariants> invariant{};
-    std::array<RingWaitStats, kRingWaitKinds>  wait{};
-    std::uint64_t                              watchdogFence = 0, watchdogDrain = 0, finalIncomplete = 0;
+    std::uint64_t                                       fault = 0, publishOriginalCpuFence = 0, recordingOriginal = 0;
+    std::array<std::uint64_t, kRingInvariants>          invariant{};
+    std::array<RingWaitStats, kRingWaitKinds>           wait{};
+    std::uint64_t                                       watchdogFence = 0, watchdogDrain = 0, finalIncomplete = 0;
+    std::uint64_t                                       finalRetiredCall = 0, finalRetiredWait = 0, finalActiveCall = 0;
+    std::array<RetiredWait, kRetiredWaitRecords>        retiredWait{};
+    std::uint64_t                                       retiredWaitCount = 0, retiredWaitOverflow = 0;
+    std::uint64_t                                       completionWakeNotified = 0, completionWakeTimedOut = 0;
+    std::array<std::uint64_t, kRingConsumeRefusalCount> publishRefusal{}, submitRefusal{};
 };
 
-// A consumed call that failed after its first mutation: counts rc_fault and logs
-// the first occurrence of each step.
-void CountRingConsumeFault(std::string_view step) noexcept;
-// A Publish call left on Original because its fence would complete on the CPU.
-void CountRingConsumeCpuFence() noexcept;
-void CountRingConsumeRecording() noexcept;
-// The counts since the previous take. Active counts are not reset. `final` marks
-// rc_final_incomplete when a consumed call or a wait is still open.
+void              CountRingConsumeFault(std::string_view step) noexcept;
+void              CountRingConsumeCpuFence() noexcept;
+void              CountRingConsumeRecording() noexcept;
+void              CountRingConsumeRefusal(bool publish, RingConsumeRefusal refusal) noexcept;
+void              CountCompletionWake(bool notified) noexcept;
 RingConsumeCounts TakeRingConsumeCounts(bool final = false) noexcept;
 void              MergeRingConsumeCounts(RingConsumeCounts& into, const RingConsumeCounts& from) noexcept;
-// " rc_<field>=N" for each nonzero field.
-std::string FormatRingConsumeCounts(const RingConsumeCounts& counts);
+std::string       FormatRingConsumeCounts(const RingConsumeCounts& counts);
+std::string       FormatRetiredWaits(const RingConsumeCounts& counts);
 
 struct RingConsumeReportOperations
 {
-    // Null uses the runtime logger. A throwing callback keeps the counts for the retry.
-    void (*log)(std::string_view fields) = nullptr;
+    void (*log)(std::string_view fields)      = nullptr;
+    void (*logRetired)(std::string_view line) = nullptr;
 };
 
-// Logs the final counts, or retains them when logging fails. Returns the fields.
 std::string ReportRingConsume(const RingConsumeReportOperations& operations = {}) noexcept;
 
-// Replaces the kernel spin-lock calls Submit's deferred check makes; null restores
-// them. A test seam defined with the hooks.
 using RingConsumeLockFn = void (*)(PPCContext& ctx, std::uint8_t* base);
 void SetRingConsumeLockCallsForTesting(RingConsumeLockFn acquire, RingConsumeLockFn release) noexcept;
 
+void SetWorkerKickEventCallForTesting(RingConsumeLockFn call) noexcept;
+
+using WorkerKickStoreFn = void (*)(std::uint32_t address);
+void SetWorkerKickStoreHookForTesting(WorkerKickStoreFn hook) noexcept;
+
+enum class FenceWaitCaller : std::uint8_t
+{
+    Present, // 0x826A4B9C: the present owner, for the fence the previous frame stored in G+0x3A5C
+    Segment, // 0x8269C3CC: the command segment allocator, for the same stored fence
+    Flush,   // 0x8269C660: the flush stub's CPU fence switch
+    Drain,   // 0x8269C868: the pending-N drain
+    Other,
+    Count,
+};
+inline constexpr std::size_t kFenceWaitCallers = static_cast<std::size_t>(FenceWaitCaller::Count);
+
+inline constexpr std::array<std::string_view, kFenceWaitCallers> kFenceWaitCallerNames{ "present", "segment", "flush", "drain", "other" };
+
+constexpr FenceWaitCaller ClassifyFenceWaitCaller(std::uint64_t returnAddress) noexcept
+{
+    switch (static_cast<std::uint32_t>(returnAddress))
+    {
+        case 0x826A4B9C:
+            return FenceWaitCaller::Present;
+        case 0x8269C3CC:
+            return FenceWaitCaller::Segment;
+        case 0x8269C660:
+            return FenceWaitCaller::Flush;
+        case 0x8269C868:
+            return FenceWaitCaller::Drain;
+        default:
+            return FenceWaitCaller::Other;
+    }
+}
+
+enum class FenceBlock : std::uint8_t
+{
+    NotClosed,     // the guest has not kicked the span
+    ReplayKick,    // a deferred span waits for the guest's tile replay worker to kick it
+    Pending,       // a draw without its verdict, or a resolve awaiting its swap
+    State,         // failure, no writeback registration, or a failed guest write
+    FlushRetry,    // the draws side asked to be polled again
+    Host,          // the renderer has not recorded the span's work, or its GPU fence is not reached
+    ApplyCallback, // host work done; a callback waits for its guest handler
+    ApplyGpuWait,  // host work done; a GPU wait record waits for a guest word
+    ApplyOther,    // host work done; a resolve image or another record did not apply
+    Count,
+};
+inline constexpr std::size_t kFenceBlocks = static_cast<std::size_t>(FenceBlock::Count);
+
+inline constexpr std::array<std::string_view, kFenceBlocks> kFenceBlockNames{ "not_closed", "replay_kick", "pending", "state", "flush_retry", "host", "apply_callback", "apply_gpu_wait", "apply_other" };
+
+enum class FenceLeg : std::uint8_t
+{
+    IssueKick,     // fence record -> the span's kick (a deferred span: the replay worker's kick)
+    KickFront,     // kick -> the span first reached the front of the ledger unblocked
+    FrontFlush,    // front -> the draws were flushed to the renderer
+    FlushRecord,   // flush -> the renderer finished recording them
+    RecordReach,   // recording -> the GPU fence was first seen reached (a terminal: by the renderer; a prefix: by the poller)
+    ReachRetire,   // reached -> the renderer settled the terminal's completion
+    RetireObserve, // settled -> the source's poll completed the value
+    ObserveWrite,  // completed -> the fence word written
+    Count,
+};
+inline constexpr std::size_t kFenceLegs = static_cast<std::size_t>(FenceLeg::Count);
+
+inline constexpr std::array<std::string_view, kFenceLegs> kFenceLegNames{ "issue_kick", "kick_front", "front_flush", "flush_record", "record_reach", "reach_retire", "retire_observe", "observe_write" };
+
+struct FenceSpanLegs
+{
+    std::array<std::uint64_t, kFenceLegs> legs{};
+    std::uint64_t                         total       = 0;
+    std::uint64_t                         pollBracket = 0;
+    bool                                  draws       = false;
+    bool                                  stamped     = false;
+};
+
+struct FenceWaitCounts
+{
+    std::array<std::uint64_t, kFenceWaitCallers> calls{}, totalUs{};
+    std::array<std::uint64_t, 3>                 bands{};
+    std::uint64_t                                newest = 0, older = 0, behind = 0, behindMax = 0;
+    std::uint64_t                                spans = 0, spansWithoutDraws = 0, spansUnstamped = 0, spanTotalNs = 0, spanPollBracketNs = 0;
+    std::array<std::uint64_t, kFenceLegs>        legNs{};
+    // The first index is whether the awaited fence's span lies behind the blocked one.
+    std::array<std::array<std::uint64_t, kFenceBlocks>, 2> blockPasses{}, blockNs{};
+    std::uint64_t                                          pumpBusyNs  = 0;
+    std::uint64_t                                          windowDrops = 0;
+};
+
+void            CountFenceWaitTarget(std::uint64_t fencesBehind) noexcept;
+bool            FenceWaitOpen() noexcept;
+std::uint64_t   FenceWaitOverlap(std::uint64_t from, std::uint64_t to) noexcept;
+void            CountFenceSpan(const FenceSpanLegs& legs) noexcept;
+void            CountFenceBlock(FenceBlock reason, bool earlier, bool open) noexcept;
+void            CountFenceSleep(FenceBlock reason, bool earlier, std::uint64_t waitNs) noexcept;
+void            CountFencePumpBusy(std::uint64_t waitNs) noexcept;
+FenceWaitCounts TakeFenceWaitCounts() noexcept;
+std::uint64_t   PeekFenceWaitUs() noexcept;
+std::string     FormatFenceWaitCounts(const FenceWaitCounts& counts);
+
 #else
 
-// The shipping build has no wait monitor: the route wrappers keep their source shape.
 struct NoRingWaitScope
 {
 };
@@ -780,13 +1009,9 @@ constexpr NoRingWaitScope ObserveRingWait(std::uint32_t, std::uint64_t, std::uin
 
 #endif
 
-// Whether the first "<stub>_original" warning was logged, and a reset of those one-shot
-// flags. Test seams defined with the hooks.
 bool RingStubOriginalLoggedForTesting(RingStub stub) noexcept;
 void ResetRingStubLogsForTesting() noexcept;
 
-// The consume leases held across all threads; a test seam for the lease release before
-// the rollover helper.
 std::uint32_t RingStubLeaseCountForTesting() noexcept;
 
 } // namespace rerevved::gpu::guest_d3d

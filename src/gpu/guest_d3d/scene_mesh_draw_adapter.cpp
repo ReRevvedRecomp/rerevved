@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <stdexcept>
 
 #include <rex/graphics/xenos.h>
@@ -47,6 +48,58 @@ bool isSceneMeshEntry(const NativeGameplayShaderInterface& entry)
 bool isSceneMenuEntry(const NativeGameplayShaderInterface& entry)
 {
     return entry.vertexShaderHash == kSceneMenuVertexShaderHash && entry.pixelShaderHash == kSceneMenuPixelShaderHash;
+}
+
+void requireMeshForm(const IndexedBufferDrawInputs& inputs)
+{
+    require(inputs.inputsComplete, "scene_mesh_inputs_incomplete");
+    // VGT_INDX_OFFSET (0x2102) is pinned to zero below.
+    require(inputs.arguments.caller == kSceneMeshDrawCaller && inputs.primitive == 4 && !inputs.baseVertex && inputs.indexCount &&
+                inputs.indexCount % 3 == 0 && inputs.indexFormat == 0 && inputs.indexEndian == 1 &&
+                indexBytes(inputs).size() == std::uint64_t(inputs.indexCount) * 2,
+            "scene_mesh_unsupported_draw_tuple");
+    require(inputs.state.size() == 0x3500 && !(inputs.state[0x2ABC] & 0x40) && !(inputs.state[0x2ABE] & 0x40),
+            "scene_mesh_conditional_or_recorded_shader");
+    require(word(inputs.vertexMetadata, 28) == 2 && inputs.declaration.size() == 24, "scene_mesh_fetch_count");
+    require(inputs.streams == std::vector<std::uint32_t>{ 0 } && inputs.streamFetches.size() == 1 && inputs.streamBytes.size() == 1 &&
+                inputs.arguments.stride == kSceneMeshStride,
+            "scene_mesh_stream_form");
+    for (const auto* literals : { &inputs.vertexLiterals, &inputs.pixelLiterals })
+        require(literals->size() <= 20 || (word(*literals, 20) & 0xFFFF) == 0, "scene_mesh_shader_resource_literals");
+}
+
+void requireMenuForm(const IndexedBufferDrawInputs& inputs)
+{
+    require(inputs.inputsComplete, "scene_mesh_inputs_incomplete");
+    require(inputs.arguments.caller == kSceneMeshDrawCaller && inputs.primitive == 4 && !inputs.baseVertex && inputs.indexCount &&
+                inputs.indexCount % 3 == 0 && inputs.indexFormat == 0 && inputs.indexEndian == 1 &&
+                indexBytes(inputs).size() == std::uint64_t(inputs.indexCount) * 2,
+            "scene_mesh_unsupported_draw_tuple");
+    require(inputs.state.size() == 0x3500 && !(inputs.state[0x2ABC] & 0x40) && !(inputs.state[0x2ABE] & 0x40),
+            "scene_mesh_conditional_or_recorded_shader");
+    require(word(inputs.vertexMetadata, 28) == 3 && inputs.declaration.size() == 36, "scene_mesh_fetch_count");
+    require(inputs.streams == std::vector<std::uint32_t>{ 0 } && inputs.streamFetches.size() == 1 && inputs.streamBytes.size() == 1 &&
+                inputs.arguments.stride == kSceneMenuStride,
+            "scene_mesh_stream_form");
+    bool literalShape = inputs.vertexLiteralRanges.size() == 1 && inputs.vertexLiteralRanges[0].firstFloat4 == kSceneMenuLiteralFirst &&
+                        inputs.vertexLiteralRanges[0].dwordCount == kSceneMenuLiteralCount &&
+                        inputs.vertexLiteralRegisters.size() == kSceneMenuLiteralCount && inputs.pixelLiteralRanges.empty();
+    for (std::size_t i = 0; literalShape && i < inputs.vertexLiteralRegisters.size(); ++i)
+        literalShape = inputs.vertexLiteralRegisters[i].first == 0x4000 + kSceneMenuLiteralFirst * 4 + i;
+    require(literalShape, "scene_mesh_literal_shape");
+}
+
+bool meshTarget(std::span<const std::uint32_t> registers, std::span<const std::uint8_t> effectiveState, NativeGameplayDrawTarget& target, std::string& error)
+{
+    target.fullViewportTarget = true;
+    target.width              = 1280;
+    target.height             = 720;
+    if (!DecodeNativeGameplayViewportAndScissor(registers, target.viewport, target.scissor, error))
+        return false;
+    const std::array<float, 6> viewport{ target.viewport.x, target.viewport.y, target.viewport.width, target.viewport.height, target.viewport.minDepth, target.viewport.maxDepth };
+    for (unsigned i = 0; i < viewport.size(); ++i)
+        require(word(effectiveState, 0x3168 + i * 4) == std::bit_cast<std::uint32_t>(viewport[i]), "scene_mesh_viewport_shadow_scale_mismatch");
+    return true;
 }
 
 } // namespace
@@ -103,21 +156,7 @@ bool BuildSceneMeshDrawRecipe(const IndexedBufferDrawInputs& inputs, const Nativ
         return false;
     try
     {
-        require(inputs.inputsComplete, "scene_mesh_inputs_incomplete");
-        // One indexed triangle list through 16-bit big-endian indices at base
-        // vertex 0: VGT_INDX_OFFSET (0x2102) is pinned to zero below.
-        require(inputs.arguments.caller == kSceneMeshDrawCaller && inputs.primitive == 4 && !inputs.baseVertex && inputs.indexCount &&
-                    inputs.indexCount % 3 == 0 && inputs.indexFormat == 0 && inputs.indexEndian == 1 &&
-                    indexBytes(inputs).size() == std::uint64_t(inputs.indexCount) * 2,
-                "scene_mesh_unsupported_draw_tuple");
-        require(inputs.state.size() == 0x3500 && !(inputs.state[0x2ABC] & 0x40) && !(inputs.state[0x2ABE] & 0x40),
-                "scene_mesh_conditional_or_recorded_shader");
-        require(word(inputs.vertexMetadata, 28) == 2 && inputs.declaration.size() == 24, "scene_mesh_fetch_count");
-        require(inputs.streams == std::vector<std::uint32_t>{ 0 } && inputs.streamFetches.size() == 1 && inputs.streamBytes.size() == 1 &&
-                    inputs.arguments.stride == kSceneMeshStride,
-                "scene_mesh_stream_form");
-        for (const auto* literals : { &inputs.vertexLiterals, &inputs.pixelLiterals })
-            require(literals->size() <= 20 || (word(*literals, 20) & 0xFFFF) == 0, "scene_mesh_shader_resource_literals");
+        requireMeshForm(inputs);
 
         // 0x826ADD88 applies linkage before the fetch patch, as the UP routes do.
         recipe.patchedVertexCode = inputs.vertexCode;
@@ -160,14 +199,8 @@ bool BuildSceneMeshDrawRecipe(const IndexedBufferDrawInputs& inputs, const Nativ
         view.indexCount      = inputs.indexCount;
         view.indexFormat     = 0;
         NativeGameplayDrawTarget target;
-        target.fullViewportTarget = true;
-        target.width              = 1280;
-        target.height             = 720;
-        if (!DecodeNativeGameplayViewportAndScissor(registers, target.viewport, target.scissor, error))
+        if (!meshTarget(registers, recipe.effectiveState, target, error))
             return false;
-        const std::array<float, 6> viewport{ target.viewport.x, target.viewport.y, target.viewport.width, target.viewport.height, target.viewport.minDepth, target.viewport.maxDepth };
-        for (unsigned i = 0; i < viewport.size(); ++i)
-            require(word(recipe.effectiveState, 0x3168 + i * 4) == std::bit_cast<std::uint32_t>(viewport[i]), "scene_mesh_viewport_shadow_scale_mismatch");
         if (!BuildNativeGameplayDrawRecipe(view, shader, target, recipe.native, error))
         {
             error = "scene_mesh_recipe_rejected: " + error;
@@ -216,9 +249,170 @@ NativeDrawFamily MakeSceneMeshDrawFamily(ReadMemory read, NativeDrawFamilyShader
                                                          });
 }
 
+namespace
+{
+
+constexpr std::array<NativeGameplayVertexAttribute, 2> kMeshAttributes{ { { 95, kSceneMeshStride, 0, 57, true, false }, { 95, kSceneMeshStride, 12, 37, true, false } } };
+constexpr std::array<NativeGameplayVertexAttribute, 3> kMenuAttributes{ { { 95, kSceneMenuStride, 0, 57, true, false }, { 95, kSceneMenuStride, 12, 37, true, false }, { 95, kSceneMenuStride, 20, 57, true, false } } };
+
+bool checkSceneMenuOutputs(const NativeCorpusPack& pack, std::string_view name, std::string_view pixelDigest, std::string& error)
+{
+    const auto* pixel = pack.FindPixelStage(pixelDigest, nullptr);
+    if (!pixel)
+        return true;
+    const auto fail = [&](const char* what)
+    {
+        error = std::format("{}_family_{}: {}", name, what, pixel->id);
+        return false;
+    };
+    const auto& functions = pixel->requirements.supportedAlphaFunctions;
+    if (!pixel->requirements.alphaTestApplicable || std::ranges::find(functions, 4U) == functions.end())
+        return fail("alpha_function");
+    return true;
+}
+
+} // namespace
+
+bool AdmitSceneMeshCorpusFamily(const NativeCorpusPack& pack, std::string_view pixelDigest, std::string& summary, std::string& error)
+{
+    const std::array<NativeCorpusForm, 1> forms{ { { pixelDigest, 0, 2, 2 } } };
+    return CheckNativeCorpusFamily(pack, "mesh", kMeshFamilyContract, forms, summary, error);
+}
+
+bool AdmitSceneMenuCorpusFamily(const NativeCorpusPack& pack, std::string_view pixelDigest, std::string& summary, std::string& error)
+{
+    const std::array<NativeCorpusForm, 1> forms{ { { pixelDigest, 1, 3 } } };
+    return CheckNativeCorpusFamily(pack, "menu", kMenuFamilyContract, forms, summary, error) && checkSceneMenuOutputs(pack, "menu", pixelDigest, error);
+}
+
+bool BuildSceneMeshCorpusDraw(const IndexedBufferDrawInputs& inputs, const NativeCorpusIdentitySource& identitySource, const NativeCorpusPack& pack, const NativeCorpusFamily& family, NativeDrawReplayRecipe& draw, std::string& error)
+{
+    error.clear();
+    if (!inputs.sceneCandidate)
+        return false;
+    try
+    {
+        requireMeshForm(inputs);
+
+        std::vector<std::uint8_t> folded(inputs.vertexCode.begin(), inputs.vertexCode.end()), effectiveState;
+        if (!FoldSolidShaderMetadata(inputs, folded, effectiveState, error))
+            return false;
+        SolidDrawInputs linked = inputs;
+        linked.vertexCode      = folded;
+        std::vector<std::uint8_t> patched;
+        if (!PatchVertexFetch(linked, kSceneMeshAttributeOffsets, patched, error))
+            return false;
+
+        // Read only now, so an earlier refusal keeps the catalog order.
+        CorpusVertexIdentity identity;
+        if (!identitySource(identity, error))
+            return false;
+        if (!CorpusIdentityMatchesInputs(inputs, identity))
+        {
+            error = "scene_mesh_corpus_identity_stale";
+            return false;
+        }
+        NativeCorpusDraw corpus;
+        if (!MakeNativeCorpusDraw(pack, inputs, identity, corpus, error))
+            return false;
+        const auto* vertex = corpus.vertex();
+        const auto* pixel  = corpus.pixel();
+        if (!vertex || !pixel || !NativeCorpusPairListed(family, *vertex, *pixel))
+        {
+            error = "scene_mesh_corpus_pair_unlisted";
+            return false;
+        }
+        // A declaration format the pinned layout lacks patches other words: the catalog names the patched VS.
+        require(NativeCorpusAttributesEqual(corpus.attributes(), kMeshAttributes), "scene_mesh_patched_vs_identity");
+
+        auto registers = GuestDrawRegisters(effectiveState);
+        for (const auto [index, value] : kSceneMeshFixedState)
+            if (registers[index] != value)
+            {
+                error = std::format("scene_mesh_fixed_state {:#x}: {:#x}", index, registers[index]);
+                return false;
+            }
+        require(NativeCorpusExportsBoundTargets(*pixel, 2), "scene_mesh_color_targets");
+
+        const auto& fetch    = inputs.streamFetches[0];
+        registers[0x48BE]    = fetch[0];
+        registers[0x48BF]    = fetch[1];
+        const auto colorMask = registers[0x2104];
+        registers[0x2000]    = (registers[0x2000] & ~0x3FFFU) | 640;
+        registers[0x2104]    = colorMask & 0xF;
+        const std::array<NativeGameplayVertexFetchSpan, 1> fetches{ { { 95, fetch[0] & ~3U, inputs.streamBytes[0] } } };
+        const auto                                         vs = microcode(corpus.effectiveCode()), ps = microcode(inputs.pixelCode);
+        NativeGameplayDrawView                             view;
+        view.registers       = registers;
+        view.vertexMicrocode = vs;
+        view.pixelMicrocode  = ps;
+        view.vertexFetches   = fetches;
+        view.indexBytes      = indexBytes(inputs);
+        view.primitive       = inputs.primitive;
+        view.indexCount      = inputs.indexCount;
+        view.indexFormat     = 0;
+        NativeGameplayDrawTarget target;
+        if (!meshTarget(registers, effectiveState, target, error))
+            return false;
+        target.colorTargetCount = 2;
+        NativeDrawReplayRecipe built;
+        if (!BuildNativeCorpusDrawRecipe(view, corpus, target, built, error))
+        {
+            error = "scene_mesh_recipe_rejected: " + error;
+            return false;
+        }
+        built.extraTargetCount                = 1;
+        built.extraTargets[0].format          = NativeDrawReplayTargetFormat::Rgb10a2;
+        built.extraTargets[0].blend           = built.blend;
+        built.extraTargets[0].blend.writeMask = static_cast<std::uint8_t>((colorMask >> 4) & 0xF);
+        draw                                  = std::move(built);
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
+}
+
+NativeDrawFamily MakeSceneMeshCorpusDrawFamily(ReadMemory read, std::shared_ptr<const NativeCorpusPack> pack, std::string_view pixelDigest)
+{
+    const auto* manifest = pack ? pack->FindFamily("mesh") : nullptr;
+    if (!manifest)
+        throw std::invalid_argument("mesh_family_missing");
+    return MakeReaderDrawFamily<IndexedBufferDrawInputs>(
+        [read, pixelDigest = std::string(pixelDigest)](const NativeDrawSubmission& submission, IndexedBufferDrawInputs& inputs, std::string& detail)
+        {
+            const std::array<IndexedBufferPixelShader, 1> shaders{ { { pixelDigest, 0 } } };
+            return ReadIndexedBufferDrawInputs(submission, read, shaders, inputs, detail, IndexedBufferForm::Prepass, {}, {}, true);
+        },
+        [read, pack, family = *manifest](const IndexedBufferDrawInputs& inputs, NativeDrawReplayRecipe& draw, std::string& detail)
+        {
+            detail.clear();
+            // Through this draw's own object pair, so the live binding cannot answer for another draw's stage.
+            const NativeCorpusIdentitySource identitySource = [&](CorpusVertexIdentity& identity, std::string& error)
+            {
+                return ReadDrawCorpusIdentity(read, inputs, identity, error);
+            };
+            if (!BuildSceneMeshCorpusDraw(inputs, identitySource, *pack, family, draw, detail))
+            {
+                if (detail.empty())
+                    detail = "scene_mesh_recipe_rejected";
+                return false;
+            }
+            return true;
+        });
+}
+
 NativeDrawFamilyRegistration SceneMeshDrawFamily()
 {
-    return { "MRT prepass mesh", "native_draw_mesh_shaders", "MRT prepass shader catalog", AdmitShaderDrawFamily<LoadSceneMeshDrawShader, MakeSceneMeshDrawFamily> };
+    return { "MRT prepass mesh", "mesh", "MRT prepass shader catalog", AdmitShaderDrawFamily<LoadSceneMeshDrawShader, MakeSceneMeshDrawFamily>, [](std::shared_ptr<const NativeCorpusPack> pack, ReadMemory read, NativeDrawFamily& family, std::string& summary, std::string& error)
+             {
+                 if (!AdmitSceneMeshCorpusFamily(*pack, kSceneMeshPixelWordDigest, summary, error))
+                     return false;
+                 family = MakeSceneMeshCorpusDrawFamily(std::move(read), std::move(pack));
+                 return true;
+             } };
 }
 
 namespace
@@ -238,7 +432,6 @@ void admitSceneMenuShader(const std::vector<NativeGameplayShaderInterface>& cata
                 shader.vertexAttributes.size() == kSceneMenuAttributeOffsets.size(),
             "scene_mesh_menu_catalog_interface");
     require(shader.colorTargetCount == 1, "scene_mesh_menu_catalog_color_targets");
-    // k_32_32_32_FLOAT, k_32_32_FLOAT and k_32_32_32_FLOAT, all signed floats.
     constexpr std::array<std::uint32_t, 3> formats{ 57, 37, 57 };
     for (std::size_t i = 0; i < formats.size(); ++i)
     {
@@ -323,28 +516,9 @@ bool BuildSceneMenuDrawRecipe(const IndexedBufferDrawInputs& inputs, const Nativ
         return false;
     try
     {
-        require(inputs.inputsComplete, "scene_mesh_inputs_incomplete");
-        // The capture contract's form: an indexed triangle list through 16-bit
-        // big-endian indices at base vertex 0 (VGT_INDX_OFFSET is pinned below).
-        require(inputs.arguments.caller == kSceneMeshDrawCaller && inputs.primitive == 4 && !inputs.baseVertex && inputs.indexCount &&
-                    inputs.indexCount % 3 == 0 && inputs.indexFormat == 0 && inputs.indexEndian == 1 &&
-                    indexBytes(inputs).size() == std::uint64_t(inputs.indexCount) * 2,
-                "scene_mesh_unsupported_draw_tuple");
-        require(inputs.state.size() == 0x3500 && !(inputs.state[0x2ABC] & 0x40) && !(inputs.state[0x2ABE] & 0x40),
-                "scene_mesh_conditional_or_recorded_shader");
-        require(word(inputs.vertexMetadata, 28) == 3 && inputs.declaration.size() == 36, "scene_mesh_fetch_count");
-        require(inputs.streams == std::vector<std::uint32_t>{ 0 } && inputs.streamFetches.size() == 1 && inputs.streamBytes.size() == 1 &&
-                    inputs.arguments.stride == kSceneMenuStride,
-                "scene_mesh_stream_form");
-        bool literalShape = inputs.vertexLiteralRanges.size() == 1 && inputs.vertexLiteralRanges[0].firstFloat4 == kSceneMenuLiteralFirst &&
-                            inputs.vertexLiteralRanges[0].dwordCount == kSceneMenuLiteralCount &&
-                            inputs.vertexLiteralRegisters.size() == kSceneMenuLiteralCount && inputs.pixelLiteralRanges.empty();
-        for (std::size_t i = 0; literalShape && i < inputs.vertexLiteralRegisters.size(); ++i)
-            literalShape = inputs.vertexLiteralRegisters[i].first == 0x4000 + kSceneMenuLiteralFirst * 4 + i;
-        require(literalShape, "scene_mesh_literal_shape");
+        requireMenuForm(inputs);
         require(shader.colorTargetCount == 1, "scene_mesh_color_targets");
 
-        // 0x826ADD88 applies linkage before the fetch patch, as the UP routes do.
         recipe.patchedVertexCode = inputs.vertexCode;
         if (!FoldSolidShaderMetadata(inputs, recipe.patchedVertexCode, recipe.effectiveState, error))
             return false;
@@ -353,7 +527,6 @@ bool BuildSceneMenuDrawRecipe(const IndexedBufferDrawInputs& inputs, const Nativ
         if (!PatchVertexFetch(linked, kSceneMenuAttributeOffsets, recipe.patchedVertexCode, error))
             return false;
         require(IndexedBufferMicrocodeWordDigest(recipe.patchedVertexCode) == identity.vertexWordDigest, "scene_mesh_patched_vs_identity");
-        // The live microcode decides the layout and binding; the entry must agree.
         const auto layout = MatchShaderFetches(recipe.patchedVertexCode, inputs.pixelCode, shader);
         require(layout != ShaderFetchMatch::VertexLayout, "scene_mesh_vertex_fetch_layout");
         require(layout != ShaderFetchMatch::TextureLayout, "scene_mesh_texture_fetch_layout");
@@ -365,7 +538,6 @@ bool BuildSceneMenuDrawRecipe(const IndexedBufferDrawInputs& inputs, const Nativ
                 error = std::format("scene_mesh_fixed_state {:#x}: {:#x}", index, registers[index]);
                 return false;
             }
-        // The shadow lacks c252..c255; the literal record supplies them.
         for (const auto [index, value] : inputs.vertexLiteralRegisters)
             registers[index] = value;
 
@@ -380,14 +552,12 @@ bool BuildSceneMenuDrawRecipe(const IndexedBufferDrawInputs& inputs, const Nativ
             error = "scene_mesh_texture_decode: " + textureError;
             return false;
         }
-        // The sampler already admits only one unpacked 2D level.
         require(std::ranges::any_of(kSceneMenuTextureForms, [&](const SceneMenuTextureForm& form)
                                     {
                                         return recipe.texture.format == form.format && recipe.texture.width == form.width && recipe.texture.height == form.height;
                                     }),
                 "scene_mesh_texture_form");
 
-        // Vertex fetch 95 is stream 0's guest descriptor and span.
         const auto& fetch = inputs.streamFetches[0];
         registers[0x48BE] = fetch[0];
         registers[0x48BF] = fetch[1];
@@ -405,14 +575,8 @@ bool BuildSceneMenuDrawRecipe(const IndexedBufferDrawInputs& inputs, const Nativ
         view.indexCount      = inputs.indexCount;
         view.indexFormat     = 0;
         NativeGameplayDrawTarget target;
-        target.fullViewportTarget = true;
-        target.width              = 1280;
-        target.height             = 720;
-        if (!DecodeNativeGameplayViewportAndScissor(registers, target.viewport, target.scissor, error))
+        if (!meshTarget(registers, recipe.effectiveState, target, error))
             return false;
-        const std::array<float, 6> viewport{ target.viewport.x, target.viewport.y, target.viewport.width, target.viewport.height, target.viewport.minDepth, target.viewport.maxDepth };
-        for (unsigned i = 0; i < viewport.size(); ++i)
-            require(word(recipe.effectiveState, 0x3168 + i * 4) == std::bit_cast<std::uint32_t>(viewport[i]), "scene_mesh_viewport_shadow_scale_mismatch");
         if (!BuildNativeGameplayDrawRecipe(view, shader, target, recipe.native, error))
         {
             error = "scene_mesh_recipe_rejected: " + error;
@@ -474,15 +638,163 @@ NativeDrawFamily MakeSceneMenuCatalogFamily(ReadMemory read, SceneMenuDrawCatalo
     };
 }
 
+bool BuildSceneMenuCorpusDraw(const IndexedBufferDrawInputs& inputs, const NativeCorpusIdentitySource& identitySource, const NativeCorpusPack& pack, const NativeCorpusFamily& family, NativeDrawReplayRecipe& draw, std::string& error, LabelTextureCache* cache)
+{
+    error.clear();
+    if (!inputs.sceneCandidate)
+        return false;
+    try
+    {
+        requireMenuForm(inputs);
+
+        std::vector<std::uint8_t> folded(inputs.vertexCode.begin(), inputs.vertexCode.end()), effectiveState;
+        if (!FoldSolidShaderMetadata(inputs, folded, effectiveState, error))
+            return false;
+        SolidDrawInputs linked = inputs;
+        linked.vertexCode      = folded;
+        std::vector<std::uint8_t> patched;
+        if (!PatchVertexFetch(linked, kSceneMenuAttributeOffsets, patched, error))
+            return false;
+
+        CorpusVertexIdentity identity;
+        if (!identitySource(identity, error))
+            return false;
+        if (!CorpusIdentityMatchesInputs(inputs, inputs.vertexLiteralRegisters, identity))
+        {
+            error = "scene_mesh_corpus_identity_stale";
+            return false;
+        }
+        NativeCorpusDraw corpus;
+        if (!MakeNativeCorpusDraw(pack, inputs, identity, corpus, error))
+            return false;
+        const auto* vertex = corpus.vertex();
+        const auto* pixel  = corpus.pixel();
+        if (!vertex || !pixel || !NativeCorpusPairListed(family, *vertex, *pixel))
+        {
+            error = "scene_mesh_corpus_pair_unlisted";
+            return false;
+        }
+        require(NativeCorpusAttributesEqual(corpus.attributes(), kMenuAttributes), "scene_mesh_patched_vs_identity");
+        require(NativeCorpusExportsBoundTargets(*pixel, 1), "scene_mesh_color_targets");
+
+        auto registers = GuestDrawRegisters(effectiveState);
+        for (const auto [index, value] : kSceneMenuFixedState)
+            if (registers[index] != value)
+            {
+                error = std::format("scene_mesh_fixed_state {:#x}: {:#x}", index, registers[index]);
+                return false;
+            }
+        // The VS literal overrides shadow registers c252..c255.
+        if (!OverlayShaderLiterals(registers, inputs.vertexLiteralRegisters, {}, error))
+            return false;
+
+        for (std::size_t i = 0; i < inputs.textureFetch.size(); ++i)
+            require(word(inputs.state, 0x480 + i * 4) == inputs.textureFetch[i], "scene_mesh_texture_fetch_mismatch");
+        NativeDrawReplaySampler sampler;
+        if (!DecodeSceneMenuSampler(inputs.textureFetch, sampler, error))
+            return false;
+        NativeDrawReplayTexture texture;
+        std::string             textureError;
+        if (!(cache ? cache->Decode(inputs.textureFetch, inputs.textureBytes, texture, textureError)
+                    : DecodeNativeTextureVersioned(inputs.textureFetch, inputs.textureBytes, {}, texture, textureError)))
+        {
+            error = "scene_mesh_texture_decode: " + textureError;
+            return false;
+        }
+        require(std::ranges::any_of(kSceneMenuTextureForms, [&](const SceneMenuTextureForm& form)
+                                    {
+                                        return texture.format == form.format && texture.width == form.width && texture.height == form.height;
+                                    }),
+                "scene_mesh_texture_form");
+        constexpr std::size_t kSlot = 0;
+        for (std::size_t k = 0; k < inputs.textureFetch.size(); ++k)
+            registers[0x4800 + 6 * kSlot + k] = inputs.textureFetch[k];
+
+        const auto& fetch = inputs.streamFetches[0];
+        registers[0x48BE] = fetch[0];
+        registers[0x48BF] = fetch[1];
+        const std::array<NativeGameplayVertexFetchSpan, 1> fetches{ { { 95, fetch[0] & ~3U, inputs.streamBytes[0] } } };
+        const auto                                         vs = microcode(corpus.effectiveCode()), ps = microcode(inputs.pixelCode);
+        const std::array<NativeGameplayTextureBinding, 1>  bindings{ { { 0, &texture, &sampler } } };
+        NativeGameplayDrawView                             view;
+        view.registers       = registers;
+        view.vertexMicrocode = vs;
+        view.pixelMicrocode  = ps;
+        view.vertexFetches   = fetches;
+        view.textureBindings = bindings;
+        view.indexBytes      = indexBytes(inputs);
+        view.primitive       = inputs.primitive;
+        view.indexCount      = inputs.indexCount;
+        view.indexFormat     = 0;
+        NativeGameplayDrawTarget target;
+        if (!meshTarget(registers, effectiveState, target, error))
+            return false;
+        NativeDrawReplayRecipe built;
+        if (!BuildNativeCorpusDrawRecipe(view, corpus, target, built, error))
+        {
+            error = "scene_mesh_recipe_rejected: " + error;
+            return false;
+        }
+        draw = std::move(built);
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
+}
+
+NativeDrawFamily MakeSceneMenuCorpusDrawFamily(ReadMemory read, std::shared_ptr<const NativeCorpusPack> pack, std::string_view pixelDigest)
+{
+    const auto* manifest = pack ? pack->FindFamily("menu") : nullptr;
+    if (!manifest)
+        throw std::invalid_argument("menu_family_missing");
+    auto caches = std::make_shared<std::array<LabelTextureCache, 2>>();
+    return MakeReaderDrawFamily<IndexedBufferDrawInputs>(
+        [read, pixelDigest = std::string(pixelDigest)](const NativeDrawSubmission& submission, IndexedBufferDrawInputs& inputs, std::string& detail)
+        {
+            const std::array<IndexedBufferPixelShader, 1> shaders{ { { pixelDigest, 0 } } };
+            return ReadIndexedBufferDrawInputs(submission, read, shaders, inputs, detail, IndexedBufferForm::Menu, {}, {}, true);
+        },
+        [read, pack, family = *manifest, caches](const IndexedBufferDrawInputs& inputs, NativeDrawReplayRecipe& draw, std::string& detail)
+        {
+            detail.clear();
+            namespace xenos = rex::graphics::xenos;
+            xenos::xe_gpu_texture_fetch_t fetch{};
+            static_assert(sizeof(fetch) == sizeof(inputs.textureFetch));
+            std::memcpy(&fetch, inputs.textureFetch.data(), sizeof(fetch));
+            auto&                            cache          = (*caches)[fetch.format == xenos::TextureFormat::k_DXT1 ? 0 : 1];
+            const NativeCorpusIdentitySource identitySource = [&](CorpusVertexIdentity& identity, std::string& error)
+            {
+                return ReadDrawCorpusIdentity(read, inputs, identity, error);
+            };
+            if (!BuildSceneMenuCorpusDraw(inputs, identitySource, *pack, family, draw, detail, &cache))
+            {
+                if (detail.empty())
+                    detail = "scene_mesh_recipe_rejected";
+                return false;
+            }
+            return true;
+        });
+}
+
 NativeDrawFamilyRegistration SceneMenuDrawFamily()
 {
-    return { "title/menu backdrop", "native_draw_menu_shaders", "menu shader catalog", [](const std::filesystem::path& source, ReadMemory read, NativeDrawFamily& family, std::string& summary, std::string& error)
+    return { "title/menu backdrop", "menu", "menu shader catalog", [](const std::filesystem::path& source, ReadMemory read, NativeDrawFamily& family, std::string& summary, std::string& error)
              {
                  SceneMenuDrawCatalog catalog;
                  if (!LoadSceneMenuDrawCatalog(source, catalog, error))
                      return false;
                  summary = std::format("(backdrop and {} leader-band pairs)", catalog.band->entries.size());
                  family  = MakeSceneMenuCatalogFamily(std::move(read), std::move(catalog));
+                 return true;
+             },
+             [](std::shared_ptr<const NativeCorpusPack> pack, ReadMemory read, NativeDrawFamily& family, std::string& summary, std::string& error)
+             {
+                 if (!AdmitSceneMenuCorpusFamily(*pack, kSceneMenuPixelWordDigest, summary, error))
+                     return false;
+                 family = MakeSceneMenuCorpusDrawFamily(std::move(read), std::move(pack));
                  return true;
              } };
 }

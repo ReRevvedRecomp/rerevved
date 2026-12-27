@@ -72,6 +72,7 @@ constexpr auto kSpecs = std::to_array<Spec>({
     { "ai_civilizations", Kind::kLabeledInt, Applies::kNextGame, {}, {} },
     { "always_at_war", Kind::kBool, Applies::kNextGame, {}, {} },
     { "multiplayer_ai_difficulty", Kind::kEnum, Applies::kNextGame, {}, {} },
+    { "max_players", Kind::kLabeledInt, Applies::kNextGame, {}, {} },
     { "ai_research_bonus_percent", Kind::kPresetInt, Applies::kNextGame, {}, kBonusPresets },
     { "ai_production_bonus_percent", Kind::kPresetInt, Applies::kNextGame, {}, kBonusPresets },
     { "ai_gold_bonus_percent", Kind::kPresetInt, Applies::kNextGame, {}, kBonusPresets },

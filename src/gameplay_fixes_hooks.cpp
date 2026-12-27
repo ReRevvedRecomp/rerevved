@@ -75,7 +75,6 @@ constexpr int32_t kDominationPlayerSlots = 8;
 
 std::array<std::atomic<int64_t>, kDominationPlayerSlots> dominationCapitalsLastKey{ { -1, -1, -1, -1, -1, -1, -1, -1 } };
 
-// Calendar globals read by the native deadline code.
 constexpr uint32_t kScenario    = 0x8312B8D4;
 constexpr uint32_t kStartTurn   = 0x8312B8D8;
 constexpr uint32_t kCurrentTurn = 0x8312B8DC;
@@ -88,7 +87,6 @@ int32_t calendarWord(uint32_t address)
     return static_cast<int32_t>(value);
 }
 
-// One bit per player/opponent pair, so each admission logs once per process.
 std::atomic<uint64_t> nuclearPairsLogged{ 0 };
 
 std::atomic<int32_t>  spaceshipTag{ -1 };
@@ -111,25 +109,16 @@ bool ordinaryAiPlayer(int32_t player)
 
 } // namespace
 
-// Before the population hurdle at 0x82D0A158. Earlier native gates require an
-// owned populated city without the building and a score above the current best.
 bool AdmitFirstDiscoveryTempleCity(PPCRegister& buildingIndex)
 {
     return rerevved::gameplay_fixes::BypassTemplePopulationThreshold(buildingIndex.s32);
 }
 
-// Before the join branch at 0x82D09BD0 (bne to the next building at 0x82D0A2E4).
-// r9 is the acquiring technology and r18 the normalized building index. The
-// native loop skips the building before scoring, delivery or recipient save.
 bool SuppressLiteracyCourthouseReward(PPCRegister& technology, PPCRegister& buildingIndex)
 {
     return rerevved::gameplay_fixes::SuppressLiteracyCourthouseReward(technology.s32, buildingIndex.s32);
 }
 
-// Before the resolver-equality branch at 0x82D0A254. r15 is the saved recipient
-// city, r16 the city table (owner byte at record+0) and r29 the acquiring player.
-// Jumping to 0x82D0A280 is the native mismatch path: no caption format call, with
-// the owner classifier and frame+0xA4 left to the guest.
 bool SuppressStaleFirstDiscoveryCaption(PPCRegister& savedCity, PPCRegister& cityTable, PPCRegister& acquirer)
 {
     namespace gf = rerevved::gameplay_fixes;
@@ -146,8 +135,7 @@ bool SuppressStaleFirstDiscoveryCaption(PPCRegister& savedCity, PPCRegister& cit
     return gf::SuppressStaleFirstDiscoveryCaption(savedCity.s32, static_cast<int8_t>(owner), acquirer.s32);
 }
 
-// At 0x82D09588 the native first-ownership/phase flag is already established.
-// Skip only its source-6 clear. Never manufacture a discovery flag.
+// Skip only the source-6 clear; never manufacture a discovery flag.
 bool PreserveEgyptianIrrigationReward(
     PPCRegister& player, PPCRegister& technology, PPCRegister& source, PPCRegister& phase)
 {
@@ -170,16 +158,14 @@ bool PreserveEgyptianIrrigationReward(
         technology.s32, source.s32, phase.s32, static_cast<int32_t>(civilization));
 }
 
-// Before destination indexing at 0x82CF7090 and 0x82CF7274. -1 has no
-// destination slot. Configured failure tails preserve native bookkeeping.
+// -1 has no destination slot; configured failure tails preserve native bookkeeping.
 bool SkipFailedSpyUnitCreation(PPCRegister& returnedSlot)
 {
     return returnedSlot.s32 == -1;
 }
 
-// Before add r24,r11,r10 at 0x82CED34C; r10 = r18 + 4 begins the nonlocal research
-// scoring loop at ordinal 1. r11 is the per-player list offset (player * 400),
-// r26 the retained count N+1.
+// r10 = r18 + 4 begins the nonlocal research scoring loop at ordinal 1. r11 is the per-player
+// list offset (player * 400), r26 the retained count N+1.
 void FixAiResearchScanStart(PPCRegister& r10, PPCRegister& r11, PPCRegister& r18, PPCRegister& r26)
 {
     r10.u64 = rerevved::gameplay_fixes::AiResearchScanStart(r18.u32);
@@ -214,7 +200,6 @@ void FixAiResearchScanStart(PPCRegister& r10, PPCRegister& r11, PPCRegister& r18
         static_cast<int32_t>(first) == kAlphabetTechnology ? 1 : 0);
 }
 
-// Before cmpwi cr6,r31,0 at 0x82D2A084: admit any launch dialog result but -1.
 bool AdmitSpaceshipArrivalYear(PPCRegister& r31)
 {
     const int32_t result   = r31.s32;
@@ -227,8 +212,6 @@ bool AdmitSpaceshipArrivalYear(PPCRegister& r31)
     return admitted;
 }
 
-// AI arm 0x82CBF570: bypass beq cr6,0x82CBF670 at 0x82CBF668 to 0x82CBF66C.
-// r14 is the acting player, r11 the opponent, r5 reverse history masked to 0x20.
 // Jumping keeps the opponent; every other native gate still applies.
 bool AdmitAiNuclearOpponent(PPCRegister& player, PPCRegister& opponent, PPCRegister& history)
 {
@@ -258,7 +241,6 @@ bool SkipTurnLimitWarning()
            !gf::TurnLimitWarningDue(limit, calendarWord(kScenario), calendarWord(kStartTurn), calendarWord(kCurrentTurn));
 }
 
-// Bypasses the year 2090 and elapsed 195 tests; scenario tests still apply.
 bool AdmitExtendedTurnLimitWarning()
 {
     return rerevved::gameplay_fixes::ExtendsTurnLimit(rerevved::gameplay_fixes::TurnLimitForGame());
@@ -308,7 +290,7 @@ void ApplyMultiplayerAiDifficulty(PPCRegister& r11)
     }
 }
 
-// 0x82D1FC50 compares the local player in r11 with the saved incoming player in r27; equality skips both catch-up updates.
+// Equality of the local player in r11 with the saved incoming player in r27 skips both catch-up updates.
 void ShareCatchUpExclusion(PPCRegister& r27, PPCRegister& r11)
 {
     uint32_t humans = 0;
@@ -388,7 +370,6 @@ struct Layout
     int32_t barbarian;
 };
 
-// Two-player and retail layouts keep the native 6 and 5.
 Layout endingLayout()
 {
     const int32_t count     = guestWord(rerevved::ai_civilizations::kPlayerCountGlobal);
@@ -452,7 +433,6 @@ void LeaveLeaderModelLookup()
     loadingLeaderSlot = -1;
 }
 
-// Preload and the Gibbon screens call the same lookup with retail slots.
 void UseLeaderSlotCivilization(PPCRegister& offset, PPCRegister& slot)
 {
     if (slot.s32 == loadingLeaderSlot)
@@ -466,7 +446,6 @@ void UseLeaderSlotMood(PPCRegister& local, PPCRegister& cell, PPCRegister& slot)
     cell.s64 = 8 * local.s32 + leaderSlotOrdinal(slot.s32);
 }
 
-// The movie keeps a five-row floor; larger games list every civilization.
 void ShowEveryWinLoseRow(PPCRegister& rows, PPCRegister& screen)
 {
     uint32_t begin = 0, end = 0;
@@ -515,8 +494,6 @@ bool SumHistographSample(PPCRegister& total, PPCRegister& sample)
     return true;
 }
 
-// The Who's Winning fill sizes every rank vector with the literal 5; these hooks
-// swap in the ranked count and leave retail layouts native.
 void UseRankedCivilizationCount(PPCRegister& count)
 {
     if (const int32_t ranked = rankedCivilizations(); ranked > rerevved::gameplay_fixes::kRetailRankedCivilizations)
@@ -697,8 +674,7 @@ bool SnapUnitMovement(PPCRegister& sp, PPCRegister& recordOffset)
     return unitMovementFor(sp, recordOffset) == rerevved::gameplay_fixes::UnitMovement::Instant;
 }
 
-// Before cmpwi cr6,r9,10 at 0x82D11264; r9 is the elapsed turn count and is
-// dead after the compare.
+// r9 is the elapsed turn count and is dead after the compare.
 void ApplyDominationMinimumTurns(PPCRegister& r9)
 {
     const auto    host     = rerevved::gameplay_session::ForNetworkGame();
@@ -729,9 +705,8 @@ void ApplyDominationMinimumTurns(PPCRegister& r9)
     }
 }
 
-// Before cmpw cr6,r9,r11 at 0x82D11250. r27 is the player, r9 the owned original
-// capitals, r10 the scenario QUICKWIN value and r11 the required count (total minus
-// r10). Logs without changing registers.
+// r27 is the player, r9 the owned original capitals, r10 the scenario QUICKWIN value and r11 the
+// required count (total minus r10). Logs without changing registers.
 void LogDominationCapitals(PPCRegister& r27, PPCRegister& r9, PPCRegister& r10, PPCRegister& r11)
 {
     const int32_t player = r27.s32;
@@ -753,15 +728,26 @@ void LogDominationCapitals(PPCRegister& r27, PPCRegister& r9, PPCRegister& r10, 
 
 REX_EXTERN(__imp__sub_82CF0CB0);
 
-// ActiveCivilizationBonusLookup: r3 bonus ID, r4 player, r5 cumulative mode. It
-// returns the active flag in r3. The native lookup runs once and only r3 may
-// change after it, so its table and the Unique Era Ability cell hook stay in force.
+namespace
+{
+
+thread_local uint32_t growthThresholdBaseline = 0;
+
+}
+
+void CaptureGrowthThresholdBaseline(PPCRegister& baseline)
+{
+    growthThresholdBaseline = baseline.u32;
+}
+
+// ActiveCivilizationBonusLookup: r3 bonus ID, r4 player, r5 cumulative mode, returns the active
+// flag in r3. Only r3 may change after the native lookup, so its table and the Unique Era Ability cell hook stay in force.
 REX_HOOK_RAW(sub_82CF0CB0)
 {
     const int32_t  ability        = ctx.r3.s32;
     const int32_t  mode           = ctx.r5.s32;
     const uint64_t returnAddress  = ctx.lr;
-    const uint32_t growthBaseline = ctx.r31.u32;
+    const uint32_t growthBaseline = growthThresholdBaseline;
     __imp__sub_82CF0CB0(ctx, base);
     if (rerevved::gameplay_fixes::SuppressBonusLookupResult(ability, mode, returnAddress, growthBaseline))
     {
@@ -779,7 +765,6 @@ constexpr uint32_t kSelectedSlot   = 0x8312B8EC;
 constexpr uint32_t kMapAPressEvent = 1034;
 constexpr uint16_t kPadButtonA     = 0x1000;
 
-// Both hooks run on the guest main thread.
 uint32_t mapAPressEdges     = 0;
 uint32_t deliveredMapAPress = 0;
 
@@ -827,7 +812,6 @@ void DropRepeatedMapAPress(PPCRegister& event)
     if (!rerevved::gameplay_fixes::AdmitsMapAPress(mapAPressEdges, deliveredMapAPress, selectedUnitHasRoute()))
     {
         REXLOG_DEBUG("MapInput: dropped a repeated A press during a route");
-        // The native no-event value.
         event.u64 = 0;
         return;
     }
@@ -842,8 +826,7 @@ namespace
 
 // Wonder table rows are 8 bytes: owner (-1 while unbuilt), then city index.
 constexpr uint32_t kWonderTable = 0x830E5148;
-// City view: city index, then begin and end of its wonder entry pointers. Each
-// entry holds its normalized wonder at +8.
+// City view: city index, then begin and end of its wonder entry pointers; each entry holds its wonder at +8.
 constexpr uint32_t kCityViewCity        = 0x70;
 constexpr uint32_t kCityViewEntryBegin  = 0x6A8;
 constexpr uint32_t kCityViewEntryEnd    = 0x6AC;
@@ -884,7 +867,6 @@ bool cityViewLacksGreatWallEntry(uint32_t view)
 
 } // namespace
 
-// The entry creator runs after the refresh, on a view that is laid out.
 REX_HOOK_RAW(sub_82E25EA8)
 {
     const uint64_t view = ctx.r3.u64;

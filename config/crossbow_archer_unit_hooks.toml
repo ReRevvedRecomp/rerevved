@@ -1,0 +1,217 @@
+# Crossbow Archer: definition type 38, added at game start. The title keeps a 38-record
+# retail table, so every scan, loop and per-type table below needs a hook to see record 38.
+
+# Game-start initializer sub_82D25170, after `li r10,38`. The count is stored at 0x82D25194.
+# r10 is the type count; the hook writes record 38 and makes it 39.
+[[midasm_hook]]
+address = 0x82D25184
+name = "ApplyCrossbowArcherUnitCount"
+registers = ["r10"]
+after_instruction = true
+
+# Definition scans, after the addi that computes the end address. Each adds one 0x94 record.
+
+[[midasm_hook]]
+address = 0x82CD01A8
+name = "ExtendCrossbowArcherScanEnd"
+registers = ["r9"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82CFE8CC
+name = "ExtendCrossbowArcherScanEnd"
+registers = ["r11"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82D0A6E0
+name = "ExtendCrossbowArcherScanEnd"
+registers = ["r9"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82D1596C
+name = "ExtendCrossbowArcherScanEnd"
+registers = ["r8"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82E137F4
+name = "ExtendCrossbowArcherScanEnd"
+registers = ["r11"]
+after_instruction = true
+
+# TechnologyAcquire unit list, after cmpwi cr6,r28,38. Type 38 compares below the bound so
+# the loop visits it. r28 is the type counter.
+[[midasm_hook]]
+address = 0x82D09BA4
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r28", "cr6"]
+after_instruction = true
+
+# Great Person range checks, after cmpwi cr6,rN,31. Type 38 compares below 31 so it takes the
+# ordinary-unit path.
+
+[[midasm_hook]]
+address = 0x82DE7B5C
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r9", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82DE7CC8
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r9", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82DEA660
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r11", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x821BC84C
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r9", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82DEE198
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r9", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82DFC964
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r11", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82E009F8
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r7", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82E0C164
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r8", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82CF6FEC
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r7", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82D14CF0
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r9", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82DEB3C4
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r8", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82DEB68C
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r11", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82DEBDB8
+name = "MatchCrossbowArcherBelowBound"
+registers = ["r10", "cr6"]
+after_instruction = true
+
+
+# Per-player type counts at 0x830E4628 (9 rows of 38 words) are rebuilt in sub_82D11AD8. The
+# rows have no room for type 38, so it is counted aside. Before the memset call.
+[[midasm_hook]]
+address = 0x82D129E8
+name = "ClearCrossbowArcherCounts"
+registers = []
+
+# Before the native count increment: r4 unit type, r23 player. True skips the player and totals
+# increments and resumes at the `beq` that follows them.
+[[midasm_hook]]
+address = 0x82D12DF4
+name = "CountCrossbowArcherUnit"
+registers = ["r4", "r23"]
+jump_address_on_true = 0x82D12E0C
+
+# Variable-type readers of the count table, after the lwzx. Registers are the loaded count, the
+# byte offset used and the type. For type 38 the offset lands on the next row's first word, so the
+# hook replaces the value with the side count of the row before it.
+
+[[midasm_hook]]
+address = 0x82CE67CC
+name = "ServeCrossbowArcherCount"
+registers = ["r8", "r9", "r27"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82CE6878
+name = "ServeCrossbowArcherCount"
+registers = ["r5", "r11", "r27"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82CE6C38
+name = "ServeCrossbowArcherCount"
+registers = ["r9", "r10", "r27"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82D275E4
+name = "ServeCrossbowArcherCount"
+registers = ["r10", "r3", "r31"]
+after_instruction = true
+
+# Unit name selector sub_82CEF160, before the range test. r3 type, r4 player. Type 38 returns
+# identity 43, or identity 24 for China, whose name the loader replaces with "Chu Ko Nu".
+[[midasm_hook]]
+address = 0x82CEF170
+name = "SelectCrossbowArcherIdentity"
+registers = ["r3", "r4"]
+return_on_true = true
+
+# Unit icon builder sub_821BB120, at the shared append after "UNIT_". r31 type, r4 key appended.
+[[midasm_hook]]
+address = 0x821BBC98
+name = "ApplyCrossbowArcherIcon"
+registers = ["r31", "r4"]
+
+# Nation-select unique-unit name loops, after cmplwi cr6,rN,38. They run before any game
+# start installs the record and read only names, so they always visit type 38.
+[[midasm_hook]]
+address = 0x82D72FD8
+name = "VisitCrossbowArcherUniqueUnit"
+registers = ["r30", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82D783C8
+name = "VisitCrossbowArcherUniqueUnit"
+registers = ["r27", "cr6"]
+after_instruction = true
+
+# Nation-select unique-unit loops, after cmplw cr6,r3,rN: a type is listed when the selector's
+# identity for the previewed civilization differs from it. Type 38 lists only as the Chu Ko Nu.
+[[midasm_hook]]
+address = 0x82D72F18
+name = "ListChuKoNuUniqueUnit"
+registers = ["r30", "r3", "cr6"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x82D782E4
+name = "ListChuKoNuUniqueUnit"
+registers = ["r27", "r3", "cr6"]
+after_instruction = true

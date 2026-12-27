@@ -1,6 +1,7 @@
 // window_writer_consume checks admission, exit probe and fallback order against literal
 // Original emulation.
 
+#include "gpu/guest_d3d/original_census.h"
 #include "gpu/guest_d3d/window_writer_consume.h"
 
 #include "developer_checks.hpp"
@@ -27,6 +28,7 @@
 
 REXCVAR_DECLARE(bool, native_consume_window_writer);
 DEV_CVAR_DECLARE(bool, native_window_writer_exit_check);
+DEV_CVAR_DECLARE(bool, native_original_census);
 
 using namespace rerevved::gpu::guest_d3d;
 using namespace window_writer_fixture;
@@ -379,12 +381,27 @@ void checkOnlyRingDiffers(const Memory& entryWords, const Emulated& emu, const s
     }
 }
 
+#if REREVVED_DEVELOPER
+// ConsumeWindowWriter counts no Enter: each call is consumed or one Original cause.
+void requireCensus(std::uint64_t consumed, CensusCause cause, std::uint64_t original, const std::string& text)
+{
+    const auto counts = TakeCensusCounts();
+    const auto entry  = static_cast<std::size_t>(CensusEntry::WindowWriter);
+    UNSCOPED_INFO("census: " + text);
+    REQUIRE((counts.enter[entry] == 0 && counts.fault[entry] == 0 && counts.consumed[entry] == consumed));
+    for (std::size_t i = 0; i < kCensusCauseCount; ++i)
+        REQUIRE(counts.original[entry][i] == (i == static_cast<std::size_t>(cause) ? original : 0U));
+}
+#endif
+
 void testConsumed()
 {
     const Cvars cvars(true, false);
     const Stubs stubs(true);
 #if REREVVED_DEVELOPER
     (void)TakeWindowWriterConsumeCounts();
+    DEV_CVAR_SET(native_original_census, true);
+    (void)TakeCensusCounts();
 #endif
 
     std::vector<std::pair<std::string, Device>> scenes;
@@ -429,6 +446,7 @@ void testConsumed()
     const auto counts = TakeWindowWriterConsumeCounts();
     UNSCOPED_INFO("consumed count");
     REQUIRE(counts.consumed == static_cast<std::uint64_t>(consumed));
+    requireCensus(static_cast<std::uint64_t>(consumed), CensusCause::Refused, 0, "every scene consumed");
     UNSCOPED_INFO("all from the one caller");
     REQUIRE(counts.callers[static_cast<std::size_t>(WindowWriterCaller::Setter8268F9C0)] == counts.consumed);
     UNSCOPED_INFO("the skipped ring words are the words Original stored");
@@ -446,6 +464,8 @@ void testFallbacks()
     const Cvars cvars(true, false);
 #if REREVVED_DEVELOPER
     (void)TakeWindowWriterConsumeCounts();
+    DEV_CVAR_SET(native_original_census, true);
+    (void)TakeCensusCounts();
 #endif
     const auto entry = entryOf();
 
@@ -468,6 +488,7 @@ void testFallbacks()
             UNSCOPED_INFO(std::format("counted as {}: ", kWindowWriterFallbackNames[static_cast<std::size_t>(reason)]) + text);
             REQUIRE(counts.fallback[i] == (i == static_cast<std::size_t>(reason) ? 1U : 0U));
         }
+        requireCensus(0, CensusCause::Refused, 1, text);
 #endif
     };
     expectFallback(false, built(Device{}), false, WindowWriterFallback::Stubs, "stubs");
@@ -514,6 +535,7 @@ void testFallbacks()
         REQUIRE(!ConsumeWindowWriter(ctx, &memory, false));
         UNSCOPED_INFO("counted as diagnostics");
         REQUIRE(TakeWindowWriterConsumeCounts().fallback[static_cast<std::size_t>(WindowWriterFallback::Diagnostics)] == 1);
+        requireCensus(0, CensusCause::Refused, 3, "the three refusals after the table");
     }
 #endif
 }
@@ -524,6 +546,8 @@ void testCvarOff()
     const Stubs stubs(true);
 #if REREVVED_DEVELOPER
     (void)TakeWindowWriterConsumeCounts();
+    DEV_CVAR_SET(native_original_census, true);
+    (void)TakeCensusCounts();
 #endif
     FakeMemory memory(built(Device{}));
     auto       ctx = contextOf(entryOf());
@@ -540,6 +564,7 @@ void testCvarOff()
         UNSCOPED_INFO("an off consume counts no fallback");
         REQUIRE(reason == 0);
     }
+    requireCensus(0, CensusCause::Off, 1, "an off consume");
 #endif
     UNSCOPED_INFO("an off consume is not requested");
     REQUIRE(!WindowWriterConsumeRequested());
@@ -647,7 +672,7 @@ void testProbe()
     const auto  entry = entryOf(10, 20, 900, 600);
     (void)TakeWindowWriterExitCounts();
 
-    const auto probed = [&](const Device& device, const Deviation& deviation, FakeMemory** keep = nullptr)
+    const auto probed = [&](const Device& device, const Deviation& deviation)
     {
         FakeMemory memory(built(device));
         auto       ctx = contextOf(entry);
@@ -655,7 +680,6 @@ void testProbe()
                 {
                     runOriginal(c, memory, entry, deviation);
                 });
-        (void)keep;
         return TakeWindowWriterExitCounts();
     };
     const auto mismatchesOnly = [](const WindowWriterExitCounts& counts, std::size_t word)
@@ -1246,6 +1270,10 @@ void testWithdrawalBeforeTheLease()
     const Stubs stubs(true);
     FakeMemory  memory(built(Device{}));
     auto        ctx = contextOf(entryOf());
+#if REREVVED_DEVELOPER
+    DEV_CVAR_SET(native_original_census, true);
+    (void)TakeCensusCounts();
+#endif
     UNSCOPED_INFO("the cvar test passes");
     REQUIRE(WindowWriterConsumeRequested());
     SetRingStubLeaseProbe([]() noexcept
@@ -1265,6 +1293,7 @@ void testWithdrawalBeforeTheLease()
         UNSCOPED_INFO("a withdrawal before the lease: no fallback counted");
         REQUIRE(reason == 0);
     }
+    requireCensus(0, CensusCause::Lease, 1, "a withdrawal before the lease");
 #endif
 }
 

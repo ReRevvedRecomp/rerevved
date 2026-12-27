@@ -3,11 +3,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "gpu/d3d12/native_graphics_device.h"
+#include "gpu/native_executor.h"
 #include "native_output_lease.h"
 
 struct ID3D12Device;
@@ -25,8 +28,7 @@ struct NativePresentationTestAccess;
 
 }
 
-// Terminal results of one host operation. Occluded and OutOfDate are present
-// results only; Timeout means the device is alive and the outcome is unproved.
+// Timeout means the device is alive and the outcome is unproved.
 enum class HostStatus : std::uint8_t
 {
     Ok,
@@ -44,9 +46,8 @@ enum class HostOperation : std::uint8_t
     Present
 };
 
-// Healthy is normal; Failed has no outstanding GPU work. DeviceLost still
-// requires actual removal before undrained owners release. Unproved retains
-// every potentially referenced owner until process exit.
+// Failed has no outstanding GPU work. DeviceLost still requires actual removal before undrained
+// owners release. Unproved retains every potentially referenced owner until process exit.
 enum class HostHealth : std::uint8_t
 {
     Healthy,
@@ -68,8 +69,7 @@ struct SurfaceExtent
     friend bool operator==(const SurfaceExtent&, const SurfaceExtent&) = default;
 };
 
-// Window state as the presentation layer sees it. A zero extent or a minimized
-// window suspends presentation; neither ever becomes a resize target.
+// A zero extent or a minimized window suspends presentation; neither ever becomes a resize target.
 class SurfaceModel
 {
 public:
@@ -109,7 +109,6 @@ public:
         return !Suspended() && applied_.Valid();
     }
 
-    // The latest valid requested extent when it differs from the applied one.
     std::optional<SurfaceExtent> PendingResize() const noexcept
     {
         if (!latestValid_.Valid() || latestValid_ == applied_)
@@ -119,8 +118,7 @@ public:
         return latestValid_;
     }
 
-    // The swap chain reports the extent it actually reached for a request. A
-    // newer request that arrived meanwhile stays pending.
+    // The swap chain reports the extent it actually reached; a newer request that arrived meanwhile stays pending.
     void MarkApplied(SurfaceExtent actual, SurfaceExtent request) noexcept
     {
         applied_ = actual;
@@ -190,7 +188,6 @@ struct LetterboxRect
     friend bool operator==(const LetterboxRect&, const LetterboxRect&) = default;
 };
 
-// Largest centered rectangle of the source aspect inside the target.
 inline LetterboxRect ComputeLetterbox(SurfaceExtent source, SurfaceExtent target) noexcept
 {
     if (!source.Valid() || !target.Valid())
@@ -230,7 +227,6 @@ constexpr std::uint8_t QuantizeUnorm10To8(std::uint32_t value10) noexcept
     return static_cast<std::uint8_t>((510U * (value10 & 1023U) + 1023U) / 2046U);
 }
 
-// Entry layout read by the producer's gamma pass.
 constexpr std::uint32_t PackGammaEntry(std::uint32_t red10, std::uint32_t green10, std::uint32_t blue10) noexcept
 {
     return ((red10 & 1023U) << 20U) | ((green10 & 1023U) << 10U) | (blue10 & 1023U);
@@ -250,24 +246,21 @@ enum class PresentOutcome : std::uint8_t
 
 struct PresentResult
 {
-    PresentOutcome outcome    = PresentOutcome::Failed;
-    std::uint64_t  frameId    = 0;
-    std::int32_t   nativeCode = 0;
-    const char*    operation  = "";
-    // Whether a new frame was copied for this result, and whether the shown
-    // frame had been shown before.
-    std::uint64_t gammaGeneration = 0;
-    std::uint64_t overlaySequence = 0;
-    std::uint32_t overlayDraws    = 0;
-    bool          newFrame        = false;
-    bool          repeat          = false;
+    PresentOutcome outcome         = PresentOutcome::Failed;
+    std::uint64_t  frameId         = 0;
+    std::int32_t   nativeCode      = 0;
+    const char*    operation       = "";
+    std::uint64_t  gammaGeneration = 0;
+    std::uint64_t  overlaySequence = 0;
+    std::uint32_t  overlayDraws    = 0;
+    bool           newFrame        = false;
+    bool           repeat          = false;
     // The swap chain generation the pump ran against; zero only when it is unknown.
     std::uint64_t surfaceGeneration = 0;
 };
 
-// The first successful presentation of a title frame, as the ledger counts
-// presented frames: repeats and the idle canvas show no new guest frame. A
-// repaint can be that first one when the frame's own present was occluded.
+// The first successful presentation of a title frame, as the ledger counts presented frames. A repaint
+// can be that first one when the frame's own present was occluded.
 inline bool ShowsNewFrame(const PresentResult& result) noexcept
 {
     return result.outcome == PresentOutcome::Presented && !result.repeat && result.frameId != 0;
@@ -285,25 +278,22 @@ struct PresentationCounters
     std::uint64_t copyRetired           = 0;
     std::uint64_t copyFailed            = 0;
     std::uint64_t hostSubmissions       = 0;
-    // Distinct frames with a successful Present, separate from distinct
-    // completed frames and from repeated presentations of one frame.
-    std::uint64_t presentedFrames      = 0;
-    std::uint64_t repeats              = 0;
-    std::uint64_t occluded             = 0;
-    std::uint64_t outOfDate            = 0;
-    std::uint64_t presentFailed        = 0;
-    std::uint64_t resizes              = 0;
-    std::uint64_t resizeDrains         = 0;
-    std::uint64_t suspendedPumps       = 0;
-    std::uint64_t lastOfferedFrameId   = 0;
-    std::uint64_t lastRetiredFrameId   = 0;
-    std::uint64_t lastPresentedFrameId = 0;
-    std::uint64_t surfaceGeneration    = 0;
-    std::uint64_t gammaGeneration      = 0;
-    std::uint32_t presentInterval      = 1;
+    std::uint64_t presentedFrames       = 0;
+    std::uint64_t repeats               = 0;
+    std::uint64_t occluded              = 0;
+    std::uint64_t outOfDate             = 0;
+    std::uint64_t presentFailed         = 0;
+    std::uint64_t resizes               = 0;
+    std::uint64_t resizeDrains          = 0;
+    std::uint64_t suspendedPumps        = 0;
+    std::uint64_t lastOfferedFrameId    = 0;
+    std::uint64_t lastRetiredFrameId    = 0;
+    std::uint64_t lastPresentedFrameId  = 0;
+    std::uint64_t surfaceGeneration     = 0;
+    std::uint64_t gammaGeneration       = 0;
+    std::uint32_t presentInterval       = 1;
 };
 
-// Counting rules shared by the session and its model test.
 class PresentationLedger
 {
 public:
@@ -370,7 +360,6 @@ public:
         }
     }
 
-    // Returns true when the presentation repeated an already presented frame.
     bool OnPresent(std::uint64_t frameId, HostStatus status) noexcept
     {
         switch (status)
@@ -412,20 +401,17 @@ private:
 
 struct NativePresentationConfig
 {
-    // Opaque window handle: an HWND on Windows.
     void*         nativeWindow    = nullptr;
+    NativeApi     api             = NativeApi::D3D12;
     std::uint32_t bufferCount     = 2;
     std::uint32_t maxFrameLatency = 2;
     std::size_t   maxQueuedOffers = 2;
-    // Nearest filtering keeps integer scaling exact; bilinear is the default.
-    bool nearestScaling = false;
-    bool vsync          = true;
-    // Before the first copied frame, present a cleared black canvas with
-    // overlays on repaint or overlay change. Such results carry frame ID 0 and
-    // no new frame, and do not enter the frame ledger.
-    bool idleCanvas = false;
-    // Upper bound for any single bounded wait, further limited by the
-    // caller's shared deadline.
+    bool          nearestScaling  = false;
+    bool          vsync           = true;
+    // Before the first copied frame, present a cleared black canvas with overlays. Such results carry
+    // frame ID 0 and no new frame, and do not enter the frame ledger.
+    bool                      idleCanvas = false;
+    std::filesystem::path     pipelineCacheFile;
     std::chrono::milliseconds waitCap{ 5000 };
 };
 
@@ -446,31 +432,27 @@ public:
     NativePresentation& operator=(const NativePresentation&) = delete;
 
     // The device the producer must run on. Valid while the session lives.
-    ID3D12Device* Device() const noexcept;
+    ID3D12Device*        Device() const noexcept;
+    NativeGraphicsDevice GraphicsDevice() const noexcept;
     // Attach before starting the presentation worker.
     void   SetOverlayMailbox(std::shared_ptr<NativeOverlayMailbox> mailbox);
     size_t OverlayTextureCount() const;
     size_t OverlayGeometryAllocations() const;
     size_t OverlayPendingTextureUploads() const;
-    // Offer entry for the producer. It outlives the session safely: after
-    // shutdown it rejects every offer.
+    // Outlives the session safely: after shutdown it rejects every offer.
     NativeTitleOutputPublisher Publisher(std::optional<std::uint64_t> gammaGeneration = std::nullopt) const;
 
     void SetGammaGeneration(std::uint64_t generation);
-    // Thread-safe latches for window events.
     void RequestExtent(SurfaceExtent extent);
     void SetMinimized(bool minimized);
 
-    // Host-thread operations. Each wait shares the caller's deadline.
     PresentResult PumpOnce(OperationDeadline& deadline);
     PresentResult Repaint(OperationDeadline& deadline);
-    // Stops admission and cancels unclaimed offers, and caps every producer
-    // wait on every outstanding lease, including claimed copies, at the shared
-    // deadline. Run before stopping the producer.
+    // Stops admission and cancels unclaimed offers, and caps every producer wait on every outstanding
+    // lease, including claimed copies, at the shared deadline. Run before stopping the producer.
     void CloseAdmission(OperationDeadline& deadline);
-    // Closes admission, drains the host and ends every pending lease. On an
-    // unproved drain it retains the whole GPU ownership set instead of
-    // releasing it. Run after the producer stopped using the device.
+    // Closes admission, drains the host and ends every pending lease. On an unproved drain it retains
+    // the whole GPU ownership set. Run after the producer stopped using the device.
     NativePresentationShutdown Shutdown(OperationDeadline& deadline);
 
     PresentationCounters Counters() const;
@@ -479,13 +461,9 @@ public:
     SurfaceExtent        SwapChainExtent() const;
     SurfaceExtent        DisplayExtent() const;
 
-    // Diagnostics. Both block on bounded waits.
     bool CaptureDisplay(std::vector<std::uint32_t>& packed, SurfaceExtent& extent, OperationDeadline& deadline, std::string& error);
-    // Arms a capture of the next presented backbuffer, taken before Present.
     void ArmBackbufferCapture();
     bool TakeBackbufferCapture(std::vector<std::uint8_t>& rgba, SurfaceExtent& extent);
-    // Test hook: the host reports a fixed status for an operation after
-    // skipping the given number of successful ones.
     void InjectHostFault(HostOperation operation, HostStatus status, std::uint32_t skip = 0);
 
 private:

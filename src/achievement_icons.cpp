@@ -34,6 +34,22 @@ std::optional<Source> ParseIconPath(std::string_view iconPath)
     return Source{ std::string(archive), std::string(entry) };
 }
 
+std::optional<CustomSource> ParseCustomIconPath(std::string_view iconPath)
+{
+    constexpr std::string_view prefix = "civ:";
+    if (!iconPath.starts_with(prefix))
+        return std::nullopt;
+    iconPath.remove_prefix(prefix.size());
+    const size_t slash = iconPath.find('/');
+    if (slash == std::string_view::npos)
+        return std::nullopt;
+    const std::string_view package = iconPath.substr(0, slash);
+    const std::string_view entry   = iconPath.substr(slash + 1);
+    if (!isName(package) || !isName(entry))
+        return std::nullopt;
+    return CustomSource{ std::string(package), std::string(entry) };
+}
+
 ReadFn GameReader(std::filesystem::path gameRoot, std::vector<Source> wanted)
 {
     struct Entry
@@ -75,19 +91,34 @@ ReadFn GameReader(std::filesystem::path gameRoot, std::vector<Source> wanted)
     };
 }
 
-Provider::Provider(ReadFn read)
+Provider::Provider(ReadFn read, CustomReadFn customRead)
 : read_(std::move(read))
+, customRead_(std::move(customRead))
 {
 }
 
 rex::ui::AchievementIconPixels Provider::operator()(const rex::system::AchievementInfo& info)
 {
-    const auto source = ParseIconPath(info.icon_path);
-    if (!source)
+    if (const auto source = ParseIconPath(info.icon_path))
+    {
+        auto found = images_.find(info.icon_path);
+        if (found == images_.end())
+            found = images_.emplace(info.icon_path, read_(*source)).first;
+        if (!found->second)
+            return {};
+        return { found->second->width, found->second->height, found->second->rgba };
+    }
+    const auto custom = ParseCustomIconPath(info.icon_path);
+    if (!custom || !customRead_)
         return {};
     auto found = images_.find(info.icon_path);
     if (found == images_.end())
-        found = images_.emplace(info.icon_path, read_(*source)).first;
+    {
+        const auto image = customRead_(*custom);
+        if (!image)
+            return {};
+        found = images_.emplace(info.icon_path, image).first;
+    }
     if (!found->second)
         return {};
     return { found->second->width, found->second->height, found->second->rgba };

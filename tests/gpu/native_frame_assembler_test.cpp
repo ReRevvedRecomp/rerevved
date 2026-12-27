@@ -3,8 +3,13 @@
 #include "gpu/guest_d3d/gfx_draw_inputs.h"
 #include "gpu/guest_d3d/guest_resolve_encoder.h"
 #include "gpu/guest_d3d/label_draw_inputs.h"
+#include "gpu/guest_d3d/leader_draw_adapter.h"
+#include "gpu/guest_d3d/native_draw_hit.h"
 #include "gpu/guest_d3d/native_frame_assembler.h"
+#include "gpu/guest_d3d/native_scene_lane.h"
+#include "gpu/guest_d3d/scene_draw_adapter.h"
 #include "gpu/guest_d3d/scene_draw_coverage.h"
+#include "gpu/guest_d3d/ui_draw_fast.h"
 #include "manual_cases.hpp"
 
 #include <rex/ppc/context.h>
@@ -12,19 +17,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <latch>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -37,6 +46,19 @@
 using namespace rerevved::gpu;
 using namespace rerevved::gpu::guest_d3d;
 using namespace std::chrono_literals;
+
+namespace rerevved::gpu::guest_d3d
+{
+
+// Defined by native_frame_assembler.cpp for this test only.
+void SetNativeDraftKeepUntouchedRecipeForTest(bool keep) noexcept;
+void SetNativeHitDirectVerifyPerturbForTest(bool perturb) noexcept;
+void SetNativePreparePerturbForTest(bool perturb) noexcept;
+void SetNativePrepareFailForTest(int count) noexcept;
+void SetUiHitCheckBeginPerturbForTest(bool perturb) noexcept;
+void SetUiCaptureFallbackHookForTest(void (*hook)()) noexcept;
+
+} // namespace rerevved::gpu::guest_d3d
 
 namespace
 {
@@ -188,11 +210,16 @@ struct FakeCompletion final : INativeCompletionSource
     bool                       gateSegments = false;
     completion::GuestImageTake image;
     std::vector<std::uint64_t> discarded;
+    // For a helper thread's submits: published after the span lands, and a hook run before it.
+    std::atomic<std::size_t> submits{ 0 };
+    std::function<void()>    onSubmit;
 
     std::uint64_t Submit(NativeCompletionSpan span, std::string& error) override
     {
         if (throws)
             throw 42;
+        if (onSubmit)
+            onSubmit();
         if (refuse || closing)
         {
             error = closing ? "closing" : "fixture_device_lost";
@@ -208,6 +235,7 @@ struct FakeCompletion final : INativeCompletionSource
         const auto value = repeat ? 7 : ++next;
         if (frame)
             terminal = value;
+        submits.fetch_add(1, std::memory_order_release);
         return value;
     }
 
@@ -2187,6 +2215,136 @@ void testEagerGraphSegments()
         REQUIRE((result.status == NativeFrameStatus::Empty && !assembler.Failure()));
         UNSCOPED_INFO("the eager chain validates: " + error);
         REQUIRE(ValidateNativeRenderFrame(graphOf(completion), error));
+    }
+}
+
+// Waits for the helper's submits, which land without a call from this thread.
+bool awaitSubmits(const FakeCompletion& completion, std::size_t count)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (completion.submits.load(std::memory_order_acquire) < count && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    return completion.submits.load(std::memory_order_acquire) >= count;
+}
+
+// A span's segment flag, sequence range and resolve marks.
+std::vector<std::uint64_t> spanShape(const NativeCompletionSpan& span)
+{
+    std::vector<std::uint64_t> shape{ span.segment, span.firstSequence, span.lastSequence };
+    for (const auto& resolve : span.resolves)
+        shape.push_back(resolve.mark);
+    return shape;
+}
+
+// Eager segments sent by the helper thread equal the inline ones.
+void testEagerFlushThread()
+{
+    const auto  target = offscreen(0x300);
+    std::string error;
+    bool        partial = false;
+    {
+        std::vector<std::vector<std::uint64_t>> shapes[2];
+        for (const bool thread : { false, true })
+        {
+            FakeCompletion             completion;
+            NativeFrameAssemblerConfig config;
+            config.completion         = &completion;
+            config.resolveGraph       = true;
+            config.eagerGraphSegments = true;
+            config.eagerFlushThread   = thread;
+            NativeFrameAssembler assembler(config);
+            UNSCOPED_INFO("clear and resolve: " + error);
+            REQUIRE((assembler.Clear(fullClear(target), error) == 1 && assembler.Resolve(target, fullCopy(target), false, partial, error) == 2));
+            UNSCOPED_INFO("the segment is submitted without another call from this thread");
+            REQUIRE(awaitSubmits(completion, 1));
+            REQUIRE(completion.spans.size() == 1);
+            for (const auto& span : completion.spans)
+                shapes[thread].push_back(spanShape(span));
+            UNSCOPED_INFO("the read's flush finds the segment submitted");
+            REQUIRE((assembler.FlushThrough(2).fence == 1 && completion.spans.size() == 1 && !assembler.Failure()));
+        }
+        UNSCOPED_INFO("the helper submits what the inline flush does");
+        REQUIRE((shapes[0] == shapes[1] && shapes[1].size() == 1));
+    }
+    {
+        // Destroyed with one request in flight and another posted behind it.
+        FakeCompletion    completion;
+        std::atomic<bool> entered{ false }, release{ false };
+        completion.onSubmit = [&]
+        {
+            entered = true;
+            while (!release)
+                std::this_thread::yield();
+        };
+        std::thread                releaser;
+        NativeFrameAssemblerConfig config;
+        config.completion         = &completion;
+        config.resolveGraph       = true;
+        config.eagerGraphSegments = true;
+        config.eagerFlushThread   = true;
+        {
+            NativeFrameAssembler assembler(config);
+            UNSCOPED_INFO("a resolve whose segment blocks in the source: " + error);
+            REQUIRE((assembler.Clear(fullClear(target), error) == 1 && assembler.Resolve(target, fullCopy(target), false, partial, error) == 2));
+            while (!entered)
+                std::this_thread::yield();
+            UNSCOPED_INFO("the next resolve posts while the first is in flight: " + error);
+            REQUIRE(assembler.Resolve(target, fullCopy(target), false, partial, error) == 3);
+            releaser = std::thread([&]
+                                   {
+                                       release = true;
+                                   });
+        }
+        releaser.join();
+        UNSCOPED_INFO("the in-flight flush finished and the destructor returned");
+        REQUIRE((completion.spans.size() == 1 || completion.spans.size() == 2));
+    }
+    {
+        // A pending request at destruction neither hangs nor crashes.
+        for (unsigned round = 0; round < 8; ++round)
+        {
+            FakeCompletion             completion;
+            NativeFrameAssemblerConfig config;
+            config.completion         = &completion;
+            config.resolveGraph       = true;
+            config.eagerGraphSegments = true;
+            config.eagerFlushThread   = true;
+            NativeFrameAssembler assembler(config);
+            REQUIRE((assembler.Clear(fullClear(target), error) == 1 && assembler.Resolve(target, fullCopy(target), false, partial, error) == 2));
+        }
+    }
+    {
+        // A swap right after the posting resolve submits the same work as inline.
+        std::vector<std::uint64_t> marks[2];
+        for (const bool thread : { false, true })
+        {
+            FakeCompletion             completion;
+            NativeFrameAssemblerConfig config;
+            config.completion         = &completion;
+            config.resolveGraph       = true;
+            config.eagerGraphSegments = true;
+            config.eagerFlushThread   = thread;
+            NativeAssembledFrame result;
+            bool                 failed = false;
+            {
+                NativeFrameAssembler assembler(config);
+                UNSCOPED_INFO("two resolves then the swap: " + error);
+                REQUIRE((assembler.Clear(fullClear(target), error) == 1 && assembler.Resolve(target, fullCopy(target), false, partial, error) == 2 &&
+                         assembler.Resolve(target, fullCopy(target), false, partial, error) == 3));
+                result = assembler.Swap(makeSwap(1));
+                failed = assembler.Failure().has_value();
+            }
+            UNSCOPED_INFO("the swap ends the chain: " + result.detail);
+            REQUIRE((result.status == NativeFrameStatus::Empty && !failed));
+            for (const auto& span : completion.spans)
+                for (const auto& resolve : span.resolves)
+                    marks[thread].push_back(resolve.mark);
+            std::sort(marks[thread].begin(), marks[thread].end());
+            UNSCOPED_INFO("the chain validates: " + error);
+            REQUIRE(ValidateNativeRenderFrame(graphOf(completion), error));
+        }
+        UNSCOPED_INFO("both modes submit the resolves of marks 2 and 3 once");
+        REQUIRE((marks[0] == marks[1] && marks[1] == std::vector<std::uint64_t>{ 2, 3 }));
     }
 }
 
@@ -4639,6 +4797,23 @@ void testSceneQuadCoverage()
         UNSCOPED_INFO(std::format("the k_2_10_10_10 pass {:016X} covers the target", vertex));
         REQUIRE(text(SceneQuadCoverage(pinned)) == "0,0,1280,720");
     }
+    // A pack recipe names the same programs by stage hash and always carries the control block.
+    for (const auto [vertex, pixel] : { std::pair{ 0x0FD07CD6F2E74746ULL, 0x1C046167AA92FB00ULL }, std::pair{ 0xC4B4C85AA085258CULL, 0x6A7938F9F2EA394FULL }, std::pair{ 0xF9838BCE258965B7ULL, 0x40B916D27BB1017CULL }, std::pair{ 0x10278C13CDFAE417ULL, 0x737D9A0DA5BCC14FULL }, std::pair{ 0xC503298ECB938859ULL, 0x2F983022BA5E1F26ULL }, std::pair{ 0x2DDE4D255297049AULL, 0xA934D729626FFA56ULL }, std::pair{ 0xC325FCEB2829490CULL, 0xD421D05C1A43F5E3ULL }, std::pair{ 0xAB6A6FCBBEDFA2F9ULL, 0x593AF8EDBDD62EF1ULL } })
+    {
+        auto pack             = quad(1);
+        pack.vertexShaderHash = vertex;
+        pack.pixelShaderHash  = pixel;
+        pack.sharedConstants.resize(kNativeCorpusSharedConstantBytes);
+        // Fetch 0 reads attribute 0 as xyz1; fetch 1 reads attribute 1.
+        pack.sharedConstants[kNativeCorpusFetchControlOffset + 4]      = 0x88;
+        pack.sharedConstants[kNativeCorpusFetchControlOffset + 5]      = 0x0A;
+        pack.sharedConstants[kNativeCorpusFetchControlOffset + 16 + 8] = 1;
+        UNSCOPED_INFO(std::format("the pack pass {:016X} covers the target", vertex));
+        REQUIRE(text(SceneQuadCoverage(pack)) == "0,0,1280,720");
+        pack.userClipPlane = true;
+        UNSCOPED_INFO(std::format("the pack pass {:016X} with a user clip plane proves no coverage", vertex));
+        REQUIRE(!SceneQuadCoverage(pack));
+    }
     UNSCOPED_INFO("the left half quad covers 640 columns: " + text(SceneQuadCoverage(quad(0.5F))));
     REQUIRE(text(SceneQuadCoverage(quad(0.5F))) == "0,0,640,720");
     // The rasterizer's viewport scissor: a 640-column viewport stops a quad
@@ -4684,6 +4859,20 @@ void testSceneQuadCoverage()
         { "an unpinned vertex shader", [](auto& draw)
           {
               draw.vertexShaderHash = 0x410718F3B9741E31ULL;
+          } },
+        { "a pack vertex shader with a catalog pixel shader", [](auto& draw)
+          {
+              draw.vertexShaderHash = 0x0FD07CD6F2E74746ULL;
+          } },
+        { "an unknown program", [](auto& draw)
+          {
+              draw.vertexShaderHash = 0x1234567812345678ULL;
+              draw.pixelShaderHash  = 0x8765432187654321ULL;
+          } },
+        { "a catalog user clip plane", [](auto& draw)
+          {
+              draw.sharedConstants.resize(kNativeGameplayUserClipPlaneOffset + 16);
+              draw.userClipPlane = true;
           } },
         { "one triangle", [](auto& draw)
           {
@@ -4794,6 +4983,21 @@ void testSceneCompositeCoverage()
     };
     UNSCOPED_INFO("every pixel center of the target is covered: " + text(SceneCompositeCoverage(composite(full))));
     REQUIRE(text(SceneCompositeCoverage(composite(full))) == "0,0,1280,720");
+    auto pack             = composite(full);
+    pack.vertexShaderHash = kPackSceneCompositeVertexHash;
+    pack.pixelShaderHash  = 0xA9D633FA440BCC78ULL;
+    pack.sharedConstants.resize(kNativeCorpusSharedConstantBytes);
+    for (std::size_t fetch = 1; fetch < 3; ++fetch)
+        pack.sharedConstants[kNativeCorpusFetchControlOffset + fetch * 16 + 8] = static_cast<std::uint8_t>(fetch);
+    auto swapped                                                 = pack;
+    pack.sharedConstants[kNativeCorpusFetchControlOffset + 4]    = 0x88;
+    pack.sharedConstants[kNativeCorpusFetchControlOffset + 5]    = 0x0A;
+    swapped.sharedConstants[kNativeCorpusFetchControlOffset + 4] = 0x81;
+    swapped.sharedConstants[kNativeCorpusFetchControlOffset + 5] = 0x0A;
+    UNSCOPED_INFO("the pack composite covers the target: " + text(SceneCompositeCoverage(pack)));
+    REQUIRE(text(SceneCompositeCoverage(pack)) == "0,0,1280,720");
+    UNSCOPED_INFO("a pack composite whose position fetch swaps x and y proves nothing");
+    REQUIRE(!SceneCompositeCoverage(swapped));
     UNSCOPED_INFO("the composite is not a scene quad");
     REQUIRE(!SceneQuadCoverage(composite(full)));
     // A right edge at clip x 0 lands at 640.5: pixel 640's center lies on it.
@@ -4807,6 +5011,14 @@ void testSceneCompositeCoverage()
         { "another vertex shader", [](auto& draw)
           {
               draw.vertexShaderHash ^= 1;
+          } },
+        { "a pack vertex shader with the catalog pixel shader", [](auto& draw)
+          {
+              draw.vertexShaderHash = kPackSceneCompositeVertexHash;
+          } },
+        { "a user clip plane", [](auto& draw)
+          {
+              draw.userClipPlane = true;
           } },
         { "the guest vertex shader's digest, which no recipe carries", [](auto& draw)
           {
@@ -7487,6 +7699,11 @@ void testResolvedReads()
     const auto start = static_cast<std::uint32_t>(copy.destBase);
     UNSCOPED_INFO("a missing image fails the read by name: " + error);
     REQUIRE((!assembler.ReadResolved(start, 4, memory, bytes, error) && error == std::format("resolve_image_unavailable: op mark {}: fixture_peek_missing", next)));
+    UNSCOPED_INFO("that failure does not stop the assembler");
+    REQUIRE(!assembler.Stopped());
+    completion.peeks[next] = completion::GuestImageTake{ std::nullopt, {}, true };
+    UNSCOPED_INFO("a closing source fails the read by name and stops the assembler");
+    REQUIRE((!assembler.ReadResolved(start, 4, memory, bytes, error) && error == std::format("resolve_image_unavailable: op mark {}: closing", next) && assembler.Stopped() && !assembler.Failure()));
 }
 
 // Pending-texture queries submit, wait and peek nothing; later reads agree.
@@ -7619,11 +7836,10 @@ void testResolvedReadAfterRetire()
 // A large read with no unwritten image over it shares the bytes the last read
 // of its range returned while guest memory still holds them, and returns the
 // guest's bytes, never a held buffer changed, once they differ.
-NativeFrameAssemblerConfig timedConfig(FakeCompletion& completion, std::size_t budget = std::size_t(256) << 20)
+NativeFrameAssemblerConfig timedConfig(FakeCompletion& completion)
 {
-    auto config               = menuConfig(completion);
-    config.timing             = true;
-    config.mirroredReadBudget = budget;
+    auto config   = menuConfig(completion);
+    config.timing = true;
     return config;
 }
 
@@ -7714,12 +7930,14 @@ void testMirroredReads()
     REQUIRE((written == memory && writtenAgain.SharesBuffer(written) && stats(2, 5)));
 }
 
-// Held mirrors stay charged; a read that cannot fit uses a plain copy.
+// Held mirrors stay counted and nothing limits them; a range no read used for the idle swaps is dropped.
 void testMirroredReadBudget()
 {
-    constexpr auto            kSize = NativeFrameAssembler::kMirroredReadBytes;
-    FakeCompletion            completion;
-    NativeFrameAssembler      assembler(timedConfig(completion, kSize * 3));
+    constexpr auto kSize = NativeFrameAssembler::kMirroredReadBytes;
+    FakeCompletion completion;
+    auto           config        = timedConfig(completion);
+    config.mirroredReadIdleSwaps = 4;
+    NativeFrameAssembler      assembler(config);
     std::string               error;
     std::vector<std::uint8_t> memory(kSize, 0x10);
     const auto                read = [&](NativeFrameAssembler& reader, std::uint32_t address)
@@ -7738,35 +7956,131 @@ void testMirroredReadBudget()
     {
         return assembler.ReadMirror().retainedBytes;
     };
+    // Counted bytes past the former 256 MiB do not turn a read into a plain copy.
+    assembler.SeamReadMirror(std::size_t(256) << 20);
+    const auto              preloaded = retained();
     std::vector<GuestBytes> held;
     for (std::uint32_t n = 0; n < 3; ++n)
         held.push_back(read(assembler, 0x10000000 + n * 0x00200000));
-    UNSCOPED_INFO("three held reads fill the budget");
-    REQUIRE(retained() == kSize * 3);
-    const auto over = read(assembler, 0x10800000), overAgain = read(assembler, 0x10800000);
-    UNSCOPED_INFO("a read past the held budget is a plain copy and nothing more is retained");
-    REQUIRE((over == memory && !over.SharesBuffer(overAgain) && retained() == kSize * 3));
+    UNSCOPED_INFO("held reads are counted beside the preloaded bytes");
+    REQUIRE(retained() == preloaded + kSize * 3);
+    const auto over = read(assembler, 0x10800000);
+    UNSCOPED_INFO("a read past the former budget is still mirrored");
+    REQUIRE((over == memory && read(assembler, 0x10800000).SharesBuffer(over) && retained() == preloaded + kSize * 4));
     held.erase(held.begin());
-    UNSCOPED_INFO("a dropped holder releases its buffer");
-    REQUIRE(retained() == kSize * 2);
-    const auto fitted = read(assembler, 0x10800000);
-    UNSCOPED_INFO("the freed room mirrors the next read");
-    REQUIRE((read(assembler, 0x10800000).SharesBuffer(fitted) && retained() == kSize * 3));
-    held.clear();
+    UNSCOPED_INFO("a dropped holder releases its buffer only once the mirror let go of it too");
+    REQUIRE(retained() == preloaded + kSize * 4);
 
-    // Unheld buffers leave least recently read first.
-    NativeFrameAssembler evicting(timedConfig(completion, kSize * 3));
-    for (std::uint32_t n = 0; n < 3; ++n)
-        read(evicting, 0x10000000 + n * 0x00200000);
-    const auto kept = read(evicting, 0x10200000);
-    read(evicting, 0x10600000);
-    UNSCOPED_INFO("eviction makes room within the budget");
-    REQUIRE(evicting.ReadMirror().retainedBytes == kSize * 3);
-    UNSCOPED_INFO("a recently read range stays mirrored");
-    REQUIRE(read(evicting, 0x10200000).SharesBuffer(kept));
-    const auto refetched = read(evicting, 0x10000000);
-    UNSCOPED_INFO("the least recently read range was evicted");
-    REQUIRE((!refetched.SharesBuffer(kept) && evicting.ReadMirror().misses == 5 && evicting.ReadMirror().hits == 2 && evicting.ReadMirror().retainedBytes == kSize * 3));
+    // A swap alone drops a range unused for the idle swaps: no read or allocation is needed. One swap fewer keeps it.
+    NativeFrameAssembler aging(config);
+    const auto           agingRetained = [&]
+    {
+        return aging.ReadMirror().retainedBytes;
+    };
+    const auto stay = read(aging, 0x10000000);
+    read(aging, 0x10200000);
+    UNSCOPED_INFO("both ranges are mirrored");
+    REQUIRE(agingRetained() == kSize * 2);
+    for (std::uint64_t swap = 1; swap <= 3; ++swap)
+        aging.Swap(makeSwap(swap));
+    UNSCOPED_INFO("a range unused for one swap fewer than the idle swaps stays");
+    REQUIRE(agingRetained() == kSize * 2);
+    UNSCOPED_INFO("a range used within the idle swaps stays mirrored");
+    REQUIRE(read(aging, 0x10000000).SharesBuffer(stay));
+    aging.Swap(makeSwap(4));
+    UNSCOPED_INFO("a range unused for the idle swaps is dropped by the swap, the one read since is kept");
+    REQUIRE((agingRetained() == kSize && read(aging, 0x10000000).SharesBuffer(stay)));
+
+    // A refused swap is not a presented frame: it ages nothing, however many are refused.
+    NativeFrameAssembler refused(config);
+    read(refused, 0x10000000);
+    for (std::uint64_t swap = 1; swap <= 3; ++swap)
+        refused.Swap(makeSwap(swap));
+    for (unsigned repeat = 0; repeat < 8; ++repeat)
+        refused.Swap(makeSwap(3));
+    UNSCOPED_INFO("swaps refused as not increasing leave the range mirrored");
+    REQUIRE(refused.ReadMirror().retainedBytes == kSize);
+
+    // The same for a swap refused for its scanout and for a swap a closing source stops: neither ages a cache.
+    {
+        FakeCompletion             censusCompletion;
+        NativeFrameAssemblerConfig censusConfig = config;
+        censusConfig.mode                       = NativeDrawMode::Census;
+        censusConfig.build                      = panelBuilder;
+        censusConfig.completion                 = &censusCompletion;
+        NativeFrameAssembler census(censusConfig);
+        read(census, 0x10000000);
+        for (std::uint64_t swap = 1; swap <= 8; ++swap)
+        {
+            record(census, swap, 5);
+            const auto failed = census.Swap(makeSwap(swap, swap));
+            UNSCOPED_INFO("presented work without a scanout is refused: " + failed.detail);
+            REQUIRE((failed.status == NativeFrameStatus::Failed && failed.detail.find("swap_scanout_unmodeled") != std::string::npos));
+        }
+        UNSCOPED_INFO("eight swaps refused for the scanout leave the range mirrored");
+        REQUIRE(census.ReadMirror().retainedBytes == kSize);
+
+        FakeCompletion             closingCompletion;
+        NativeFrameAssemblerConfig closingConfig = config;
+        closingConfig.completion                 = &closingCompletion;
+        NativeFrameAssembler closing(closingConfig);
+        read(closing, 0x10000000);
+        closingCompletion.closing = true;
+        for (std::uint64_t swap = 1; swap <= 8; ++swap)
+            REQUIRE(closing.Swap(makeSwap(swap)).status == NativeFrameStatus::Stopped);
+        UNSCOPED_INFO("eight swaps stopped by a closing source leave the range mirrored");
+        REQUIRE(closing.ReadMirror().retainedBytes == kSize);
+    }
+
+    // A failed insert into the order leaves the map and the order one set, and a sweep after it is safe.
+    {
+        NativeFrameAssembler faulty(config);
+        faulty.SeamFailMirrorOrderInsert(true);
+        GuestBytes bytes;
+        UNSCOPED_INFO("a read whose order insert fails reports the failure");
+        REQUIRE(!faulty.ReadResolved(0x10000000, kSize, [&]
+                                     {
+                                         return std::span<const std::uint8_t>(memory);
+                                     },
+                                     bytes,
+                                     error));
+        faulty.SeamFailMirrorOrderInsert(false);
+        UNSCOPED_INFO("nothing is mirrored for it");
+        REQUIRE(faulty.ReadMirror().retainedBytes == 0);
+        UNSCOPED_INFO("the map and the order hold the same ranges");
+        REQUIRE((faulty.ReadMirror().mapped == 0 && faulty.ReadMirror().ordered == 0));
+        for (std::uint64_t swap = 1; swap <= config.mirroredReadIdleSwaps + 2; ++swap)
+            faulty.Swap(makeSwap(swap));
+        UNSCOPED_INFO("a later read mirrors, and a sweep after the failure did not fault");
+        REQUIRE(read(faulty, 0x10000000) == memory);
+        REQUIRE(faulty.ReadMirror().retainedBytes == kSize);
+    }
+
+    // A sweep drops at most 16 ranges and carries the rest to the next swap, with no scan of the others.
+    NativeFrameAssembler many(config);
+    for (std::uint32_t n = 0; n < 20; ++n)
+        read(many, 0x10000000 + n * 0x00200000);
+    for (std::uint64_t swap = 1; swap <= 3; ++swap)
+        many.Swap(makeSwap(swap));
+    UNSCOPED_INFO("twenty ranges idle for fewer swaps than the idle swaps all stay");
+    REQUIRE(many.ReadMirror().retainedBytes == kSize * 20);
+    many.Swap(makeSwap(4));
+    UNSCOPED_INFO("the swap that expires twenty drops sixteen");
+    REQUIRE(many.ReadMirror().retainedBytes == kSize * 4);
+    many.Swap(makeSwap(5));
+    UNSCOPED_INFO("the next swap drops the other four");
+    REQUIRE(many.ReadMirror().retainedBytes == 0);
+
+    // A swap is a presented frame for the leader texture cache: an entry idle for its frames leaves with no decode.
+    LeaderTextureCache leader(3);
+    leader.SeamKeepEntry();
+    for (std::uint64_t swap = 5; swap <= 6; ++swap)
+        aging.Swap(makeSwap(swap));
+    UNSCOPED_INFO("a leader entry idle for fewer frames than its idle frames stays");
+    REQUIRE(leader.Retained() == 1);
+    aging.Swap(makeSwap(7));
+    UNSCOPED_INFO("a swap drops a leader entry idle for its idle frames");
+    REQUIRE((leader.Retained() == 0 && leader.Indexed() == 0));
 
     NativeFrameAssembler quiet(menuConfig(completion));
     const auto           first = read(quiet, 0x10000000);
@@ -8000,39 +8314,38 @@ void testSmallMirroredReads()
     UNSCOPED_INFO("a write at its end ends its watch");
     REQUIRE((!read(assembler, kBase + kLarge, kLarge).SharesBuffer(large) && assembler.ReadMirror().watchedHits == largeHits + 1));
 
-    // Small entries count against the budget, and a held buffer is never
-    // refreshed in place.
-    auto budget                 = timedConfig(completion, kSmall * 3);
-    budget.mirroredReadMinBytes = kSmall;
-    NativeFrameAssembler    budgeted(std::move(budget));
+    // Small entries are counted, and a held buffer is never refreshed in place.
+    auto counted                 = timedConfig(completion);
+    counted.mirroredReadMinBytes = kSmall;
+    NativeFrameAssembler    budgeted(std::move(counted));
     std::vector<GuestBytes> held;
     for (std::uint32_t n = 0; n < 3; ++n)
         held.push_back(read(budgeted, kBase + n * kSmall, kSmall));
-    UNSCOPED_INFO("three held small reads fill the budget");
+    UNSCOPED_INFO("three held small reads are counted");
     REQUIRE(budgeted.ReadMirror().retainedBytes == kSmall * 3);
     memory[0]           = 0x44;
     const auto replaced = read(budgeted, kBase, kSmall);
-    UNSCOPED_INFO("a held buffer keeps its bytes when its range changes");
-    REQUIRE((!replaced.SharesBuffer(held[0]) && held[0][0] == 0x10 && budgeted.ReadMirror().retainedBytes == kSmall * 3));
-    const auto over = read(budgeted, kBase + kSmall * 4, kSmall);
-    UNSCOPED_INFO("a small read past the held budget is a plain copy");
-    REQUIRE((!read(budgeted, kBase + kSmall * 4, kSmall).SharesBuffer(over) && budgeted.ReadMirror().retainedBytes == kSmall * 3));
+    UNSCOPED_INFO("a held buffer keeps its bytes when its range changes, and the new bytes are mirrored beside it");
+    REQUIRE((!replaced.SharesBuffer(held[0]) && held[0][0] == 0x10 && budgeted.ReadMirror().retainedBytes == kSmall * 4));
+    const auto more = read(budgeted, kBase + kSmall * 4, kSmall);
+    UNSCOPED_INFO("a small read past any count of held bytes is mirrored");
+    REQUIRE((read(budgeted, kBase + kSmall * 4, kSmall).SharesBuffer(more) && budgeted.ReadMirror().retainedBytes == kSmall * 5));
 
-    // A read that evicts several unheld entries takes the least recently read.
-    auto lruConfig                 = timedConfig(completion, kSmall * 4);
-    lruConfig.mirroredReadMinBytes = kSmall;
-    NativeFrameAssembler lru(std::move(lruConfig));
+    // Nothing evicts a mirrored range by size: every range stays and hits.
+    auto keepConfig                 = timedConfig(completion);
+    keepConfig.mirroredReadMinBytes = kSmall;
+    NativeFrameAssembler keeping(std::move(keepConfig));
     for (const std::uint32_t n : { 0u, 1u, 2u, 3u, 0u })
-        read(lru, kBase + n * kSmall, kSmall);
-    read(lru, kBase + kSmall * 8, kSmall * 2);
-    read(lru, kBase, kSmall);
-    read(lru, kBase + kSmall * 3, kSmall);
-    stats = lru.ReadMirror();
-    UNSCOPED_INFO("a two-entry eviction keeps the recently read ranges");
-    REQUIRE((stats.hits == 3 && stats.misses == 5 && stats.retainedBytes == kSmall * 4));
-    read(lru, kBase + kSmall, kSmall);
-    UNSCOPED_INFO("and evicts the two oldest");
-    REQUIRE(lru.ReadMirror().misses == 6);
+        read(keeping, kBase + n * kSmall, kSmall);
+    read(keeping, kBase + kSmall * 8, kSmall * 2);
+    read(keeping, kBase, kSmall);
+    read(keeping, kBase + kSmall * 3, kSmall);
+    stats = keeping.ReadMirror();
+    UNSCOPED_INFO("every mirrored range is still held");
+    REQUIRE((stats.hits == 3 && stats.misses == 5 && stats.retainedBytes == kSmall * 6));
+    read(keeping, kBase + kSmall, kSmall);
+    UNSCOPED_INFO("and an old one still hits");
+    REQUIRE(keeping.ReadMirror().misses == 5);
 
     NativeFrameAssembler plain(timedConfig(completion));
     UNSCOPED_INFO("the default mirrors from 64 KiB");
@@ -8479,6 +8792,831 @@ void surfaceUnsubmittedResolve()
     std::cout << "An unsubmitted surface entry binds after its resolve submits\n";
 }
 
+// A k_16_16 off-screen target past the presented EDRAM, whose resolve the
+// graph never takes, so it resets the chain.
+GuestTarget signedTarget()
+{
+    GuestTarget target;
+    target.native = { 64, 64, 1, NativeDrawReplayTargetFormat::Rg16Snorm, 0x900 };
+    return target;
+}
+
+// The frame texture each draw of a span samples, zero for none.
+std::vector<std::uint64_t> sampledTextures(const NativeCompletionSpan& span)
+{
+    UNSCOPED_INFO("span carries a frame");
+    REQUIRE(span.frame.has_value());
+    std::vector<std::uint64_t> textures;
+    for (const auto& pass : span.frame->passes)
+        for (std::size_t i = 0; i < pass.DrawCount(); ++i)
+            textures.push_back(pass.Draw(i).textureMask ? pass.Draw(i).textures[0].frameTextureId : 0);
+    return textures;
+}
+
+// The helper submits a resolve the graph refuses, and submissions, lookups and
+// swaps see what the inline flush gives.
+void surfaceEagerTerminalPost()
+{
+    const auto signedRig = [](const std::shared_ptr<ResolveSurfaceRegistry>& surfaces)
+    {
+        return [surfaces](NativeFrameAssemblerConfig& config)
+        {
+            config.castableGuestWords = true;
+            config.surfaces           = surfaces;
+            config.eagerFlushThread   = true;
+        };
+    };
+    const auto signedResolve = [](AliasRig& rig)
+    {
+        auto target         = signedTarget();
+        target.native.width = target.native.height = 1024;
+        auto copy                                  = fullCopy(target);
+        copy.destInfo                              = 0xEF82;
+        copy.destFetch                             = fullCopyFetch();
+        rig.clear(target);
+        return rig.resolve(target, copy);
+    };
+    {
+        AliasRig rig(signedRig(std::make_shared<ResolveSurfaceRegistry>()));
+        REQUIRE(signedResolve(rig) == 2);
+        const auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("the helper posts the refused resolve");
+        REQUIRE((stats.eagerPosted == 1U && stats.eagerTerminalPosted == 1U));
+        REQUIRE(awaitSubmits(rig.completion, 1));
+        UNSCOPED_INFO("the read's flush finds the frame submitted");
+        REQUIRE((rig.assembler->FlushThrough(2).fence && !rig.assembler->Failure()));
+        REQUIRE((rig.completion.spans.size() == 1 && rig.completion.spans[0].resolveMark == 2 && !rig.completion.spans[0].segment));
+    }
+    {
+        AliasRig          rig(signedRig(std::make_shared<ResolveSurfaceRegistry>()));
+        std::atomic<bool> entered{ false }, release{ false }, blockFirst{ true };
+        rig.completion.onSubmit = [&]
+        {
+            if (blockFirst.exchange(false))
+            {
+                entered = true;
+                while (!release)
+                    std::this_thread::yield();
+            }
+        };
+        REQUIRE(signedResolve(rig) == 2);
+        rig.clear(presentedTarget());
+        while (!entered)
+            std::this_thread::yield();
+        // The helper holds the submit, so the lookup finds the entry unadmitted.
+        std::thread releaser([&]
+                             {
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                                 release = true;
+                             });
+        const auto  bound = rig.draw(1, true);
+        releaser.join();
+        const auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("the lookup flushed once, and its time is counted");
+        REQUIRE((stats.lookupFlushUnposted + stats.lookupFlushPosted == 1 && stats.lookupFlushNs > 0));
+        UNSCOPED_INFO("the resolve's frame is submitted once");
+        REQUIRE((rig.completion.spans.size() == 1 && !rig.assembler->Failure()));
+        UNSCOPED_INFO("the lookup binds the resolve's texture, posted when the helper owned it");
+        REQUIRE((bound == ResolveSurfaceTexture(2) && stats.lookupFlushUnposted == 0 && stats.lookupFlushPosted == 1));
+    }
+    {
+        std::vector<std::uint64_t> marks;
+        AliasRig                   rig(signedRig(std::make_shared<ResolveSurfaceRegistry>()));
+        REQUIRE(signedResolve(rig) == 2);
+        REQUIRE(signedResolve(rig) == 4);
+        const auto result = rig.assembler->Swap(makeSwap(1));
+        UNSCOPED_INFO("the swap right after the posts: " + result.detail);
+        REQUIRE(!rig.assembler->Failure());
+        for (const auto& span : rig.completion.spans)
+            if (span.guestResolve)
+                marks.push_back(span.resolveMark);
+        std::sort(marks.begin(), marks.end());
+        UNSCOPED_INFO("the resolves of marks 2 and 4 submit once");
+        REQUIRE(marks == std::vector<std::uint64_t>{ 2, 4 });
+    }
+    std::cout << "A refused resolve posted to the helper is submitted\n";
+}
+
+// The helper thread held inside its first submit: the resolve it flushes is
+// taken from the epoch and not yet admitted, and later posts queue behind it.
+struct HeldHelper
+{
+    std::atomic<bool> entered{ false }, release{ false };
+
+    void attach(FakeCompletion& completion)
+    {
+        completion.onSubmit = [this]
+        {
+            if (entered.exchange(true))
+                return;
+            while (!release)
+                std::this_thread::yield();
+        };
+    }
+
+    void awaitEntered() const
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!entered && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        UNSCOPED_INFO("the helper entered its submit");
+        REQUIRE(entered.load());
+    }
+};
+
+// Releases a held helper when a test leaves early, so the assembler can join it.
+struct ReleaseOnExit
+{
+    HeldHelper& helper;
+
+    ~ReleaseOnExit()
+    {
+        helper.release = true;
+    }
+};
+
+// An off-screen graph resolve of the 0x300 target into the fullCopyFetch destination moved to `base`.
+std::uint64_t produceAt(AliasRig& rig, std::uint32_t base)
+{
+    auto copy         = fullCopy(offscreen(0x300));
+    copy.destBase     = base;
+    copy.destFetch    = fullCopyFetch();
+    copy.destFetch[1] = 6 | base;
+    rig.clear(offscreen(0x300));
+    return rig.resolve(offscreen(0x300), copy);
+}
+
+// A presented draw binds a posted resolve's texture without waiting for the
+// helper, and the flush submits that resolve before the draw's frame.
+void surfaceReservedBinding()
+{
+    constexpr std::uint32_t kHeld = 0x1C3B0000, kOther = 0x1D3B0000;
+    const auto              reserving = [](bool option, NativeDrawMode mode = NativeDrawMode::Strict)
+    {
+        return [option, mode](NativeFrameAssemblerConfig& config)
+        {
+            config.castableGuestWords    = true;
+            config.surfaces              = std::make_shared<ResolveSurfaceRegistry>();
+            config.eagerFlushThread      = true;
+            config.reserveSurfaceBinding = option;
+            config.mode                  = mode;
+        };
+    };
+    {
+        AliasRig   rig(reserving(true));
+        HeldHelper helper;
+        helper.attach(rig.completion);
+        REQUIRE(rig.produce() == 2);
+        helper.awaitEntered();
+        rig.clear(presentedTarget());
+        UNSCOPED_INFO("the lookup binds the posted resolve's texture while the helper still holds it");
+        REQUIRE((rig.draw(1, true) == ResolveSurfaceTexture(2) && rig.completion.spans.empty()));
+        const auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("it reserved and did not flush");
+        REQUIRE((stats.reserved == 1 && stats.lookupFlushUnposted + stats.lookupFlushPosted == 0 && stats.reserveGuards == 0));
+        helper.release     = true;
+        const auto swapped = rig.swap(1);
+        UNSCOPED_INFO("the epoch presents: " + swapped.detail);
+        REQUIRE((swapped.status == NativeFrameStatus::Provisional && !rig.assembler->Failure()));
+        UNSCOPED_INFO("the frame holding the draw imports the resolve");
+        REQUIRE(declares(*rig.completion.spans.back().frame, ResolveSurfaceTexture(2)));
+        UNSCOPED_INFO("the draw reached presented work with its mark");
+        REQUIRE(rig.assembler->ResolveGraphStats().reservedPresented == 1);
+    }
+    for (const bool ended : { false, true })
+    {
+        // One flush takes [R1, draw, R2], or [R1, draw, R1'] over R1's range: the draw's frame comes after R1's.
+        AliasRig   rig(reserving(true));
+        HeldHelper helper;
+        helper.attach(rig.completion);
+        REQUIRE(produceAt(rig, kHeld) == 2);
+        helper.awaitEntered();
+        REQUIRE(rig.produce() == 4);
+        rig.clear(presentedTarget());
+        UNSCOPED_INFO("the draw binds the resolve still open in the epoch");
+        REQUIRE(rig.draw(1, true) == ResolveSurfaceTexture(4));
+        REQUIRE((ended ? rig.produce() : produceAt(rig, kOther)) == 8);
+        helper.release = true;
+        UNSCOPED_INFO("three submits: the held resolve, the cut segment of the first resolve, the rest");
+        REQUIRE(awaitSubmits(rig.completion, 3));
+        const auto& first = rig.completion.spans[1];
+        const auto& rest  = rig.completion.spans[2];
+        UNSCOPED_INFO("the first resolve is submitted before the sequence of the draw");
+        REQUIRE((first.resolves.size() == 1 && first.resolves[0].mark == 4 && first.lastSequence < 6));
+        UNSCOPED_INFO("the frame with the draw declares that resolve");
+        REQUIRE((drawTags(rest) == std::vector<std::uint8_t>{ 5 } && declares(*rest.frame, ResolveSurfaceTexture(4))));
+        UNSCOPED_INFO("the batch was cut once");
+        REQUIRE(rig.assembler->ResolveGraphStats().reserveCuts == 1);
+        const auto swapped = rig.swap(1);
+        UNSCOPED_INFO("the epoch presents: " + swapped.detail);
+        REQUIRE((swapped.status == NativeFrameStatus::Provisional && !rig.assembler->Failure()));
+    }
+    for (const auto variant : { 0, 1, 2 })
+    {
+        // No helper post, so the lookup flushes as before: the option off, the resolve not posted, census.
+        AliasRig rig(reserving(variant != 0, variant == 2 ? NativeDrawMode::Census : NativeDrawMode::Strict));
+        rig.completion.gateSegments = true;
+        rig.completion.terminal     = 1;
+        REQUIRE(rig.produce() == 2);
+        rig.clear(presentedTarget());
+        UNSCOPED_INFO("the lookup flushes the resolve and binds it");
+        REQUIRE((rig.draw(1, true) == ResolveSurfaceTexture(2) && rig.completion.spans.size() == 1));
+        const auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("nothing reserved; the refusal is counted by its reason");
+        REQUIRE((stats.reserved == 0 && stats.reserveCuts == 0 && stats.reserveRefusedNotPosted == (variant == 1 ? 1U : 0U) && stats.reserveRefusedCensus == (variant == 2 ? 1U : 0U) &&
+                 stats.lookupFlushUnposted == 1 && stats.lookupFlushPresentedSingle == 1 && stats.lookupFlushPresentedAssembled + stats.lookupFlushOtherSingle + stats.lookupFlushOtherAssembled == 0));
+    }
+    {
+        AliasRig   rig(reserving(true));
+        HeldHelper helper;
+        helper.attach(rig.completion);
+        REQUIRE(rig.produce() == 2);
+        helper.awaitEntered();
+        rig.clear(presentedTarget());
+        REQUIRE(rig.draw(1, true) == ResolveSurfaceTexture(2));
+        rig.completion.refuse = true;
+        helper.release        = true;
+        const auto deadline   = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!rig.assembler->Failure() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        const auto failed = rig.assembler->Swap(makeSwap(1, 1));
+        UNSCOPED_INFO("the helper's refused submit fails the session, and the swap reports it: " + failed.detail);
+        REQUIRE((failed.status == NativeFrameStatus::Failed && rig.assembler->Failure() && rig.completion.spans.empty()));
+        const auto again = rig.assembler->FlushThrough(4);
+        UNSCOPED_INFO("later flushes fail by the session's failure");
+        REQUIRE((!again.fence && again.error.find("session_failed") != std::string::npos));
+    }
+    {
+        // A reserved draw the record refuses is not presented work, so it flushes its resolve then.
+        AliasRig   rig(reserving(true, NativeDrawMode::Skip));
+        HeldHelper helper;
+        helper.attach(rig.completion);
+        REQUIRE(rig.produce() == 2);
+        helper.awaitEntered();
+        rig.clear(presentedTarget());
+        auto value          = submission(NativeDrawHook::IndexedUp, kPanelCaller, 1, 5);
+        value.operationMark = rig.assembler->NumberOperation();
+        rig.assembler->Began(value);
+        UNSCOPED_INFO("the draw is admitted and bound");
+        REQUIRE((!rig.assembler->Admit(value) && rig.assembler->ResolveGraphStats().reserved == 1));
+        std::thread releaser([&]
+                             {
+                                 helper.release = true;
+                             });
+        rig.assembler->Recorded(value, NativeDrawReason::NoNativeRoute);
+        releaser.join();
+        const auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("the dropped draw flushed the resolve it bound");
+        REQUIRE((stats.reserveGuards == 1 && stats.reservedPresented == 0 && rig.completion.spans.size() == 1 && rig.completion.spans[0].resolves.size() == 1 && !rig.assembler->Failure()));
+    }
+    std::cout << "A presented draw reserves a posted resolve's binding, and the flush cuts for it\n";
+}
+
+// An off-screen draw binds a posted resolve's texture without waiting, and the
+// flush submits that resolve before the resolve that replays the draw.
+void surfaceReservedSource()
+{
+    constexpr std::uint32_t kHeld = 0x1C3B0000, kOther = 0x1D3B0000;
+    const auto              reserving = [](bool option)
+    {
+        return [option](NativeFrameAssemblerConfig& config)
+        {
+            config.castableGuestWords    = true;
+            config.surfaces              = std::make_shared<ResolveSurfaceRegistry>();
+            config.eagerFlushThread      = true;
+            config.reserveSurfaceBinding = option;
+        };
+    };
+    // A resolve of the target at 0x300 that keeps the draws it holds.
+    const auto resolveHeld = [](AliasRig& rig, std::uint32_t base)
+    {
+        auto copy         = fullCopy(offscreen(0x300));
+        copy.destBase     = base;
+        copy.destFetch    = fullCopyFetch();
+        copy.destFetch[1] = 6 | base;
+        return rig.resolve(offscreen(0x300), copy);
+    };
+    for (const bool option : { true, false })
+    {
+        HeldHelper    helper;
+        AliasRig      rig(reserving(option));
+        ReleaseOnExit releasing{ helper };
+        helper.attach(rig.completion);
+        REQUIRE(produceAt(rig, kHeld) == 2);
+        helper.awaitEntered();
+        REQUIRE(rig.produce() == 4);
+        std::thread releaser;
+        if (!option)
+            releaser = std::thread([&]
+                                   {
+                                       std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                                       helper.release = true;
+                                   });
+        UNSCOPED_INFO("the off-screen draw binds the resolve still open in the epoch");
+        REQUIRE(rig.draw(1, false) == ResolveSurfaceTexture(4));
+        if (!option)
+        {
+            releaser.join();
+            const auto stats = rig.assembler->ResolveGraphStats();
+            UNSCOPED_INFO("the option off waits for the helper, flushes in the lookup and reserves nothing");
+            REQUIRE((stats.reserved == 0 && stats.reservedSource == 0 && stats.reserveCuts == 0 && stats.lookupFlushOtherSingle == 1 && stats.lookupFlushPosted == 1 &&
+                     awaitSubmits(rig.completion, 2) && !rig.assembler->Failure()));
+            continue;
+        }
+        auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("it reserved without a flush, and the draw joined the target's content with its mark");
+        REQUIRE((rig.completion.spans.empty() && stats.reserved == 1 && stats.reservedSource == 1 && stats.reservedPresented == 0 && stats.reserveGuards == 0 &&
+                 stats.lookupFlushUnposted + stats.lookupFlushPosted == 0));
+        UNSCOPED_INFO("a resolve of that content follows");
+        REQUIRE(resolveHeld(rig, kOther) == 6);
+        helper.release = true;
+        UNSCOPED_INFO("three submits: the held resolve, the cut segment of the first resolve, the second resolve");
+        REQUIRE(awaitSubmits(rig.completion, 3));
+        const auto& first  = rig.completion.spans[1];
+        const auto& second = rig.completion.spans[2];
+        UNSCOPED_INFO("the first resolve is submitted before the resolve holding the draw");
+        REQUIRE((first.resolves.size() == 1 && first.resolves[0].mark == 4 && second.resolves.size() == 1 && second.resolves[0].mark == 6));
+        UNSCOPED_INFO("the frame replaying the draw declares the first resolve");
+        REQUIRE((sampledTextures(second) == std::vector<std::uint64_t>{ ResolveSurfaceTexture(4) } && declares(*second.frame, ResolveSurfaceTexture(4))));
+        stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("the batch was cut once and nothing failed");
+        REQUIRE((stats.reserveCuts == 1 && stats.reserveSwapSplits == 0 && stats.reserveGuards == 0 && !rig.assembler->Failure()));
+        rig.clear(presentedTarget());
+        const auto swapped = rig.swap(1);
+        UNSCOPED_INFO("the epoch presents: " + swapped.detail);
+        REQUIRE((swapped.status == NativeFrameStatus::Provisional && !rig.assembler->Failure()));
+    }
+    {
+        // The helper is late: a swap finds the resolve and the one replaying a draw that bound it open together.
+        HeldHelper    held;
+        AliasRig      rig(reserving(true));
+        ReleaseOnExit releasing{ held };
+        held.attach(rig.completion);
+        rig.clear(presentedTarget());
+        REQUIRE(rig.draw(1, true) == 0);
+        scanOut(*rig.assembler);
+        NativeAssembledFrame closed, later;
+        // The first swap holds its frame's submit, and with it the serialization of flushes and swaps.
+        std::thread closing([&]
+                            {
+                                closed = rig.assembler->Swap(makeSwap(1, 1));
+                            });
+        held.awaitEntered();
+        // The second swap queues ahead of the helper, which the next resolve wakes.
+        std::thread following([&]
+                              {
+                                  later = rig.assembler->Swap(makeSwap(2, 3));
+                              });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto first = rig.produce();
+        UNSCOPED_INFO("the off-screen draw binds the first resolve");
+        REQUIRE(rig.draw(2, false) == ResolveSurfaceTexture(first));
+        const auto second = resolveHeld(rig, kOther);
+        rig.fetch[1]      = 6 | 0x1F3B0000;
+        rig.clear(presentedTarget());
+        REQUIRE(rig.draw(3, true) == 0);
+        scanOut(*rig.assembler);
+        held.release = true;
+        closing.join();
+        following.join();
+        UNSCOPED_INFO("both swaps succeed: " + closed.detail + "; " + later.detail);
+        REQUIRE((closed.status == NativeFrameStatus::Provisional && later.status == NativeFrameStatus::Provisional && !rig.assembler->Failure()));
+        const auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("the swap submitted its resolves one by one");
+        REQUIRE((stats.reserved == 1 && stats.reservedSource == 1 && stats.reserveSwapSplits == 1 && stats.reserveCuts == 0 && stats.reserveGuards == 0));
+        std::vector<const NativeCompletionSpan*> resolves;
+        for (const auto& span : rig.completion.spans)
+            if (span.guestResolve)
+                resolves.push_back(&span);
+        UNSCOPED_INFO("the first resolve precedes the one replaying the draw, which declares it");
+        REQUIRE((resolves.size() == 2 && resolves[0]->resolveMark == first && resolves[1]->resolveMark == second && declares(*resolves[1]->frame, ResolveSurfaceTexture(first))));
+    }
+    std::cout << "An off-screen draw reserves a posted resolve's binding, and flushes and swaps order the resolves\n";
+}
+
+// Releases a held helper after a delay, so a lookup that waits for it ends
+// there, and one that wrongly waits fails its assertions instead of hanging.
+struct ReleaseAfter
+{
+    HeldHelper&       helper;
+    std::atomic<bool> stop{ false };
+    std::thread       timer;
+
+    explicit ReleaseAfter(HeldHelper& held, std::chrono::milliseconds delay = std::chrono::seconds(5))
+    : helper(held)
+    , timer([this, delay]
+            {
+                const auto end = std::chrono::steady_clock::now() + delay;
+                while (!stop && std::chrono::steady_clock::now() < end)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!stop)
+                    helper.release = true;
+            })
+    {
+    }
+
+    ~ReleaseAfter()
+    {
+        stop = true;
+        timer.join();
+    }
+};
+
+// Draws of the world scene's tiled pass that sample fullCopyFetch's resolve;
+// `self` names the rig, whose `bound` records each binding.
+std::function<void(NativeFrameAssemblerConfig&)> tiledReserving(AliasRig** self)
+{
+    return [self](NativeFrameAssemblerConfig& config)
+    {
+        config.castableGuestWords    = true;
+        config.surfaces              = std::make_shared<ResolveSurfaceRegistry>();
+        config.eagerFlushThread      = true;
+        config.reserveSurfaceBinding = true;
+        config.readTarget            = wordReader(unpredicated(tiledWords()));
+        config.build                 = [self](const NativeDrawSubmission& value, NativeDrawReplayRecipe& draw, std::string& detail)
+        {
+            if (!menuBuilder(value, draw, detail))
+                return false;
+            auto       miss    = NativeResolvedTextureMiss::Form;
+            const auto texture = (*self)->assembler->ResolvedTexture(fullCopyFetch(), value.operationMark, miss);
+            if (texture)
+            {
+                draw.textureMask = 1;
+                draw.textures[0] = BindNativeResolvedTexture(*texture);
+            }
+            (*self)->bound.push_back(texture ? texture->frameTextureId : 0);
+            return true;
+        };
+    };
+}
+
+bool holdsResolve(const NativeCompletionSpan& span, std::uint64_t mark)
+{
+    return span.resolveMark == mark || std::ranges::any_of(span.resolves, [&](const auto& resolve)
+                                                           {
+                                                               return resolve.mark == mark;
+                                                           });
+}
+
+// Every span whose draws sample `texture` follows the span that submitted
+// resolve `mark` and declares the texture; returns how many do.
+std::size_t requireSamplersAfter(const FakeCompletion& completion, std::uint64_t mark, std::uint64_t texture)
+{
+    std::size_t producer = 0;
+    while (producer < completion.spans.size() && !holdsResolve(completion.spans[producer], mark))
+        ++producer;
+    UNSCOPED_INFO("the resolve is submitted");
+    REQUIRE(producer < completion.spans.size());
+    std::size_t samplers = 0;
+    for (std::size_t index = 0; index < completion.spans.size(); ++index)
+    {
+        const auto& span = completion.spans[index];
+        if (!span.frame)
+            continue;
+        const auto sampled = sampledTextures(span);
+        if (std::ranges::find(sampled, texture) == sampled.end())
+            continue;
+        UNSCOPED_INFO(std::format("span {} samples the surface after span {} submitted it and declares it", index, producer));
+        REQUIRE((index > producer && declares(*span.frame, texture)));
+        ++samplers;
+    }
+    return samplers;
+}
+
+// A presented draw recorded while a tiled clear is open binds a posted
+// resolve's texture without waiting for the helper. The first tile resolve
+// takes the draw into the pass's content with its mark; a tiled scanout keeps
+// it presented work. Either way the resolve is submitted first.
+void surfaceReservedTiledSource()
+{
+    constexpr std::uint32_t kHeld = 0x1C3B0000;
+
+    struct Step
+    {
+        std::uint32_t tile, slot, control;
+    };
+
+    constexpr std::array<Step, 4> kPass{ { { 0, kGuestDepthSlot, 0x00100014 }, { 0, 0, 0x00100340 }, { 1, kGuestDepthSlot, 0x00100014 }, { 1, 0, 0x00100040 } } };
+    for (const bool texturePass : { true, false })
+    {
+        HeldHelper helper;
+        AliasRig*  self = nullptr;
+        AliasRig   rig(tiledReserving(&self));
+        self = &rig;
+        ReleaseOnExit releasing{ helper };
+        ReleaseAfter  deadman{ helper };
+        helper.attach(rig.completion);
+        REQUIRE(produceAt(rig, kHeld) == 2);
+        helper.awaitEntered();
+        REQUIRE(rig.produce() == 4);
+        std::string error;
+        UNSCOPED_INFO("the tiled clear opens: " + error);
+        REQUIRE(rig.assembler->Clear(tiledClear(), error));
+        std::optional<NativeDrawReason> verdict = NativeDrawReason::NoNativeRoute;
+        record(*rig.assembler, 1, kMenuUi[0], &verdict);
+        UNSCOPED_INFO("the draw is admitted");
+        REQUIRE(!verdict);
+        UNSCOPED_INFO("it bound the posted resolve while the helper held its submit, and submitted nothing");
+        REQUIRE((rig.bound == std::vector<std::uint64_t>{ ResolveSurfaceTexture(4) } && rig.completion.submits.load(std::memory_order_acquire) == 0));
+        auto stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("it reserved as presented work, with no lookup flush and no guard");
+        REQUIRE((stats.reserved == 1 && stats.reservedPresented == 1 && stats.reservedSource == 0 && stats.reserveGuards == 0 && stats.reserveRefusedTiledClear == 0 && stats.lookupFlushUnposted + stats.lookupFlushPosted == 0 &&
+                 stats.lookupFlushPresentedSingle + stats.lookupFlushPresentedAssembled + stats.lookupFlushOtherSingle + stats.lookupFlushOtherAssembled == 0));
+        std::uint64_t last = 0;
+        if (texturePass)
+            for (const auto& step : kPass)
+            {
+                bool       partial = false;
+                const auto target  = tiledSlot(step.tile, step.slot);
+                const auto copy    = textureCopy(step.tile, step.control);
+                last               = rig.assembler->Resolve(target, copy, rig.assembler->ScanoutCandidate(target, copy), partial, error);
+                UNSCOPED_INFO("a tile resolve of the pass: " + error);
+                REQUIRE(last != 0);
+            }
+        else
+            scanout(*rig.assembler);
+        helper.release = true;
+        if (texturePass)
+        {
+            const auto flushed = rig.assembler->FlushThrough(last);
+            UNSCOPED_INFO("the tile resolves are submitted: " + flushed.error);
+            REQUIRE((flushed.fence != 0 && !rig.assembler->Failure()));
+            UNSCOPED_INFO("the tile resolves share one segment that replays the draw after the bound resolve");
+            REQUIRE(requireSamplersAfter(rig.completion, 4, ResolveSurfaceTexture(4)) == 1);
+            stats = rig.assembler->ResolveGraphStats();
+            UNSCOPED_INFO("the batch was cut once before the first tile resolve");
+            REQUIRE((stats.reserveCuts == 1 && stats.reserveSwapSplits == 0));
+            UNSCOPED_INFO("a tiled clear after the pass starts the frame the swap shows: " + error);
+            REQUIRE(rig.assembler->Clear(tiledClear(), error));
+            record(*rig.assembler, 2, kMenuUi[1], &verdict);
+            REQUIRE(!verdict);
+            scanout(*rig.assembler);
+        }
+        const auto swapped = rig.assembler->Swap(makeSwap(1, texturePass ? 2 : 1));
+        UNSCOPED_INFO("the epoch presents: " + swapped.detail);
+        REQUIRE((swapped.status == NativeFrameStatus::Provisional && !rig.assembler->Failure()));
+        stats = rig.assembler->ResolveGraphStats();
+        UNSCOPED_INFO("nothing waited, and no guard flushed");
+        REQUIRE((stats.reservedPresented == 1 && stats.reserveGuards == 0 && stats.reserveRefusedTiledClear == 0 && stats.lookupFlushUnposted + stats.lookupFlushPosted == 0));
+        UNSCOPED_INFO((texturePass ? "the swap's frame binds the admitted resolve" : "the swap's frame holding the draw declares the resolve"));
+        REQUIRE(requireSamplersAfter(rig.completion, 4, ResolveSurfaceTexture(4)) == (texturePass ? 2U : 1U));
+    }
+    std::cout << "A presented draw reserves a posted resolve's binding while a tiled clear is open\n";
+}
+
+// A resolve recorded after the open tiled clear is still open when the first
+// tile resolve arrives, which refuses it, so a draw sampling it waits for it.
+void surfaceTiledClearKeepsWaiting()
+{
+    constexpr std::uint32_t kHeld = 0x1C3B0000;
+    HeldHelper              helper;
+    AliasRig*               self = nullptr;
+    AliasRig                rig(tiledReserving(&self));
+    self = &rig;
+    ReleaseOnExit releasing{ helper };
+    ReleaseAfter  releaser{ helper, std::chrono::milliseconds(200) };
+    helper.attach(rig.completion);
+    REQUIRE(produceAt(rig, kHeld) == 2);
+    helper.awaitEntered();
+    std::string error;
+    UNSCOPED_INFO("the tiled clear opens: " + error);
+    REQUIRE(rig.assembler->Clear(tiledClear(), error));
+    const auto resolve = rig.produce();
+    UNSCOPED_INFO("the resolve follows the clear");
+    REQUIRE(resolve == 5);
+    std::optional<NativeDrawReason> verdict = NativeDrawReason::NoNativeRoute;
+    record(*rig.assembler, 1, kMenuUi[0], &verdict);
+    UNSCOPED_INFO("the draw is admitted and bound the resolve");
+    REQUIRE((!verdict && rig.bound == std::vector<std::uint64_t>{ ResolveSurfaceTexture(resolve) }));
+    const auto stats = rig.assembler->ResolveGraphStats();
+    UNSCOPED_INFO("the lookup refused for the open clear and flushed the resolve");
+    REQUIRE((stats.reserved == 0 && stats.reserveRefusedTiledClear == 1 && stats.reserveRefusedNotPosted == 0 && stats.lookupFlushPosted == 1 && stats.lookupFlushPresentedSingle == 1 &&
+             stats.reservedPresented == 0 && stats.reserveGuards == 0));
+    UNSCOPED_INFO("the resolve was submitted before the lookup returned");
+    REQUIRE((awaitSubmits(rig.completion, 2) && !rig.assembler->Failure()));
+    std::size_t producer = 0;
+    while (producer < rig.completion.spans.size() && !holdsResolve(rig.completion.spans[producer], resolve))
+        ++producer;
+    REQUIRE(producer < rig.completion.spans.size());
+    std::cout << "A resolve recorded after an open tiled clear keeps the waiting lookup\n";
+}
+
+// A helper held inside each submit: submit n returns only once `allow` reaches n.
+struct GatedHelper
+{
+    std::atomic<unsigned> entered{ 0 }, allow{ 0 };
+
+    void attach(FakeCompletion& completion)
+    {
+        completion.onSubmit = [this]
+        {
+            const auto number = entered.fetch_add(1) + 1;
+            while (allow < number)
+                std::this_thread::yield();
+        };
+    }
+
+    void awaitEntered(unsigned count) const
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (entered < count && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        UNSCOPED_INFO("the helper entered the submit");
+        REQUIRE(entered.load() >= count);
+    }
+
+    void open() noexcept
+    {
+        allow = ~0U;
+    }
+};
+
+// Opens every gate when a test leaves early, so the assembler can join its helper.
+struct OpenOnExit
+{
+    GatedHelper& helper;
+
+    ~OpenOnExit()
+    {
+        helper.open();
+    }
+};
+
+// Opens every gate once `reached` holds, for a lookup that waits on the held helper; a failing
+// test opens them at the deadline instead of hanging. Leaving the scope first stops it unopened.
+struct OpenWhen
+{
+    std::atomic<bool> stop{ false };
+    std::thread       thread;
+
+    OpenWhen(GatedHelper& helper, std::function<bool()> reached)
+    : thread([this, &helper, reached = std::move(reached)]
+             {
+                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                 while (!reached() && !stop && std::chrono::steady_clock::now() < deadline)
+                     std::this_thread::yield();
+                 if (!stop)
+                     helper.open();
+             })
+    {
+    }
+
+    ~OpenWhen()
+    {
+        stop = true;
+        thread.join();
+    }
+};
+
+// A 1280x720 color destination its two tile resolves assemble.
+constexpr std::uint32_t kAssembledBase = 0x1D818000;
+
+std::array<std::uint32_t, 6> assembledFetch()
+{
+    return { 2U | (40U << 22) | (1U << 31), kAssembledBase | 6U, 1279 | (719U << 13), kAliasIdentity, 0, 1U << 9 };
+}
+
+GuestResolveCopy assembledCopy(std::uint32_t tile, std::uint32_t control)
+{
+    auto copy = textureCopy(tile, control);
+    if ((control & 7) != kGuestDepthSlot)
+        copy.destFetch = assembledFetch();
+    return copy;
+}
+
+// A presented draw samples a destination two tile resolves assemble while the helper holds the
+// submit that carries the first tile. With the option on it binds without a flush, and the flush
+// cuts before it until the second tile is admitted. Without the option, or with a tile not yet
+// posted, the lookup flushes as before.
+void surfaceReservedAssembled()
+{
+    constexpr std::uint32_t kHeld = 0x1C3B0000;
+
+    enum Variant
+    {
+        On,
+        Off,
+        Unposted,
+    };
+
+    for (const auto variant : { On, Off, Unposted })
+    {
+        GatedHelper helper;
+        AliasRig*   self     = nullptr;
+        const auto  surfaces = std::make_shared<ResolveSurfaceRegistry>();
+        AliasRig    rig([&](NativeFrameAssemblerConfig& config)
+                        {
+                         config.castableGuestWords       = true;
+                         config.surfaces                 = surfaces;
+                         config.eagerFlushThread         = true;
+                         config.reserveSurfaceBinding    = true;
+                         config.reserveAssembledSurfaces = variant != Off;
+                         config.readTarget               = wordReader(unpredicated(tiledWords()));
+                         config.build                    = [&self](const NativeDrawSubmission& value, NativeDrawReplayRecipe& draw, std::string& detail)
+                         {
+                             if (!menuBuilder(value, draw, detail))
+                                 return false;
+                             auto       miss    = NativeResolvedTextureMiss::Form;
+                             const auto texture = self->assembler->ResolvedTexture(self->fetch, value.operationMark, miss);
+                             if (texture)
+                             {
+                                 draw.textureMask = 1;
+                                 draw.textures[0] = BindNativeResolvedTexture(*texture);
+                             }
+                             self->bound.push_back(texture ? texture->frameTextureId : 0);
+                             return true;
+                         };
+                        });
+        self      = &rig;
+        rig.fetch = assembledFetch();
+        OpenOnExit opening{ helper };
+        helper.attach(rig.completion);
+        // Submit 1 holds a resolve of another destination.
+        REQUIRE(produceAt(rig, kHeld) == 2);
+        helper.awaitEntered(1);
+        std::string error;
+        UNSCOPED_INFO("the tiled clear opens: " + error);
+        REQUIRE(rig.assembler->Clear(tiledClear(), error));
+        std::optional<NativeDrawReason> verdict = NativeDrawReason::NoNativeRoute;
+        record(*rig.assembler, 1, kMenuUi[0], &verdict);
+        UNSCOPED_INFO("the pass draw is admitted");
+        REQUIRE(!verdict);
+        const auto tile = [&](std::uint32_t tileIndex, std::uint32_t slot, std::uint32_t control)
+        {
+            bool       partial = false;
+            const auto target  = tiledSlot(tileIndex, slot);
+            const auto copy    = assembledCopy(tileIndex, control);
+            const auto mark    = rig.assembler->Resolve(target, copy, rig.assembler->ScanoutCandidate(target, copy), partial, error);
+            UNSCOPED_INFO("a tile resolve of the pass: " + error);
+            REQUIRE(mark != 0);
+            return mark;
+        };
+        // Submit 2 takes tile 0's resolves and holds them, so the first tile of the assembled
+        // destination is submitted but not admitted, and the second is still open in the epoch.
+        tile(0, kGuestDepthSlot, 0x00100014);
+        const auto first = tile(0, 0, 0x00100340);
+        helper.allow     = 1;
+        helper.awaitEntered(2);
+        tile(1, kGuestDepthSlot, 0x00100014);
+        // The second color tile is not posted, so the assembled entry is only partly posted.
+        const auto savedTerminal = rig.completion.terminal;
+        if (variant == Unposted)
+        {
+            rig.completion.gateSegments = true;
+            rig.completion.terminal     = 1;
+        }
+        const auto last             = tile(1, 0, 0x00100040);
+        rig.completion.gateSegments = false;
+        rig.completion.terminal     = savedTerminal;
+        surfaces->CommitTiles();
+        UNSCOPED_INFO("a tiled clear after the pass starts the frame that samples the destination: " + error);
+        REQUIRE(rig.assembler->Clear(tiledClear(), error));
+        {
+            // Every variant: a lookup that falls back to a flush opens the gates, so the option-on
+            // variant fails its assertions on that regression instead of hanging.
+            OpenWhen releasing(helper, [&]
+                               {
+                                   const auto stats = rig.assembler->ResolveGraphStats();
+                                   return stats.reserveRefusedAssembled + stats.reserveRefusedNotPosted + stats.lookupFlushUnposted + stats.lookupFlushPosted != 0;
+                               });
+            record(*rig.assembler, 2, kMenuUi[1], &verdict);
+            UNSCOPED_INFO("the sampling draw is admitted");
+            REQUIRE(!verdict);
+        }
+        UNSCOPED_INFO("it bound the first tile's texture");
+        REQUIRE(rig.bound.back() == ResolveSurfaceTexture(first));
+        const auto stats = rig.assembler->ResolveGraphStats();
+        if (variant == On)
+        {
+            UNSCOPED_INFO("it reserved the assembled entry without a flush, while the helper held submit 2");
+            REQUIRE((stats.reserved == 1 && stats.reservedAssembled == 1 && stats.reservedAssembledRefused == 0 && stats.reserveRefusedAssembled == 0 && stats.reserveRefusedNotPosted == 0 &&
+                     stats.lookupFlushUnposted + stats.lookupFlushPosted == 0 && rig.completion.submits.load(std::memory_order_acquire) == 1));
+        }
+        else
+        {
+            UNSCOPED_INFO("it flushed in the lookup and reserved nothing");
+            REQUIRE((stats.reserved == 0 && stats.reservedAssembled == 0 && stats.lookupFlushUnposted + stats.lookupFlushPosted == 1));
+            UNSCOPED_INFO((variant == Off ? "the entry was refused as assembled" : "the second tile was not posted"));
+            REQUIRE((variant == Off ? stats.reserveRefusedAssembled == 1 && stats.reserveRefusedNotPosted == 0 && stats.lookupFlushPosted == 1 && stats.reservedAssembledRefused == 0
+                                    : stats.reserveRefusedNotPosted == 1 && stats.reservedAssembledRefused == 1 && stats.lookupFlushUnposted == 1));
+        }
+        // A posted resolve after the draw makes one flush take the draw with it.
+        const auto after = rig.produce();
+        helper.open();
+        const auto fence = rig.assembler->FlushThrough(after);
+        UNSCOPED_INFO("everything through the later resolve is submitted: " + fence.error);
+        REQUIRE((fence.fence != 0 && !rig.assembler->Failure()));
+        UNSCOPED_INFO("the draw's frame follows the span of the newest tile and declares the assembled texture");
+        REQUIRE(requireSamplersAfter(rig.completion, last, ResolveSurfaceTexture(first)) == 1);
+        if (variant == On)
+        {
+            UNSCOPED_INFO("the batch was cut before the draw");
+            REQUIRE(rig.assembler->ResolveGraphStats().reserveCuts >= 1);
+        }
+    }
+    std::cout << "A draw reserves an assembled resolve's binding when every tile is posted\n";
+}
+
 // A held readback that counts its encodes.
 struct FakeHeldImage final : IHeldGuestImage
 {
@@ -8515,13 +9653,18 @@ struct HoldRig
     std::shared_ptr<ResolveSurfaceRegistry> surfaces = std::make_shared<ResolveSurfaceRegistry>();
     std::vector<GuestResolveImage>          written;
     unsigned                                gates = 0;
-    AliasRig                                rig;
+    // The ledger's held-image debt, bound as the ledger binds it, and a gate write that fails.
+    std::shared_ptr<completion::GuestImageDebt> debt       = std::make_shared<completion::GuestImageDebt>();
+    bool                                        failWrites = false, throwWrites = false;
+    AliasRig                                    rig;
 
-    HoldRig()
-    : rig([this](NativeFrameAssemblerConfig& config)
+    explicit HoldRig(const std::function<void(NativeFrameAssemblerConfig&)>& adjust = {})
+    : rig([this, &adjust](NativeFrameAssemblerConfig& config)
           {
               config.castableGuestWords = true;
               config.surfaces           = surfaces;
+              if (adjust)
+                  adjust(config);
           })
     {
         rig.assembler->SetGuestImageWrites([this](const std::function<void(const completion::GuestImageWriter&)>& body)
@@ -8529,11 +9672,23 @@ struct HoldRig
                                                ++gates;
                                                body([this](const GuestResolveImage& image)
                                                     {
+                                                        if (throwWrites)
+                                                            throw std::runtime_error("fixture_sink_threw");
                                                         written.push_back(image);
-                                                        return true;
+                                                        return !failWrites;
                                                     });
                                                return true;
                                            });
+        rig.assembler->BindGuestImageDebt(debt);
+    }
+
+    // TakeGuestImage as the ledger brackets it with the debt.
+    completion::GuestImageTake take(std::uint64_t mark)
+    {
+        debt->Begin(mark);
+        auto result = rig.assembler->TakeGuestImage(mark);
+        debt->End(mark, result.held);
+        return result;
     }
 
     // An admitted surface resolve whose readback the source will hand over held.
@@ -8633,6 +9788,72 @@ std::uint64_t partialResolve(HoldRig& rig)
     copy.rectHeight = 512;
     rig.rig.clear(offscreen(0x300));
     return rig.rig.resolve(offscreen(0x300), copy);
+}
+
+// A full-size resolve into `destBase`, handed over held; the fixture's own held() always resolves to
+// the same destination, so a second one would supersede the first.
+std::pair<std::uint64_t, std::shared_ptr<FakeHeldImage>> heldAt(HoldRig& rig, std::uint32_t destBase, std::uint8_t value)
+{
+    auto copy      = fullCopy(offscreen(0x300));
+    copy.destFetch = fullCopyFetch();
+    copy.destBase  = destBase;
+    rig.rig.clear(offscreen(0x300));
+    const auto mark                = rig.rig.resolve(offscreen(0x300), copy);
+    auto       image               = std::make_shared<FakeHeldImage>(value, 4096);
+    rig.rig.completion.holds[mark] = image;
+    return { mark, image };
+}
+
+// The close drops held images: nothing lands, each settles from the ledger's debt and the surface
+// registry, and a repeat finds none.
+void surfaceHeldImageRelease()
+{
+    {
+        HoldRig rig;
+        const auto [first, firstImage]   = heldAt(rig, 0x1E3B0000, 0x21);
+        const auto [second, secondImage] = heldAt(rig, 0x1E900000, 0x22);
+        REQUIRE((rig.take(first).held && rig.take(second).held));
+        UNSCOPED_INFO("both images are held, on distinct destinations, and counted in the debt");
+        REQUIRE((rig.debt->Held() == 2 && rig.surfaces->TakeCounts().heldBytes == 8192));
+        const auto result = rig.rig.assembler->ReleaseHeldImages();
+        UNSCOPED_INFO("the release drops both holds");
+        REQUIRE((result.ok && result.released == 2 && result.failedWrites == 0));
+        UNSCOPED_INFO("nothing was encoded or written, and the debt is settled");
+        REQUIRE((firstImage->encodes == 0 && secondImage->encodes == 0 && rig.written.empty() && rig.debt->Held() == 0 && rig.debt->Tracked() == 0));
+        UNSCOPED_INFO("the held bytes gauge falls to zero");
+        REQUIRE(rig.surfaces->TakeCounts().heldBytes == 0);
+        const auto again = rig.rig.assembler->ReleaseHeldImages();
+        UNSCOPED_INFO("a second release finds nothing and still succeeds");
+        REQUIRE((again.ok && again.released == 0));
+    }
+    {
+        // An image left owed by a partial resolve leaves the registry's owed collection too.
+        HoldRig rig;
+        const auto [mark, image] = rig.held(0x23);
+        REQUIRE(rig.take(mark).held);
+        partialResolve(rig);
+        UNSCOPED_INFO("the partial resolve leaves the older image owed");
+        REQUIRE(rig.surfaces->TakeCounts().owed == 1);
+        const auto result = rig.rig.assembler->ReleaseHeldImages();
+        UNSCOPED_INFO("the release settles the debt and clears the owed mark");
+        REQUIRE((result.ok && result.released == 1 && rig.debt->Held() == 0 && image->encodes == 0 && rig.written.empty()));
+        REQUIRE((rig.surfaces->TakeCounts().owed == 0));
+    }
+    {
+        // A held image that failed to write for a read is remembered by the release.
+        HoldRig rig;
+        rig.failWrites           = true;
+        const auto [mark, image] = rig.held(0x24);
+        REQUIRE(rig.take(mark).held);
+        std::string error;
+        (void)rig.read(error);
+        UNSCOPED_INFO("the read tried to write the image and failed");
+        REQUIRE((rig.written.size() == 1 && rig.debt->Held() == 0));
+        const auto result = rig.rig.assembler->ReleaseHeldImages();
+        UNSCOPED_INFO("the release still reports the failed write");
+        REQUIRE((result.ok && result.released == 0 && result.failedWrites == 1));
+    }
+    std::cout << "The close drops held surface images and settles their debt" << "\n";
 }
 
 // Full cover drops owed held images; partial cover waits for read/lock.
@@ -8845,7 +10066,11 @@ void surfaceHeldImageBefore()
 {
     for (const bool fails : { false, true })
     {
-        HoldRig rig;
+        // One held image is the limit, so the newer take is written when taken.
+        HoldRig rig([](NativeFrameAssemblerConfig& config)
+                    {
+                        config.heldImageLimit = 1;
+                    });
         const auto [mark, image] = rig.held(0x88);
         UNSCOPED_INFO("the take holds the image");
         REQUIRE(rig.rig.assembler->TakeGuestImage(mark).held);
@@ -8854,7 +10079,7 @@ void surfaceHeldImageBefore()
         const auto next = partialResolve(rig);
         UNSCOPED_INFO("the partial resolve wrote nothing");
         REQUIRE((rig.written.empty() && image->encodes == 0));
-        rig.rig.completion.holds[next] = std::make_shared<FakeHeldImage>(0x99, NativeFrameAssembler::kHeldBytes + 1);
+        rig.rig.completion.holds[next] = std::make_shared<FakeHeldImage>(0x99, 4096);
         const auto take                = rig.rig.assembler->TakeGuestImage(next);
         UNSCOPED_INFO("the newer image is taken: " + take.error);
         REQUIRE((take.image && take.image->bytes == std::vector<std::uint8_t>(16, 0x99) && take.error.empty()));
@@ -8886,18 +10111,3279 @@ void surfaceHeldImageBefore()
     std::cout << "A written image hands over the older held images under it\n";
 }
 
-// Beyond the held bytes bound the take encodes the image for the ledger.
+// The ledger's image debt counts the images held and not yet settled.
+void surfaceHeldImageDebt()
+{
+    {
+        // Held, then written by a read through the gate.
+        HoldRig rig;
+        const auto [mark, image] = rig.held(0x21);
+        UNSCOPED_INFO("the take holds the image");
+        REQUIRE(rig.take(mark).held);
+        UNSCOPED_INFO("a hold is counted once");
+        REQUIRE(rig.debt->Held() == 1);
+        const auto next                = partialResolve(rig);
+        rig.rig.completion.holds[next] = std::make_shared<FakeHeldImage>(0x22, 4096);
+        REQUIRE(rig.take(next).held);
+        UNSCOPED_INFO("a second held image is counted too");
+        REQUIRE(rig.debt->Held() == 2);
+        rig.rig.assembler->GuestImageSkipped(mark);
+        rig.rig.assembler->GuestImageSkipped(mark);
+        UNSCOPED_INFO("an image ended twice retires once and nothing else");
+        REQUIRE(rig.debt->Held() == 1);
+        std::string error;
+        REQUIRE(rig.read(error));
+        UNSCOPED_INFO("the gate write settles the other: " + error);
+        REQUIRE((!rig.written.empty() && rig.debt->Held() == 0));
+    }
+    {
+        // Held, then dropped by a covering resolve.
+        HoldRig rig;
+        const auto [mark, image] = rig.held(0x23);
+        REQUIRE(rig.take(mark).held);
+        UNSCOPED_INFO("the held image is counted");
+        REQUIRE(rig.debt->Held() == 1);
+        rig.rig.produce();
+        UNSCOPED_INFO("the covering resolve drops it and the debt with it");
+        REQUIRE((rig.written.empty() && rig.debt->Held() == 0));
+    }
+    {
+        // Dropped, then reported held: the take ends it unencoded but answers held.
+        HoldRig rig;
+        const auto [first, image]        = rig.held(0x12);
+        const auto [second, next]        = rig.held(0x13);
+        rig.rig.completion.peeks[second] = completion::GuestImageTake{ next->image, {}, false };
+        std::string               error;
+        std::vector<std::uint8_t> bytes;
+        REQUIRE(rig.rig.assembler->ReadResolved(0x1E3B0000, 16, []
+                                                {
+                                                    return std::vector<std::uint8_t>(16, 0xEE);
+                                                },
+                                                bytes,
+                                                error));
+        const auto take = rig.take(first);
+        UNSCOPED_INFO("the superseded image answers held though nothing is kept");
+        REQUIRE((take.held && image->encodes == 0));
+        UNSCOPED_INFO("it is not counted");
+        REQUIRE(rig.debt->Held() == 0);
+        REQUIRE(rig.take(second).held);
+        UNSCOPED_INFO("the next version is");
+        REQUIRE(rig.debt->Held() == 1);
+        REQUIRE(rig.read(error));
+        UNSCOPED_INFO("and its write settles it");
+        REQUIRE((rig.written.size() == 1 && rig.debt->Held() == 0));
+    }
+    {
+        // A take's older held image stays owed until the ledger reports its write.
+        HoldRig rig([](NativeFrameAssemblerConfig& config)
+                    {
+                        config.heldImageLimit = 1;
+                    });
+        const auto [mark, image] = rig.held(0x88);
+        REQUIRE(rig.take(mark).held);
+        const auto next                = partialResolve(rig);
+        rig.rig.completion.holds[next] = std::make_shared<FakeHeldImage>(0x99, 4096);
+        const auto take                = rig.take(next);
+        UNSCOPED_INFO("the older image comes first and the take's own image is not held");
+        REQUIRE((take.before.size() == 1 && take.before[0].first == mark && !take.held));
+        UNSCOPED_INFO("handed to the ledger but not yet written, the older image is still owed");
+        REQUIRE(rig.debt->Held() == 1);
+        rig.rig.assembler->GuestImageWritten(mark);
+        UNSCOPED_INFO("the ordered write settles it");
+        REQUIRE(rig.debt->Held() == 0);
+        rig.rig.assembler->GuestImageWritten(next);
+        REQUIRE(rig.debt->Held() == 0);
+    }
+    for (const bool encode : { false, true })
+    {
+        // A failed write, or an image that cannot encode, settles as failed.
+        HoldRig rig;
+        const auto [mark, image] = rig.held(0x31);
+        REQUIRE(rig.take(mark).held);
+        REQUIRE(rig.debt->Held() == 1);
+        image->fails   = encode;
+        rig.failWrites = !encode;
+        std::string error;
+        rig.read(error);
+        const auto failure = rig.rig.assembler->Failure();
+        UNSCOPED_INFO("the failure is the session's");
+        REQUIRE((failure && failure->starts_with(std::format("held_image_unwritten: op mark {}", mark))));
+        UNSCOPED_INFO(std::string(encode ? "an encode failure" : "a write failure") + " leaves no debt");
+        REQUIRE(rig.debt->Held() == 0);
+    }
+    {
+        // Many frames: each new resolve drops the previous image, a read writes the other.
+        HoldRig rig;
+        for (unsigned frame = 0; frame < 120; ++frame)
+        {
+            const auto [mark, image] = rig.held(std::uint8_t(frame));
+            REQUIRE(rig.take(mark).held);
+            UNSCOPED_INFO("at most the newest image is owed");
+            REQUIRE(rig.debt->Held() == 1);
+            if (frame % 2)
+            {
+                std::string error;
+                REQUIRE(rig.read(error));
+                REQUIRE(rig.debt->Held() == 0);
+            }
+        }
+        std::string error;
+        REQUIRE(rig.read(error));
+        UNSCOPED_INFO("a steady state of settled images leaves no debt, bytes or failure");
+        REQUIRE((rig.debt->Held() == 0 && rig.surfaces->TakeCounts().heldBytes == 0 && !rig.rig.assembler->Failure()));
+    }
+    {
+        // One ledger binds per assembler: a live binding is kept and a second is refused.
+        HoldRig    rig;
+        const auto second        = std::make_shared<completion::GuestImageDebt>();
+        const auto [mark, image] = rig.held(0x41);
+        rig.rig.assembler->BindGuestImageDebt(second);
+        REQUIRE(rig.take(mark).held);
+        second->Begin(mark);
+        second->End(mark, true);
+        UNSCOPED_INFO("the first ledger keeps its binding");
+        REQUIRE((rig.debt->Held() == 1 && second->Held() == 1));
+        std::string error;
+        REQUIRE(rig.read(error));
+        UNSCOPED_INFO("settling clears the bound debt and not the refused one");
+        REQUIRE((rig.debt->Held() == 0 && second->Held() == 1));
+    }
+    {
+        // A sink that throws during a gated write settles that image; the read reports the failure as it did.
+        HoldRig rig;
+        const auto [mark, image] = rig.held(0x43);
+        REQUIRE(rig.take(mark).held);
+        REQUIRE(rig.debt->Held() == 1);
+        rig.throwWrites = true;
+        std::string error;
+        try
+        {
+            rig.read(error);
+        }
+        catch (const std::runtime_error&)
+        {
+        }
+        UNSCOPED_INFO("the image whose write threw is no longer owed");
+        REQUIRE((rig.debt->Held() == 0 && rig.debt->Tracked() == 0));
+    }
+    {
+        // Older images claimed for a take whose first ordered write failed: a later covering
+        // resolve drops the unattempted full-size one, which settles its mark.
+        HoldRig rig([](NativeFrameAssemblerConfig& config)
+                    {
+                        config.heldImageLimit = 2;
+                    });
+        const auto [first, image] = rig.held(0x51);
+        REQUIRE(rig.take(first).held);
+        const auto second                = partialResolve(rig);
+        rig.rig.completion.holds[second] = std::make_shared<FakeHeldImage>(0x52, 4096);
+        REQUIRE(rig.take(second).held);
+        // A smaller rectangle overlaps both older images without covering the second.
+        auto copy       = fullCopy(offscreen(0x300));
+        copy.destFetch  = fullCopyFetch();
+        copy.rectWidth  = 256;
+        copy.rectHeight = 256;
+        rig.rig.clear(offscreen(0x300));
+        const auto third                = rig.rig.resolve(offscreen(0x300), copy);
+        rig.rig.completion.holds[third] = std::make_shared<FakeHeldImage>(0x53, 4096);
+        const auto take                 = rig.take(third);
+        UNSCOPED_INFO("both older images are handed over; the ledger's write of the first fails, so none is reported");
+        REQUIRE((take.before.size() == 2 && rig.debt->Held() == 2));
+        rig.rig.produce();
+        UNSCOPED_INFO("the covering resolve drops the full-size image; the partial one stays owed");
+        REQUIRE(rig.debt->Held() == 1);
+        rig.rig.assembler->GuestImageWritten(second);
+        UNSCOPED_INFO("its own ordered write then settles the rest");
+        REQUIRE((rig.debt->Held() == 0 && rig.debt->Tracked() == 0));
+    }
+    {
+        // A close never sees a dropped held image still counted: an observer watches the
+        // debt while each new resolve drops the previous held image.
+        std::atomic<unsigned> torn    = 0;
+        bool                  settled = true;
+        for (unsigned round = 0; round < 60; ++round)
+        {
+            HoldRig           rig;
+            std::atomic<bool> armed = false, stop = false, parked = true;
+            std::thread       observer([&]
+                                       {
+                                     while (!stop)
+                                     {
+                                         // Unparked before the armed check, so the main thread never
+                                         // sees a parked observer that is about to sample.
+                                         parked = false;
+                                         if (!armed)
+                                         {
+                                             parked = true;
+                                             std::this_thread::yield();
+                                             continue;
+                                         }
+                                         const auto bytes = rig.surfaces->TakeCounts().heldBytes;
+                                         if (!bytes && rig.debt->Held() == 1)
+                                             ++torn;
+                                     }
+                                       });
+            auto              first = rig.held(0x61);
+            const bool        held  = rig.take(first.first).held;
+            settled                 = settled && held;
+            for (unsigned i = 0; i < 60; ++i)
+            {
+                armed     = true;
+                auto next = rig.held(0x61);
+                armed     = false;
+                // The observer's last sample is over before the next image is taken.
+                while (!parked)
+                    std::this_thread::yield();
+                settled = settled && rig.debt->Held() == 0 && rig.take(next.first).held;
+            }
+            stop = true;
+            observer.join();
+        }
+        UNSCOPED_INFO(std::format("every drop settled its image, and no moment had it released but still counted: settled {} torn {}", settled, torn.load()));
+        REQUIRE((settled && torn == 0));
+    }
+    std::cout << "The held-image debt follows each image to its write, drop or failure\n";
+}
+
+// Beyond the held image count the take encodes the image for the ledger; the bytes an image counts
+// limit nothing, so a 256 MiB image is held.
 void surfaceHeldImageBound()
 {
-    HoldRig rig;
-    const auto [mark, image] = rig.held(0x66, NativeFrameAssembler::kHeldBytes + 1);
-    const auto take          = rig.rig.assembler->TakeGuestImage(mark);
-    UNSCOPED_INFO("an image past the bound is encoded for the ledger: " + take.error);
-    REQUIRE((!take.held && take.image && image->encodes == 1 && rig.written.empty()));
-    const auto counts = rig.surfaces->TakeCounts();
-    UNSCOPED_INFO("and counts as a flush");
-    REQUIRE((counts.flushes == 1 && counts.heldBytes == 0));
-    std::cout << "A held image past the bound is written when taken\n";
+    {
+        HoldRig rig([](NativeFrameAssemblerConfig& config)
+                    {
+                        config.heldImageLimit = 0;
+                    });
+        const auto [mark, image] = rig.held(0x66);
+        const auto take          = rig.rig.assembler->TakeGuestImage(mark);
+        UNSCOPED_INFO("an image past the count is encoded for the ledger: " + take.error);
+        REQUIRE((!take.held && take.image && image->encodes == 1 && rig.written.empty()));
+        const auto counts = rig.surfaces->TakeCounts();
+        UNSCOPED_INFO("and counts as a flush");
+        REQUIRE((counts.flushes == 1 && counts.heldBytes == 0));
+    }
+    {
+        HoldRig rig;
+        const auto [mark, image] = rig.held(0x67, std::uint64_t(256) << 20);
+        const auto take          = rig.rig.assembler->TakeGuestImage(mark);
+        UNSCOPED_INFO("an image counting 256 MiB, past the former bound, is held: " + take.error);
+        REQUIRE((take.held && image->encodes == 0 && rig.written.empty()));
+        const auto counts = rig.surfaces->TakeCounts();
+        UNSCOPED_INFO("its bytes are counted and it is not written");
+        REQUIRE((counts.flushes == 0 && counts.heldBytes == (std::uint64_t(256) << 20)));
+    }
+    std::cout << "A held image past the count is written when taken, and bytes limit nothing\n";
+}
+
+// Where held images were destroyed, shared with the images.
+struct BuriedFate
+{
+    std::mutex                   mutex;
+    std::condition_variable      wake;
+    std::vector<std::thread::id> where;
+    // Run in each destructor, before it counts itself.
+    std::function<void()> probe;
+    // The stalled image's destructor holds here until the gate opens.
+    std::promise<void> gate;
+    std::once_flag     opened;
+    bool               entered = false;
+
+    void open()
+    {
+        std::call_once(opened, [&]
+                       {
+                           gate.set_value();
+                       });
+    }
+
+    std::size_t destroyed()
+    {
+        std::lock_guard lock(mutex);
+        return where.size();
+    }
+
+    bool await(std::size_t count)
+    {
+        std::unique_lock lock(mutex);
+        return wake.wait_for(lock, std::chrono::seconds(10), [&]
+                             {
+                                 return where.size() >= count;
+                             });
+    }
+
+    bool awaitEntered()
+    {
+        std::unique_lock lock(mutex);
+        return wake.wait_for(lock, std::chrono::seconds(10), [&]
+                             {
+                                 return entered;
+                             });
+    }
+
+    std::size_t destroyedOn(std::thread::id thread)
+    {
+        std::lock_guard lock(mutex);
+        return static_cast<std::size_t>(std::ranges::count(where, thread));
+    }
+};
+
+// Opens the gate however the scope ends, so a failed check cannot leave the helper stalled.
+struct GateGuard
+{
+    BuriedFate& fate;
+
+    ~GateGuard()
+    {
+        fate.open();
+    }
+};
+
+// A held image that records the thread its last reference died on.
+struct BuriedImage final : IHeldGuestImage
+{
+    std::shared_ptr<BuriedFate> fate;
+    std::uint64_t               bytes  = 0;
+    bool                        stalls = false;
+
+    BuriedImage(std::shared_ptr<BuriedFate> fate, std::uint64_t bytes, bool stalls = false)
+    : fate(std::move(fate))
+    , bytes(bytes)
+    , stalls(stalls)
+    {
+    }
+
+    ~BuriedImage() override
+    {
+        if (fate->probe)
+            fate->probe();
+        if (stalls)
+        {
+            {
+                std::lock_guard lock(fate->mutex);
+                fate->entered = true;
+            }
+            fate->wake.notify_all();
+            fate->gate.get_future().wait();
+        }
+        {
+            std::lock_guard lock(fate->mutex);
+            fate->where.push_back(std::this_thread::get_id());
+        }
+        fate->wake.notify_all();
+    }
+
+    completion::GuestImageTake Encode() const override
+    {
+        return {};
+    }
+
+    std::uint64_t Bytes() const noexcept override
+    {
+        return bytes;
+    }
+};
+
+// Takes a new held image and returns; the produce that makes it drops the previous one.
+void holdBuried(HoldRig& rig, const std::shared_ptr<BuriedFate>& fate, std::uint64_t bytes = 4096, bool stalls = false)
+{
+    const auto mark                = rig.rig.produce();
+    rig.rig.completion.holds[mark] = std::make_shared<BuriedImage>(fate, bytes, stalls);
+    UNSCOPED_INFO("the take holds the image");
+    REQUIRE(rig.rig.assembler->TakeGuestImage(mark).held);
+}
+
+// A dropped held image is destroyed after the assembler's lock is released, on
+// the eager flush helper when there is one, within bounds, and not past shutdown.
+void surfaceHeldImageBuried()
+{
+    const auto self   = std::this_thread::get_id();
+    const auto helper = [](NativeFrameAssemblerConfig& config)
+    {
+        config.eagerFlushThread = true;
+    };
+    for (const bool threaded : { false, true })
+    {
+        HoldRig rig(threaded ? std::function<void(NativeFrameAssemblerConfig&)>(helper) : std::function<void(NativeFrameAssemblerConfig&)>());
+        auto    fate = std::make_shared<BuriedFate>();
+        // A destructor that needs the assembler's lock would deadlock were it run under it.
+        fate->probe = [&]
+        {
+            static_cast<void>(rig.rig.assembler->Failure());
+        };
+        holdBuried(rig, fate);
+        UNSCOPED_INFO("a held image is not destroyed while it is held");
+        REQUIRE(fate->destroyed() == 0);
+        holdBuried(rig, fate);
+        UNSCOPED_INFO("the covering resolve dropped the first image");
+        REQUIRE(fate->await(1));
+        const auto counts = rig.surfaces->TakeCounts();
+        UNSCOPED_INFO("the drop counted and released the bytes at once, leaving the second held");
+        REQUIRE((counts.heldBytes == 4096 && counts.flushes == 0 && counts.owedDropped == 0 && rig.written.empty()));
+        UNSCOPED_INFO(std::string(threaded ? "the helper destroyed it" : "without a helper the settling thread destroyed it"));
+        REQUIRE((threaded ? fate->destroyedOn(self) == 0 : fate->destroyedOn(self) == 1));
+        UNSCOPED_INFO("no failure");
+        REQUIRE(!rig.rig.assembler->Failure());
+        fate->probe = nullptr;
+        rig.rig.assembler.reset();
+        UNSCOPED_INFO("the assembler's end destroyed the held image it kept");
+        REQUIRE(fate->destroyed() == 2);
+    }
+    {
+        // A stalled helper: the image it is destroying counts toward the bound, so drops
+        // past what is left die on the settling thread.
+        auto      fate = std::make_shared<BuriedFate>();
+        HoldRig   rig([&](NativeFrameAssemblerConfig& config)
+                      {
+                        config.eagerFlushThread = true;
+                        config.helperStopping   = [fate]
+                        {
+                            fate->open();
+                        };
+                      });
+        GateGuard guard{ *fate };
+        holdBuried(rig, fate, 4096, true);
+        holdBuried(rig, fate);
+        UNSCOPED_INFO("the helper took the first drop and stalled in it");
+        REQUIRE(fate->awaitEntered());
+        constexpr std::size_t extra = 3;
+        for (std::size_t i = 0; i < NativeFrameAssembler::kDroppedImages + extra; ++i)
+            holdBuried(rig, fate);
+        UNSCOPED_INFO("the queue holds the bound less the image in destruction; the rest died here");
+        REQUIRE((fate->destroyedOn(self) == extra + 1 && fate->destroyed() == extra + 1));
+        UNSCOPED_INFO("held bytes still follow the live images");
+        REQUIRE(rig.surfaces->TakeCounts().heldBytes == 4096);
+        // Shutdown with the helper stalled: the gate opens from the destructor's own hook,
+        // after the stop is set, so the helper ends without draining and the destructor
+        // destroys the queued drops and the held image, here.
+        rig.rig.assembler.reset();
+        const auto images = 2 + NativeFrameAssembler::kDroppedImages + extra;
+        UNSCOPED_INFO("every image, dropped or held, is destroyed by the time the assembler is gone");
+        REQUIRE(fate->destroyed() == images);
+        UNSCOPED_INFO("all but the one the helper was destroying died on the destructing thread");
+        REQUIRE(fate->destroyedOn(self) == images - 1);
+    }
+    {
+        // Bytes limit nothing: an image counting 64 MiB, past the former bound, is destroyed by the helper.
+        HoldRig rig(helper);
+        auto    fate = std::make_shared<BuriedFate>();
+        holdBuried(rig, fate, std::uint64_t(64) << 20);
+        holdBuried(rig, fate);
+        UNSCOPED_INFO("an oversized drop is destroyed by the helper");
+        REQUIRE(fate->await(1));
+        REQUIRE(fate->destroyedOn(self) == 0);
+    }
+    {
+        // A ledger report over a mark still held releases it outside the lock too.
+        HoldRig rig(helper);
+        auto    fate = std::make_shared<BuriedFate>();
+        fate->probe  = [&]
+        {
+            static_cast<void>(rig.rig.assembler->Failure());
+        };
+        holdBuried(rig, fate);
+        rig.rig.assembler->GuestImageWritten(2);
+        UNSCOPED_INFO("the held image was released by the report and destroyed off the lock");
+        REQUIRE(fate->await(1));
+        fate->probe = nullptr;
+    }
+    std::cout << "A dropped held image is destroyed outside the lock, on the helper within its bounds\n";
+}
+
+// A scene whose draws the dispatcher may split: the templates and the guest words stand where
+// the scene family's cache and the device shadow do, and any read from a thread but the
+// guest's is counted.
+constexpr std::uint32_t kHitCaller = 0x82303E44, kMissCaller = 0x82303E48, kOtherCaller = 0x82303E4C;
+// A UI draw's caller, and the eighth argument of its one call shape whatever its tag.
+constexpr std::uint32_t kUiCaller = 0x82303E50, kUiShape = 0x40;
+// The guest vertices the UI family reads, UI call shapes whose draw does not fit the frame's target, tests depth,
+// or both misfits and tests stencil, and a depth surface object whose words the guest has not committed.
+constexpr std::uint32_t kUiVertices = 0x10000, kUiMisfitShape = 0x41, kUiDepthShape = 0x42, kUiStencilMisfitShape = 0x43, kUiBenchShape = 0x100;
+constexpr std::uint32_t kUncommittedDepth = 0x00500000;
+
+// The progress sink a rig's completion ledger writes to: guest memory is never touched.
+struct NullProgressSink final : completion::IGuestProgressSink
+{
+    bool WritePhysical(std::uint32_t, std::uint32_t) override
+    {
+        return true;
+    }
+
+    std::optional<std::uint32_t> ReadPhysical(std::uint32_t) override
+    {
+        return 0;
+    }
+
+    completion::InterruptResult RaiseCallbackInterrupt(std::uint32_t) override
+    {
+        return completion::InterruptResult::Raised;
+    }
+};
+
+// One draw's settle in the rig's completion ledger, as the app's record step passes it.
+struct LedgerRecord
+{
+    std::uint64_t                   mark   = 0;
+    NativeDrawHook                  hook   = NativeDrawHook::IndexedBuffer;
+    std::uint32_t                   caller = 0;
+    std::optional<NativeDrawReason> verdict;
+    std::string                     refusal;
+    bool                            detached = false;
+
+    bool operator==(const LedgerRecord&) const = default;
+};
+
+// Whether the rig's guest word reader names the first constant group as pending, as a chain needs.
+std::atomic<bool> splitChainRead{ false };
+
+struct SplitRig
+{
+    FakeCompletion                                   completion;
+    std::mutex                                       mutex;
+    std::map<std::uint32_t, std::uint32_t>           words = unpredicated(tiledWords());
+    std::map<std::uint8_t, std::shared_ptr<HitPlan>> plans;
+    std::vector<std::uint8_t>                        shadow = std::vector<std::uint8_t>(0x3500), memory = std::vector<std::uint8_t>(0x8000);
+    std::atomic<unsigned>                            otherThreadReads{ 0 }, concluded{ 0 }, concludedAtMiss{ 99 }, concludedOffThread{ 0 };
+    std::thread::id                                  guest = std::this_thread::get_id();
+    std::vector<std::uint64_t>                       marks;
+    std::vector<std::string>                         refusals, inlineRefusals;
+    std::vector<std::optional<NativeDrawReason>>     verdicts;
+    // Runs on the thread that finishes a hit, before it does.
+    std::function<void(NativeDrawHit&)> beforeHit;
+    // Runs inside a scene hit's build on the guest thread, as its texture queries do.
+    std::function<void()>                 inBuild;
+    std::unique_ptr<NativeFrameAssembler> assembler;
+    std::unique_ptr<NativeDrawDispatcher> dispatcher;
+    bool                                  installed = false;
+    // The UI table enableUi makes over the shadow, and the composition whose one family builds kUiCaller's draws.
+    std::shared_ptr<UiDrawFastTable> uiTable;
+    NativeFrameDrawBuilder           uiBuild;
+    // Whether the UI family's recipes carry a sample count the admission refuses.
+    bool uiRefused = false;
+    // The guest vertices the UI family reads through the table, at kUiVertices.
+    std::vector<std::uint8_t> uiVertices = std::vector<std::uint8_t>(96, 0x31);
+    // With enableLedger: the app's completion ledger and record step. Every settle in order, and the rejection
+    // diagnostics, described as the app does: with guest reads only when the record step may read.
+    NullProgressSink                              ledgerSink;
+    std::unique_ptr<completion::CompletionLedger> ledger;
+    std::vector<LedgerRecord>                     ledgerLog;
+    std::vector<std::string>                      rejections;
+    // Whether served() offers a hit to the scene lane's draft first, and how many it took or declined.
+    bool     laneHits   = false;
+    unsigned laneServed = 0, laneDeclined = 0;
+    // Whether the next lane hit's tail reads throw, and what its finish and the thread's hit slot answered.
+    bool laneTailThrows = false, laneTailFinished = true, laneTailPending = false;
+    // The lane's table effects could not keep the hit: its draft is rejected instead of finished.
+    bool laneRejects      = false;
+    bool throwTargetReads = false;
+    // Whether reads of kUncommittedDepth's words throw, as a page the guest has not committed does.
+    bool uncommittedDepth = false;
+
+    explicit SplitRig(bool split, bool surfaces = true, const std::function<void(NativeFrameAssemblerConfig&)>& adjust = {}, bool chain = false, bool lane = false, const std::function<void(NativeDrawDispatchConfig&)>& adjustDispatch = {})
+    : laneHits(lane)
+    {
+        for (const auto offset : kHitGuestWordOffsets)
+            words.try_emplace(kGraphics + offset, 0);
+        syncShadow();
+        NativeFrameAssemblerConfig config;
+        config.mode       = NativeDrawMode::Skip;
+        config.completion = &completion;
+        config.splitHits  = split;
+        if (surfaces)
+            config.surfaces = std::make_shared<ResolveSurfaceRegistry>();
+        config.build = [this](const NativeDrawSubmission& value, NativeDrawReplayRecipe& draw, std::string& detail)
+        {
+            return build(value, draw, detail);
+        };
+        if (adjust)
+            adjust(config);
+        config.readTarget = [this](std::uint32_t address, std::uint32_t& out)
+        {
+            if (std::this_thread::get_id() != guest)
+                ++otherThreadReads;
+            else if (throwTargetReads)
+                throw std::runtime_error("target read failed");
+            if (uncommittedDepth && address >= kUncommittedDepth && address < kUncommittedDepth + 0x30)
+                throw std::runtime_error("guest_memory_uncommitted");
+            std::lock_guard lock(mutex);
+            const auto      found = words.find(address);
+            if (found == words.end())
+                return false;
+            out = found->second;
+            return true;
+        };
+        assembler = std::make_unique<NativeFrameAssembler>(std::move(config));
+        NativeDrawDispatchConfig attached;
+        // With a chain, the guest's pending vertex mask names the first constant group, which holds the tag.
+        splitChainRead = chain;
+        attached.read  = [](const std::uint8_t*, std::uint32_t address, std::uint32_t& value)
+        {
+            value = splitChainRead && address == kGraphics ? 0x80000000U : 0x2000;
+            return true;
+        };
+        attached.hitConstantDelta = chain;
+        assembler->Attach(attached);
+        if (lane)
+        {
+            // The lane opens a root only on a dispatcher with the stores; none runs here.
+            attached.write = [](const std::uint8_t*, std::uint32_t, std::uint32_t)
+            {
+                return false;
+            };
+            attached.writable = [](const std::uint8_t*, std::uint32_t, std::uint32_t)
+            {
+                return false;
+            };
+        }
+        // As the app's begin: a hit's ledger record is detached into it.
+        attached.began = [this, inner = attached.began](const NativeDrawSubmission& value)
+        {
+            inner(value);
+            if (ledger && !NativeDrawDefersToCommit(value.hook, value.caller))
+                BeginDrawLedger(*ledger, value.hook, value.caller);
+        };
+        // As the app's record of an ordinary draw, with the refusal text kept.
+        attached.recorded = [this](const NativeDrawSubmission& value, std::optional<NativeDrawReason> verdict)
+        {
+            std::string refusal;
+            const auto  mark = assembler->Recorded(value, verdict, &refusal);
+            settleLedger(value, verdict, mark, refusal, std::nullopt, true);
+            std::lock_guard lock(mutex);
+            inlineRefusals.push_back(refusal);
+        };
+        attached.hitBegan = [this, inner = attached.hitBegan](const NativeDrawSubmission& value, NativeDrawHit& hit)
+        {
+            if (beforeHit)
+                beforeHit(hit);
+            inner(value, hit);
+        };
+        // As the app's: the record, then the verdict, through the production hitRecorded.
+        attached.hitRecorded = [this](const NativeDrawSubmission& value, NativeDrawHit& hit, std::optional<NativeDrawReason> verdict)
+        {
+            RecordNativeDrawHit(value, hit, verdict, [this](const NativeDrawSubmission& recorded, std::optional<NativeDrawReason> reason, const std::optional<completion::CompletionLedger::DetachedDraw>& detached, bool readsGuest)
+                                {
+                                    std::string refusal;
+                                    const auto  mark = assembler->Recorded(recorded, reason, &refusal);
+                                    settleLedger(recorded, reason, mark, refusal, detached, readsGuest);
+                                    std::lock_guard lock(mutex);
+                                    concludedOffThread += std::this_thread::get_id() != guest;
+                                    marks.push_back(mark);
+                                    refusals.push_back(refusal);
+                                    verdicts.push_back(reason);
+                                    ++concluded;
+                                });
+        };
+        attached.hitAbandoned = [this](const NativeDrawSubmission&, NativeDrawHit& hit)
+        {
+            if (ledger && hit.ledger.open)
+                ledger->AbandonDraw({ hit.ledger.span, hit.ledger.index });
+        };
+        if (adjustDispatch)
+            adjustDispatch(attached);
+        dispatcher = std::make_unique<NativeDrawDispatcher>(attached);
+        installed  = InstallNativeDrawDispatcher(*dispatcher);
+        UNSCOPED_INFO("the dispatcher installs");
+        REQUIRE(installed);
+    }
+
+    ~SplitRig()
+    {
+        if (installed)
+            RemoveNativeDrawDispatcher(1s);
+        splitChainRead = false;
+    }
+
+    void enableLedger()
+    {
+        ledger = std::make_unique<completion::CompletionLedger>(completion::LedgerConfig{ NativeDrawMode::Skip, &ledgerSink, nullptr, {} });
+        ledger->BeginRingEpoch();
+        ledger->RegisterWriteback(0x1000);
+    }
+
+    // The app's record step after Recorded: the ledger settle, and a rejection's diagnostic, which reads guest
+    // memory only when `readsGuest`; a read off the guest thread is counted.
+    void settleLedger(const NativeDrawSubmission& value, std::optional<NativeDrawReason> verdict, std::uint64_t mark, const std::string& refusal, const std::optional<completion::CompletionLedger::DetachedDraw>& detached, bool readsGuest)
+    {
+        if (!ledger)
+            return;
+        if (detached)
+            ledger->FinishDraw(*detached, mark, value.hook, value.caller, verdict, refusal);
+        else
+            ledger->FinishDraw(mark, value.hook, value.caller, verdict, refusal);
+        std::string described;
+        if (verdict)
+        {
+            ReadMemory read;
+            if (readsGuest)
+                read = [this](std::uint64_t, std::uint64_t size, bool) -> GuestBytes
+                {
+                    if (std::this_thread::get_id() != guest)
+                        ++otherThreadReads;
+                    return GuestBytes(std::vector<std::uint8_t>(static_cast<std::size_t>(size)));
+                };
+            described = DescribeNativeDrawSubmission(value, read);
+        }
+        std::lock_guard lock(mutex);
+        ledgerLog.push_back({ mark, value.hook, value.caller, verdict, refusal, detached.has_value() });
+        if (verdict)
+            rejections.push_back(std::move(described));
+    }
+
+    void syncShadow()
+    {
+        for (const auto offset : kHitGuestWordOffsets)
+            for (unsigned i = 0; i < 4; ++i)
+                shadow[offset + i] = static_cast<std::uint8_t>(words[kGraphics + offset] >> (24 - 8 * i));
+    }
+
+    std::shared_ptr<HitPlan> plan(std::uint8_t tag)
+    {
+        std::lock_guard lock(mutex);
+        auto&           entry = plans[tag];
+        if (!entry)
+        {
+            auto native = std::make_shared<NativeDrawReplayRecipe>(makeDraw(tag));
+            // The menu scene's draws test and write depth; the rest do not.
+            if ((tag & 0xF0) == 0x80)
+            {
+                native->depth.enabled      = true;
+                native->depth.writeEnabled = true;
+                native->depth.compare      = 4;
+            }
+            entry         = std::make_shared<HitPlan>();
+            entry->native = native;
+            entry->detail = "split fixture hit";
+        }
+        return entry;
+    }
+
+    // The fast path's two answers for a scene draw: a hit that the worker may finish, and a
+    // miss that builds here once the hits before it are recorded.
+    bool build(const NativeDrawSubmission& value, NativeDrawReplayRecipe& draw, std::string& detail)
+    {
+        if (value.caller == kUiCaller && uiBuild)
+            return uiBuild(value, draw, detail);
+        const auto tag = static_cast<std::uint8_t>(value.arguments[7]);
+        if (value.caller == kMissCaller)
+        {
+            DrainNativeDrawHits();
+            concludedAtMiss = concluded.load();
+            draw            = *plan(tag)->native;
+            return true;
+        }
+        // Another family's draw, built inline with no lookup of the scene's.
+        if (value.caller == kOtherCaller)
+        {
+            draw = makeDraw(tag);
+            return true;
+        }
+        if (value.caller != kHitCaller)
+            return false;
+        const auto found = plan(tag);
+        if (inBuild)
+            inBuild();
+        if (CurrentNativeDrawHitMode() == NativeDrawHitMode::On)
+        {
+            auto&      staged = StageNativeDrawHit();
+            const auto root   = CurrentNativeDrawRoot();
+            CaptureHit(found, shadow, {}, staged.block, root.hitDelta ? &root.hitDelta->producer : nullptr, value.Graphics());
+            staged.delta = root.hitDelta;
+            PublishNativeDrawHit();
+            return true;
+        }
+        FinishHit(CaptureHit(found, shadow, {}), draw, detail);
+        return true;
+    }
+
+    void root(NativeDrawHook hook, std::uint32_t caller, std::uint32_t tag)
+    {
+        // The recipe's first constant is the tag.
+        shadow[0x783] = static_cast<std::uint8_t>(tag);
+        PPCContext ctx{};
+        ctx.r1.u64  = kStack;
+        ctx.r3.u64  = kGraphics;
+        ctx.r10.u64 = tag;
+        ctx.lr      = caller;
+        NativeDrawScope scope(hook, ctx, memory.data());
+    }
+
+    void hit(std::uint32_t tag)
+    {
+        root(NativeDrawHook::IndexedBuffer, kHitCaller, tag);
+    }
+
+    // A UI table whose family reads the shadow through the table and builds the draw refreshed from it, so the
+    // recipe's first constant is the tag ui() puts in the shadow. A call shape is recorded on its second sighting.
+    // With `recipes`, the family serves recipes[r10 - kUiBenchShape] instead of the fixture's draw.
+    void enableUi(const std::vector<NativeDrawReplayRecipe>* recipes = nullptr)
+    {
+        const auto view = [this](std::uint64_t address, std::uint64_t size, bool physical) -> std::span<const std::uint8_t>
+        {
+            if (std::this_thread::get_id() != guest)
+                ++otherThreadReads;
+            if (physical)
+                return {};
+            if (address == kGraphics && size <= shadow.size())
+                return { shadow.data(), static_cast<std::size_t>(size) };
+            if (address >= kUiVertices && address - kUiVertices + size <= uiVertices.size())
+                return { uiVertices.data() + (address - kUiVertices), static_cast<std::size_t>(size) };
+            return {};
+        };
+        ReadMemory base = [view](std::uint64_t address, std::uint64_t size, bool physical) -> GuestBytes
+        {
+            const auto bytes = view(address, size, physical);
+            return GuestBytes(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+        };
+        base.view               = view;
+        uiTable                 = std::make_shared<UiDrawFastTable>(base);
+        NativeDrawFamily family = [this, recipes, read = uiTable->Read()](const NativeDrawSubmission& value, NativeDrawReplayRecipe& draw, std::string& detail)
+        {
+            if (value.caller != kUiCaller)
+                return NativeDrawFamilyResult::NotMine;
+            const auto state    = read(value.arguments[0], 0x3500, false);
+            const auto vertices = read(kUiVertices, uiVertices.size(), false);
+            if (state.size() != 0x3500 || vertices.size() != uiVertices.size())
+                return NativeDrawFamilyResult::NotMine;
+            if (recipes)
+            {
+                const auto index = value.arguments[7] - kUiBenchShape;
+                if (index >= recipes->size())
+                    return NativeDrawFamilyResult::NotMine;
+                draw = (*recipes)[index];
+                RefreshNativeRecipeConstants(std::span<const std::uint8_t>(state.data(), state.size()), draw);
+                detail = "split bench ui";
+                return NativeDrawFamilyResult::Built;
+            }
+            draw = makeDraw(0);
+            std::ranges::copy(vertices, draw.vertexData.begin());
+            if (uiRefused)
+                draw.sampleCount = 3;
+            if (value.arguments[7] == kUiMisfitShape || value.arguments[7] == kUiStencilMisfitShape)
+            {
+                draw.width  = 640;
+                draw.height = 480;
+            }
+            if (value.arguments[7] == kUiStencilMisfitShape)
+                draw.stencil.enabled = true;
+            if (value.arguments[7] == kUiDepthShape)
+            {
+                draw.depth.enabled      = true;
+                draw.depth.writeEnabled = true;
+                draw.depth.compare      = 4;
+            }
+            RefreshNativeRecipeConstants(std::span<const std::uint8_t>(state.data(), state.size()), draw);
+            detail = "split fixture ui";
+            return NativeDrawFamilyResult::Built;
+        };
+        uiBuild = ComposeNativeDrawFamilies({ MakeUiDrawFastFamily(uiTable, std::move(family), "panel") });
+    }
+
+    // A UI draw: a NonindexedUp root with its sink child, of one call shape whatever its tag.
+    void ui(std::uint32_t tag, std::uint32_t shape = kUiShape)
+    {
+        shadow[0x783] = static_cast<std::uint8_t>(tag);
+        PPCContext ctx{};
+        ctx.r1.u64  = kStack;
+        ctx.r3.u64  = kGraphics;
+        ctx.r10.u64 = shape;
+        ctx.lr      = kUiCaller;
+        NativeDrawScope scope(NativeDrawHook::NonindexedUp, ctx, memory.data());
+        PPCContext      child = ctx;
+        child.r1.u64          = kStack - 0x100;
+        child.lr              = kNonindexedSinkReturn;
+        const NativeDrawScope sink(NativeDrawHook::NonindexedSink, child, memory.data());
+    }
+
+    // A hit as the scene lane serves it: the draft opened, the table's hit staged and the draft
+    // ended for the worker, in one root. A root the draft cannot open declines, changing nothing.
+    bool laneHit(std::uint32_t tag)
+    {
+        shadow[0x783] = static_cast<std::uint8_t>(tag);
+        PPCContext ctx{};
+        ctx.r1.u64  = kStack;
+        ctx.r3.u64  = kGraphics;
+        ctx.r10.u64 = tag;
+        ctx.lr      = kHitCaller;
+        NativeDrawToken token;
+        if (OpenNativeLaneRoot(ctx, memory.data(), token) != NativeLaneOpen::Opened)
+            return false;
+        const auto& submission = NativeLaneSubmission();
+        if (assembler->BeginLane(submission) != NativeFrameAssembler::LaneBegin::Ready)
+        {
+            AbortNativeLaneRoot(token);
+            return false;
+        }
+        NoteNativeLaneTaken();
+        // The root ends as the hook's scope ends one the lane began.
+        const NativeDrawScope scope(NativeDrawScope::Adopt{}, token, ctx);
+        auto&                 staged = StageNativeDrawHit();
+        const auto            root   = CurrentNativeDrawRoot();
+        CaptureHit(plan(static_cast<std::uint8_t>(tag)), shadow, {}, staged.block, root.hitDelta ? &root.hitDelta->producer : nullptr, submission.Graphics());
+        staged.delta = root.hitDelta;
+        PublishNativeDrawHit();
+        throwTargetReads = laneTailThrows;
+        if (laneRejects)
+        {
+            assembler->RejectLane();
+            laneTailFinished = false;
+        }
+        else
+            laneTailFinished = assembler->FinishLane(*PendingNativeDrawHit(), submission);
+        throwTargetReads = false;
+        laneTailPending  = PendingNativeDrawHit() != nullptr;
+        return true;
+    }
+
+    // A hit through the lane when this rig has one and its draft is ready, else the ordinary root.
+    void served(std::uint32_t tag)
+    {
+        if (laneHits && laneHit(tag))
+        {
+            ++laneServed;
+            return;
+        }
+        laneDeclined += laneHits;
+        hit(tag);
+    }
+
+    void miss(std::uint32_t tag)
+    {
+        root(NativeDrawHook::IndexedBuffer, kMissCaller, tag);
+    }
+
+    void other(std::uint32_t tag)
+    {
+        root(NativeDrawHook::IndexedBuffer, kOtherCaller, tag);
+    }
+
+    void foreign(std::uint32_t tag)
+    {
+        root(NativeDrawHook::IndexedBuffer, kForeignCaller, tag);
+    }
+
+    // As the guest's clear hook: every draw before it is recorded first.
+    void clear(const GuestClear& value)
+    {
+        DrainNativeDraws();
+        std::string error;
+        UNSCOPED_INFO("the clear is admitted: " + error);
+        REQUIRE(assembler->Clear(value, error));
+    }
+
+    std::uint64_t drainCalls() const
+    {
+        return dispatcher->Sequencer().drainCalls;
+    }
+
+    struct Result
+    {
+        std::vector<std::uint8_t>                         tags;
+        std::vector<std::size_t>                          passes;
+        NativeFrameStatus                                 status    = NativeFrameStatus::Empty;
+        std::uint64_t                                     attempted = 0, admitted = 0, first = 0, last = 0;
+        std::array<std::uint64_t, kNativeDrawReasonCount> skipped{}, rejected{};
+        std::string                                       detail;
+
+        bool operator==(const Result&) const = default;
+
+        std::string text() const
+        {
+            std::string out = std::format("status {} attempted {} admitted {} range {}..{} skipped {} detail '{}' tags", static_cast<int>(status), attempted, admitted, first, last, skipped[slot(NativeDrawReason::NoNativeRoute)], detail);
+            for (const auto tag : tags)
+                out += std::format(" {:02X}", tag);
+            out += " passes";
+            for (const auto count : passes)
+                out += std::format(" {}", count);
+            return out;
+        }
+    };
+
+    // The frame as the swap closes it.
+    Result swap(std::uint64_t numbered)
+    {
+        scanout(*assembler);
+        const auto result = assembler->Swap(makeSwap(1, numbered));
+        Result     out;
+        out.status    = result.status;
+        out.attempted = result.coverage.attempted;
+        out.admitted  = result.coverage.admitted;
+        out.skipped   = result.coverage.skipped;
+        out.rejected  = result.coverage.rejected;
+        out.first     = result.firstSequence;
+        out.last      = result.lastSequence;
+        out.detail    = result.detail;
+        for (const auto& span : completion.spans)
+            if (span.frame)
+            {
+                const auto spanTags = drawTags(span);
+                out.tags.insert(out.tags.end(), spanTags.begin(), spanTags.end());
+                for (const auto& pass : span.frame->passes)
+                    out.passes.push_back(pass.DrawCount());
+            }
+        return out;
+    }
+
+    Result finish()
+    {
+        DrainNativeDraws();
+        UNSCOPED_INFO("the dispatcher withdraws");
+        REQUIRE(RemoveNativeDrawDispatcher(1s));
+        installed = false;
+        dispatcher->CloseFrame();
+        return swap(dispatcher->NumberedThrough());
+    }
+};
+
+// One menu frame's draws with scene hits, a scene miss, another family's draw and a foreign one. The
+// prefix only posts hits; the suffix has the draws that wait for them.
+void driveSplitPrefix(SplitRig& rig)
+{
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    rig.hit(0x82);
+}
+
+void driveSplitSuffix(SplitRig& rig)
+{
+    rig.miss(0x83);
+    rig.clear(depthOnlyClear());
+    rig.hit(0x11);
+    rig.hit(0x12);
+    rig.other(0x13);
+    rig.foreign(0x15);
+    rig.hit(0x14);
+}
+
+void driveSplitFrame(SplitRig& rig)
+{
+    driveSplitPrefix(rig);
+    driveSplitSuffix(rig);
+}
+
+// A gate the finishing thread waits at, opened by another thread after a pause.
+struct SplitGate
+{
+    std::mutex              mutex;
+    std::condition_variable changed;
+    bool                    open = false;
+
+    void wait()
+    {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&]
+                     {
+                         return open;
+                     });
+    }
+
+    void release()
+    {
+        {
+            std::lock_guard lock(mutex);
+            open = true;
+        }
+        changed.notify_all();
+    }
+
+    std::thread releaseLater()
+    {
+        return std::thread([this]
+                           {
+                               std::this_thread::sleep_for(50ms);
+                               release();
+                           });
+    }
+};
+
+// A frame of hits, misses and other draws is the same with the worker as without it.
+void testSplitHitSequence()
+{
+    SplitRig inlineRig(false);
+    driveSplitFrame(inlineRig);
+    const auto want = inlineRig.finish();
+    UNSCOPED_INFO("the inline frame holds every admitted draw in guest order: " + want.text());
+    REQUIRE((want.tags == std::vector<std::uint8_t>{ 0x81, 0x82, 0x83, 0x11, 0x12, 0x13, 0x14 } && want.passes == std::vector<std::size_t>{ 3, 4 } &&
+             want.attempted == 8 && want.admitted == 7 && want.skipped[slot(NativeDrawReason::NoNativeRoute)] == 1));
+    UNSCOPED_INFO("without the option nothing is posted");
+    REQUIRE((inlineRig.dispatcher->Sequencer().posted == 0 && inlineRig.concluded == 0));
+
+    const auto before = NativeDrawSplitSnapshot();
+    SplitRig   rig(true);
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    const auto calls = rig.drainCalls();
+    rig.hit(0x81);
+    rig.hit(0x82);
+    UNSCOPED_INFO("a hit after a hit does not drain");
+    REQUIRE(rig.drainCalls() == calls);
+    driveSplitSuffix(rig);
+    const auto got = rig.finish();
+    UNSCOPED_INFO("the frame, its pass split, its marks and its counts equal the inline frame's: " + got.text() + " versus " + want.text());
+    REQUIRE(got == want);
+    UNSCOPED_INFO("the worker read no guest memory");
+    REQUIRE(rig.otherThreadReads == 0);
+    const auto after = NativeDrawSplitSnapshot();
+    UNSCOPED_INFO("every scene hit was posted and finished once, off the guest thread");
+    REQUIRE((after.posted - before.posted == 5 && rig.concluded == 5 && rig.concludedOffThread == 5 && rig.dispatcher->Sequencer().posted == 5 && rig.dispatcher->Sequencer().ran == 5));
+    UNSCOPED_INFO("no hit was finished with a refusal");
+    REQUIRE(std::ranges::all_of(rig.verdicts, [](const auto& verdict)
+                                {
+                                    return !verdict;
+                                }));
+
+    // A miss waits for the hits queued before it.
+    SplitRig  gated(true);
+    SplitGate gate;
+    gated.beforeHit = [&](NativeDrawHit&)
+    {
+        gate.wait();
+    };
+    gated.clear(tiledClear());
+    gated.hit(0x81);
+    gated.hit(0x82);
+    auto opener = gate.releaseLater();
+    gated.miss(0x83);
+    opener.join();
+    UNSCOPED_INFO("a miss builds inline only after the queued hits were recorded");
+    REQUIRE(gated.concludedAtMiss == 2);
+    const auto drained = gated.finish();
+    UNSCOPED_INFO("the gated frame keeps guest order");
+    REQUIRE(drained.tags == std::vector<std::uint8_t>{ 0x81, 0x82, 0x83 });
+}
+
+// What the guest and the template cache do after a hit was posted does not change it.
+void testSplitHitIndependence()
+{
+    SplitRig inlineRig(false);
+    driveSplitFrame(inlineRig);
+    const auto want = inlineRig.finish();
+
+    SplitRig  rig(true);
+    SplitGate gate;
+    rig.beforeHit = [&](NativeDrawHit&)
+    {
+        gate.wait();
+    };
+    driveSplitPrefix(rig);
+    // Both hits are posted and none is finished: the cache sweeps its templates and the
+    // guest rewrites its shadow and the words the decisions take.
+    const auto flip = [&]
+    {
+        std::lock_guard lock(rig.mutex);
+        for (const auto offset : kHitGuestWordOffsets)
+            rig.words[kGraphics + offset] = ~rig.words[kGraphics + offset];
+    };
+    {
+        std::lock_guard lock(rig.mutex);
+        rig.plans.clear();
+    }
+    flip();
+    std::ranges::fill(rig.shadow, 0xEE);
+    gate.release();
+    DrainNativeDraws();
+    UNSCOPED_INFO("both hits were finished");
+    REQUIRE(rig.concluded == 2);
+    flip();
+    rig.syncShadow();
+    driveSplitSuffix(rig);
+    const auto got = rig.finish();
+    UNSCOPED_INFO("hits finished after the templates and guest words changed equal the inline frame");
+    REQUIRE(got == want);
+    UNSCOPED_INFO("the worker read no guest memory");
+    REQUIRE(rig.otherThreadReads == 0);
+}
+
+// A hit the worker cannot decide ends refused and recorded, never dropped.
+void testSplitHitRefusal()
+{
+    SplitRig rig(true);
+    // The capture lacks the depth surface's words, as if it had been made without them.
+    rig.beforeHit = [](NativeDrawHit& hit)
+    {
+        hit.begin.depthCaptured = false;
+    };
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    rig.hit(0x11);
+    const auto got = rig.finish();
+    UNSCOPED_INFO("both hits were finished and the depth one was refused as a missing word");
+    REQUIRE((rig.concluded == 2 && rig.verdicts.size() == 2 && rig.verdicts[0] == NativeDrawReason::NoNativeRoute && !rig.verdicts[1] &&
+             rig.refusals[0].starts_with("split_word_missing: ") && rig.refusals[1].empty()));
+    UNSCOPED_INFO("the frame counts the refusal and keeps the other draw");
+    REQUIRE((got.attempted == 2 && got.admitted == 1 && got.skipped[slot(NativeDrawReason::NoNativeRoute)] == 1 && got.tags == std::vector<std::uint8_t>{ 0x11 }));
+    UNSCOPED_INFO("the worker read no guest memory");
+    REQUIRE(rig.otherThreadReads == 0);
+}
+
+// An assembler with no surface registry builds every hit inline.
+void testSplitHitAlias()
+{
+    SplitRig inlineRig(false, false);
+    driveSplitFrame(inlineRig);
+    const auto want = inlineRig.finish();
+    SplitRig   rig(true, false);
+    driveSplitFrame(rig);
+    const auto got = rig.finish();
+    UNSCOPED_INFO("without a registry the frame is the inline frame and nothing is posted");
+    REQUIRE((got == want && rig.dispatcher->Sequencer().posted == 0 && rig.concluded == 0));
+}
+
+// What one split run leaves: the frame and every record the hits and ordinary draws made.
+struct SplitRecord
+{
+    SplitRig::Result                             result;
+    std::vector<std::uint64_t>                   marks;
+    std::vector<std::string>                     refusals, inlineRefusals;
+    std::vector<std::optional<NativeDrawReason>> verdicts;
+    std::uint64_t                                concluded = 0, offThread = 0, otherThreadReads = 0;
+
+    bool sameRecords(const SplitRecord& other) const
+    {
+        return result == other.result && marks == other.marks && refusals == other.refusals && inlineRefusals == other.inlineRefusals && verdicts == other.verdicts &&
+               concluded == other.concluded && offThread == other.offThread && otherThreadReads == other.otherThreadReads;
+    }
+};
+
+// Restores the production setting however the test ends.
+struct KeepRecipe
+{
+    explicit KeepRecipe(bool keep)
+    {
+        SetNativeDraftKeepUntouchedRecipeForTest(keep);
+    }
+
+    ~KeepRecipe()
+    {
+        SetNativeDraftKeepUntouchedRecipeForTest(true);
+    }
+};
+
+SplitRecord runSplit(bool keep, const std::function<void(SplitRig&)>& setup, const std::function<void(SplitRig&)>& drive)
+{
+    const KeepRecipe guard(keep);
+    SplitRig         rig(true);
+    if (setup)
+        setup(rig);
+    drive(rig);
+    SplitRecord record;
+    record.result           = rig.finish();
+    record.marks            = rig.marks;
+    record.refusals         = rig.refusals;
+    record.inlineRefusals   = rig.inlineRefusals;
+    record.verdicts         = rig.verdicts;
+    record.concluded        = rig.concluded;
+    record.offThread        = rig.concludedOffThread;
+    record.otherThreadReads = rig.otherThreadReads;
+    return record;
+}
+
+// Scene hits staged between ordinary and refused draws on one guest thread: each draw starts from
+// a default draft, so the frame is the inline frame's, and keeping the recipe changes no record.
+// A developer build also checks the draft's members against defaults at every kept spend.
+void driveSplitInterleave(SplitRig& rig)
+{
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    rig.miss(0x83);
+    rig.foreign(0x15);
+    rig.hit(0x82);
+    rig.clear(depthOnlyClear());
+    rig.hit(0x11);
+    rig.other(0x13);
+    rig.hit(0x12);
+    rig.foreign(0x16);
+    rig.miss(0x21);
+    rig.hit(0x14);
+    rig.hit(0x22);
+}
+
+void testSplitHitInterleave()
+{
+    SplitRig inlineRig(false);
+    driveSplitInterleave(inlineRig);
+    const auto want = inlineRig.finish();
+    UNSCOPED_INFO("the inline frame holds every admitted draw in guest order: " + want.text());
+    REQUIRE((want.tags == std::vector<std::uint8_t>{ 0x81, 0x83, 0x82, 0x11, 0x13, 0x12, 0x21, 0x14, 0x22 } && want.attempted == 11 && want.admitted == 9 &&
+             want.skipped[slot(NativeDrawReason::NoNativeRoute)] == 2));
+
+    const auto kept = runSplit(true, {}, driveSplitInterleave);
+    const auto full = runSplit(false, {}, driveSplitInterleave);
+    UNSCOPED_INFO("the interleaved frame equals the inline frame: " + kept.result.text() + " versus " + want.text());
+    REQUIRE(kept.result == want);
+    UNSCOPED_INFO("the guard changes no mark, verdict, refusal or count");
+    REQUIRE(kept.sameRecords(full));
+    UNSCOPED_INFO("every hit was finished once off the guest thread with no refusal and no stale detail");
+    REQUIRE((kept.concluded == 6 && kept.offThread == 6 && kept.otherThreadReads == 0));
+    REQUIRE(std::ranges::all_of(kept.verdicts, [](const auto& verdict)
+                                {
+                                    return !verdict;
+                                }));
+    REQUIRE(std::ranges::all_of(kept.refusals, [](const std::string& refusal)
+                                {
+                                    return refusal.empty();
+                                }));
+}
+
+// A refused hit and the draws around it: no draw's record carries another's detail.
+void testSplitHitRefusedBetweenDraws()
+{
+    const auto setup = [](SplitRig& rig)
+    {
+        rig.beforeHit = [](NativeDrawHit& hit)
+        {
+            if (static_cast<std::uint8_t>(hit.submission.arguments[7]) == 0x82)
+                hit.begin.depthCaptured = false;
+        };
+    };
+    const auto drive = [](SplitRig& rig)
+    {
+        driveSplitPrefix(rig);
+        rig.miss(0x83);
+        rig.clear(depthOnlyClear());
+        rig.hit(0x11);
+        rig.foreign(0x15);
+        rig.hit(0x12);
+        rig.hit(0x14);
+    };
+    const auto kept = runSplit(true, setup, drive);
+    const auto full = runSplit(false, setup, drive);
+    UNSCOPED_INFO("only the hit with a missing word was refused, and its detail stayed with it");
+    REQUIRE((kept.concluded == 5 && kept.verdicts.size() == 5 && !kept.verdicts[0] && kept.verdicts[1] == NativeDrawReason::NoNativeRoute && !kept.verdicts[2] && !kept.verdicts[3] &&
+             !kept.verdicts[4]));
+    REQUIRE((kept.refusals[0].empty() && kept.refusals[1].starts_with("split_word_missing: ") && kept.refusals[2].empty() && kept.refusals[3].empty() && kept.refusals[4].empty()));
+    UNSCOPED_INFO("the frame counts both refusals and keeps the other draws in order: " + kept.result.text());
+    REQUIRE((kept.result.attempted == 7 && kept.result.admitted == 5 && kept.result.skipped[slot(NativeDrawReason::NoNativeRoute)] == 2 &&
+             kept.result.tags == std::vector<std::uint8_t>{ 0x81, 0x83, 0x11, 0x12, 0x14 }));
+    UNSCOPED_INFO("the guard changes no record");
+    REQUIRE(kept.sameRecords(full));
+    REQUIRE(kept.otherThreadReads == 0);
+}
+
+// A staged hit decodes its target on the guest thread. The next draw's target is unreadable, so a
+// light member left over from the hit (the decoded target) or a detail left over from any draw
+// would change that draw's refusal.
+void testSplitHitDraftLeak()
+{
+    const auto setup = [](SplitRig& rig)
+    {
+        auto native   = std::make_shared<NativeDrawReplayRecipe>(makeDraw(0x40));
+        native->width = native->height = 1024;
+        native->sampleCount = native->sampleMask = 1;
+        native->viewport                         = { 0, 0, 1024, 1024, 0, 1 };
+        native->scissor                          = { 0, 0, 1024, 1024 };
+        auto entry                               = std::make_shared<HitPlan>();
+        entry->native                            = native;
+        entry->detail                            = "split fixture hit";
+        std::lock_guard lock(rig.mutex);
+        rig.plans[0x40] = entry;
+    };
+    const auto drive = [](SplitRig& rig)
+    {
+        rig.clear(tiledClear());
+        rig.hit(0x11);
+        rig.foreign(0x15);
+        std::uint32_t surface = 0;
+        {
+            std::lock_guard lock(rig.mutex);
+            surface = rig.words.at(kGraphics + 0x3098);
+            rig.words.erase(kGraphics + 0x3098);
+        }
+        rig.miss(0x40);
+        {
+            std::lock_guard lock(rig.mutex);
+            rig.words[kGraphics + 0x3098] = surface;
+        }
+        rig.hit(0x12);
+    };
+    const auto kept = runSplit(true, setup, drive);
+    const auto full = runSplit(false, setup, drive);
+    UNSCOPED_INFO("the refused foreign draw has no detail, and the unreadable target is named as unreadable, not as the hit's target");
+    REQUIRE(kept.inlineRefusals.size() == 2);
+    REQUIRE((kept.inlineRefusals[0].empty() && kept.inlineRefusals[1].starts_with("draw_target_unreadable: draw ")));
+    UNSCOPED_INFO("the frame keeps both hits: " + kept.result.text());
+    REQUIRE((kept.result.attempted == 4 && kept.result.admitted == 2 && kept.result.tags == std::vector<std::uint8_t>{ 0x11, 0x12 }));
+    UNSCOPED_INFO("the guard changes no record");
+    REQUIRE(kept.sameRecords(full));
+}
+
+// The records a finished rig leaves.
+SplitRecord splitRecordOf(SplitRig& rig)
+{
+    SplitRecord record;
+    record.result           = rig.finish();
+    record.marks            = rig.marks;
+    record.refusals         = rig.refusals;
+    record.inlineRefusals   = rig.inlineRefusals;
+    record.verdicts         = rig.verdicts;
+    record.concluded        = rig.concluded;
+    record.offThread        = rig.concludedOffThread;
+    record.otherThreadReads = rig.otherThreadReads;
+    return record;
+}
+
+// The interleaved frame with each scene hit offered to the lane's draft first.
+void driveLaneFrame(SplitRig& rig)
+{
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.served(0x81);
+    rig.miss(0x83);
+    rig.foreign(0x15);
+    rig.served(0x82);
+    rig.clear(depthOnlyClear());
+    rig.served(0x11);
+    rig.other(0x13);
+    rig.served(0x12);
+    rig.foreign(0x16);
+    rig.miss(0x21);
+    rig.served(0x14);
+    rig.served(0x22);
+}
+
+// A hit whose draft the lane opens and ends is the hit the chain's draft makes: the frame, its marks,
+// refusals, verdicts and counts equal the chain's, and the worker reads no guest memory.
+void testSceneLaneHits()
+{
+    SplitRig chainRig(true);
+    driveLaneFrame(chainRig);
+    UNSCOPED_INFO("a rig without the lane takes every hit through the chain");
+    REQUIRE((chainRig.laneServed == 0 && chainRig.laneDeclined == 0));
+    const auto want = splitRecordOf(chainRig);
+
+    SplitRig laneRig(true, true, {}, false, true);
+    driveLaneFrame(laneRig);
+    UNSCOPED_INFO(std::format("the lane's draft served {} hits and declined {}", laneRig.laneServed, laneRig.laneDeclined));
+    REQUIRE(laneRig.laneServed >= 4);
+    const auto got = splitRecordOf(laneRig);
+    UNSCOPED_INFO("the frame the lane's hits made equals the chain's: " + got.result.text() + " versus " + want.result.text());
+    REQUIRE(got.sameRecords(want));
+
+    // The lane's spend resets the members the lane wrote, not the whole draft; with the keep off the whole draft
+    // is reset as before. Both leave the frames and records the chain's.
+    {
+        const KeepRecipe guard(false);
+        SplitRig         fullRig(true, true, {}, false, true);
+        driveLaneFrame(fullRig);
+        const auto full = splitRecordOf(fullRig);
+        UNSCOPED_INFO("the lane's hits with the full reset make the frame the chain makes: " + full.result.text() + " versus " + want.result.text());
+        REQUIRE((full.sameRecords(want) && fullRig.laneServed == laneRig.laneServed));
+    }
+    UNSCOPED_INFO("every hit was finished once off the guest thread, none with a refusal");
+    REQUIRE((got.concluded == 6 && got.offThread == 6 && got.otherThreadReads == 0));
+    REQUIRE(std::ranges::all_of(got.verdicts, [](const auto& verdict)
+                                {
+                                    return !verdict;
+                                }));
+}
+
+// The lane's draft refuses without effect: a rig that does not capture hits, a device the target memo
+// does not name and a draft still in use decline, and an abandoned draft leaves the next draw's as it was.
+void testSceneLaneDraft()
+{
+    const auto submissionOf = [](std::uint32_t graphics)
+    {
+        NativeDrawSubmission value;
+        value.hook         = NativeDrawHook::IndexedBuffer;
+        value.caller       = kHitCaller;
+        value.stack        = kStack;
+        value.arguments[0] = graphics;
+        return value;
+    };
+    using Begin = NativeFrameAssembler::LaneBegin;
+    {
+        SplitRig rig(false);
+        UNSCOPED_INFO("an assembler that does not capture hits is not offered the lane");
+        REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Mode);
+    }
+
+    SplitRig rig(true);
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    UNSCOPED_INFO("a device other than the one decoded has no memoized target");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics + 0x10000)) == Begin::Target);
+    UNSCOPED_INFO("the decoded device opens the draft");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+    UNSCOPED_INFO("a draft in use is not opened again");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Draft);
+    rig.assembler->AbandonLane();
+    UNSCOPED_INFO("an abandoned draft opens again");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+    rig.assembler->AbandonLane();
+    rig.hit(0x82);
+    const auto got = splitRecordOf(rig);
+
+    SplitRig plain(true);
+    plain.clear(tiledClear());
+    plain.clear(depthOnlyClear());
+    plain.hit(0x81);
+    plain.hit(0x82);
+    const auto want = splitRecordOf(plain);
+    UNSCOPED_INFO("the draws after an abandoned draft are the draws without it: " + got.result.text() + " versus " + want.result.text());
+    REQUIRE(got.sameRecords(want));
+
+    // A read that throws while the memo is compared declines, as any other change of the target does.
+    SplitRig throwing(true);
+    throwing.clear(tiledClear());
+    throwing.clear(depthOnlyClear());
+    throwing.hit(0x81);
+    throwing.throwTargetReads = true;
+    UNSCOPED_INFO("a throwing target read declines the draft instead of escaping");
+    REQUIRE(throwing.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Target);
+    throwing.throwTargetReads = false;
+    REQUIRE(throwing.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+    throwing.assembler->AbandonLane();
+}
+
+// A hit tail that throws is the chain's rejected draw: nothing is posted, the root's end records the
+// refusal inline once, and the draft is free again.
+void testSceneLaneTail()
+{
+    SplitRig rig(true, true, {}, false, true);
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    DrainNativeDraws();
+    const auto concluded = rig.concluded.load();
+    const auto inlined   = rig.inlineRefusals.size();
+
+    rig.laneTailThrows = true;
+    UNSCOPED_INFO("the lane opens the draft for a repeat of the scene");
+    REQUIRE(rig.laneHit(0x82));
+    rig.laneTailThrows = false;
+    UNSCOPED_INFO("the tail's failure is reported and leaves no hit staged");
+    REQUIRE((!rig.laneTailFinished && !rig.laneTailPending));
+    DrainNativeDraws();
+    UNSCOPED_INFO("no hit reached the worker, and the root's end recorded the refusal once, inline");
+    REQUIRE(rig.concluded.load() == concluded);
+    REQUIRE(rig.inlineRefusals.size() == inlined + 1);
+
+    UNSCOPED_INFO("the draft serves the next hit");
+    REQUIRE(rig.laneHit(0x82));
+    REQUIRE((rig.laneTailFinished && rig.laneTailPending));
+    DrainNativeDraws();
+    REQUIRE(rig.concluded.load() == concluded + 1);
+}
+
+// A hit the table effects could not keep is the chain's rejected draw as a build's catch-all makes it:
+// the staged hit is discarded, nothing is posted, the root's end records the refusal once, inline, and the
+// draft is free again.
+void testSceneLaneReject()
+{
+    SplitRig rig(true, true, {}, false, true);
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    DrainNativeDraws();
+    const auto concluded = rig.concluded.load();
+    const auto inlined   = rig.inlineRefusals.size();
+
+    rig.laneRejects = true;
+    UNSCOPED_INFO("the lane opens the draft for a repeat of the scene");
+    REQUIRE(rig.laneHit(0x82));
+    rig.laneRejects = false;
+    UNSCOPED_INFO("the rejection leaves no hit staged");
+    REQUIRE((!rig.laneTailFinished && !rig.laneTailPending));
+    DrainNativeDraws();
+    UNSCOPED_INFO("no hit reached the worker, and the root's end recorded the refusal once, inline");
+    REQUIRE(rig.concluded.load() == concluded);
+    REQUIRE(rig.inlineRefusals.size() == inlined + 1);
+
+    UNSCOPED_INFO("the draft serves the next hit");
+    REQUIRE(rig.laneHit(0x82));
+    REQUIRE((rig.laneTailFinished && rig.laneTailPending));
+    DrainNativeDraws();
+    REQUIRE(rig.concluded.load() == concluded + 1);
+}
+
+// What a hit's begin holds for the worker, as one line.
+std::string beginText(const NativeDrawHitBegin& begin)
+{
+    std::string text = std::format("decoded={} {}x{}@{:x} mapped={} view={} needs={} tiling={} {:x}/{} surface={:x} info={:x} depth={}/{:x}",
+                                   begin.decoded.has_value(),
+                                   begin.decoded ? begin.decoded->width : 0,
+                                   begin.decoded ? begin.decoded->height : 0,
+                                   begin.decoded ? begin.decoded->edramBase : 0,
+                                   begin.mapped,
+                                   begin.depthView,
+                                   begin.needs,
+                                   begin.tiling.has_value(),
+                                   begin.tiling ? begin.tiling->flags : 0,
+                                   begin.tiling ? begin.tiling->count : 0,
+                                   begin.target.surface,
+                                   begin.target.colorInfo,
+                                   begin.depthCaptured,
+                                   begin.depthSurface);
+    for (const auto& word : begin.depthWords)
+        text += word ? std::format(" {:x}", *word) : std::string(" -");
+    return text;
+}
+
+constexpr std::uint32_t kDepthObject = 0x30000;
+// The object whose words at +0x18 and +0x1C end one page and whose word at +0x24 starts the next.
+constexpr std::uint32_t kDepthCrossing = 0x30FE0;
+
+// A lane rig or a chain rig over a depth surface object whose words the guest holds, with an optional view
+// of guest ranges that fails over the words in `unviewable`. `between` runs after the first hit, as the guest
+// does between draws. Returns each hit's begin as the worker received it.
+struct DepthWordsRun
+{
+    std::vector<std::string>                             begins;
+    unsigned                                             served = 0;
+    SceneLaneCounts                                      counts;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> views;
+};
+
+struct DepthWordsOptions
+{
+    std::uint32_t           object = kDepthObject;
+    std::set<std::uint32_t> throwing;               // a view of a range holding one of these words throws
+    bool                    refuseCrossing = false; // a view of a range across a page boundary is refused
+    bool                    refusePages    = false; // a view of a whole page is refused, as for a page not wholly committed
+};
+
+DepthWordsRun runDepthWords(bool lane, bool withView, const std::set<std::uint32_t>& unreadable, const std::function<void(SplitRig&)>& between, const DepthWordsOptions& options = {})
+{
+    DepthWordsRun             run;
+    SplitRig*                 self = nullptr;
+    std::mutex                seen;
+    std::vector<std::uint8_t> bytes;
+    ResetSceneLaneCounts();
+    SplitRig rig(true, true, [&](NativeFrameAssemblerConfig& config)
+                 {
+                     if (!withView)
+                         return;
+                     config.viewTarget = [&](std::uint32_t address, std::uint32_t size) -> std::span<const std::uint8_t>
+                     {
+                         std::lock_guard lock(self->mutex);
+                         run.views.emplace_back(address, size);
+                         bytes.assign(size, 0);
+                         if (options.refuseCrossing && (address >> 12) != ((address + size - 1) >> 12))
+                             return {};
+                         if (options.refusePages && size == 0x1000)
+                             return {};
+                         for (std::uint32_t at = address & ~3U; at < address + size; at += 4)
+                         {
+                             if (options.throwing.contains(at))
+                                 throw std::runtime_error("view");
+                             if (unreadable.contains(at))
+                                 return {};
+                             if (const auto found = self->words.find(at); found != self->words.end())
+                                 for (unsigned i = 0; i < 4; ++i)
+                                     if (at + i >= address && at + i < address + size)
+                                         bytes[at + i - address] = static_cast<std::uint8_t>(found->second >> (24 - 8 * i));
+                         }
+                         return bytes;
+                     };
+                 },
+                 false,
+                 lane);
+    self = &rig;
+    {
+        std::lock_guard lock(rig.mutex);
+        rig.words[kGraphics + 0x30A8] = options.object;
+        for (const std::uint32_t offset : { 0x18U, 0x1CU, 0x24U })
+            if (!unreadable.contains(options.object + offset))
+                rig.words[options.object + offset] = 0xD0000000U + offset;
+    }
+    rig.syncShadow();
+    rig.beforeHit = [&](NativeDrawHit& hit)
+    {
+        std::lock_guard lock(seen);
+        run.begins.push_back(beginText(hit.begin));
+    };
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    run.views.clear();
+    rig.served(0x82);
+    rig.served(0x81);
+    if (between)
+        between(rig);
+    rig.served(0x82);
+    rig.served(0x81);
+    DrainNativeDraws();
+    run.served = rig.laneServed;
+    run.counts = SnapshotSceneLaneCounts();
+    (void)rig.finish();
+    return run;
+}
+
+// The depth words a hit's tail captures are the words the chain's tail reads: through one view of their range
+// when the lane has it, word by word when the range cannot be viewed whole, and again from the guest at every
+// hit, so a word the guest changes between draws is the word the next hit holds.
+void testSceneLaneDepthWords()
+{
+    const auto depth = [](std::uint32_t offset)
+    {
+        return kDepthObject + offset;
+    };
+
+    struct Variant
+    {
+        const char*                    name;
+        bool                           view;
+        std::set<std::uint32_t>        unreadable;
+        std::function<void(SplitRig&)> between;
+        bool                           viewed; // the lane reads the range as one view
+        DepthWordsOptions              options;
+    };
+
+    const auto change = [&](SplitRig& rig)
+    {
+        {
+            std::lock_guard lock(rig.mutex);
+            rig.words[depth(0x1C)] = 0xE000001CU;
+            rig.words[depth(0x18)] = 0xE0000018U;
+        }
+    };
+    const auto move = [&](SplitRig& rig)
+    {
+        {
+            std::lock_guard lock(rig.mutex);
+            rig.words[kGraphics + 0x30A8] = kDepthObject + 0x100;
+            for (const std::uint32_t offset : { 0x18U, 0x1CU, 0x24U })
+                rig.words[kDepthObject + 0x100 + offset] = 0xF0000000U + offset;
+        }
+        rig.syncShadow();
+    };
+    const std::vector<Variant> variants{
+        { "the range views whole", true, {}, {}, true },
+        { "a word the guest changes between hits", true, {}, change, true },
+        { "the surface moves between hits", true, {}, move, true },
+        { "a word the tail reads is unreadable", true, { depth(0x24) }, {}, false },
+        { "a word of the range the tail does not read is unreadable", true, { depth(0x20) }, {}, false },
+        { "no view of guest ranges", false, {}, {}, false },
+        // A view that throws is a view not given: the word reads answer, as the chain's do.
+        { "a view that throws", true, {}, {}, false, { .throwing = { depth(0x20) } } },
+        { "a view that throws and a word that changes between hits", true, {}, change, false, { .throwing = { depth(0x18) } } },
+        { "a range across a page the view gives whole", true, {}, {}, true, { .object = kDepthCrossing } },
+        { "a range across a page the view refuses", true, {}, {}, false, { .object = kDepthCrossing, .refuseCrossing = true } },
+        // The lane's range views of the target memo succeed where the chain's whole-page views refuse, and the
+        // chain decodes the target again from word reads: the begins are equal all the same.
+        { "whole pages the view refuses", true, {}, {}, true, { .refusePages = true } },
+        { "whole pages the view refuses and a word that changes", true, {}, change, true, { .refusePages = true } },
+    };
+    for (const auto& variant : variants)
+    {
+        const auto chain = runDepthWords(false, variant.view, variant.unreadable, variant.between, variant.options);
+        const auto lane  = runDepthWords(true, variant.view, variant.unreadable, variant.between, variant.options);
+        UNSCOPED_INFO(std::format("{}: the lane served {} hits", variant.name, lane.served));
+        REQUIRE((lane.served == 4 && chain.begins.size() == 5 && lane.begins.size() == 5));
+        if (&variant == &variants.front())
+        {
+            std::uint64_t viewed = 0;
+            for (const auto& view : lane.views)
+                viewed += view.second;
+            std::cout << std::format("Scene lane begin and tail: {} guarded views, {} bytes over {} roots\n", lane.views.size(), viewed, lane.served);
+        }
+        for (std::size_t i = 0; i < chain.begins.size(); ++i)
+        {
+            UNSCOPED_INFO(std::format("{}: hit {}: {} versus {}", variant.name, i, lane.begins[i], chain.begins[i]));
+            REQUIRE(lane.begins[i] == chain.begins[i]);
+        }
+        // The memo's counts: the four lane hits each read the range once, or fell back.
+        const auto applied  = lane.counts.memoApplied[static_cast<std::size_t>(SceneLaneMemo::DepthView)];
+        const auto declined = lane.counts.memoDeclined[static_cast<std::size_t>(SceneLaneMemo::DepthView)];
+        UNSCOPED_INFO(std::format("{}: depth view applied {} declined {}", variant.name, applied, declined));
+        REQUIRE((variant.viewed ? applied == 4 && declined == 0 : applied == 0 && declined == 4));
+        UNSCOPED_INFO(std::format("{}: the chain's rig made no lane count", variant.name));
+        REQUIRE((chain.counts.memoApplied[static_cast<std::size_t>(SceneLaneMemo::DepthView)] == 0 && chain.counts.memoDeclined[static_cast<std::size_t>(SceneLaneMemo::DepthView)] == 0));
+    }
+    // The depth words the guest changed are the words of the hit after the change.
+    const auto moved = runDepthWords(true, true, {}, move);
+    UNSCOPED_INFO("the hit after the surface moved holds the new surface's words: " + moved.begins[3]);
+    REQUIRE(moved.begins[3].find(std::format("{:x}", kDepthObject + 0x100)) != std::string::npos);
+    REQUIRE(moved.begins[3].find("f0000018") != std::string::npos);
+    REQUIRE(moved.begins[1].find("d0000018") != std::string::npos);
+}
+
+// The lane's compare of the target memo views each page's words as the one range from the first to the
+// last of them, two adjacent pages' words as one range over both, and a changed word, or one the view cannot
+// give, declines as it does for the chain.
+void testSceneLaneTargetViews()
+{
+    using Begin             = NativeFrameAssembler::LaneBegin;
+    const auto submissionOf = [](std::uint32_t graphics)
+    {
+        NativeDrawSubmission value;
+        value.hook         = NativeDrawHook::IndexedBuffer;
+        value.caller       = kHitCaller;
+        value.stack        = kStack;
+        value.arguments[0] = graphics;
+        return value;
+    };
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> views;
+    std::set<std::uint32_t>                              unviewable;
+    // A view across a page boundary is refused, or throws.
+    bool                      refuseCrossing = false, throwCrossing = false;
+    SplitRig*                 self = nullptr;
+    std::vector<std::uint8_t> bytes;
+    SplitRig                  rig(true, true, [&](NativeFrameAssemblerConfig& config)
+                                  {
+                     config.viewTarget = [&](std::uint32_t address, std::uint32_t size) -> std::span<const std::uint8_t>
+                     {
+                         std::lock_guard lock(self->mutex);
+                         views.emplace_back(address, size);
+                         const bool crossing = (address >> 12) != ((address + size - 1) >> 12);
+                         if (crossing && throwCrossing)
+                             throw std::runtime_error("view");
+                         if (crossing && refuseCrossing)
+                             return {};
+                         bytes.assign(size, 0);
+                         for (std::uint32_t at = address & ~3U; at < address + size; at += 4)
+                         {
+                             if (unviewable.contains(at))
+                                 return {};
+                             if (const auto found = self->words.find(at); found != self->words.end())
+                                 for (unsigned i = 0; i < 4; ++i)
+                                     if (at + i >= address && at + i < address + size)
+                                         bytes[at + i - address] = static_cast<std::uint8_t>(found->second >> (24 - 8 * i));
+                         }
+                         return bytes;
+                     };
+                                  },
+                                  false,
+                                  true);
+    self = &rig;
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    DrainNativeDraws();
+
+    const auto tally = [](bool applied)
+    {
+        const auto counts = SnapshotSceneLaneCounts();
+        return (applied ? counts.memoApplied : counts.memoDeclined)[static_cast<std::size_t>(SceneLaneMemo::TargetRange)];
+    };
+    ResetSceneLaneCounts();
+    views.clear();
+    UNSCOPED_INFO("the unchanged target opens the draft");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+    rig.assembler->AbandonLane();
+    UNSCOPED_INFO("the range views gave the answer: applied, not declined");
+    REQUIRE((tally(true) == 1 && tally(false) == 0));
+    UNSCOPED_INFO("every view is of the words of a page, or of two adjacent pages, none of a whole page more");
+    REQUIRE(!views.empty());
+    std::size_t pairs = 0;
+    for (const auto& [address, size] : views)
+    {
+        UNSCOPED_INFO(std::format("view {:x}+{:x}", address, size));
+        const auto pages = ((address + size - 1) >> 12) - (address >> 12) + 1;
+        REQUIRE((size < 0x2000 && size != 0x1000 && pages <= 2));
+        pairs += pages == 2;
+    }
+    const auto fused = views.size();
+    UNSCOPED_INFO("the device words lie across a page boundary, which one view spans");
+    REQUIRE(pairs == 1);
+    std::uint64_t viewed = 0;
+    for (const auto& view : views)
+        viewed += view.second;
+    std::cout << std::format("Scene lane begin: {} guarded views, {} bytes per root ({} views without the page pair)\n", views.size(), viewed, views.size() + pairs);
+
+    // A pair of pages the view cannot give whole, by a refusal or by a throw, is viewed a page at a time, with
+    // the answer the pages give.
+    for (const bool refused : { true, false })
+    {
+        (refused ? refuseCrossing : throwCrossing) = true;
+        views.clear();
+        const auto applied = tally(true);
+        UNSCOPED_INFO("a pair that cannot be viewed whole opens the draft from its pages");
+        REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+        rig.assembler->AbandonLane();
+        UNSCOPED_INFO("the pair was tried once, then each page: two more views than the fused run made");
+        REQUIRE((views.size() == fused + 2 && tally(true) == applied + 1 && tally(false) == 0));
+        (refused ? refuseCrossing : throwCrossing) = false;
+    }
+
+    // A word of a viewed page beyond the last word the memo holds there does not decide the draft: the whole
+    // page could not be viewed, the range can.
+    std::optional<std::uint32_t> beyond;
+    for (const auto& [address, size] : views)
+        if (!beyond && (address & 0xFFF) + size + 8 <= 0x1000)
+            beyond = address + size + 4;
+    UNSCOPED_INFO("a page has words past the memo's last");
+    REQUIRE(beyond.has_value());
+    unviewable.insert(*beyond);
+    UNSCOPED_INFO("a word past the memo's words that cannot be viewed does not decline");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+    rig.assembler->AbandonLane();
+    unviewable.clear();
+
+    // One changed word declines, and the chain decodes the target again.
+    const auto before = rig.words.count(kGraphics + 0x31AC) ? rig.words[kGraphics + 0x31AC] : 0U;
+    {
+        std::lock_guard lock(rig.mutex);
+        rig.words[kGraphics + 0x31AC] = 1;
+    }
+    UNSCOPED_INFO("a changed target word declines the draft");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Target);
+    UNSCOPED_INFO("a changed word is an answer of the ranges: applied");
+    REQUIRE((tally(true) == 5 && tally(false) == 0));
+    {
+        std::lock_guard lock(rig.mutex);
+        rig.words[kGraphics + 0x31AC] = before;
+    }
+    UNSCOPED_INFO("the word restored opens it again");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+    rig.assembler->AbandonLane();
+
+    // A word a target decode named that cannot be viewed declines.
+    unviewable.insert(kGraphics + 0x31AC);
+    UNSCOPED_INFO("a target word that cannot be viewed declines the draft");
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Target);
+    UNSCOPED_INFO("a refused range view is a declined use");
+    REQUIRE((tally(true) == 6 && tally(false) == 1));
+    unviewable.clear();
+    REQUIRE(rig.assembler->BeginLane(submissionOf(kGraphics)) == Begin::Ready);
+    rig.assembler->AbandonLane();
+    (void)rig.finish();
+}
+
+// Every recipe a run's frames hold, in frame order.
+std::vector<NativeDrawReplayRecipe> frameRecipes(const SplitRig& rig)
+{
+    std::vector<NativeDrawReplayRecipe> out;
+    for (const auto& span : rig.completion.spans)
+        if (span.frame)
+            for (const auto& pass : span.frame->passes)
+                for (std::size_t i = 0; i < pass.DrawCount(); ++i)
+                    out.push_back(pass.Draw(i));
+    return out;
+}
+
+// A split run with hitDirectAdmit and its verify interval, and what it counted.
+struct DirectRun
+{
+    SplitRecord                         record;
+    std::vector<NativeDrawReplayRecipe> recipes;
+    std::uint64_t                       admits = 0, verified = 0, mismatch = 0, deltas = 0, seqErrors = 0, leanHits = 0;
+    // native_draw_drain_help: the sequencer's counters and the audit's.
+    NativeDrawSequencerStats help;
+    std::uint64_t            audited = 0, auditMismatch = 0;
+};
+
+DirectRun runDirect(bool direct, std::uint32_t verify, const std::function<void(SplitRig&)>& setup, const std::function<void(SplitRig&)>& drive, bool chain = false, bool drainHelp = false, std::uint32_t audit = 0, bool prepareWorker = false)
+{
+    const auto before      = NativeDrawHitDirectSnapshot();
+    const auto chainBefore = NativeDrawHitChainSnapshot();
+    const auto leanBefore  = NativeDrawHitLeanSnapshot();
+    const auto auditBefore = NativeDrawPrepareAuditSnapshot();
+    SplitRig   rig(true, true, [&](NativeFrameAssemblerConfig& config)
+                   {
+                     config.hitDirectAdmit       = direct;
+                     config.hitDirectAdmitVerify = verify;
+                     config.drainHelp            = drainHelp;
+                     config.prepareWorker        = prepareWorker;
+                     config.prepareAudit         = audit;
+                   },
+                   chain,
+                   false,
+                   [&](NativeDrawDispatchConfig& dispatch)
+                   {
+                     // The production maximum: the prepare worker sleeps behind the held draw worker and the posts wake it.
+                     if (prepareWorker)
+                         dispatch.sequencerSpinMicroseconds = 1000;
+                   });
+    if (setup)
+        setup(rig);
+    drive(rig);
+    DirectRun out;
+    out.record.result           = rig.finish();
+    out.record.marks            = rig.marks;
+    out.record.refusals         = rig.refusals;
+    out.record.inlineRefusals   = rig.inlineRefusals;
+    out.record.verdicts         = rig.verdicts;
+    out.record.concluded        = rig.concluded;
+    out.record.offThread        = rig.concludedOffThread;
+    out.record.otherThreadReads = rig.otherThreadReads;
+    out.recipes                 = frameRecipes(rig);
+    const auto after            = NativeDrawHitDirectSnapshot();
+    out.admits                  = after[std::size_t(NativeDrawHitDirectCount::Admit)] - before[std::size_t(NativeDrawHitDirectCount::Admit)];
+    out.verified                = after[std::size_t(NativeDrawHitDirectCount::Verified)] - before[std::size_t(NativeDrawHitDirectCount::Verified)];
+    out.mismatch                = after[std::size_t(NativeDrawHitDirectCount::Mismatch)] - before[std::size_t(NativeDrawHitDirectCount::Mismatch)];
+    const auto chainAfter       = NativeDrawHitChainSnapshot();
+    out.leanHits                = NativeDrawHitLeanSnapshot()[std::size_t(NativeDrawHitLeanCount::Hit)] - leanBefore[std::size_t(NativeDrawHitLeanCount::Hit)];
+    out.deltas                  = chainAfter[std::size_t(NativeDrawHitChainCount::Delta)] - chainBefore[std::size_t(NativeDrawHitChainCount::Delta)];
+    out.seqErrors               = chainAfter[std::size_t(NativeDrawHitChainCount::SeqError)] - chainBefore[std::size_t(NativeDrawHitChainCount::SeqError)];
+    out.help                    = rig.dispatcher->Sequencer();
+    const auto auditAfter       = NativeDrawPrepareAuditSnapshot();
+    out.audited                 = auditAfter[std::size_t(NativeDrawPrepareAuditCount::Audited)] - auditBefore[std::size_t(NativeDrawPrepareAuditCount::Audited)];
+    out.auditMismatch           = auditAfter[std::size_t(NativeDrawPrepareAuditCount::Mismatch)] - auditBefore[std::size_t(NativeDrawPrepareAuditCount::Mismatch)];
+    return out;
+}
+
+// Plans that carry literal records and a user clip plane, so a hit patches them.
+void patchedHitPlans(SplitRig& rig)
+{
+    constexpr std::size_t kPlane = kNativeGameplayUserClipPlaneOffset;
+    for (const std::uint8_t tag : { 0x81, 0x82, 0x11, 0x12 })
+    {
+        const auto entry  = rig.plan(tag);
+        auto       native = std::make_shared<NativeDrawReplayRecipe>(*entry->native);
+        if (tag == 0x82 || tag == 0x12)
+        {
+            native->userClipPlane = true;
+            native->sharedConstants.assign(kPlane + 64, 0xAB);
+        }
+        // Not register 0x4000, whose first byte is the tag.
+        if (tag == 0x81 || tag == 0x12)
+        {
+            entry->vertexRegisters = { { 0x4001, 0x11223344 } };
+            entry->pixelRegisters  = { { 0x4400, 0x99AABBCC }, { 0x4405, 1 } };
+        }
+        entry->native = std::move(native);
+    }
+    for (std::size_t i = 0; i < kHitClipBytes; ++i)
+        rig.shadow[kSceneClipPlaneWords.begin + i] = static_cast<std::uint8_t>(0x30 + i);
+}
+
+// Two plans hit again after their first hit.
+void driveSplitRepeat(SplitRig& rig)
+{
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.hit(0x81);
+    rig.hit(0x81);
+    rig.hit(0x82);
+    rig.hit(0x81);
+    rig.hit(0x82);
+}
+
+// Hits admitted from their plans in one copy give the frame, records and recipes that the draft's
+// copy gives, between draws that build inline; the verify interval samples them.
+void testSplitHitDirectAdmit()
+{
+    for (const bool patched : { false, true })
+    {
+        const std::function<void(SplitRig&)> setup  = patched ? std::function<void(SplitRig&)>(patchedHitPlans) : std::function<void(SplitRig&)>{};
+        const auto                           plain  = runDirect(false, 0, setup, driveSplitInterleave);
+        const auto                           direct = runDirect(true, 0, setup, driveSplitInterleave);
+        UNSCOPED_INFO("the frame is the draft's frame: " + direct.record.result.text() + " versus " + plain.record.result.text());
+        REQUIRE((direct.record.sameRecords(plain.record) && direct.record.result.tags == std::vector<std::uint8_t>{ 0x81, 0x83, 0x82, 0x11, 0x13, 0x12, 0x21, 0x14, 0x22 }));
+        UNSCOPED_INFO("every admitted recipe is the draft's, field for field");
+        REQUIRE((direct.recipes.size() == 9 && plain.recipes.size() == 9));
+        for (std::size_t i = 0; i < direct.recipes.size(); ++i)
+            REQUIRE(sameRecipe(direct.recipes[i], plain.recipes[i]));
+        UNSCOPED_INFO("six hits were admitted directly, none with the option off, and none was sampled");
+        REQUIRE((direct.admits == 6 && plain.admits == 0 && direct.verified == 0 && direct.mismatch == 0));
+        if (patched)
+        {
+            UNSCOPED_INFO("the patched fields reached the recipe: a clip plane word, byte-swapped to register order, and a literal");
+            REQUIRE((direct.recipes[2].sharedConstants.size() == 528 && direct.recipes[2].sharedConstants[464] == 0x33));
+            std::uint32_t literal = 0;
+            std::memcpy(&literal, direct.recipes[0].vertexConstants.data() + 4, 4);
+            REQUIRE(literal == 0x11223344);
+        }
+        for (const std::uint32_t interval : { 1U, 4U })
+        {
+            const auto sampled = runDirect(true, interval, setup, driveSplitInterleave);
+            UNSCOPED_INFO("sampling changes no record and finds no difference");
+            REQUIRE((sampled.record.sameRecords(plain.record) && sampled.mismatch == 0));
+            REQUIRE(sampled.recipes.size() == 9);
+            for (std::size_t i = 0; i < sampled.recipes.size(); ++i)
+                REQUIRE(sameRecipe(sampled.recipes[i], plain.recipes[i]));
+            UNSCOPED_INFO("every Nth direct hit was sampled");
+            REQUIRE((sampled.admits == 6 && sampled.verified == 6 / interval));
+        }
+        // Hits staged in a delta chain: a sample's rebuild must not join the chain again, which would
+        // fail its sequence or apply its delta twice.
+        const auto chained = runDirect(true, 1, setup, driveSplitInterleave, true);
+        UNSCOPED_INFO("chained hits give the same frame and recipes");
+        REQUIRE((chained.record.sameRecords(plain.record) && chained.recipes.size() == 9));
+        for (std::size_t i = 0; i < chained.recipes.size(); ++i)
+            REQUIRE(sameRecipe(chained.recipes[i], plain.recipes[i]));
+        UNSCOPED_INFO("the chain staged deltas, every direct hit was sampled, and the chain saw no sequence error");
+        REQUIRE((chained.deltas > 0 && chained.seqErrors == 0 && chained.admits == 6 && chained.verified == 6 && chained.mismatch == 0));
+        const auto chainedPlain = runDirect(false, 0, setup, driveSplitInterleave, true);
+        REQUIRE((chainedPlain.record.sameRecords(plain.record) && chainedPlain.deltas > 0));
+        // The same plans hit again: the second hit of each is admitted from its parts.
+        const auto repeated = runDirect(false, 0, setup, driveSplitRepeat);
+        for (const std::uint32_t interval : { 0U, 1U })
+        {
+            const auto leaned = runDirect(true, interval, setup, driveSplitRepeat);
+            UNSCOPED_INFO("repeated lean hits give the plain run's frame and recipes");
+            REQUIRE(leaned.record.sameRecords(repeated.record));
+            REQUIRE(leaned.recipes.size() == repeated.recipes.size());
+            REQUIRE(!leaned.recipes.empty());
+            REQUIRE(leaned.mismatch == 0);
+            for (std::size_t i = 0; i < leaned.recipes.size(); ++i)
+                REQUIRE(sameRecipe(leaned.recipes[i], repeated.recipes[i]));
+            UNSCOPED_INFO("five hits of two plans: three came from prepared parts, and a sample compared each");
+            REQUIRE((leaned.admits == 5 && leaned.leanHits == 3 && leaned.verified == (interval ? 5U : 0U) && repeated.leanHits == 0));
+        }
+    }
+
+    // A sampled rebuild that differs counts, and the frame records the rebuilt recipe.
+    SetNativeHitDirectVerifyPerturbForTest(true);
+    const auto perturbed = runDirect(true, 1, {}, driveSplitInterleave);
+    SetNativeHitDirectVerifyPerturbForTest(false);
+    const auto plain = runDirect(false, 0, {}, driveSplitInterleave);
+    UNSCOPED_INFO("every sample differed and was counted");
+    REQUIRE((perturbed.admits == 6 && perturbed.verified == 6 && perturbed.mismatch == 6 && perturbed.recipes.size() == 9));
+    // The hits are the frame's draws 0, 2, 3, 5, 7 and 8; the others built inline.
+    for (std::size_t i = 0; i < perturbed.recipes.size(); ++i)
+    {
+        const bool hit  = i == 0 || i == 2 || i == 3 || i == 5 || i == 7 || i == 8;
+        auto       want = plain.recipes[i];
+        if (hit)
+            want.vertexConstants[1] ^= 0x5A;
+        UNSCOPED_INFO("a mismatched hit records the rebuilt recipe and the other draws are unchanged");
+        REQUIRE(sameRecipe(perturbed.recipes[i], want));
+    }
+}
+
+// Hits queued behind a worker held at the first, then a resolve's drain, then draws after it.
+void driveSplitResolveDrain(SplitRig& rig)
+{
+    struct Hold
+    {
+        std::mutex              mutex;
+        std::condition_variable changed;
+        bool                    held = true, entered = false;
+    };
+
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    auto hold     = std::make_shared<Hold>();
+    rig.beforeHit = [hold](NativeDrawHit&)
+    {
+        std::unique_lock lock(hold->mutex);
+        if (!hold->held)
+            return;
+        hold->entered = true;
+        hold->changed.notify_all();
+        hold->changed.wait_for(lock, 10s, [&]
+                               {
+                                   return !hold->held;
+                               });
+    };
+    rig.hit(0x81);
+    {
+        std::unique_lock lock(hold->mutex);
+        UNSCOPED_INFO("the worker holds the first hit");
+        REQUIRE(hold->changed.wait_for(lock, 10s, [&]
+                                       {
+                                           return hold->entered;
+                                       }));
+    }
+    for (const std::uint32_t tag : { 0x82, 0x81, 0x11, 0x12, 0x82, 0x14 })
+        rig.hit(tag);
+    // With the option on, the hold ends once the drain has prepared the six queued hits; the poll is bounded.
+    std::thread opener([&]
+                       {
+                           const auto deadline = std::chrono::steady_clock::now() + 10s;
+                           if (!rig.dispatcher->Sequencer().helpOn)
+                               std::this_thread::sleep_for(20ms);
+                           while (rig.dispatcher->Sequencer().helpOn && rig.dispatcher->Sequencer().helpJobs < 6 && std::chrono::steady_clock::now() < deadline)
+                               std::this_thread::sleep_for(1ms);
+                           {
+                               std::lock_guard lock(hold->mutex);
+                               hold->held = false;
+                           }
+                           hold->changed.notify_all();
+                       });
+    DrainNativeDraws(NativeDrawDrainSite::Resolve);
+    opener.join();
+    rig.beforeHit = {};
+    rig.miss(0x83);
+    rig.hit(0x22);
+}
+
+// native_draw_drain_help: hits a resolve's drain prepared give the frame, records and recipes of the option-off
+// run, chained; the verify interval and the audit sample them and find no difference.
+void testSplitHitDrainHelp()
+{
+    const auto draft = runDirect(false, 0, patchedHitPlans, driveSplitResolveDrain, true);
+    const auto off   = runDirect(true, 0, patchedHitPlans, driveSplitResolveDrain, true);
+    UNSCOPED_INFO("the option-off direct run is the draft's frame: " + off.record.result.text());
+    REQUIRE((off.record.sameRecords(draft.record) && off.recipes.size() == 9 && draft.recipes.size() == 9 && off.admits == 8 && !off.help.helpOn));
+    for (const auto& [verify, audit] : { std::pair{ 0U, 0U }, std::pair{ 1U, 1U }, std::pair{ 0U, 2U } })
+    {
+        const auto on = runDirect(true, verify, patchedHitPlans, driveSplitResolveDrain, true, true, audit);
+        UNSCOPED_INFO(std::format("verify {} audit {}: the frame and records are the option-off run's: {}", verify, audit, on.record.result.text()));
+        REQUIRE((on.record.sameRecords(off.record) && on.recipes.size() == off.recipes.size()));
+        for (std::size_t i = 0; i < on.recipes.size(); ++i)
+            REQUIRE(sameRecipe(on.recipes[i], off.recipes[i]));
+        UNSCOPED_INFO("the drain prepared the six queued hits; every hit was admitted directly, none by the draft");
+        REQUIRE((on.help.helpOn && on.help.helpDrains == 1 && on.help.helpJobs == 6 && on.admits == 8 && on.deltas > 0 && on.seqErrors == 0));
+        UNSCOPED_INFO("the verify and the audit sampled at their intervals and found no difference");
+        REQUIRE((on.verified == (verify ? 8U : 0U) && on.mismatch == 0 && on.audited == (audit ? 6U / audit : 0U) && on.auditMismatch == 0));
+    }
+}
+
+// Hits queued behind a worker held at the first, which the prepare worker prepares before the hold ends, then a
+// resolve's drain, then draws after it.
+void driveSplitPrepareWorker(SplitRig& rig)
+{
+    struct Hold
+    {
+        std::mutex              mutex;
+        std::condition_variable changed;
+        bool                    held = true, entered = false;
+    };
+
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    auto hold     = std::make_shared<Hold>();
+    rig.beforeHit = [hold](NativeDrawHit&)
+    {
+        std::unique_lock lock(hold->mutex);
+        if (!hold->held)
+            return;
+        hold->entered = true;
+        hold->changed.notify_all();
+        hold->changed.wait_for(lock, 10s, [&]
+                               {
+                                   return !hold->held;
+                               });
+    };
+    rig.hit(0x81);
+    {
+        std::unique_lock lock(hold->mutex);
+        UNSCOPED_INFO("the worker holds the first hit");
+        REQUIRE(hold->changed.wait_for(lock, 10s, [&]
+                                       {
+                                           return hold->entered;
+                                       }));
+    }
+    for (const std::uint32_t tag : { 0x82, 0x81, 0x11, 0x12, 0x82, 0x14 })
+        rig.hit(tag);
+    // The hold ends once the prepare worker has prepared the six queued hits; the poll is bounded.
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (rig.dispatcher->Sequencer().prepareOn && rig.dispatcher->Sequencer().prepareJobs < 6 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        {
+            std::lock_guard lock(hold->mutex);
+            hold->held = false;
+        }
+        hold->changed.notify_all();
+    }
+    DrainNativeDraws(NativeDrawDrainSite::Resolve);
+    rig.beforeHit = {};
+    rig.miss(0x83);
+    rig.hit(0x22);
+}
+
+// native_draw_prepare_worker: hits the prepare worker joined and prepared give the frame, records and recipes of the
+// option-off run, chained; the verify interval and the audit sample them and find no difference, and a
+// perturbed preparation is counted and replaced by the draw worker's own answer.
+void testSplitHitPrepareWorker()
+{
+    const auto draft = runDirect(false, 0, patchedHitPlans, driveSplitPrepareWorker, true);
+    const auto off   = runDirect(true, 0, patchedHitPlans, driveSplitPrepareWorker, true);
+    UNSCOPED_INFO("the option-off direct run is the draft's frame: " + off.record.result.text());
+    REQUIRE((off.record.sameRecords(draft.record) && off.recipes.size() == 9 && draft.recipes.size() == 9 && off.admits == 8 && !off.help.prepareOn));
+    for (const auto& [verify, audit] : { std::pair{ 0U, 0U }, std::pair{ 1U, 1U }, std::pair{ 0U, 2U } })
+    {
+        const auto on = runDirect(true, verify, patchedHitPlans, driveSplitPrepareWorker, true, false, audit, true);
+        UNSCOPED_INFO(std::format("verify {} audit {}: the frame and records are the option-off run's: {}", verify, audit, on.record.result.text()));
+        REQUIRE((on.record.sameRecords(off.record) && on.recipes.size() == off.recipes.size()));
+        for (std::size_t i = 0; i < on.recipes.size(); ++i)
+            REQUIRE(sameRecipe(on.recipes[i], off.recipes[i]));
+        UNSCOPED_INFO("the prepare worker prepared at least the six queued hits; every hit was admitted directly, none by the draft");
+        REQUIRE((on.help.prepareOn && on.help.prepareJobs >= 6 && on.admits == 8 && on.deltas > 0 && on.seqErrors == 0));
+        UNSCOPED_INFO("the verify and the audit sampled at their intervals and found no difference");
+        REQUIRE((on.verified == (verify ? 8U : 0U) && on.mismatch == 0 && on.audited == (audit ? on.help.prepareJobs / audit : 0U) && on.auditMismatch == 0));
+    }
+
+    // A preparation made off the draw worker that throws, after the join, is never the answer: the draw worker
+    // prepares the hit again, the delta is joined once, and the frame and records are the option-off run's.
+    const auto baseline = runDirect(true, 0, patchedHitPlans, driveSplitPrepareWorker, true);
+    for (const int failures : { 1, 100 })
+    {
+        SetNativePrepareFailForTest(failures);
+        const auto failed = runDirect(true, 0, patchedHitPlans, driveSplitPrepareWorker, true, false, 0, true);
+        SetNativePrepareFailForTest(0);
+        UNSCOPED_INFO(std::format("{} failing prepares: the frame and records are the option-off run's, no join was applied twice", failures));
+        REQUIRE((failed.record.sameRecords(baseline.record) && failed.recipes.size() == baseline.recipes.size() && failed.admits == 8 && failed.seqErrors == 0 && failed.deltas == baseline.deltas));
+        for (std::size_t i = 0; i < failed.recipes.size(); ++i)
+            REQUIRE(sameRecipe(failed.recipes[i], baseline.recipes[i]));
+    }
+
+    // An admission made off the draw worker that throws after its patch is no answer either: it is not published as a rebuilt result, and the draw worker admits the hit at its turn, so the
+    // frame, the records, the recipes and the verify samples are those of a run in which nothing failed.
+    for (const auto& [verify, audit] : { std::pair{ 0U, 0U }, std::pair{ 1U, 1U } })
+    {
+        const auto clean = runDirect(true, verify, patchedHitPlans, driveSplitPrepareWorker, true, false, audit, true);
+        for (const int failures : { 1, 100 })
+        {
+            SetNativeHitAdmitFailForTest(failures);
+            const auto failed = runDirect(true, verify, patchedHitPlans, driveSplitPrepareWorker, true, false, audit, true);
+            SetNativeHitAdmitFailForTest(0);
+            UNSCOPED_INFO(std::format("verify {} audit {} with {} failing admissions: the frame, records and samples are the clean run's", verify, audit, failures));
+            REQUIRE((failed.record.sameRecords(clean.record) && failed.recipes.size() == clean.recipes.size() && failed.admits == 8 && failed.seqErrors == 0 && failed.deltas == clean.deltas));
+            REQUIRE((failed.verified == clean.verified && failed.mismatch == 0 && failed.auditMismatch == 0));
+            for (std::size_t i = 0; i < failed.recipes.size(); ++i)
+                REQUIRE(sameRecipe(failed.recipes[i], clean.recipes[i]));
+        }
+    }
+
+    // One preparation made off the draw worker differs from the draw worker's own: counted once, and not served.
+    SetNativePreparePerturbForTest(true);
+    const auto perturbed = runDirect(true, 0, patchedHitPlans, driveSplitPrepareWorker, true, false, 1, true);
+    SetNativePreparePerturbForTest(false);
+    UNSCOPED_INFO("the audit counted the one perturbed preparation and the records are the option-off run's");
+    REQUIRE((perturbed.auditMismatch == 1 && perturbed.audited == perturbed.help.prepareJobs && perturbed.record.sameRecords(off.record) && perturbed.recipes.size() == off.recipes.size()));
+    for (std::size_t i = 0; i < perturbed.recipes.size(); ++i)
+        REQUIRE(sameRecipe(perturbed.recipes[i], off.recipes[i]));
+}
+
+// A stand-in for the UI table's hand-over: with the hand-off armed, a draw of another family is admitted, as the
+// table does for a hit, and the admission is kept per tag and handed over again for the next draw of the tag (one
+// object for every draw of it), leaving the draft's draw empty. A draw tagged kUiRefusedTag carries a recipe the
+// admission refuses, and is left in the draft's draw.
+constexpr std::uint8_t kUiRefusedTag = 0x18;
+
+struct UiHandOff
+{
+    unsigned                                                                 handed = 0, refused = 0;
+    std::map<std::uint8_t, std::shared_ptr<const NativeDrawReplayAdmission>> held;
+};
+
+struct UiHandOffRun
+{
+    SplitRecord                                                   record;
+    std::vector<NativeDrawReplayRecipe>                           recipes;
+    std::vector<std::shared_ptr<const NativeDrawReplayAdmission>> owners;
+    UiHandOff                                                     counted;
+};
+
+UiHandOffRun runUiHandOff(bool option, const std::function<void(SplitRig&)>& drive)
+{
+    UiHandOffRun out;
+    SplitRig     rig(true, true, [&](NativeFrameAssemblerConfig& config)
+                     {
+                     config.uiFastAdmission = option;
+                     config.build           = [&out, inner = std::move(config.build)](const NativeDrawSubmission& value, NativeDrawReplayRecipe& draw, std::string& detail)
+                     {
+                         const bool built = inner(value, draw, detail);
+                         if (!built || value.caller != kOtherCaller)
+                             return built;
+                         const auto tag = static_cast<std::uint8_t>(value.arguments[7]);
+                         // Shared indices, a flag and an odd sample count, as the table's recipes can carry, whatever the option.
+                         draw.sharedIndices      = std::make_shared<const NativeDrawReplayIndices>(std::move(draw.indices));
+                         draw.indices            = {};
+                         draw.maskUnboundTargets = tag & 1;
+                         if (tag == kUiRefusedTag)
+                             draw.sampleCount = 3;
+                         if (!uiHitSlot.armed)
+                             return built;
+                         auto& held = out.counted.held[tag];
+                         if (!held)
+                         {
+                             std::string error;
+                             if (!TryAdmitNativeDrawReplayRecipe(draw, held, error, true))
+                             {
+                                 ++out.counted.refused;
+                                 out.counted.held.erase(tag);
+                                 return built;
+                             }
+                         }
+                         uiHitSlot.admission = held;
+                         std::destroy_at(&draw);
+                         std::construct_at(&draw);
+                         ++out.counted.handed;
+                         return built;
+                     };
+                     });
+    drive(rig);
+    out.record.result           = rig.finish();
+    out.record.marks            = rig.marks;
+    out.record.refusals         = rig.refusals;
+    out.record.inlineRefusals   = rig.inlineRefusals;
+    out.record.verdicts         = rig.verdicts;
+    out.record.concluded        = rig.concluded;
+    out.record.offThread        = rig.concludedOffThread;
+    out.record.otherThreadReads = rig.otherThreadReads;
+    out.recipes                 = frameRecipes(rig);
+    for (const auto& span : rig.completion.spans)
+        if (span.frame)
+            for (const auto& pass : span.frame->passes)
+                out.owners.insert(out.owners.end(), pass.admittedDraws.begin(), pass.admittedDraws.end());
+    return out;
+}
+
+// Every field a worker reads: the recipe's own comparison, with the shared indices' values and its flags.
+bool sameDraw(const NativeDrawReplayRecipe& a, const NativeDrawReplayRecipe& b)
+{
+    return sameRecipe(a, b) && !NativeRecipeDifference(a, b) && std::ranges::equal(a.indexSpan(), b.indexSpan()) && !a.sharedIndices == !b.sharedIndices && a.maskUnboundTargets == b.maskUnboundTargets &&
+           a.userClipPlane == b.userClipPlane && a.depthOnly == b.depthOnly && a.sampleCount == b.sampleCount;
+}
+
+// Draws the UI table hands over as admissions, which the assembler takes into the draft's admitted slot, settle and
+// record as the recipes the draft's draw holds: the same frame, records and recipes, field for field, with one
+// admission shared by the frame's draws of a tag. A recipe the admission refuses is left in the draw and handled as
+// without the option.
+void testUiHandOff()
+{
+    const auto drive = [](SplitRig& rig)
+    {
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+        rig.other(0x13);
+        rig.other(0x16);
+        rig.hit(0x81);
+        rig.other(0x13);
+        rig.miss(0x83);
+        rig.other(0x17);
+        rig.foreign(0x15);
+        rig.other(0x16);
+    };
+    const auto plain = runUiHandOff(false, drive);
+    const auto taken = runUiHandOff(true, drive);
+    UNSCOPED_INFO("the frame and records are the draft's: " + taken.record.result.text() + " versus " + plain.record.result.text());
+    REQUIRE(taken.record.sameRecords(plain.record));
+    UNSCOPED_INFO("five draws handed their admission over with the option on, and none with it off");
+    REQUIRE((taken.counted.handed == 5 && taken.counted.refused == 0 && plain.counted.handed == 0));
+    REQUIRE((taken.recipes.size() == plain.recipes.size() && taken.recipes.size() == 7));
+    for (std::size_t i = 0; i < taken.recipes.size(); ++i)
+    {
+        UNSCOPED_INFO("draw " + std::to_string(i) + " is the draft's recipe, shared indices and flags included");
+        REQUIRE(sameDraw(taken.recipes[i], plain.recipes[i]));
+    }
+    UNSCOPED_INFO("the frame holds one admission for each tag's draws with the option, and one for each draw without it");
+    REQUIRE((taken.owners.size() == 7 && plain.owners.size() == 7));
+    REQUIRE((taken.owners[0] == taken.owners[3] && taken.owners[1] == taken.owners[6] && taken.owners[0] != taken.owners[1] && taken.owners[5] != taken.owners[0]));
+    REQUIRE((taken.owners[0]->ChargesEachOccurrence() && !plain.owners[0]->ChargesEachOccurrence()));
+    REQUIRE((plain.owners[0] != plain.owners[3] && plain.owners[1] != plain.owners[6]));
+
+    const auto refusing = [](SplitRig& rig)
+    {
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+        rig.other(0x13);
+        rig.other(kUiRefusedTag);
+        rig.other(0x13);
+        rig.other(kUiRefusedTag);
+    };
+    const auto refusedPlain = runUiHandOff(false, refusing);
+    const auto refusedTaken = runUiHandOff(true, refusing);
+    UNSCOPED_INFO("a refused hand-over leaves the draw for the assembler: " + refusedTaken.record.result.text() + " versus " + refusedPlain.record.result.text());
+    REQUIRE(refusedTaken.record.sameRecords(refusedPlain.record));
+    REQUIRE((refusedTaken.counted.refused == 2 && refusedTaken.counted.handed == 2 && refusedPlain.counted.refused == 0));
+    REQUIRE(refusedTaken.recipes.size() == refusedPlain.recipes.size());
+    for (std::size_t i = 0; i < refusedTaken.recipes.size(); ++i)
+        REQUIRE(sameDraw(refusedTaken.recipes[i], refusedPlain.recipes[i]));
+}
+
+// UI table hits of one call shape between scene hits, a miss, other draws and clears.
+void driveSplitUi(SplitRig& rig)
+{
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    rig.ui(0x21);
+    rig.ui(0x22);
+    rig.ui(0x23);
+    rig.hit(0x81);
+    rig.ui(0x24);
+    rig.ui(0x25);
+    rig.miss(0x83);
+    rig.ui(0x26);
+    rig.clear(depthOnlyClear());
+    rig.ui(0x27);
+    rig.other(0x13);
+    rig.hit(0x11);
+    rig.ui(0x28);
+    rig.foreign(0x15);
+    rig.ui(0x29);
+}
+
+// The UI split options for one run, put back however it ends; the split counts start from zero.
+struct UiSplitOptions
+{
+    UiSplitOptions(bool split, bool compare, bool direct = false)
+    {
+        SetUiHitSplit(split, compare, direct);
+        static_cast<void>(TakeUiHitSplitCounts());
+    }
+
+    ~UiSplitOptions()
+    {
+        SetUiHitSplit(false, false);
+        SetUiHitSplitPerturbForTest(false);
+    }
+
+    UiSplitOptions(const UiSplitOptions&)            = delete;
+    UiSplitOptions& operator=(const UiSplitOptions&) = delete;
+};
+
+// What a run left in its completion ledger: whether a draw record still awaits its verdict (a settle that missed
+// its record), the failure, the rejected-draw counts and the unowned record they name.
+struct LedgerState
+{
+    bool                                              awaiting = false;
+    std::optional<std::string>                        failure;
+    std::array<std::uint64_t, kNativeDrawReasonCount> skipped{};
+    std::string                                       unowned, oldest;
+
+    bool operator==(const LedgerState&) const = default;
+};
+
+LedgerState ledgerState(const SplitRig& rig)
+{
+    const auto snapshot = rig.ledger->Snapshot();
+    return { snapshot.oldestRecord.find("verdict") != std::string::npos, snapshot.failure, snapshot.skipped, snapshot.unowned, snapshot.oldestRecord };
+}
+
+// Every draw of a run settled its own record: none awaits a verdict, the ledger did not fail, and it counted one
+// rejection per rejected settle.
+void requireLedgerSettled(const LedgerState& state, const std::vector<LedgerRecord>& log)
+{
+    std::uint64_t rejected = 0;
+    for (const auto& record : log)
+        rejected += record.verdict.has_value();
+    UNSCOPED_INFO("the ledger holds no unsettled draw and no failure: " + state.oldest + " " + state.failure.value_or(""));
+    REQUIRE((!state.awaiting && !state.failure));
+    REQUIRE(std::accumulate(state.skipped.begin(), state.skipped.end(), std::uint64_t{ 0 }) == rejected);
+}
+
+struct UiSplitRun
+{
+    SplitRig::Result                    result;
+    std::vector<NativeDrawReplayRecipe> recipes;
+    // Taken after the dispatcher is gone, so every check posted to its worker ran.
+    UiHitSplitCounts                             counts;
+    unsigned                                     concluded = 0, offThread = 0, otherThreadReads = 0;
+    std::vector<std::optional<NativeDrawReason>> verdicts;
+    std::vector<LedgerRecord>                    ledgerLog;
+    std::vector<std::string>                     rejections;
+    LedgerState                                  ledger;
+};
+
+UiSplitRun runUiSplit(bool split, bool compare, const std::function<void(SplitRig&)>& drive, bool direct = false, bool refused = false)
+{
+    const UiSplitOptions options(split, compare, direct);
+    UiSplitRun           out;
+    {
+        SplitRig rig(true, true, [&](NativeFrameAssemblerConfig& config)
+                     {
+                         config.hitDirectAdmit = direct;
+                     });
+        rig.uiRefused = refused;
+        rig.enableUi();
+        rig.enableLedger();
+        drive(rig);
+        out.result           = rig.finish();
+        out.recipes          = frameRecipes(rig);
+        out.concluded        = rig.concluded;
+        out.offThread        = rig.concludedOffThread;
+        out.otherThreadReads = rig.otherThreadReads;
+        out.verdicts         = rig.verdicts;
+        out.ledgerLog        = rig.ledgerLog;
+        out.rejections       = rig.rejections;
+        out.ledger           = ledgerState(rig);
+    }
+    out.counts = TakeUiHitSplitCounts();
+    return out;
+}
+
+void requireSameUiRun(const UiSplitRun& got, const UiSplitRun& want)
+{
+    UNSCOPED_INFO("the frame equals the inline frame: " + got.result.text() + " versus " + want.result.text());
+    REQUIRE(got.result == want.result);
+    REQUIRE(got.recipes.size() == want.recipes.size());
+    for (std::size_t i = 0; i < got.recipes.size(); ++i)
+    {
+        UNSCOPED_INFO("draw " + std::to_string(i) + " is the inline draw's recipe");
+        REQUIRE(sameRecipe(got.recipes[i], want.recipes[i]));
+    }
+    UNSCOPED_INFO("the ledger settled the same draws in the same order, with the same verdicts and refusals");
+    REQUIRE(got.ledgerLog.size() == want.ledgerLog.size());
+    for (std::size_t i = 0; i < got.ledgerLog.size(); ++i)
+    {
+        const auto& a = got.ledgerLog[i];
+        const auto& b = want.ledgerLog[i];
+        UNSCOPED_INFO(std::format("settle {}: mark {} caller {:#x} refusal '{}' against mark {} caller {:#x} refusal '{}'", i, a.mark, a.caller, a.refusal, b.mark, b.caller, b.refusal));
+        REQUIRE((a.mark == b.mark && a.hook == b.hook && a.caller == b.caller && a.verdict == b.verdict && a.refusal == b.refusal));
+    }
+    REQUIRE(got.rejections.size() == want.rejections.size());
+    requireLedgerSettled(got.ledger, got.ledgerLog);
+    requireLedgerSettled(want.ledger, want.ledgerLog);
+    UNSCOPED_INFO("the ledger's resulting state is the inline run's");
+    REQUIRE(got.ledger == want.ledger);
+}
+
+// With native_ui_hit_split, UI table hits are finished on the worker in guest order between the draws around them:
+// the frame, its passes, sequence range and recipes are the inline run's. Compare mode serves inline and counts no
+// mismatch over the same draws.
+void testSplitUiHits()
+{
+    for (const bool direct : { false, true })
+    {
+        const auto plain = runUiSplit(false, false, driveSplitUi, direct);
+        UNSCOPED_INFO("the inline frame holds every admitted draw in guest order: " + plain.result.text());
+        REQUIRE((plain.result.tags == std::vector<std::uint8_t>{ 0x21, 0x22, 0x23, 0x81, 0x24, 0x25, 0x83, 0x26, 0x27, 0x13, 0x11, 0x28, 0x29 } && plain.result.admitted == 13 &&
+                 plain.result.skipped[slot(NativeDrawReason::NoNativeRoute)] == 1));
+        UNSCOPED_INFO("without the options only the scene hits were finished on the worker, and nothing was counted");
+        REQUIRE((plain.concluded == 2 && plain.counts.staged == 0 && plain.counts.compared == 0));
+
+        const auto split = runUiSplit(true, false, driveSplitUi, direct);
+        requireSameUiRun(split, plain);
+        UNSCOPED_INFO("the seven UI hits were captured and finished off the guest thread, with the two scene hits");
+        REQUIRE((split.counts.staged == 7 && split.counts.failed == 0 && split.counts.mode == 0 && split.concluded == 9 && split.offThread == 9));
+        UNSCOPED_INFO("the worker read no guest memory and no hit was refused");
+        REQUIRE(split.otherThreadReads == 0);
+        REQUIRE(std::ranges::all_of(split.verdicts, [](const auto& verdict)
+                                    {
+                                        return !verdict;
+                                    }));
+
+        for (const bool both : { false, true })
+        {
+            const auto compared = runUiSplit(both, true, driveSplitUi, direct);
+            requireSameUiRun(compared, plain);
+            UNSCOPED_INFO(std::format("compare mode served inline and checked every UI hit: compared {} mismatched {} failed {} words {} word mismatches {}", compared.counts.compared, compared.counts.mismatched, compared.counts.checkFailed, compared.counts.words, compared.counts.wordMismatched));
+            REQUIRE((compared.counts.staged == 0 && compared.counts.compared == 7 && compared.counts.mismatched == 0 && compared.counts.checkFailed == 0 && compared.concluded == 2));
+            UNSCOPED_INFO("the assembler checked the guest words of every UI hit's decisions against its captured block");
+            REQUIRE((compared.counts.words == 7 && compared.counts.wordMismatched == 0));
+        }
+    }
+    // A check posted to the worker whose recipe differs is counted there.
+    {
+        const UiSplitOptions options(false, true);
+        SetUiHitSplitPerturbForTest(true);
+        SplitRig rig(true);
+        rig.enableUi();
+        rig.clear(tiledClear());
+        rig.ui(0x21);
+        rig.ui(0x22);
+        rig.ui(0x23);
+        static_cast<void>(rig.finish());
+        rig.dispatcher.reset();
+        const auto counts = TakeUiHitSplitCounts();
+        UNSCOPED_INFO("the perturbed check counted its mismatch");
+        REQUIRE((counts.compared == 1 && counts.mismatched == 1));
+    }
+    // A recipe the admission refuses is recorded as the raw recipe, as inline.
+    const auto refusedPlain = runUiSplit(false, false, driveSplitUi, true, true);
+    const auto refusedSplit = runUiSplit(true, false, driveSplitUi, true, true);
+    requireSameUiRun(refusedSplit, refusedPlain);
+    REQUIRE(refusedSplit.counts.staged == 7);
+}
+
+// Opens `gate` once the rig's sequencer counts a drain call after this one, or when `done` is set: a draw that
+// waits for queued work lets it run, and one that does not finds it still held.
+std::thread releaseOnDrain(SplitRig& rig, SplitGate& gate, const std::atomic<bool>& done)
+{
+    const auto before = rig.drainCalls();
+    return std::thread([&rig, &gate, &done, before]
+                       {
+                           while (!done.load() && rig.drainCalls() == before)
+                               std::this_thread::yield();
+                           gate.release();
+                       });
+}
+
+// The rig whose taken hook records how many hits had concluded when an armed UI hit took its constants.
+std::atomic<SplitRig*> takenRig{ nullptr };
+std::atomic<unsigned>  concludedAtTaken{ 99 };
+
+void noteConcludedAtTaken()
+{
+    if (auto* rig = takenRig.load())
+        concludedAtTaken = rig->concluded.load();
+}
+
+// With native_ui_hit_split, every draw that works inline waits for the hits queued before it, which run in guest
+// order: a miss, and an armed UI hit before its copy and admission. The worker holds each queued hit until a drain
+// call is seen, so a draw that did not wait would find none recorded. Hits posted before the table drops its entries
+// and the guest rewrites the shadow and the vertices record what they captured, in the frame and the ledger.
+void testSplitUiOrder()
+{
+    {
+        const UiSplitOptions options(true, false);
+        SplitRig             gated(true);
+        gated.enableUi();
+        gated.enableLedger();
+        SplitGate gate;
+        gated.beforeHit = [&](NativeDrawHit&)
+        {
+            gate.wait();
+        };
+        gated.clear(tiledClear());
+        gated.ui(0x21);
+        gated.ui(0x22);
+        gated.ui(0x23);
+        gated.ui(0x24);
+        const bool        held = gated.concluded == 0;
+        std::atomic<bool> done{ false };
+        auto              releaser = releaseOnDrain(gated, gate, done);
+        gated.miss(0x83);
+        done = true;
+        gate.release();
+        releaser.join();
+        UNSCOPED_INFO("the two UI hits were posted and held");
+        REQUIRE(held);
+        UNSCOPED_INFO("the miss built only after the queued UI hits were recorded");
+        REQUIRE(gated.concludedAtMiss == 2);
+        const auto drained = gated.finish();
+        UNSCOPED_INFO("the gated frame keeps guest order");
+        REQUIRE(drained.tags == std::vector<std::uint8_t>{ 0x21, 0x22, 0x23, 0x24, 0x83 });
+        UNSCOPED_INFO("the ledger settled every draw in guest order");
+        REQUIRE(gated.ledgerLog.size() == 5);
+        REQUIRE(std::ranges::is_sorted(gated.ledgerLog, {}, &LedgerRecord::mark));
+        requireLedgerSettled(ledgerState(gated), gated.ledgerLog);
+    }
+    {
+        const UiSplitOptions options(true, false);
+        SplitRig             armed(true, true, [](NativeFrameAssemblerConfig& config)
+                                   {
+                           config.uiFastAdmission = true;
+                                   });
+        armed.enableUi();
+        SplitGate gate;
+        armed.beforeHit = [&](NativeDrawHit&)
+        {
+            gate.wait();
+        };
+        armed.clear(tiledClear());
+        armed.clear(depthOnlyClear());
+        armed.ui(0x21);
+        armed.ui(0x22);
+        armed.hit(0x81);
+        takenRig         = &armed;
+        concludedAtTaken = 99;
+        SetUiHitTakenHookForTest(noteConcludedAtTaken);
+        std::atomic<bool> done{ false };
+        auto              releaser = releaseOnDrain(armed, gate, done);
+        armed.ui(0x23);
+        done = true;
+        gate.release();
+        releaser.join();
+        SetUiHitTakenHookForTest(nullptr);
+        takenRig          = nullptr;
+        const auto counts = TakeUiHitSplitCounts();
+        UNSCOPED_INFO("the armed hit was served inline");
+        REQUIRE((counts.staged == 0 && counts.armed == 1));
+        UNSCOPED_INFO("the scene hit queued before it was recorded before the armed hit took its constants");
+        REQUIRE(concludedAtTaken == 1);
+        static_cast<void>(armed.finish());
+    }
+    const auto independence = [](SplitRig& rig)
+    {
+        SplitGate gate;
+        rig.beforeHit = [&gate](NativeDrawHit&)
+        {
+            gate.wait();
+        };
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+        rig.ui(0x21);
+        rig.ui(0x22);
+        rig.ui(0x23);
+        rig.ui(0x24);
+        // The table drops every entry and the guest rewrites the shadow and the vertices while the hits wait.
+        const auto saved    = rig.shadow;
+        const auto vertices = rig.uiVertices;
+        rig.uiTable->Bind({ 0xDEAD });
+        std::ranges::fill(rig.shadow, std::uint8_t(0xEE));
+        std::ranges::fill(rig.uiVertices, std::uint8_t(0x77));
+        gate.release();
+        DrainNativeDraws();
+        rig.beforeHit  = nullptr;
+        rig.shadow     = saved;
+        rig.uiVertices = vertices;
+        rig.ui(0x25);
+        rig.ui(0x26);
+        rig.ui(0x27);
+        rig.hit(0x81);
+    };
+    const auto plain = runUiSplit(false, false, independence);
+    const auto split = runUiSplit(true, false, independence);
+    requireSameUiRun(split, plain);
+    UNSCOPED_INFO("three UI hits were captured, two before the table dropped its entries, and the worker read no guest memory");
+    REQUIRE((split.counts.staged == 3 && split.offThread == 4 && split.otherThreadReads == 0));
+}
+
+// A UI hit the worker refuses is recorded with the inline verdict and refusal, and its rejection diagnostic, made on
+// the worker after the draw returned, reads no guest memory.
+void testSplitUiRejection()
+{
+    const auto drive = [](SplitRig& rig)
+    {
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+        for (std::uint32_t tag = 0x21; tag <= 0x24; ++tag)
+            rig.ui(tag, kUiMisfitShape);
+        rig.ui(0x25);
+        rig.ui(0x26);
+        rig.ui(0x27);
+    };
+    const auto plain = runUiSplit(false, false, drive);
+    const auto split = runUiSplit(true, false, drive);
+    requireSameUiRun(split, plain);
+    const auto unread = [](const UiSplitRun& run)
+    {
+        return std::ranges::count_if(run.rejections, [](const std::string& text)
+                                     {
+                                         return text.find("not_read") != std::string::npos;
+                                     });
+    };
+    UNSCOPED_INFO(std::format("every misfit draw was rejected: {} rejections, staged {}", plain.rejections.size(), split.counts.staged));
+    REQUIRE((plain.rejections.size() == 4 && split.counts.staged == 3));
+    UNSCOPED_INFO("the two handed-off rejections were described from the submission alone, the inline ones from the guest");
+    REQUIRE((unread(split) == 2 && unread(plain) == 0 && split.otherThreadReads == 0));
+}
+
+// Compare mode checks the guest words a UI hit's decisions read against those its block captured: a depth surface
+// pointer the shadow's copy does not match is counted.
+void testSplitUiWordCheck()
+{
+    for (const bool desync : { false, true })
+    {
+        const UiSplitOptions options(false, true);
+        SplitRig             rig(true);
+        rig.enableUi();
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+        rig.ui(0x21, kUiDepthShape);
+        rig.ui(0x22, kUiDepthShape);
+        if (desync)
+        {
+            std::lock_guard lock(rig.mutex);
+            rig.words[kGraphics + 0x30A8] += 0x100;
+        }
+        rig.ui(0x23, kUiDepthShape);
+        static_cast<void>(rig.finish());
+        rig.dispatcher.reset();
+        const auto counts = TakeUiHitSplitCounts();
+        UNSCOPED_INFO(std::format("desync {}: compared {} mismatched {} words {} word mismatches {}", desync, counts.compared, counts.mismatched, counts.words, counts.wordMismatched));
+        REQUIRE((counts.compared == 1 && counts.mismatched == 0 && counts.words == 1 && counts.wordMismatched == (desync ? 1U : 0U)));
+    }
+    // A captured begin target that is not the draft's is counted.
+    {
+        const UiSplitOptions options(false, true);
+        SetUiHitCheckBeginPerturbForTest(true);
+        SplitRig rig(true);
+        rig.enableUi();
+        rig.clear(tiledClear());
+        rig.ui(0x21);
+        rig.ui(0x22);
+        rig.ui(0x23);
+        static_cast<void>(rig.finish());
+        SetUiHitCheckBeginPerturbForTest(false);
+        rig.dispatcher.reset();
+        const auto counts = TakeUiHitSplitCounts();
+        UNSCOPED_INFO(std::format("perturbed begin: words {} word mismatches {}", counts.words, counts.wordMismatched));
+        REQUIRE((counts.words == 1 && counts.wordMismatched == 1));
+    }
+}
+
+// The rig's depth surface object made one whose words the guest has not committed.
+void uncommitDepth(SplitRig& rig)
+{
+    {
+        std::lock_guard lock(rig.mutex);
+        rig.words[kGraphics + 0x30A8] = kUncommittedDepth;
+    }
+    rig.syncShadow();
+    rig.uncommittedDepth = true;
+}
+
+// A split UI hit whose depth surface the assembler cannot read is built and settled inline, after the hits posted
+// before it are recorded, so a draw that inline rejects for its target first gets that refusal, not the capture's
+// read failure, and it is counted as a failed capture, not staged.
+void testSplitUiCaptureFallback()
+{
+    const auto drive = [](SplitRig& rig)
+    {
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+        uncommitDepth(rig);
+        for (std::uint32_t tag = 0x21; tag <= 0x24; ++tag)
+            rig.ui(tag, kUiStencilMisfitShape);
+        rig.ui(0x25);
+        rig.ui(0x26);
+        rig.ui(0x27);
+    };
+    const auto plain   = runUiSplit(false, false, drive);
+    const auto split   = runUiSplit(true, false, drive);
+    const auto refused = [](const UiSplitRun& run, std::string_view text)
+    {
+        return std::ranges::count_if(run.ledgerLog, [&](const LedgerRecord& record)
+                                     {
+                                         return record.refusal.find(text) != std::string::npos;
+                                     });
+    };
+    UNSCOPED_INFO(std::format("inline refused every stencil draw for its target: {} of {} settles; split staged {} failed {}", refused(plain, "frame_target_mismatch"), plain.ledgerLog.size(), split.counts.staged, split.counts.failed));
+    REQUIRE((refused(plain, "frame_target_mismatch") == 4 && split.counts.staged == 1 && split.counts.failed == 2));
+    requireSameUiRun(split, plain);
+    UNSCOPED_INFO("no split draw was refused for the capture's read");
+    REQUIRE(refused(split, "guest_memory_uncommitted") == 0);
+
+    // A UI hit posted before is held until a drain call is seen: the fallback's rebuild finds it recorded.
+    const UiSplitOptions options(true, false);
+    SplitRig             rig(true);
+    rig.enableUi();
+    rig.clear(tiledClear());
+    rig.clear(depthOnlyClear());
+    uncommitDepth(rig);
+    rig.ui(0x21, kUiStencilMisfitShape);
+    rig.ui(0x22, kUiStencilMisfitShape);
+    rig.ui(0x25);
+    rig.ui(0x26);
+    SplitGate gate;
+    rig.beforeHit = [&gate](NativeDrawHit&)
+    {
+        gate.wait();
+    };
+    rig.ui(0x27);
+    const bool held  = rig.concluded == 0;
+    takenRig         = &rig;
+    concludedAtTaken = 99;
+    SetUiCaptureFallbackHookForTest(noteConcludedAtTaken);
+    std::atomic<bool> done{ false };
+    auto              releaser = releaseOnDrain(rig, gate, done);
+    rig.ui(0x23, kUiStencilMisfitShape);
+    done = true;
+    gate.release();
+    releaser.join();
+    SetUiCaptureFallbackHookForTest(nullptr);
+    takenRig      = nullptr;
+    rig.beforeHit = nullptr;
+    static_cast<void>(rig.finish());
+    const auto counts = TakeUiHitSplitCounts();
+    UNSCOPED_INFO(std::format("held {} concluded at the rebuild {} staged {} failed {}", held, concludedAtTaken.load(), counts.staged, counts.failed));
+    REQUIRE(held);
+    REQUIRE(concludedAtTaken == 1);
+    REQUIRE((counts.staged == 1 && counts.failed == 1));
+}
+
+// A hit that fails validation stays raw, and one the worker refuses is refused, as they are with the
+// draft's recipe.
+void testSplitHitDirectRefusal()
+{
+    const auto invalidSetup = [](SplitRig& rig)
+    {
+        // Without a vertex shader the recipe fits its target and fails validation.
+        const auto entry  = rig.plan(0x11);
+        auto       native = std::make_shared<NativeDrawReplayRecipe>(*entry->native);
+        native->vertexShaderDxil.clear();
+        entry->native = std::move(native);
+    };
+    const auto invalidDrive = [](SplitRig& rig)
+    {
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+        rig.hit(0x12);
+        rig.hit(0x11);
+        rig.foreign(0x15);
+        rig.hit(0x14);
+    };
+    const auto plain  = runDirect(false, 0, invalidSetup, invalidDrive);
+    const auto direct = runDirect(true, 2, invalidSetup, invalidDrive);
+    UNSCOPED_INFO("a recipe that fails validation ends the frame as with the draft's recipe: " + direct.record.result.text() + " versus " + plain.record.result.text());
+    REQUIRE(direct.record.sameRecords(plain.record));
+    REQUIRE(direct.recipes.size() == plain.recipes.size());
+    for (std::size_t i = 0; i < direct.recipes.size(); ++i)
+        REQUIRE(sameRecipe(direct.recipes[i], plain.recipes[i]));
+    UNSCOPED_INFO("three hits were admitted directly and one sampled");
+    REQUIRE((direct.admits == 3 && direct.verified == 1 && direct.mismatch == 0));
+
+    const auto wordSetup = [](SplitRig& rig)
+    {
+        rig.beforeHit = [](NativeDrawHit& hit)
+        {
+            if (static_cast<std::uint8_t>(hit.submission.arguments[7]) == 0x82)
+                hit.begin.depthCaptured = false;
+        };
+    };
+    const auto wordDrive = [](SplitRig& rig)
+    {
+        driveSplitPrefix(rig);
+        rig.miss(0x83);
+        rig.clear(depthOnlyClear());
+        rig.hit(0x11);
+        rig.foreign(0x15);
+        rig.hit(0x12);
+        rig.hit(0x14);
+    };
+    const auto wordPlain  = runDirect(false, 0, wordSetup, wordDrive);
+    const auto wordDirect = runDirect(true, 2, wordSetup, wordDrive);
+    UNSCOPED_INFO("the frame, marks, verdicts and refusals are the draft's: " + wordDirect.record.result.text() + " versus " + wordPlain.record.result.text());
+    REQUIRE(wordDirect.record.sameRecords(wordPlain.record));
+    UNSCOPED_INFO("the hit with a missing word was refused in both runs, and its detail stayed with it");
+    REQUIRE((wordDirect.record.verdicts.size() == 5 && wordDirect.record.verdicts[1] == NativeDrawReason::NoNativeRoute && wordDirect.record.refusals[1].starts_with("split_word_missing: ") &&
+             wordDirect.record.refusals[2].empty() && wordDirect.record.refusals[4].empty()));
+    REQUIRE(wordDirect.recipes.size() == wordPlain.recipes.size());
+    for (std::size_t i = 0; i < wordDirect.recipes.size(); ++i)
+        REQUIRE(sameRecipe(wordDirect.recipes[i], wordPlain.recipes[i]));
+    UNSCOPED_INFO("five hits were admitted directly and two sampled");
+    REQUIRE((wordDirect.admits == 5 && wordDirect.verified == 2 && wordDirect.mismatch == 0));
+}
+
+// Hits still queued when the dispatcher goes are all finished.
+void testSplitHitShutdown()
+{
+    SplitRig  rig(true);
+    SplitGate gate;
+    rig.beforeHit = [&](NativeDrawHit&)
+    {
+        gate.wait();
+    };
+    rig.clear(tiledClear());
+    rig.hit(0x11);
+    rig.hit(0x12);
+    rig.hit(0x14);
+    auto opener = gate.releaseLater();
+    UNSCOPED_INFO("the dispatcher withdraws with hits queued");
+    REQUIRE(RemoveNativeDrawDispatcher(1s));
+    rig.installed = false;
+    rig.dispatcher.reset();
+    opener.join();
+    UNSCOPED_INFO("every queued hit was finished before the dispatcher went");
+    REQUIRE(rig.concluded == 3);
+    // The three hits were numbered 1 to 3 as they were finished.
+    const auto got = rig.swap(3);
+    UNSCOPED_INFO("and its draws are in the frame");
+    REQUIRE((got.tags == std::vector<std::uint8_t>{ 0x11, 0x12, 0x14 } && got.admitted == 3));
+}
+
+// A flush the guest thread asks of the assembler (a texture query's FlushThrough of a
+// resolve) takes only the work through its mark, under the locks the worker's record takes,
+// so records made meanwhile are neither taken early nor lost.
+void testSplitHitFlush()
+{
+    SplitRig rig(true);
+    rig.clear(tiledClear());
+    rig.hit(0x11);
+    DrainNativeDraws();
+    UNSCOPED_INFO("the first hit was recorded");
+    REQUIRE(rig.marks.size() == 1);
+    const auto mark  = rig.marks[0];
+    const auto first = rig.assembler->FlushThrough(mark);
+    UNSCOPED_INFO("a flush through the first draw submits it: " + first.error);
+    REQUIRE((first.fence && rig.completion.spans.size() == 1));
+    std::vector<std::uint8_t> later;
+    for (std::uint32_t i = 0; i < 64; ++i)
+    {
+        later.push_back(static_cast<std::uint8_t>(0x20 + i));
+        rig.hit(0x20 + i);
+        if (i % 3 == 0)
+        {
+            const auto again = rig.assembler->FlushThrough(mark);
+            UNSCOPED_INFO("a flush of a submitted mark returns its fence while the worker records: " + again.error);
+            REQUIRE((again.fence == first.fence && !again.retry));
+        }
+    }
+    const auto got = rig.finish();
+    UNSCOPED_INFO("the segment kept only its draw and the swap took every later one in order");
+    REQUIRE((rig.completion.spans.size() == 2 && drawTags(rig.completion.spans[0]) == std::vector<std::uint8_t>{ 0x11 } && drawTags(rig.completion.spans[1]) == later));
+    UNSCOPED_INFO("the session stays healthy and counts every draw");
+    REQUIRE((!rig.assembler->Failure() && got.admitted == 65 && got.attempted == 65));
+    UNSCOPED_INFO("the worker read no guest memory");
+    REQUIRE(rig.otherThreadReads == 0);
+}
+
+// A split hit's reserved resolve mark crosses to the worker with the draw, so the flush cuts for it.
+void testSplitHitReserve()
+{
+    HeldHelper    helper;
+    std::uint64_t seen = 0;
+    SplitRig      rig(true, true, [](NativeFrameAssemblerConfig& config)
+                      {
+                     config.castableGuestWords    = true;
+                     config.timing                = true;
+                     config.resolveGraph          = true;
+                     config.eagerGraphSegments    = true;
+                     config.eagerFlushThread      = true;
+                     config.reserveSurfaceBinding = true;
+                      });
+    helper.attach(rig.completion);
+    std::string error;
+    bool        partial = false;
+    const auto  resolve = [&](std::uint32_t base)
+    {
+        auto copy         = fullCopy(offscreen(0x300));
+        copy.destBase     = base;
+        copy.destFetch    = fullCopyFetch();
+        copy.destFetch[1] = 6 | base;
+        DrainNativeDraws();
+        REQUIRE(rig.assembler->Clear(fullClear(offscreen(0x300)), error));
+        const auto mark = rig.assembler->Resolve(offscreen(0x300), copy, false, partial, error);
+        UNSCOPED_INFO("an off-screen resolve: " + error);
+        REQUIRE(mark);
+        return mark;
+    };
+    rig.beforeHit = [&](NativeDrawHit& hit)
+    {
+        seen = hit.begin.needs;
+    };
+    rig.inBuild = [&]
+    {
+        auto       miss    = NativeResolvedTextureMiss::Form;
+        const auto texture = rig.assembler->ResolvedTexture(fullCopyFetch(), 0, miss);
+        UNSCOPED_INFO("the hit's lookup binds the posted resolve");
+        REQUIRE(texture.has_value());
+    };
+    resolve(0x1C3B0000);
+    helper.awaitEntered();
+    const auto first = resolve(0x1E3B0000);
+    rig.hit(0x11);
+    DrainNativeDraws();
+    UNSCOPED_INFO("the worker received the mark the guest thread reserved");
+    REQUIRE(seen == first);
+    resolve(0x1D3B0000);
+    helper.release = true;
+    UNSCOPED_INFO("the held resolve, the cut segment of the first resolve, the rest");
+    REQUIRE(awaitSubmits(rig.completion, 3));
+    UNSCOPED_INFO("the first resolve is submitted before the draw's frame");
+    REQUIRE((rig.completion.spans[1].resolves.size() == 1 && rig.completion.spans[1].resolves[0].mark == first && drawTags(rig.completion.spans[2]) == std::vector<std::uint8_t>{ 0x11 }));
+    const auto stats = rig.assembler->ResolveGraphStats();
+    UNSCOPED_INFO(std::format("the batch was cut once, and the draw became presented work: reserved {} presented {} cuts {} guards {}", stats.reserved, stats.reservedPresented, stats.reserveCuts, stats.reserveGuards));
+    REQUIRE((stats.reserved == 1 && stats.reserveCuts == 1 && stats.reservedPresented == 1 && stats.reserveGuards == 0));
+    const auto got = rig.finish();
+    UNSCOPED_INFO("the frame completes: " + got.detail);
+    REQUIRE((!rig.assembler->Failure() && rig.otherThreadReads == 0));
+}
+
+// A split hit's reserved mark crosses to the worker with an off-screen draw, which keeps it in the target's content.
+void testSplitHitReserveSource()
+{
+    HeldHelper    helper;
+    std::uint64_t seen = 0;
+    SplitRig      rig(true, true, [](NativeFrameAssemblerConfig& config)
+                      {
+                     config.castableGuestWords    = true;
+                     config.timing                = true;
+                     config.resolveGraph          = true;
+                     config.eagerGraphSegments    = true;
+                     config.eagerFlushThread      = true;
+                     config.reserveSurfaceBinding = true;
+                      });
+    ReleaseOnExit releasing{ helper };
+    helper.attach(rig.completion);
+    // The hit's target is the 1024x1024 off-screen one at 0x300, as the resolves read it.
+    {
+        std::lock_guard lock(rig.mutex);
+        rig.words = { { kGraphics + 0x3098, kSurface },
+                      { kGraphics + 0x2880, 0 },
+                      { kGraphics + 0x2ABC, 0 },
+                      { kGraphics + 0x31A4, 0xFFFFFFFF },
+                      { kGraphics + 0x31AC, 0 },
+                      { kSurface + 0x24, (1023U << 18) | (1023U << 3) },
+                      { kSurface + 0x18, 0 },
+                      { kSurface + 0x1C, 0x300 } };
+        for (const auto offset : kHitGuestWordOffsets)
+            rig.words.try_emplace(kGraphics + offset, 0);
+    }
+    rig.syncShadow();
+    {
+        auto native   = std::make_shared<NativeDrawReplayRecipe>(makeDraw(0x40));
+        native->width = native->height = 1024;
+        native->sampleCount = native->sampleMask = 1;
+        native->viewport                         = { 0, 0, 1024, 1024, 0, 1 };
+        native->scissor                          = { 0, 0, 1024, 1024 };
+        auto entry                               = std::make_shared<HitPlan>();
+        entry->native                            = native;
+        entry->detail                            = "split fixture hit";
+        std::lock_guard lock(rig.mutex);
+        rig.plans[0x40] = entry;
+    }
+    std::string error;
+    bool        partial = false;
+    const auto  resolve = [&](std::uint32_t base, bool clear)
+    {
+        auto copy         = fullCopy(offscreen(0x300));
+        copy.destBase     = base;
+        copy.destFetch    = fullCopyFetch();
+        copy.destFetch[1] = 6 | base;
+        DrainNativeDraws();
+        if (clear)
+            REQUIRE(rig.assembler->Clear(fullClear(offscreen(0x300)), error));
+        const auto mark = rig.assembler->Resolve(offscreen(0x300), copy, false, partial, error);
+        UNSCOPED_INFO("an off-screen resolve: " + error);
+        REQUIRE(mark);
+        return mark;
+    };
+    rig.beforeHit = [&](NativeDrawHit& hit)
+    {
+        seen = hit.begin.needs;
+    };
+    rig.inBuild = [&]
+    {
+        auto       miss    = NativeResolvedTextureMiss::Form;
+        const auto texture = rig.assembler->ResolvedTexture(fullCopyFetch(), 0, miss);
+        UNSCOPED_INFO("the hit's lookup binds the posted resolve");
+        REQUIRE(texture.has_value());
+    };
+    resolve(0x1C3B0000, true);
+    helper.awaitEntered();
+    const auto first = resolve(0x1E3B0000, true);
+    rig.hit(0x40);
+    DrainNativeDraws();
+    UNSCOPED_INFO("the worker received the mark the guest thread reserved");
+    REQUIRE(seen == first);
+    const auto second = resolve(0x1D3B0000, false);
+    helper.release    = true;
+    UNSCOPED_INFO("the held resolve, the cut segment of the first resolve, the second resolve");
+    REQUIRE(awaitSubmits(rig.completion, 3));
+    // The fixture's plan has no texture slot, so the replayed draw samples nothing and declares no import.
+    UNSCOPED_INFO("the first resolve is submitted before the resolve replaying the draw");
+    REQUIRE((rig.completion.spans[1].resolves.size() == 1 && rig.completion.spans[1].resolves[0].mark == first && rig.completion.spans[2].resolves.size() == 1 &&
+             rig.completion.spans[2].resolves[0].mark == second && drawTags(rig.completion.spans[2]) == std::vector<std::uint8_t>{ 0x40 }));
+    const auto stats = rig.assembler->ResolveGraphStats();
+    UNSCOPED_INFO(std::format("the draw joined the content: reserved {} source {} presented {} cuts {} guards {}", stats.reserved, stats.reservedSource, stats.reservedPresented, stats.reserveCuts, stats.reserveGuards));
+    REQUIRE((stats.reserved == 1 && stats.reservedSource == 1 && stats.reservedPresented == 0 && stats.reserveCuts == 1 && stats.reserveGuards == 0 && !rig.assembler->Failure() &&
+             rig.otherThreadReads == 0));
+}
+
+// The coverage a captured hit decides from words equals the one read from memory.
+void testSplitHitCoverageWords()
+{
+    auto draw             = makeDraw(0);
+    draw.vertexShaderHash = 0x3418D1CAA13CAF50ULL;
+    draw.pixelShaderHash  = 0x1262103F2F06927FULL;
+    draw.sampleCount      = 1;
+    draw.sampleMask       = 1;
+    draw.vertexData.assign(4 * 32, 0);
+    const std::array<std::array<float, 2>, 4> positions{ { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } } };
+    for (std::size_t i = 0; i < positions.size(); ++i)
+    {
+        putFloat(draw.vertexData, i * 32, positions[i][0]);
+        putFloat(draw.vertexData, i * 32 + 4, positions[i][1]);
+        putFloat(draw.vertexData, i * 32 + 12, 1);
+    }
+    draw.indices    = { 0, 1, 2, 0, 2, 3 };
+    draw.indexCount = 6;
+    const std::array<float, 16> constants{ 2, 0, 0, -1.0007812976837158F, 0, -2, 0, 1.0013889074325562F, 0, 0, 0.00010001000191550702F, 2.3799999837592622e-07F, 0, 0, 0, 1 };
+    for (std::size_t i = 0; i < constants.size(); ++i)
+        putFloat(draw.vertexConstants, i * 4, constants[i]);
+    putFloat(draw.sharedConstants, 292, 1.0F / 1280);
+    putFloat(draw.sharedConstants, 296, -1.0F / 720);
+    draw.rasterizer.cull                  = 2;
+    draw.rasterizer.frontCounterClockwise = true;
+    for (const std::uint32_t control : { 0x87000004U, 0x8700000CU, 0x87000014U, 0x07000004U })
+    {
+        const auto words = [&](std::uint32_t address, std::uint32_t& out)
+        {
+            if (address != 0x40000000 + 0x293C)
+                return false;
+            out = control;
+            return true;
+        };
+        const auto           cover   = SceneDrawCoverageWords(draw, 0x40000000, words);
+        const auto           fromMem = MakeSceneDrawCoverage([control](std::uint64_t address, std::uint64_t size, bool physical)
+                                                             {
+                                                       if (address != 0x40000000 + 0x293C || size != 4 || physical)
+                                                           return std::vector<std::uint8_t>{};
+                                                       return std::vector<std::uint8_t>{ std::uint8_t(control >> 24), std::uint8_t(control >> 16), std::uint8_t(control >> 8), std::uint8_t(control) };
+                                                             });
+        NativeDrawSubmission value;
+        value.arguments[0]  = 0x40000000;
+        const auto expected = fromMem(value, draw);
+        UNSCOPED_INFO(std::format("control {:08X} covers alike from words and from memory", control));
+        REQUIRE((cover.has_value() == expected.has_value() && (!cover || (cover->rect.left == expected->rect.left && cover->rect.right == expected->rect.right && cover->alphaOne == expected->alphaOne))));
+    }
+    UNSCOPED_INFO("an unread word proves nothing");
+    REQUIRE(!SceneDrawCoverageWords(draw, 0x40000000, [](std::uint32_t, std::uint32_t&)
+                                    {
+                                        return false;
+                                    }));
 }
 
 } // namespace
@@ -8907,13 +13393,22 @@ void testResolveSurfaces()
 {
     surfaceSkippedImage();
     surfaceUnsubmittedResolve();
+    surfaceEagerTerminalPost();
+    surfaceReservedBinding();
+    surfaceReservedSource();
+    surfaceReservedTiledSource();
+    surfaceTiledClearKeepsWaiting();
+    surfaceReservedAssembled();
     surfaceHeldImageRead();
+    surfaceHeldImageRelease();
     surfaceHeldImageLock();
     surfaceHeldImageEndings();
     surfaceImagesBeforeTake();
     surfaceHeldImageBound();
+    surfaceHeldImageBuried();
     surfaceHeldImageStores();
     surfaceHeldImageBefore();
+    surfaceHeldImageDebt();
 }
 
 // Replays the world harvest's frame forms. With no names every captured frame
@@ -8953,6 +13448,28 @@ TEST_CASE("native_frame_assembler", "[ctest][native-frame-assembler][timeout-60]
     testWriteNotice();
     testSwapAndCompletionFailures();
     testDispatcherSeam();
+    testSplitHitSequence();
+    testSplitHitIndependence();
+    testSplitHitRefusal();
+    testSplitHitAlias();
+    testSplitHitInterleave();
+    testSplitHitRefusedBetweenDraws();
+    testSplitHitDraftLeak();
+    testSplitHitDirectAdmit();
+    testSplitHitDrainHelp();
+    testSplitHitPrepareWorker();
+    testUiHandOff();
+    testSplitUiHits();
+    testSplitUiOrder();
+    testSplitUiRejection();
+    testSplitUiWordCheck();
+    testSplitUiCaptureFallback();
+    testSplitHitDirectRefusal();
+    testSplitHitShutdown();
+    testSplitHitFlush();
+    testSplitHitReserve();
+    testSplitHitReserveSource();
+    testSplitHitCoverageWords();
     testHeldThreadExit();
     testMidEpochSegments();
     testCpuCompletionSource();
@@ -8966,6 +13483,7 @@ TEST_CASE("native_frame_assembler", "[ctest][native-frame-assembler][timeout-60]
     testMainKeptAcrossResolve();
     testResolveGraph();
     testEagerGraphSegments();
+    testEagerFlushThread();
     testGraphCensusRecovery();
     testTargetDecodeReuse();
     testUndecodedTargets();
@@ -9039,6 +13557,158 @@ TEST_CASE("native_frame_assembler", "[ctest][native-frame-assembler][timeout-60]
     testResolveSurfaces();
 }
 
+// The assembler's make and destruction move the scene input epoch, and its resolved-texture query tells the
+// lane that remembers its answers what it did (scene_input_epoch.h).
+TEST_CASE("native_scene_input_epoch_assembler", "[ctest][native-frame-assembler][timeout-60]")
+{
+    const auto moves = [](const char* what, const auto& change)
+    {
+        const auto epoch = SceneInputEpoch();
+        const auto bumps = SceneInputBumps(SceneInputSource::Device);
+        change();
+        UNSCOPED_INFO(what);
+        REQUIRE((SceneInputEpoch() > epoch && SceneInputBumps(SceneInputSource::Device) > bumps));
+    };
+    std::shared_ptr<ResolveSurfaceRegistry> registry;
+    std::optional<SplitRig>                 rig;
+    moves("an assembler made", [&]
+          {
+              rig.emplace(true, true, [&](NativeFrameAssemblerConfig& config)
+                          {
+                              registry = config.surfaces;
+                          });
+          });
+    rig->clear(tiledClear());
+    rig->clear(depthOnlyClear());
+    rig->hit(0x81);
+    NativeDrawSubmission value;
+    value.hook         = NativeDrawHook::IndexedBuffer;
+    value.caller       = kHitCaller;
+    value.stack        = kStack;
+    value.arguments[0] = kGraphics;
+    UNSCOPED_INFO("the lane's draft opens with the decoded target");
+    REQUIRE((rig->assembler->BeginLane(value) == NativeFrameAssembler::LaneBegin::Ready && rig->assembler->LaneDecoded()));
+
+    // What a query noted, with the notes armed as the lane arms them.
+    const auto asked = [&](const std::array<std::uint32_t, 6>& fetch, std::optional<NativeResolvedTexture>& answer)
+    {
+        auto& notes = CurrentSceneQueryNotes();
+        notes       = {};
+        notes.armed = true;
+        NativeResolvedTextureMiss miss;
+        answer           = rig->assembler->ResolvedTexture(fetch, 0, miss);
+        const auto taken = notes;
+        notes            = {};
+        return taken;
+    };
+    const auto depth = [](std::uint32_t base)
+    {
+        constexpr std::uint32_t width = 256, height = 128;
+        ResolveSurfaceRecord    record;
+        auto&                   copy = record.copy;
+        copy.copyControl             = 0x00100004;
+        copy.destBase                = base;
+        copy.destPitch               = (height << 16) | width;
+        copy.destInfo                = (1U << 24) | (6U << 7);
+        copy.destFetch               = { 0x80000002U | ((width / 32) << 22), (base & 0x1FFFF000U) | 22, (width - 1) | ((height - 1) << 13), 0xC14, 0, 0x200 };
+        copy.rectWidth               = width;
+        copy.rectHeight              = height;
+        copy.packing                 = GuestResolvePacking::Depth24Stencil8Words;
+        record.destEnd               = std::uint64_t(base) + std::uint64_t((copy.destFetch[0] >> 22) & 0x1FF) * 32 * 4 * (((copy.destFetch[2] >> 13) & 8191) + 32);
+        record.packing               = NativeGuestWordPacking::Depth24Stencil8;
+        return record;
+    };
+    std::optional<NativeResolvedTexture> answer;
+
+    auto none = asked({ 0x80000002U, 0x1E3B0006U, 0x0007F0FFU, 0xC14, 0, 0x200 }, answer);
+    UNSCOPED_INFO("a lookup that finds nothing is a plain lookup");
+    REQUIRE((!answer && none.asked == 1 && !none.impure && none.counts.depthViews == 0));
+
+    {
+        auto record = depth(0x1E3B0000);
+        record.mark = 5;
+        auto fetch  = record.copy.destFetch;
+        fetch[1] |= 0xE0000000U;
+        registry->Record(record);
+        NativeRenderFrameTexture image{ ResolveSurfaceTexture(5), 256, 128, NativeDrawReplayTextureFormat::R32Uint, ResolveSurfaceKey(5), true };
+        image.importedWords = NativeGuestWordPacking::Depth24Stencil8;
+        registry->Admit(5, image);
+        (void)registry->TakeCounts();
+        const auto bound = asked(fetch, answer);
+        UNSCOPED_INFO("a depth surface bound by a draft's draw is a plain lookup that sets the depth view flag");
+        REQUIRE((answer && (answer->frameTextureId & kResolveSurfaceDepthTag) && bound.asked == 1 && !bound.impure && bound.counts.depthViews == 1));
+        const auto counted = registry->TakeCounts();
+        UNSCOPED_INFO("the lookup counted a hit and a depth view, and the notes say so");
+        REQUIRE((counted.hits == 1 && counted.depthViews == 1 && bound.counts.hits == 1 && bound.counts.depthViews == 1 && bound.counts.misses == 0));
+        // A replay counts what the queries counted, and sets the flag as the query did.
+        rig->assembler->ReplayLaneQueries(bound.counts);
+        const auto replayed = registry->TakeCounts();
+        UNSCOPED_INFO("a replayed hit and depth view read as the lookup's");
+        REQUIRE((replayed.hits == counted.hits && replayed.depthViews == counted.depthViews && replayed.misses == 0));
+        SceneQueryCounts missed;
+        missed.misses                                                                    = 2;
+        missed.pending                                                                   = 1;
+        missed.missKinds[static_cast<std::size_t>(NativeResolvedTextureMiss::Coverage)]  = 1;
+        missed.missKinds[static_cast<std::size_t>(NativeResolvedTextureMiss::Unmodeled)] = 1;
+        rig->assembler->ReplayLaneQueries(missed);
+        const auto misses = registry->TakeCounts();
+        UNSCOPED_INFO("replayed misses count the misses, their reasons and the pending page");
+        REQUIRE((misses.misses == 2 && misses.missCoverage == 1 && misses.missUnmodeled == 1 && misses.missPending == 1 && misses.hits == 0));
+    }
+    {
+        auto record = depth(0x1E7B0000);
+        record.mark = 6;
+        auto fetch  = record.copy.destFetch;
+        fetch[1] |= 0xE0000000U;
+        registry->Record(record);
+        const auto flushed = asked(fetch, answer);
+        UNSCOPED_INFO("a resolve whose image is not submitted is flushed for the lookup, which a repeat would do again");
+        REQUIRE((flushed.asked == 1 && flushed.impure));
+    }
+    {
+        auto&                     notes = CurrentSceneQueryNotes();
+        NativeResolvedTextureMiss miss;
+        rig->assembler->ResolvedTexture({ 0x80000002U, 0x1E3B0006U, 0x0007F0FFU, 0xC14, 0, 0x200 }, 0, miss);
+        UNSCOPED_INFO("a query with the notes not armed leaves them alone");
+        REQUIRE((notes.asked == 0 && !notes.impure && notes.counts.depthViews == 0));
+    }
+    rig->assembler->AbandonLane();
+    moves("an assembler destroyed", [&]
+          {
+              rig.reset();
+          });
+}
+
+TEST_CASE("native_scene_lane_hits", "[ctest][native-frame-assembler][timeout-60]")
+{
+    testSceneLaneHits();
+}
+
+TEST_CASE("native_scene_lane_draft", "[ctest][native-frame-assembler][timeout-60]")
+{
+    testSceneLaneDraft();
+}
+
+TEST_CASE("native_scene_lane_tail", "[ctest][native-frame-assembler][timeout-60]")
+{
+    testSceneLaneTail();
+}
+
+TEST_CASE("native_scene_lane_depth_words", "[ctest][native-frame-assembler][timeout-60]")
+{
+    testSceneLaneDepthWords();
+}
+
+TEST_CASE("native_scene_lane_target_views", "[ctest][native-frame-assembler][timeout-60]")
+{
+    testSceneLaneTargetViews();
+}
+
+TEST_CASE("native_scene_lane_reject", "[ctest][native-frame-assembler][timeout-60]")
+{
+    testSceneLaneReject();
+}
+
 TEST_CASE("native_frame_assembler_harvest", "[.][renderer-research][native-frame-assembler][timeout-300]")
 {
     const char* variable = std::getenv("REREVVED_WORLD_HARVEST");
@@ -9087,5 +13757,228 @@ TEST_CASE("native_frame_assembler_harvest_selected", "[.][manual][native-frame-a
     }
     runHarvest(root, std::move(names));
 }
+
+#if REREVVED_DEVELOPER && defined(REREVVED_RESEARCH_BENCHES)
+// Defined with ui_hit_split_bench.
+bool LoadUiSplitBenchRecipes(std::vector<NativeDrawReplayRecipe>& recipes, std::vector<std::size_t>& order, std::string& report);
+
+namespace
+{
+
+// One UI root of the dispatcher bench: entry `index`'s call shape, a NonindexedUp root with its sink child, drawn
+// with whatever shadow the rig holds.
+void benchUiRoot(SplitRig& rig, std::size_t index)
+{
+    PPCContext ctx{};
+    ctx.r1.u64  = kStack;
+    ctx.r3.u64  = kGraphics;
+    ctx.r10.u64 = kUiBenchShape + index;
+    ctx.lr      = kUiCaller;
+    const NativeDrawScope scope(NativeDrawHook::NonindexedUp, ctx, rig.memory.data());
+    PPCContext            child = ctx;
+    child.r1.u64                = kStack - 0x100;
+    child.lr                    = kNonindexedSinkReturn;
+    const NativeDrawScope sink(NativeDrawHook::NonindexedSink, child, rig.memory.data());
+}
+
+double benchMedian(std::vector<double> values)
+{
+    std::ranges::sort(values);
+    const auto middle = values.size() / 2;
+    return values.empty() ? 0 : values.size() % 2 ? values[middle]
+                                                  : (values[middle - 1] + values[middle]) / 2;
+}
+
+} // namespace
+
+// native_ui_hit_split through the real dispatcher and draw worker: frame-equivalents of the capture's UI hits
+// (S2: 118 to 143 per swap) with resolve drains at S3's cadence (about 14 per heavy swap), the split off and on in
+// alternating blocks. Reports game-thread time per frame-equivalent, the time blocked in the resolve drains, the
+// worker's posts and the drains that found work. The options are toggled between frames, with nothing queued.
+TEST_CASE("ui_hit_split_dispatch_bench", "[.][renderer-research][ui-hit-split-bench][timeout-900]")
+{
+    std::vector<NativeDrawReplayRecipe> recipes;
+    std::vector<std::size_t>            order;
+    std::string                         report;
+    if (!LoadUiSplitBenchRecipes(recipes, order, report))
+        SKIP("Set REREVVED_FRAME_CAPTURE (a capture folder) and REREVVED_BLACK_PACK; REREVVED_BENCH_OUT names a folder for the report");
+    // The rig's frame target, so every draw is admitted and recorded as a live UI draw is.
+    for (auto& recipe : recipes)
+    {
+        recipe.width       = 1280;
+        recipe.height      = 720;
+        recipe.sampleCount = 4;
+        recipe.sampleMask  = 9;
+    }
+    constexpr std::size_t kHits = 130, kDrains = 14, kFramesPerBlock = 8, kBlocks = 200;
+    const UiSplitOptions  options(true, false, true);
+    SplitRig              rig(true, true, [](NativeFrameAssemblerConfig& config)
+                              {
+                     config.hitDirectAdmit = true;
+                              },
+                              false,
+                              false,
+                              [](NativeDrawDispatchConfig& dispatch)
+                              {
+                     // native_draw_worker_spin_us's default.
+                     dispatch.sequencerSpinMicroseconds = 50;
+                              });
+    rig.enableUi(&recipes);
+    // The recording's constants, and a hit's changed ones; 29 of 100 hits draw with the recording's, as live. The
+    // rig's shadow holds one and `spare` the other, swapped as buffers.
+    auto recording = rig.shadow, changed = rig.shadow;
+    for (std::size_t offset = 0x780; offset < 0x2580; offset += 4)
+    {
+        const auto a = std::bit_cast<std::array<std::uint8_t, 4>>(0.25F + float(offset));
+        const auto b = std::bit_cast<std::array<std::uint8_t, 4>>(0.75F + float(offset));
+        std::ranges::copy(a, recording.begin() + offset);
+        // The table keys the words it reads, such as the viewport scale at 0x1780; a hit keeps them.
+        std::ranges::copy(UiDrawShadowReads().Has(offset) ? a : b, changed.begin() + offset);
+    }
+    std::uint64_t numbered = 0;
+    const auto    begin    = [&]
+    {
+        rig.clear(tiledClear());
+        rig.clear(depthOnlyClear());
+    };
+    const auto swap = [&]
+    {
+        DrainNativeDraws(NativeDrawDrainSite::Swap);
+        static_cast<void>(rig.dispatcher->CloseFrame());
+        numbered = std::max(numbered + 1, rig.dispatcher->NumberedThrough());
+        scanout(*rig.assembler);
+        const auto result = rig.assembler->Swap(makeSwap(numbered, numbered));
+        UNSCOPED_INFO("the frame closes cleanly: " + result.detail);
+        REQUIRE(result.status != NativeFrameStatus::Failed);
+        rig.completion.spans.clear();
+    };
+    // Every entry filed: drawn twice as a miss, then once as a hit.
+    rig.shadow = recording;
+    auto spare = changed;
+    begin();
+    for (std::size_t pass = 0; pass < 3; ++pass)
+        for (std::size_t index = 0; index < recipes.size(); ++index)
+            benchUiRoot(rig, index);
+    swap();
+    static_cast<void>(TakeUiHitSplitCounts());
+
+    struct Mode
+    {
+        std::vector<double> total, drained, swapDrained;
+        std::uint64_t       frames = 0, posted = 0, drains = 0, drainNanoseconds = 0, staged = 0, inlined = 0, admitted = 0;
+        UiHitSplitCounts    counts;
+    };
+
+    std::array<Mode, 2> modes;
+    std::size_t         cursor = 0, tick = 0;
+    bool                holding = true;
+    const auto          frame   = [&](bool split)
+    {
+        auto&      mode   = modes[split];
+        const auto before = rig.dispatcher->Sequencer();
+        begin();
+        double     drained = 0;
+        const auto start   = std::chrono::steady_clock::now();
+        for (std::size_t hit = 0; hit < kHits; ++hit)
+        {
+            const bool equal = tick++ % 100 < 29;
+            if (equal != holding)
+            {
+                std::swap(rig.shadow, spare);
+                holding = equal;
+            }
+            benchUiRoot(rig, order[cursor]);
+            cursor = cursor + 1 == order.size() ? 0 : cursor + 1;
+            if ((hit + 1) % (kHits / kDrains) == 0 && (hit + 1) / (kHits / kDrains) <= kDrains)
+            {
+                const auto at = std::chrono::steady_clock::now();
+                DrainNativeDraws(NativeDrawDrainSite::Resolve);
+                drained += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - at).count();
+            }
+        }
+        // The swap's drain waits for what the frame left queued, so it is the frame's game-thread time too.
+        const auto at = std::chrono::steady_clock::now();
+        DrainNativeDraws(NativeDrawDrainSite::Swap);
+        const auto end      = std::chrono::steady_clock::now();
+        const auto total    = std::chrono::duration<double, std::nano>(end - start).count();
+        const auto after    = rig.dispatcher->Sequencer();
+        const auto admitted = rig.dispatcher->CloseFrame().admitted;
+        mode.total.push_back(total);
+        mode.drained.push_back(drained);
+        mode.swapDrained.push_back(std::chrono::duration<double, std::nano>(end - at).count());
+        ++mode.frames;
+        mode.posted += after.posted - before.posted;
+        mode.drains += after.drains - before.drains;
+        mode.drainNanoseconds += after.drainNanoseconds - before.drainNanoseconds;
+        mode.admitted += admitted;
+        swap();
+    };
+    const auto setSplit = [](bool split)
+    {
+        SetUiHitSplit(split, false, true);
+    };
+    // Warm both ways once, then alternate blocks of frames.
+    for (const bool split : { false, true })
+    {
+        setSplit(split);
+        for (std::size_t i = 0; i < 4; ++i)
+            frame(split);
+    }
+    modes = {};
+    static_cast<void>(TakeUiHitSplitCounts());
+    const auto clock0 = std::chrono::steady_clock::now();
+    for (std::size_t block = 0; block < kBlocks; ++block)
+        for (const bool split : { block % 2 == 0, block % 2 != 0 })
+        {
+            setSplit(split);
+            for (std::size_t i = 0; i < kFramesPerBlock; ++i)
+                frame(split);
+            const auto counts = TakeUiHitSplitCounts();
+            modes[split].staged += counts.staged;
+            modes[split].inlined += counts.verify + counts.armed + counts.mode + counts.failed;
+            auto& sum = modes[split].counts;
+            sum.verify += counts.verify;
+            sum.armed += counts.armed;
+            sum.mode += counts.mode;
+            sum.failed += counts.failed;
+        }
+    setSplit(true);
+    const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - clock0).count();
+
+    report += std::format("ui hit split dispatch bench: {} blocks of {} frame-equivalents per way, {} UI hits and {} resolve drains each, worker spin 50 us ({:.1f} s)\n", kBlocks, kFramesPerBlock, kHits, kDrains, seconds);
+    for (const bool split : { false, true })
+    {
+        const auto& mode = modes[split];
+        report += std::format("  split {:3}: game thread per frame median {:8.0f} ns (per UI hit {:6.0f}); blocked in resolve drains median {:7.0f} ns, in the swap drain {:7.0f} ns; per frame: posts {:.1f}, drains that found work {:.1f} "
+                              "waiting {:.0f} ns, admitted {:.1f}; UI hits staged {}, inline {} (verify {} armed {} mode {} failed {})\n",
+                              split ? "on" : "off",
+                              benchMedian(mode.total),
+                              benchMedian(mode.total) / kHits,
+                              benchMedian(mode.drained),
+                              benchMedian(mode.swapDrained),
+                              double(mode.posted) / mode.frames,
+                              double(mode.drains) / mode.frames,
+                              double(mode.drainNanoseconds) / mode.frames,
+                              double(mode.admitted) / mode.frames,
+                              mode.staged,
+                              mode.inlined,
+                              mode.counts.verify,
+                              mode.counts.armed,
+                              mode.counts.mode,
+                              mode.counts.failed);
+    }
+    const auto net = benchMedian(modes[false].total) - benchMedian(modes[true].total);
+    report += std::format("  net saving per frame-equivalent {:.0f} ns ({:.0f} ns per UI hit); drain time added: resolve {:.0f} ns, swap {:.0f} ns\n", net, net / kHits, benchMedian(modes[true].drained) - benchMedian(modes[false].drained), benchMedian(modes[true].swapDrained) - benchMedian(modes[false].swapDrained));
+    std::cout << report;
+    if (const auto* out = std::getenv("REREVVED_BENCH_OUT"); out && *out)
+    {
+        std::filesystem::create_directories(out);
+        std::ofstream(std::filesystem::path(out) / "ui-hit-split-dispatch-bench.txt", std::ios::binary) << report;
+    }
+    UNSCOPED_INFO("every UI hit of the split frames was staged and every draw of both ways admitted");
+    REQUIRE((modes[true].staged == kBlocks * kFramesPerBlock * kHits && modes[true].inlined == 0 && modes[false].staged == 0));
+    REQUIRE((modes[true].admitted == kBlocks * kFramesPerBlock * kHits && modes[false].admitted == kBlocks * kFramesPerBlock * kHits));
+}
+#endif
 
 REREVVED_MANUAL_HELPER(nativeFrameAssemblerHarvest, "native-frame-assembler.harvest", "native_frame_assembler_harvest_selected")

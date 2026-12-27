@@ -17,4 +17,5 @@ scripts/native-shader-adapter/fetch-write-mask.patch whitespace=-blank-at-eol
 scripts/native-shader-adapter/exec-clause-gate.patch whitespace=-blank-at-eol
 scripts/native-shader-adapter/register-lod-flow.patch whitespace=-blank-at-eol
 scripts/native-shader-adapter/loop-constants.patch whitespace=-blank-at-eol
+scripts/native-shader-adapter/container-mode.patch whitespace=-blank-at-eol
 scripts/native-shader-adapter/shader_common.h whitespace=-blank-at-eol

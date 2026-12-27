@@ -8,8 +8,22 @@ profile has no saved loadout.
 
 1. Open F2 and review each package's compatibility and activation messages.
 2. Enable the mods you want and set their load order.
-3. Select **Save changes**. Lua mods take effect right away. Native DLL mods
-   take effect after a restart.
+3. Select **Save changes**. Gameplay Lua rules take effect right away.
+   Restart the game to load changed civilizations and native DLL mods.
+
+## Play as Canada
+
+Open the in-game Mods page and enable **Canadians** under **Civilizations**.
+Save and restart with the same profile. On the civilization selection screen,
+choose John A. Macdonald. Canada can also appear as a single-player AI
+opponent. Up to three custom civilizations can be enabled at once.
+
+The bundled package includes the leader model, both portraits, the maple leaf
+flag, voice clips and diplomacy music. A local human victory as Canada earns
+**We the North** (15G). The package uses the game's original data directory
+without modifying its archives.
+
+## How changes apply
 
 Apply replaces the complete Lua loadout, including enabled packages, load order,
 and edits to their Lua rules. Disabling every Lua mod removes its published
@@ -78,7 +92,7 @@ maps need the same DLC on every player's computer.
 
 Asset packages are managed separately from code mods. In F2 and on the
 in-game Mods page they are the **Visuals** section, below the **Gameplay**
-section of code mods in the Mods tab. **Save changes** saves both sections. The bundled
+section of code mods in the Mods tab. **Save changes** saves the selections. The bundled
 ReRevved logo is enabled by default. Saving the list writes the
 active profile's `asset_order.txt`; restart to apply the selection and priority
 order. The first selected package that contains a file supplies it. An

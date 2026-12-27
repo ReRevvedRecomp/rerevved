@@ -1,7 +1,6 @@
 """Contracts for the macOS release path."""
 
 import json
-import re
 import sys
 import unittest
 from pathlib import Path
@@ -10,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts" / "tests"))
 import check_pins  # noqa: E402
-from test_check_pins import ACCEPTED_VERSIONS, REJECTED_VERSIONS  # noqa: E402
 
 
 class MacOSContractTests(unittest.TestCase):
@@ -87,21 +85,10 @@ class MacOSContractTests(unittest.TestCase):
         self.assertIn("\npermissions:\n  contents: read\n", workflow)
         job = workflow.split("\n  build:\n", 1)[1].split("\n  build-linux:\n")[0]
         for text in (
-            "id: launcher-lock",
-            "Test-Path -LiteralPath rerevved-launcher.lock.json",
-            "-cne 'https://github.com/ReRevvedRecomp/rerevved-launcher'",
-            "Invalid rerevved-launcher lock version",
-            "Invalid rerevved-launcher lock licenses_sha256",
-            "-cnotmatch '^[0-9a-f]{64}\\z'",
-            "if: steps.launcher-lock.outputs.present == 'true'",
-            "LAUNCHER_VERSION: ${{ steps.launcher-lock.outputs.version }}",
-            "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/"
-            "v$env:LAUNCHER_VERSION/rerevved-launcher.exe",
-            "Invoke-WebRequest -Uri $uri -OutFile $path -ErrorAction Stop",
-            "https://github.com/ReRevvedRecomp/rerevved-launcher/releases/download/"
-            "v$env:LAUNCHER_VERSION/rerevved-launcher-licenses.txt",
-            "Invoke-WebRequest -Uri $uri -OutFile $licenses -ErrorAction Stop",
-            "LAUNCHER_EXE: ${{ steps.launcher.outputs.path }}",
+            "name: Fetch launcher",
+            "id: launcher",
+            "python scripts/fetch_launcher.py --platform windows",
+            "LAUNCHER_EXE: ${{ steps.launcher.outputs.binary }}",
             "LAUNCHER_LICENSES: ${{ steps.launcher.outputs.licenses }}",
             "if ($env:LAUNCHER_EXE) { $packageArgs += @('--launcher-exe', $env:LAUNCHER_EXE, "
             "'--launcher-licenses', $env:LAUNCHER_LICENSES) }",
@@ -110,8 +97,7 @@ class MacOSContractTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn(text, job)
         steps = [
-            "name: Read launcher lock",
-            "name: Download launcher",
+            "name: Fetch launcher",
             "name: Package archive",
             "name: Validate archive allowlist",
         ]
@@ -121,22 +107,28 @@ class MacOSContractTests(unittest.TestCase):
 
     def test_workflow_and_checker_accept_the_same_launcher_versions(self):
         workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="ascii")
-        match = re.search(
-            r"-cnotmatch '(\^[^']*)'\)\) \{ throw 'Invalid rerevved-launcher lock version'",
-            workflow,
+        helper = (ROOT / "scripts/fetch_launcher.py").read_text(encoding="ascii")
+        self.assertIn("read_launcher_lock", helper)
+        self.assertIn("LAUNCHER_PLATFORM_HASHES", helper)
+        self.assertIn("urllib.request.urlopen", helper)
+        for platform in ("windows", "linux", "macos"):
+            self.assertIn(
+                f"fetch_launcher.py --platform {platform}",
+                workflow,
+            )
+        self.assertEqual(
+            check_pins.validate_launcher_lock(
+                {
+                    "repository": check_pins.LAUNCHER_REPOSITORY,
+                    "version": "1.2.3",
+                    "sha256": "ab" * 32,
+                    "licenses_sha256": "cd" * 32,
+                    "linux_sha256": "ef" * 32,
+                    "macos_sha256": "12" * 32,
+                }
+            ),
+            [],
         )
-        self.assertIsNotNone(match)
-        # Non-string JSON values must be refused before any pattern runs.
-        for field in ("repository", "version", "sha256", "licenses_sha256"):
-            self.assertIn(f"($lock.{field} -isnot [string]) -or", workflow)
-        # .NET and Python spell the end-of-text anchor differently.
-        pattern = re.compile(match.group(1).replace("\\z", "\\Z"), re.ASCII)
-        for version in ACCEPTED_VERSIONS + REJECTED_VERSIONS:
-            with self.subTest(version=version):
-                self.assertEqual(
-                    pattern.search(version) is not None,
-                    check_pins.SEMVER.fullmatch(version) is not None,
-                )
 
     def test_presets_pin_arm64_and_the_deployment_floor(self):
         presets = json.loads((ROOT / "CMakePresets.json").read_text(encoding="ascii"))

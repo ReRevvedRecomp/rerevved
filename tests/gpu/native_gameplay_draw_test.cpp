@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfenv>
 #include <cstring>
 #include <format>
 #include <initializer_list>
@@ -251,6 +252,215 @@ void depthOnlyDraw()
             },
             "recipe shader hashes do not match the supported captured draw");
     std::cout << "Depth-only draws build pixel-less recipes; pixel shaders, color masks, color mode and pixel identities are refused\n";
+}
+
+// The vertex conversion of every attribute is the per-component definition, over random guest
+// bytes: the float and unsigned byte formats it converts as whole columns, and the formats it
+// leaves to the per-vertex conversion.
+void vertexFormatConversion()
+{
+    constexpr std::size_t                      kVertices = 7, kStride = 16;
+    std::vector<NativeGameplayVertexAttribute> attributes{ { 0, kStride, 0, 57, false, false },
+                                                           { 0, kStride, 12, 6, false, true },
+                                                           { 0, kStride, 12, 6, false, false },
+                                                           { 0, kStride, 12, 6, true, true },
+                                                           { 0, kStride, 4, 37, true, false },
+                                                           { 0, kStride, 8, 36, false, true },
+                                                           { 0, kStride, 0, 35, false, false },
+                                                           { 0, kStride, 0, 38, true, true } };
+    std::uint32_t                              seed = 12345;
+    const auto                                 next = [&]
+    {
+        seed = seed * 1664525U + 1013904223U;
+        return seed >> 8;
+    };
+    // A depth-only draw over `vertices` and `indices`.
+    const auto draw = [&](const std::vector<std::uint8_t>& vertices, const std::vector<NativeGameplayVertexAttribute>& layout, const std::vector<std::uint8_t>& indices, NativeDrawReplayRecipe& recipe, std::string& error)
+    {
+        std::vector<std::uint32_t> registers(0x5003);
+        commonState(registers, false);
+        registers[0x2104]                  = 0;
+        registers[0x2208]                  = 5;
+        registers[0x2200]                  = 0x24F00776;
+        registers[0x2201]                  = 0x00010001;
+        registers[0x2202]                  = 0x87000007;
+        registers[0x4800]                  = 0x2003;
+        registers[0x4801]                  = static_cast<std::uint32_t>(vertices.size() / 4 << 2) | 2U;
+        std::vector<std::uint32_t> vsWords = { 1, 2, 3, 4 };
+        auto                       shader  = shaderFor(vsWords, {}, layout);
+        shader.depthOnly                   = true;
+        shader.pixelShaderHash             = 0;
+        shader.pixelShaderDxil.clear();
+        shader.pixelGuestWordDigest.clear();
+        shader.pixelDxilDigest.clear();
+        NativeGameplayVertexFetchSpan fetch{ 0, 0x2000, vertices };
+        NativeGameplayDrawView        view;
+        view.registers       = registers;
+        view.vertexMicrocode = vsWords;
+        view.vertexFetches   = std::span<const NativeGameplayVertexFetchSpan>(&fetch, 1);
+        view.indexBytes      = indices;
+        view.primitive       = 4;
+        view.indexCount      = static_cast<std::uint32_t>(indices.size() / 2);
+        view.indexFormat     = 0;
+        view.indexEndian     = 1;
+        return BuildNativeGameplayDrawRecipe(view, shader, recipe, error);
+    };
+    for (unsigned round = 0; round < 3; ++round)
+    {
+        std::vector<std::uint8_t> vertices(kVertices * kStride);
+        for (auto& byte : vertices)
+            byte = static_cast<std::uint8_t>(next());
+        // Whole floats with a NaN payload, an infinity, a negative zero and a signaling NaN.
+        if (round == 1)
+        {
+            storeBE32(vertices, 0, 0x7FC12345U);
+            storeBE32(vertices, 4, 0xFF800000U);
+            storeBE32(vertices, 8, 0x80000000U);
+            storeBE32(vertices, kStride + 4, 0x7F800001U);
+            storeBE32(vertices, kStride + 8, 0xFFBFFFFFU);
+        }
+        const std::vector<std::uint8_t> indices = { 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 6, 0, 6 };
+        NativeDrawReplayRecipe          recipe;
+        std::string                     error;
+        const auto                      built = draw(vertices, attributes, indices, recipe, error);
+        UNSCOPED_INFO(error.c_str());
+        REQUIRE(built);
+        UNSCOPED_INFO("the converted vertices span the largest index");
+        REQUIRE(recipe.vertexData.size() == kVertices * attributes.size() * 16);
+        const auto big32 = [&](std::size_t at)
+        {
+            return (std::uint32_t(vertices[at]) << 24) | (std::uint32_t(vertices[at + 1]) << 16) | (std::uint32_t(vertices[at + 2]) << 8) | vertices[at + 3];
+        };
+        for (std::size_t vertex = 0; vertex < kVertices; ++vertex)
+            for (std::size_t index = 0; index < attributes.size(); ++index)
+            {
+                const auto&                  attribute = attributes[index];
+                const auto                   at        = vertex * kStride + attribute.offsetBytes;
+                std::array<std::uint32_t, 4> expected{};
+                switch (attribute.format)
+                {
+                    case 36:
+                    case 37:
+                    case 38:
+                    case 57:
+                        for (std::size_t c = 0; c < (attribute.format == 36 ? 1U : attribute.format == 37 ? 2U
+                                                                               : attribute.format == 57   ? 3U
+                                                                                                          : 4U);
+                             ++c)
+                            expected[c] = big32(at + c * 4);
+                        break;
+                    case 35:
+                        for (std::size_t c = 0; c < 4; ++c)
+                            expected[c] = std::bit_cast<std::uint32_t>(static_cast<float>(big32(at + c * 4)));
+                        break;
+                    case 6:
+                        for (std::size_t c = 0; c < 4; ++c)
+                        {
+                            const auto byte = vertices[at + 3 - c];
+                            float      value;
+                            if (attribute.isSigned)
+                                value = std::max(-1.0F, static_cast<float>(static_cast<std::int8_t>(byte)) / 127.0F);
+                            else
+                                value = attribute.normalized ? static_cast<float>(byte) / 255.0F : static_cast<float>(byte);
+                            expected[c] = std::bit_cast<std::uint32_t>(value);
+                        }
+                        break;
+                    default:
+                        FAIL("an unexpected test format");
+                }
+                for (std::size_t c = 0; c < 4; ++c)
+                {
+                    const auto place = (vertex * attributes.size() + index) * 16 + c * 4;
+                    const auto got   = std::uint32_t(recipe.vertexData[place]) | (std::uint32_t(recipe.vertexData[place + 1]) << 8) | (std::uint32_t(recipe.vertexData[place + 2]) << 16) | (std::uint32_t(recipe.vertexData[place + 3]) << 24);
+                    UNSCOPED_INFO(std::format("vertex {} attribute {} (format {}) component {}", vertex, index, attribute.format, c));
+                    REQUIRE(got == expected[c]);
+                }
+            }
+    }
+    // Every byte value in each lane of an unsigned 8-bit attribute converts as the definition gives it, under
+    // each floating-point rounding mode: the division runs at draw time, as the guest thread's mode has it.
+    {
+        struct RoundingMode
+        {
+            explicit RoundingMode(int mode) noexcept
+            : saved(std::fegetround())
+            {
+                std::fesetround(mode);
+            }
+
+            ~RoundingMode()
+            {
+                std::fesetround(saved);
+            }
+
+            RoundingMode(const RoundingMode&)            = delete;
+            RoundingMode& operator=(const RoundingMode&) = delete;
+
+            int saved;
+        };
+
+        std::vector<std::uint8_t> vertices(256 * kStride);
+        for (std::size_t vertex = 0; vertex < 256; ++vertex)
+        {
+            // Each lane is a bijection of the vertex number, so each covers all 256 values.
+            vertices[vertex * kStride + 12] = static_cast<std::uint8_t>(vertex);
+            vertices[vertex * kStride + 13] = static_cast<std::uint8_t>(255 - vertex);
+            vertices[vertex * kStride + 14] = static_cast<std::uint8_t>(vertex * 7);
+            vertices[vertex * kStride + 15] = static_cast<std::uint8_t>(vertex * 13 + 5);
+        }
+        std::vector<std::uint8_t> indices;
+        for (std::size_t i = 0; i < 258; ++i)
+        {
+            const auto index = i % 256;
+            indices.insert(indices.end(), { static_cast<std::uint8_t>(index >> 8), static_cast<std::uint8_t>(index) });
+        }
+        const std::vector<NativeGameplayVertexAttribute> layout{ { 0, kStride, 12, 6, false, true }, { 0, kStride, 12, 6, false, false } };
+        std::vector<std::vector<std::uint8_t>>           results;
+        for (const int mode : { FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO })
+        {
+            const RoundingMode     scoped(mode);
+            NativeDrawReplayRecipe recipe;
+            std::string            error;
+            const auto             built = draw(vertices, layout, indices, recipe, error);
+            UNSCOPED_INFO(error.c_str());
+            REQUIRE(built);
+            // The divisor is read through volatile so that no division is folded at build time.
+            const volatile float denominator = 255.0F;
+            for (std::size_t vertex = 0; vertex < 256; ++vertex)
+                for (std::size_t c = 0; c < 4; ++c)
+                {
+                    const auto    byte       = vertices[vertex * kStride + 15 - c];
+                    const float   normalized = static_cast<float>(byte) / denominator;
+                    const float   raw        = static_cast<float>(byte);
+                    const auto    place      = vertex * 2 * 16 + c * 4;
+                    std::uint32_t got[2];
+                    for (std::size_t attribute = 0; attribute < 2; ++attribute)
+                    {
+                        const auto at  = place + attribute * 16;
+                        got[attribute] = std::uint32_t(recipe.vertexData[at]) | (std::uint32_t(recipe.vertexData[at + 1]) << 8) | (std::uint32_t(recipe.vertexData[at + 2]) << 16) | (std::uint32_t(recipe.vertexData[at + 3]) << 24);
+                    }
+                    UNSCOPED_INFO(std::format("rounding mode {:#x} vertex {} component {}", mode, vertex, c));
+                    REQUIRE((got[0] == std::bit_cast<std::uint32_t>(normalized) && got[1] == std::bit_cast<std::uint32_t>(raw)));
+                }
+            results.push_back(recipe.vertexData);
+        }
+        UNSCOPED_INFO("a rounding mode other than the default changes some normalized byte, so the check separates the modes");
+        REQUIRE(std::ranges::any_of(results, [&](const auto& bytes)
+                                    {
+                                        return bytes != results.front();
+                                    }));
+    }
+    // The first attribute the conversion refuses names the failure, whatever follows it.
+    {
+        const std::vector<std::uint8_t> vertices(kVertices * kStride);
+        const std::vector<std::uint8_t> indices = { 0, 0, 0, 1, 0, 2 };
+        NativeDrawReplayRecipe          recipe;
+        std::string                     error;
+        const auto                      built = draw(vertices, { { 0, kStride, 0, 57, false, false }, { 0, kStride, 12, 16, false, false }, { 0, kStride, 12, 17, false, false } }, indices, recipe, error);
+        UNSCOPED_INFO("a packed 10/11-bit attribute is refused by name after a converted one");
+        REQUIRE((!built && error == "packed 10/11-bit vertex formats require translator-specific float semantics"));
+    }
+    std::cout << "Vertex conversion: float and byte columns equal the per-component definition, other formats keep their conversion\n";
 }
 
 void terrainLikeDraw()
@@ -523,7 +733,7 @@ void terrainLikeDraw()
     UNSCOPED_INFO("a replaced shader version retires after its final recipe owner releases");
     REQUIRE(retiredVersion.expired());
     {
-        NativeGameplayGeometryCache geometry(512U * 1024U * 1024U);
+        NativeGameplayGeometryCache geometry;
         const auto                  reuseDraw = [&]()
         {
             return BuildNativeGameplayDrawRecipe(view, shader, target, recipe, error, &validation, &geometry);
@@ -607,16 +817,17 @@ void terrainLikeDraw()
         UNSCOPED_INFO("geometry hits must still validate source extents");
         REQUIRE(!reuseDraw());
         fetch.bytes = vertices;
-        geometry.SetBudget(0);
-        UNSCOPED_INFO("budget retirement removes cached index conversions");
+        geometry.BeginFrame();
+        geometry.BeginFrame();
+        UNSCOPED_INFO("a frame without use retires cached index conversions");
         REQUIRE(!geometry.LookupIndices(view, cachedIndices, maximum));
-        UNSCOPED_INFO("cache budget exhaustion falls back without changing geometry");
+        UNSCOPED_INFO("retired geometry decodes again without changing it");
         REQUIRE((reuseDraw() && !recipe.sharedVertexData &&
                  std::ranges::equal(recipe.vertexBytes(), expectedVertices)));
         UNSCOPED_INFO("cache retirement cannot invalidate a retained recipe");
         REQUIRE(std::ranges::equal(retained.vertexBytes(), expectedVertices));
-        geometry.SetBudget(512U * 1024U * 1024U);
-        UNSCOPED_INFO("the cache can resume after budget fallback");
+        geometry.SeamOwnedBytes(std::size_t(512) << 20);
+        UNSCOPED_INFO("the cache serves again after retirement, beside 512 MiB of counted bytes");
         REQUIRE((reuseDraw() && reuseDraw() && recipe.sharedVertexData));
         shader.independentSamplers = false;
         UNSCOPED_INFO("geometry hits must still validate per-draw state");
@@ -1510,6 +1721,7 @@ TEST_CASE("native_gameplay_draw", "[ctest][native-gameplay-draw]")
     }
     depthOnlyDraw();
     terrainLikeDraw();
+    vertexFormatConversion();
     multiFetchStripDraw();
     topologyAndIndexState();
     strictStateMutations();

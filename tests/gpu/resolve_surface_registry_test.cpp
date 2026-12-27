@@ -25,6 +25,13 @@ using namespace rerevved::gpu::guest_d3d;
 namespace
 {
 
+// A bracket with nothing between its two moves, over the bytes [first, last): a change already made, for a test.
+void BumpSceneInputRange(std::uint64_t first, std::uint64_t last) noexcept
+{
+    SceneInputBracket bracket;
+    bracket.Begin(first, last);
+}
+
 constexpr std::uint32_t kBase = 0x1E3B0000;
 
 // A whole-surface copy of `width` x `height` into kBase, with its fetch format.
@@ -524,6 +531,126 @@ void tileAdmission()
     UNSCOPED_INFO("the version binds once its last tile's frame was submitted");
     REQUIRE((whole && whole->mark == 5));
     std::cout << "A pending version admits once every tile's frame was submitted\n";
+}
+
+// A lookup that asks to reserve binds an unadmitted single-tile entry; an ended
+// entry still admits for the frame that imports it.
+void reservedFind()
+{
+    const auto copy  = wholeCopy(128, 64);
+    const auto fetch = fetchOf(copy);
+    {
+        ResolveSurfaceRegistry registry;
+        registry.Record(record(7, copy));
+        std::uint64_t unsubmitted = 0;
+        auto          lookup      = registry.Find(fetch, true, nullptr, nullptr, nullptr, &unsubmitted);
+        UNSCOPED_INFO("without a reservation the unadmitted entry is refused as before");
+        REQUIRE((lookup && std::holds_alternative<NativeResolvedTextureMiss>(*lookup) && unsubmitted == 7));
+        std::uint64_t reserved = 0;
+        unsubmitted            = 0;
+        lookup                 = registry.Find(fetch, true, nullptr, nullptr, nullptr, &unsubmitted, &reserved);
+        UNSCOPED_INFO("a reservation binds the entry and names its mark");
+        REQUIRE((lookup && std::holds_alternative<ResolveSurfaceBinding>(*lookup) && reserved == 7 && unsubmitted == 7));
+        const auto& binding = std::get<ResolveSurfaceBinding>(*lookup);
+        UNSCOPED_INFO("the reserved binding equals the one after admission");
+        REQUIRE((binding.mark == 7 && binding.texture.frameTextureId == ResolveSurfaceTexture(7) && !registry.Import(ResolveSurfaceTexture(7))));
+        registry.Admit(7, stored(7, copy));
+        const auto after = bound(registry, fetch);
+        REQUIRE((after && after->texture.frameTextureId == binding.texture.frameTextureId && after->version == binding.version));
+        reserved = 0;
+        registry.Find(fetch, true, nullptr, nullptr, nullptr, nullptr, &reserved);
+        UNSCOPED_INFO("an admitted entry reserves nothing");
+        REQUIRE(reserved == 0);
+    }
+    {
+        ResolveSurfaceRegistry registry;
+        auto                   other = fetch;
+        other[1] ^= 1;
+        std::uint64_t reserved = 0;
+        registry.Record(record(7, copy));
+        UNSCOPED_INFO("a fetch the form rejects stays a form miss");
+        const auto miss = registry.Find(other, true, nullptr, nullptr, nullptr, nullptr, &reserved);
+        REQUIRE((miss && std::holds_alternative<NativeResolvedTextureMiss>(*miss) && std::get<NativeResolvedTextureMiss>(*miss) == NativeResolvedTextureMiss::Form && reserved == 0));
+    }
+    {
+        const auto             wide = wholeCopy(128, 64);
+        ResolveSurfaceRegistry registry;
+        auto                   left = wide, right = wide;
+        left.rectWidth = right.rectWidth = 64;
+        right.rectX = right.destX = 64;
+        registry.Record(record(5, left, true));
+        registry.Record(record(6, right, true));
+        registry.CommitTiles();
+        std::uint64_t reserved = 0, unsubmitted = 0;
+        const auto    lookup = registry.Find(fetchOf(wide), true, nullptr, nullptr, nullptr, &unsubmitted, &reserved);
+        UNSCOPED_INFO("an assembled entry is still refused");
+        REQUIRE((lookup && std::holds_alternative<NativeResolvedTextureMiss>(*lookup) && std::get<NativeResolvedTextureMiss>(*lookup) == NativeResolvedTextureMiss::Unmodeled && reserved == 0 && unsubmitted == 6));
+    }
+    {
+        const auto             wide = wholeCopy(128, 64);
+        ResolveSurfaceRegistry registry;
+        auto                   left = wide, right = wide;
+        left.rectWidth = right.rectWidth = 64;
+        right.rectX = right.destX = 64;
+        registry.Record(record(5, left, true));
+        registry.Record(record(6, right, true));
+        registry.CommitTiles();
+        std::uint64_t reserved = 0, unsubmitted = 0;
+        auto          lookup = registry.Find(fetchOf(wide), true, nullptr, nullptr, nullptr, &unsubmitted, &reserved, true);
+        UNSCOPED_INFO("with assembled reservation the entry binds the first tile's texture and names the newest tile");
+        REQUIRE((lookup && std::holds_alternative<ResolveSurfaceBinding>(*lookup) && reserved == 6 && unsubmitted == 6 &&
+                 std::get<ResolveSurfaceBinding>(*lookup).texture.frameTextureId == ResolveSurfaceTexture(5)));
+        UNSCOPED_INFO("the reserved entry is not an import until its last tile is admitted");
+        registry.Admit(6, stored(6, right));
+        REQUIRE(!registry.Import(ResolveSurfaceTexture(5)));
+        reserved = unsubmitted = 0;
+        lookup                 = registry.Find(fetchOf(wide), true, nullptr, nullptr, nullptr, &unsubmitted, &reserved, true);
+        UNSCOPED_INFO("a tile admitted before the lookup is not the newest unadmitted one");
+        REQUIRE((lookup && std::holds_alternative<ResolveSurfaceBinding>(*lookup) && reserved == 5 && unsubmitted == 5));
+        registry.Admit(5, stored(5, left));
+        REQUIRE(registry.Import(ResolveSurfaceTexture(5)));
+        reserved = 0;
+        registry.Find(fetchOf(wide), true, nullptr, nullptr, nullptr, nullptr, &reserved, true);
+        UNSCOPED_INFO("an admitted assembled entry reserves nothing");
+        REQUIRE(reserved == 0);
+    }
+    {
+        ResolveSurfaceRegistry registry;
+        registry.Record(record(7, copy));
+        registry.Record(record(8, copy));
+        UNSCOPED_INFO("the covering resolve ended the reserved entry");
+        REQUIRE((!registry.View(7) && !registry.Import(ResolveSurfaceTexture(7))));
+        registry.Admit(7, stored(7, copy));
+        const auto import = registry.Import(ResolveSurfaceTexture(7));
+        UNSCOPED_INFO("its admission reaches the retired entry, so the import resolves");
+        REQUIRE((import && import->persistentKey == ResolveSurfaceKey(7)));
+        UNSCOPED_INFO("the live entry stays unadmitted");
+        REQUIRE((registry.View(8) && !registry.View(8)->admitted));
+    }
+    {
+        ResolveSurfaceRegistry registry;
+        registry.Record(record(7, copy));
+        std::uint64_t reserved = 0;
+        registry.Find(fetch, true, nullptr, nullptr, nullptr, nullptr, &reserved);
+        registry.Record(record(8, copy));
+        UNSCOPED_INFO("a release pass keeps an ended entry a draw reserved until its admission");
+        REQUIRE((reserved == 7 && registry.TakeReleases({}).empty()));
+        registry.Admit(7, stored(7, copy));
+        REQUIRE(registry.Import(ResolveSurfaceTexture(7)));
+        UNSCOPED_INFO("the release pass that follows its admission still keeps it for the next epoch's replay");
+        REQUIRE((registry.TakeReleases({}).empty() && registry.Import(ResolveSurfaceTexture(7))));
+        const auto keys = registry.TakeReleases({});
+        UNSCOPED_INFO("the pass after that releases it as any ended entry");
+        REQUIRE((keys == std::vector<std::uint64_t>{ ResolveSurfaceKey(7) } && !registry.Import(ResolveSurfaceTexture(7))));
+    }
+    {
+        ResolveSurfaceRegistry registry;
+        registry.Record(record(7, copy));
+        registry.Record(record(8, copy));
+        UNSCOPED_INFO("an ended entry no draw reserved releases unadmitted, as before");
+        REQUIRE(registry.TakeReleases({}) == std::vector<std::uint64_t>{ ResolveSurfaceKey(7) });
+    }
+    std::cout << "A reservation binds an unadmitted single-tile entry, and an ended entry still admits\n";
 }
 
 // A newer ordinary resolve ends pending tiles; later tiles start a new version.
@@ -1276,6 +1403,270 @@ void depthConversion()
     std::cout << "The world k_24_8 fetch binds the converted base level, which ends and releases with its version\n";
 }
 
+std::vector<std::uint64_t> bucketWords()
+{
+    std::vector<std::uint64_t> words(kSceneInputBuckets);
+    for (std::size_t bucket = 0; bucket < words.size(); ++bucket)
+        words[bucket] = SceneInputBucketWord(bucket);
+    return words;
+}
+
+// The buckets whose word differs from `before`.
+std::vector<std::size_t> movedBuckets(const std::vector<std::uint64_t>& before)
+{
+    std::vector<std::size_t> moved;
+    for (std::size_t bucket = 0; bucket < before.size(); ++bucket)
+        if (SceneInputBucketWord(bucket) != before[bucket])
+            moved.push_back(bucket);
+    return moved;
+}
+
+// The buckets a surface of the test's 256x128 copy at `base` spans: the 64 KiB granules of its range.
+std::vector<std::size_t> bucketsOfSurface(std::uint32_t base)
+{
+    const auto               value = record(1, wholeCopy(256, 128, GuestResolvePacking::HostRgba8, base));
+    std::vector<std::size_t> buckets;
+    for (auto granule = std::uint64_t(base) >> kSceneInputGranuleShift; granule <= (value.destEnd - 1) >> kSceneInputGranuleShift; ++granule)
+        buckets.push_back(SceneInputBucketOf(granule << kSceneInputGranuleShift));
+    std::sort(buckets.begin(), buckets.end());
+    buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
+    return buckets;
+}
+
+// Every change of what the registry answers moves the scene input buckets (scene_input_epoch.h) its entry's
+// range overlaps, and the device word and every other bucket stay, which the scene lane's remembered
+// resolved-texture queries are keyed on. A lookup moves nothing, even one that reserves: the mark it leaves
+// changes no later lookup's answer. Nor does a change of what a lookup does not read: a landing, a lock opened,
+// a store a write lock holds to its unlock, a free or a skip over no entry, a release taken.
+TEST_CASE("resolve_surface_scene_input_epoch", "[ctest][resolve-surface-registry]")
+{
+    ResolveSurfaceRegistry registry;
+    const auto             copy    = wholeCopy(256, 128);
+    const auto             buckets = bucketsOfSurface(kBase);
+    REQUIRE(buckets.size() == 3);
+    const auto moves = [&](const char* what, const auto& change)
+    {
+        const auto epoch  = SceneInputEpoch();
+        const auto before = bucketWords();
+        const auto bumps  = SceneInputBumps(SceneInputSource::Surface);
+        change();
+        UNSCOPED_INFO(what);
+        REQUIRE((SceneInputEpoch() == epoch && movedBuckets(before) == buckets && SceneInputBumps(SceneInputSource::Surface) > bumps));
+        for (const auto bucket : buckets)
+            REQUIRE((SceneInputQuiet(SceneInputBucketWord(bucket)) && SceneInputBucketWord(bucket) > before[bucket]));
+    };
+    const auto stays = [](const char* what, const auto& change)
+    {
+        const auto epoch  = SceneInputEpoch();
+        const auto before = bucketWords();
+        change();
+        UNSCOPED_INFO(what);
+        REQUIRE((SceneInputEpoch() == epoch && movedBuckets(before).empty()));
+    };
+    ResolveSurfaceLockRanges ranges{};
+    ranges[0] = { kBase, kBase + 0x1000 };
+
+    moves("a resolve recorded", [&]
+          {
+              registry.Record(record(10, copy));
+          });
+    stays("a lookup that reserves the unadmitted entry", [&]
+          {
+              std::uint64_t unsubmitted = 0, reserved = 0;
+              registry.Find(fetchOf(copy), true, nullptr, nullptr, nullptr, &unsubmitted, &reserved);
+              REQUIRE((unsubmitted == 10 && reserved == 10));
+          });
+    moves("its image admitted", [&]
+          {
+              registry.Admit(10, stored(10, copy));
+          });
+    stays("a plain lookup, a view and the counters", [&]
+          {
+              REQUIRE(bound(registry, fetchOf(copy)));
+              registry.View(10);
+              registry.Holds(10);
+              registry.TakeCounts();
+          });
+    stays("its image landed", [&]
+          {
+              registry.Landed(10);
+          });
+    stays("a lock opened", [&]
+          {
+              registry.Locked(0x40001000, ranges, true);
+          });
+    stays("a guest store the write lock holds to its unlock", [&]
+          {
+              registry.Written(kBase, kBase + 4, 1);
+          });
+    moves("the lock closed", [&]
+          {
+              registry.Unlocked(0x40001000);
+          });
+    moves("a resolve recorded again", [&]
+          {
+              registry.Record(record(20, copy));
+              registry.Admit(20, stored(20, copy));
+          });
+    moves("a guest store over it", [&]
+          {
+              registry.Overwritten(kBase, kBase + 4);
+          });
+    stays("a physical free over no entry", [&]
+          {
+              registry.Freed(kBase, kBase + 4);
+          });
+    stays("a guest store over no entry", [&]
+          {
+              registry.Written(kBase, kBase + 4, 1);
+              registry.Overwritten(kBase, kBase + 4);
+          });
+    stays("an image skipped that no entry holds", [&]
+          {
+              registry.Skipped(30);
+          });
+    moves("a resolve recorded for the free and the skip", [&]
+          {
+              registry.Record(record(40, copy));
+          });
+    moves("a physical free over it", [&]
+          {
+              registry.Freed(kBase, kBase + 4);
+          });
+    moves("a resolve recorded and its image skipped", [&]
+          {
+              registry.Record(record(50, copy));
+              registry.Skipped(50);
+          });
+    stays("the releases taken", [&]
+          {
+              registry.TakeReleases({});
+          });
+    stays("a bracket of tiles committed with none pending", [&]
+          {
+              registry.CommitTiles();
+          });
+    stays("a settle owner installed", [&]
+          {
+              registry.SetSettle([](const ResolveSurfaceLockRanges*)
+                                 {
+                                 });
+          });
+    stays("a settle owner removed", [&]
+          {
+              registry.SetSettle(nullptr);
+          });
+}
+
+// A change of one entry moves only the buckets of its range: a surface elsewhere, which a draw may sample
+// instead, sees nothing. A new entry over a range that had none moves that range's buckets, so an answer of
+// "no entry" depends on its own range. A surface 64 MB away shares the buckets, which moves them for its changes
+// too (a collision: a memo over them goes slow, and Find still answers as it did). A range of 1024 granules
+// or more moves every bucket, and an unaligned or empty one the buckets it touches.
+TEST_CASE("resolve_surface_scene_input_buckets", "[ctest][resolve-surface-registry]")
+{
+    constexpr std::uint32_t kNear = kBase + 0x100000, kAlias = kBase + 0x4000000;
+    ResolveSurfaceRegistry  registry;
+    const auto              copy = wholeCopy(256, 128), nearCopy = wholeCopy(256, 128, GuestResolvePacking::HostRgba8, kNear), alias = wholeCopy(256, 128, GuestResolvePacking::HostRgba8, kAlias);
+    const auto              own = bucketsOfSurface(kBase), other = bucketsOfSurface(kNear), shared = bucketsOfSurface(kAlias);
+    UNSCOPED_INFO("the surfaces a megabyte apart span other buckets, and the one 64 MB away the same");
+    REQUIRE((own.size() == 3 && other.size() == 3 && shared == own && std::find(own.begin(), own.end(), other.front()) == own.end()));
+    const auto words = [](const auto& change)
+    {
+        const auto before = bucketWords();
+        change();
+        return movedBuckets(before);
+    };
+
+    UNSCOPED_INFO("a new entry over a range with none moves its buckets");
+    REQUIRE(words([&]
+                  {
+                      produce(registry, 1, copy);
+                  }) == own);
+    UNSCOPED_INFO("a surface elsewhere recorded, admitted, overwritten and freed moves its own buckets and not the first's");
+    REQUIRE(words([&]
+                  {
+                      produce(registry, 2, nearCopy);
+                  }) == other);
+    REQUIRE(bound(registry, fetchOf(copy)));
+    REQUIRE(words([&]
+                  {
+                      registry.Overwritten(kNear, kNear + 4);
+                  }) == other);
+    UNSCOPED_INFO("an entry the surface did not end keeps answering");
+    REQUIRE((bound(registry, fetchOf(copy))->mark == 1 && !registry.Find(fetchOf(nearCopy), true)));
+
+    UNSCOPED_INFO("a surface a bucket-span away aliases: its changes move the first's buckets, the first still answers");
+    const auto aliasMoved = words([&]
+                                  {
+                                      produce(registry, 3, alias);
+                                  });
+    REQUIRE((aliasMoved == shared && bound(registry, fetchOf(copy))->mark == 1 && bound(registry, fetchOf(alias))->mark == 3));
+    UNSCOPED_INFO("and the latest range to move a bucket names which surface did");
+    const auto bucket = own.front();
+    REQUIRE((SceneInputBucketHeld(bucket, kAlias) && !SceneInputBucketHeld(bucket, kBase)));
+    registry.Overwritten(kBase, kBase + 4);
+    REQUIRE((SceneInputBucketHeld(bucket, kBase) && !SceneInputBucketHeld(bucket, kAlias)));
+
+    UNSCOPED_INFO("a range of 1024 granules or more moves every bucket, and one under it only its own");
+    REQUIRE(words([&]
+                  {
+                      BumpSceneInputRange(0, kSceneInputBuckets << kSceneInputGranuleShift);
+                  })
+                .size() == kSceneInputBuckets);
+    REQUIRE(words([&]
+                  {
+                      BumpSceneInputRange(0, std::uint64_t(1) << 40);
+                  })
+                .size() == kSceneInputBuckets);
+    REQUIRE(words([&]
+                  {
+                      BumpSceneInputRange(0x10000, 0x10000 + ((kSceneInputBuckets - 1) << kSceneInputGranuleShift));
+                  })
+                .size() == kSceneInputBuckets - 1);
+    UNSCOPED_INFO("an empty range, and one past the physical space, name a granule each");
+    REQUIRE(words([&]
+                  {
+                      BumpSceneInputRange(kBase + 0x10010, kBase + 0x10010);
+                  }) == std::vector<std::size_t>{ SceneInputBucketOf(kBase + 0x10000) });
+    REQUIRE(words([&]
+                  {
+                      BumpSceneInputRange(std::uint64_t(1) << 33, std::uint64_t(1) << 34);
+                  }) == std::vector<std::size_t>{ kSceneInputBuckets - 1 });
+    UNSCOPED_INFO("a range ending on a granule's first byte stays out of the next granule");
+    REQUIRE(words([&]
+                  {
+                      BumpSceneInputRange(kBase, kBase + 0x10000);
+                  }) == std::vector<std::size_t>{ SceneInputBucketOf(kBase) });
+}
+
+// A bracket holds each bucket it names in progress, so a reader that loads the word then sees it unquiet, and
+// finishes each once however many of its ranges overlap the bucket.
+TEST_CASE("scene_input_bracket_in_progress", "[ctest][resolve-surface-registry]")
+{
+    const auto before = bucketWords();
+    const auto first = SceneInputBucketOf(kBase), second = SceneInputBucketOf(kBase + 0x10000), third = SceneInputBucketOf(kBase + 0x20000);
+    {
+        SceneInputBracket bracket;
+        bracket.Begin(kBase, kBase + 0x10000);
+        UNSCOPED_INFO("a range's bucket is in progress, and the others are quiet");
+        REQUIRE((!SceneInputQuiet(SceneInputBucketWord(first)) && SceneInputQuiet(SceneInputBucketWord(second)) && movedBuckets(before) == std::vector<std::size_t>{ first }));
+        bracket.Begin(kBase + 0x8000, kBase + 0x18000);
+        bracket.Begin(kBase, kBase + 0x10000);
+        UNSCOPED_INFO("a second range adds its new bucket and counts the shared one once");
+        REQUIRE((!SceneInputQuiet(SceneInputBucketWord(first)) && !SceneInputQuiet(SceneInputBucketWord(second)) && SceneInputQuiet(SceneInputBucketWord(third))));
+        REQUIRE(SceneInputBucketWord(first) == before[first] + kSceneInputInProgress);
+    }
+    UNSCOPED_INFO("the bracket ended: each bucket it named finished once and none is in progress");
+    REQUIRE((SceneInputBucketWord(first) == before[first] + 1 && SceneInputBucketWord(second) == before[second] + 1 && SceneInputBucketWord(third) == before[third]));
+    const auto quiet = bucketWords();
+    {
+        const SceneInputBracket none;
+    }
+    UNSCOPED_INFO("a bracket that names nothing moves nothing");
+    REQUIRE(movedBuckets(quiet).empty());
+}
+
 TEST_CASE("resolve_surface_registry", "[ctest][resolve-surface-registry]")
 {
     versioning();
@@ -1286,6 +1677,7 @@ TEST_CASE("resolve_surface_registry", "[ctest][resolve-surface-registry]")
     transitionBarrier();
     tiles();
     tileAdmission();
+    reservedFind();
     pendingOrder();
     tileOrder();
     skippedImage();
@@ -1298,4 +1690,42 @@ TEST_CASE("resolve_surface_registry", "[ctest][resolve-surface-registry]")
     formatViews();
     depthConversion();
     lockRoundTrip();
+}
+
+// The lane's note of a depth consumer asks the registry once for each consumer a thread notes in a row, and
+// asks again whenever the consumer or the registry is another.
+TEST_CASE("resolve_surface_depth_consumer_again", "[ctest][resolve-surface-registry]")
+{
+    ResolveSurfaceRegistry registry;
+    UNSCOPED_INFO("the first note asks, and a repeat does not");
+    REQUIRE((registry.NoteDepthConsumerAgain(0x11, 0x8250C768) && !registry.NoteDepthConsumerAgain(0x11, 0x8250C768) && !registry.NoteDepthConsumerAgain(0x11, 0x8250C768)));
+    auto fresh = registry.TakeNewDepthConsumers();
+    UNSCOPED_INFO("the registry holds the consumer once");
+    REQUIRE((fresh.size() == 1 && fresh[0].first == 0x11 && fresh[0].second == 0x8250C768));
+
+    UNSCOPED_INFO("another pixel shader or caller asks again, and a later repeat of the first asks once more");
+    REQUIRE((registry.NoteDepthConsumerAgain(0x22, 0x8250C768) && registry.NoteDepthConsumerAgain(0x22, 0x8250C76C) && registry.NoteDepthConsumerAgain(0x11, 0x8250C768)));
+    fresh = registry.TakeNewDepthConsumers();
+    UNSCOPED_INFO("the set kept one caller for a shader, as the plain note does");
+    REQUIRE((fresh.size() == 1 && fresh[0].first == 0x22));
+
+    // The plain note, one by one, leaves the registry as the repeated asks do.
+    ResolveSurfaceRegistry plain, again;
+    for (const auto [shader, caller] : { std::pair{ 0x11ULL, 0x1U }, std::pair{ 0x11ULL, 0x1U }, std::pair{ 0x22ULL, 0x1U }, std::pair{ 0x11ULL, 0x2U }, std::pair{ 0x22ULL, 0x1U }, std::pair{ 0x22ULL, 0x1U } })
+    {
+        plain.NoteDepthConsumer(shader, caller);
+        again.NoteDepthConsumerAgain(shader, caller);
+    }
+    UNSCOPED_INFO("the noted consumers are the plain note's");
+    REQUIRE(plain.TakeNewDepthConsumers() == again.TakeNewDepthConsumers());
+
+    // A registry made where another stood is another registry: its set starts empty.
+    std::optional<ResolveSurfaceRegistry> held;
+    held.emplace();
+    REQUIRE(held->NoteDepthConsumerAgain(0x33, 0x1));
+    held.emplace();
+    UNSCOPED_INFO("a registry at the same address is asked again");
+    REQUIRE(held->NoteDepthConsumerAgain(0x33, 0x1));
+    const auto kept = held->TakeNewDepthConsumers();
+    REQUIRE((kept.size() == 1 && kept[0].first == 0x33));
 }

@@ -1,4 +1,5 @@
 #include "naval_city_attack_rules.h"
+#include "shore_ship_attack_rules.h"
 
 #include <cstring>
 
@@ -65,12 +66,19 @@ private:
 
 bool overrideGate(PPCRegister& result, uint32_t unitOffset, int32_t x, int32_t y)
 {
-    if (result.s32 != 0 || !rerevved::naval_city_attack::IsEnabled())
+    if (result.s32 != 0)
+    {
+        return false;
+    }
+    const bool navalOn = rerevved::naval_city_attack::IsEnabled();
+    const bool shoreOn = rerevved::shore_ship_attack::IsEnabled();
+    if (!navalOn && !shoreOn)
     {
         return false;
     }
     GuestWorld world;
-    if (rerevved::naval_city_attack::GateResult(world, unitOffset, x, y, 0) != 1)
+    if (!(navalOn && rerevved::naval_city_attack::GateResult(world, unitOffset, x, y, 0) == 1) &&
+        !(shoreOn && rerevved::shore_ship_attack::GateResult(world, unitOffset, x, y, 0) == 1))
     {
         return false;
     }
@@ -129,4 +137,64 @@ bool RefuseNavalCityAttackMove(PPCRegister& command, PPCRegister& player, PPCReg
 {
     GuestWorld world;
     return rerevved::naval_city_attack::RefuseForcedMove(world, command.u32, player.s32, slot.s32);
+}
+
+namespace
+{
+
+thread_local uint32_t attackCheckAttacker = UINT32_MAX;
+
+} // namespace
+
+void NoteShoreShipAttackChecker(PPCRegister& player, PPCRegister& slot)
+{
+    attackCheckAttacker = rerevved::naval_city_attack::UnitOffset(player.s32, slot.s32);
+}
+
+bool AllowShoreShipAttackTarget(PPCRegister& defenderOffset)
+{
+    if (!rerevved::shore_ship_attack::IsEnabled())
+    {
+        return false;
+    }
+    GuestWorld world;
+    return rerevved::shore_ship_attack::AllowsShipTarget(world, attackCheckAttacker, defenderOffset.u32);
+}
+
+void ClearShoreShipAttackSupport(PPCRegister& stack, PPCRegister& attackerSupport, PPCRegister& defenderSupport)
+{
+    if (!rerevved::shore_ship_attack::IsEnabled())
+    {
+        return;
+    }
+    GuestWorld world;
+    if (rerevved::shore_ship_attack::FrameHalvesAttacker(world, stack.u32))
+    {
+        attackerSupport.s64 = 0;
+        defenderSupport.s64 = 0;
+    }
+}
+
+void HalveShoreShipAttacker(PPCRegister& stack, PPCRegister& weighted)
+{
+    if (!rerevved::shore_ship_attack::IsEnabled())
+    {
+        return;
+    }
+    GuestWorld world;
+    if (rerevved::shore_ship_attack::FrameHalvesAttacker(world, stack.u32))
+    {
+        weighted.s64 = rerevved::shore_ship_attack::HalveWeightedAttack(weighted.s32);
+        rerevved::shore_ship_attack::AppendHalvingLine(world, stack.u32);
+    }
+}
+
+bool SkipShoreShipAttackAdvance(PPCRegister& stack, PPCRegister& attackerOffset)
+{
+    if (!rerevved::shore_ship_attack::IsEnabled())
+    {
+        return false;
+    }
+    GuestWorld world;
+    return rerevved::shore_ship_attack::SkipAdvance(world, stack.u32, attackerOffset.u32);
 }

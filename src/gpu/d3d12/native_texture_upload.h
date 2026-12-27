@@ -32,9 +32,6 @@ bool DecodeNativeTexture(const NativeTextureFetch&     fetch,
                          NativeDrawReplayTexture&      texture,
                          std::string&                  error);
 
-// Reports exact physical spans for base and mip storage. DecodeNativeTexture
-// requires those lengths, packs array slices then mips, and decodes k_24_8 to
-// R32Float values in [0, 1].
 bool GetNativeTextureMemoryRanges(const NativeTextureFetch&  fetch,
                                   NativeTextureMemoryRanges& ranges,
                                   std::string&               error);
@@ -44,7 +41,18 @@ bool DecodeNativeTexture(const NativeTextureFetch&     fetch,
                          NativeDrawReplayTexture&      texture,
                          std::string&                  error);
 
-// Publishes immutable owned packed bytes and their exact subresource layout.
+// native_texture_fast_untile: tiled decodes copy and swap each block directly instead of through the SDK's per-block callback
+// where that writes the same bytes. With verify N, every Nth such untile runs both ways, serves the SDK's bytes and counts a
+// difference; with `fast` off that is a compare alone. Set before decoding starts.
+void SetNativeTextureFastUntile(bool fast, std::uint32_t verify) noexcept;
+
+struct NativeTextureUntileCounts
+{
+    std::uint64_t fast = 0, sdk = 0, verified = 0, mismatches = 0;
+};
+
+NativeTextureUntileCounts NativeTextureUntileCountsSnapshot() noexcept;
+
 bool DecodeNativeTextureVersioned(const NativeTextureFetch&     fetch,
                                   std::span<const std::uint8_t> baseSource,
                                   std::span<const std::uint8_t> mipSource,

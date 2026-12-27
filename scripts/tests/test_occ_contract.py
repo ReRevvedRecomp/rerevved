@@ -141,7 +141,7 @@ class OccContractTests(unittest.TestCase):
         self.assertIn("REXCVAR_GET(one_city_challenge)", text)
         self.assertNotIn("ForGame()", text)
         consumers = (ROOT / "src/unique_era_abilities_hooks.cpp").read_text()
-        self.assertEqual(consumers.count("occ::ForGame()"), 2)
+        self.assertEqual(consumers.count("occ::ForGame()"), 3)
         presentation = (ROOT / "src/nation_select_text_hooks.cpp").read_text()
         self.assertIn("occ::NationSelectEraText(civilization, era)", presentation)
         resolver = presentation.split("bool TryEvaluateEraText(", 1)[1]

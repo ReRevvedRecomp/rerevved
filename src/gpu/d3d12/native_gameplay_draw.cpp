@@ -1,14 +1,17 @@
 #include "native_gameplay_draw.h"
 #include "gpu/cached_sha256.h"
+#include "gpu/native_shader_format.h"
 #include "native_render_frame.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
 #include <limits>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -28,6 +31,8 @@ constexpr std::size_t kRegisterCount       = 0x5003;
 constexpr std::size_t kMaxGeometrySize     = 16U * 1024U * 1024U;
 constexpr std::size_t kMaxShaderSize       = 4U * 1024U * 1024U;
 constexpr std::size_t kMaxVertexAttributes = 16;
+
+thread_local NativeGameplayDecodeTiming* decodeTiming = nullptr;
 
 bool fail(std::string& error, std::string_view message)
 {
@@ -92,8 +97,6 @@ bool hasMemoryExport(std::span<const std::uint32_t> words)
     return false;
 }
 
-// True when the control flow before the first exec clause names a loop, as
-// the raw adapter's prepass finds the loops it reads g_LoopConstants for.
 bool hasLoops(std::span<const std::uint32_t> words)
 {
     using namespace rex::graphics::ucode;
@@ -114,8 +117,6 @@ bool hasLoops(std::span<const std::uint32_t> words)
     return false;
 }
 
-// True when any executed ALU slot holds a vector or scalar kill opcode. A
-// clause outside the microcode counts as a kill.
 bool hasPixelKill(std::span<const std::uint32_t> words)
 {
     using namespace rex::graphics::ucode;
@@ -155,7 +156,6 @@ bool validateShaderBytes(const NativeGameplayDrawView&        view,
                          const NativeGameplayShaderInterface& shader,
                          std::string&                         error)
 {
-    // A depth-only interface has no pixel identity, and its draw no pixel shader.
     const bool pixel = !shader.depthOnly;
     if (!shader.vertexShaderHash || bool(shader.pixelShaderHash) != pixel || shader.vertexShaderDxil.empty() ||
         shader.pixelShaderDxil.empty() == pixel || shader.vertexShaderDxil.size() > kMaxShaderSize ||
@@ -211,7 +211,6 @@ float halfToFloat(std::uint16_t value)
             bits = sign << 31;
         else
         {
-            // Normalize a subnormal half before converting its exponent.
             std::uint32_t normalized = frac;
             int           exponent   = -14;
             while ((normalized & 0x400U) == 0)
@@ -366,6 +365,72 @@ bool decodeAttribute(const NativeGameplayVertexAttribute& attribute,
         default:
             return fail(error, "unsupported gameplay vertex fetch format");
     }
+}
+
+bool decodeAttributeColumn(const NativeGameplayVertexAttribute& attribute,
+                           const std::uint8_t*                  source,
+                           std::uint64_t                        vertexCount,
+                           std::uint8_t*                        destination,
+                           std::size_t                          destinationStride,
+                           std::string&                         error)
+{
+    const auto format = attribute.format;
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        const bool floats = format == 36 || format == 37 || format == 57;
+        const bool bytes  = format == 6 && !attribute.isSigned;
+        if (floats)
+        {
+            const unsigned count = format == 36 ? 1 : format == 37 ? 2
+                                                                   : 3;
+            for (std::uint64_t vertex = 0; vertex < vertexCount; ++vertex)
+            {
+                const auto*   in  = source + vertex * attribute.strideBytes;
+                auto*         out = destination + vertex * destinationStride;
+                std::uint32_t words[4]{};
+                for (unsigned component = 0; component < count; ++component)
+                {
+                    std::uint32_t raw;
+                    std::memcpy(&raw, in + component * 4, 4);
+                    words[component] = std::byteswap(raw);
+                }
+                std::memcpy(out, words, sizeof(words));
+            }
+            return true;
+        }
+        if (bytes)
+        {
+            const bool normalized = attribute.normalized;
+            for (std::uint64_t vertex = 0; vertex < vertexCount; ++vertex)
+            {
+                const auto* in = source + vertex * attribute.strideBytes;
+                float       values[4];
+                // The packed word is big-endian, and component 0 is its low byte. The division runs
+                // here, as decodeAttribute's does, under the rounding mode in force.
+                for (unsigned component = 0; component < 4; ++component)
+                    values[component] = integerComponent(in[3 - component], 8, false, normalized);
+                std::memcpy(destination + vertex * destinationStride, values, sizeof(values));
+            }
+            return true;
+        }
+    }
+    for (std::uint64_t vertex = 0; vertex < vertexCount; ++vertex)
+    {
+        std::array<float, 4> values;
+        if (!decodeAttribute(attribute, source + vertex * attribute.strideBytes, values, error))
+            return false;
+        const auto place = vertex * destinationStride;
+        if constexpr (std::endian::native == std::endian::little)
+            std::memcpy(destination + place, values.data(), values.size() * sizeof(float));
+        else
+            for (unsigned component = 0; component < 4; ++component)
+            {
+                const auto raw = std::bit_cast<std::uint32_t>(values[component]);
+                for (std::size_t byte = 0; byte < 4; ++byte)
+                    destination[place + component * 4 + byte] = static_cast<std::uint8_t>(raw >> (byte * 8));
+            }
+    }
+    return true;
 }
 
 // RB_BLENDCONTROL factor codes. D3D12 forbids color factors in the alpha
@@ -530,11 +595,24 @@ bool decodeViewportAndScissor(std::span<const std::uint32_t> registers,
     return true;
 }
 
+struct CorpusContext
+{
+    const NativeCorpusDraw*      draw      = nullptr;
+    const NativeCorpusSelection* selection = nullptr;
+};
+
+bool writeCorpusControls(const NativeGameplayDrawView&   view,
+                         const NativeGameplayDrawTarget& target,
+                         const CorpusContext&            corpus,
+                         std::vector<std::uint8_t>&      constants,
+                         std::string&                    error);
+
 bool buildState(const NativeGameplayDrawView&        view,
                 const NativeGameplayShaderInterface& shader,
                 const NativeGameplayDrawTarget&      target,
                 NativeDrawReplayRecipe&              recipe,
-                std::string&                         error)
+                std::string&                         error,
+                const CorpusContext*                 corpus = nullptr)
 {
     const auto r        = view.registers;
     const auto required = [&](std::size_t index, std::uint32_t value)
@@ -606,8 +684,6 @@ bool buildState(const NativeGameplayDrawView&        view,
             return false;
     if (r[0x2208] != 4 && r[0x2208] != 5)
         return fail(error, "unsupported gameplay draw color/depth mode");
-    // A draw without a pixel shader is modeled in depth-only mode with every
-    // color channel masked.
     if (shader.depthOnly && (r[0x2208] != 5 || r[0x2104] != 0))
         return fail(error, "depth_only_color_writes");
 
@@ -667,8 +743,6 @@ bool buildState(const NativeGameplayDrawView&        view,
     // so a pixel-less entry's enabled test is a no-op.
     const bool alphaIgnored = shader.depthOnly && r[0x2208] == 5;
     const bool alphaEnabled = (colorControl & 8U) != 0 && !alphaIgnored;
-    // Keep the guest Xenos compare encoding (greater=4) in the interface
-    // descriptor; shader generation maps it to its host comparison enum.
     const auto alphaCompare = colorControl & 7U;
     if (alphaEnabled != shader.alphaTestEnabled ||
         (alphaEnabled && shader.alphaTestCompare != alphaCompare))
@@ -684,8 +758,9 @@ bool buildState(const NativeGameplayDrawView&        view,
     if (r[0x2208] == 5 && hasPixelKill(view.pixelMicrocode))
         return fail(error, "depth_only_pixel_kill");
 
-    const auto blendControl = r[0x2201];
-    if ((blendControl & 0xE000E000U) != 0 || (r[0x2208] == 4 && (r[0x2104] & ~0xFU) != 0))
+    const auto          blendControl  = r[0x2201];
+    const std::uint32_t colorMaskBits = corpus && shader.colorTargetCount == 2 ? 0xFFU : 0xFU;
+    if ((blendControl & 0xE000E000U) != 0 || (r[0x2208] == 4 && (r[0x2104] & ~colorMaskBits) != 0))
         return fail(error, "unsupported gameplay blend or color-mask state");
     if (!decodeBlendFactor(blendControl & 0x1FU, false, recipe.blend.sourceColor) ||
         !decodeBlendOp((blendControl >> 5) & 7U, recipe.blend.colorOp) ||
@@ -735,12 +810,10 @@ bool buildState(const NativeGameplayDrawView&        view,
     recipe.rasterizer.cull                  = cullFront ? 1U : cullBack ? 2U
                                                                         : 0U;
     recipe.rasterizer.frontCounterClockwise = (rasterControl & 4U) == 0;
-    // pipeline_cache.cpp: depth_clip = !PA_CL_CLIP_CNTL.clip_disable.
-    recipe.rasterizer.depthClip = (r[0x2204] & 0x10000U) == 0;
-    recipe.blend.enabled        = true;
-    recipe.blend.writeMask      = r[0x2208] == 5 ? 0 : static_cast<std::uint8_t>(r[0x2104] & 0xFU);
+    recipe.rasterizer.depthClip             = (r[0x2204] & 0x10000U) == 0;
+    recipe.blend.enabled                    = true;
+    recipe.blend.writeMask                  = r[0x2208] == 5 ? 0 : static_cast<std::uint8_t>(r[0x2104] & 0xFU);
 
-    // Stage constants retain their exact little-endian register bits.
     if constexpr (std::endian::native == std::endian::little)
     {
         const auto* vertexBytes = reinterpret_cast<const std::uint8_t*>(r.data() + 0x4000);
@@ -760,10 +833,12 @@ bool buildState(const NativeGameplayDrawView&        view,
     }
     // Loop pairs read the live loop constants i0..i31 (0x4908..0x4927) at
     // bytes 336..463, after the bools, as the SDK binds its bool/loop buffer.
-    recipe.sharedConstants.resize(NativeGameplaySharedConstantBytes(view.vertexMicrocode, view.pixelMicrocode, shader.userClipPlane));
+    // A corpus pair always binds the whole control ABI, loops included.
+    recipe.sharedConstants.resize(corpus ? kNativeCorpusSharedConstantBytes
+                                         : NativeGameplaySharedConstantBytes(view.vertexMicrocode, view.pixelMicrocode, shader.userClipPlane));
     for (std::size_t index = 0; index < 8; ++index)
         store(recipe.sharedConstants, 256 + index * 4, r[0x4900 + index]);
-    for (std::size_t index = 0; 336 + index * 4 < recipe.sharedConstants.size(); ++index)
+    for (std::size_t index = 0; 336 + index * 4 < std::min<std::size_t>(recipe.sharedConstants.size(), kNativeGameplayUserClipPlaneOffset); ++index)
         store(recipe.sharedConstants, 336 + index * 4, r[0x4908 + index]);
     // The adapter adds this W-scaled NDC offset in the vertex shader. With
     // D3D's inverted viewport Y it moves geometry +0.5 guest pixels per axis.
@@ -771,11 +846,11 @@ bool buildState(const NativeGameplayDrawView&        view,
     store(recipe.sharedConstants, 296, std::bit_cast<std::uint32_t>(-1.0F / target.viewport.height));
     if (alphaEnabled)
         store(recipe.sharedConstants, 300, r[0x210E]);
-    // PA_CL_UCP_0_X..W (0x2388..0x238B) as the SDK's user_clip_planes[0].
+    recipe.userClipPlane = shader.userClipPlane;
     if (shader.userClipPlane)
         for (std::size_t index = 0; index < 4; ++index)
             store(recipe.sharedConstants, kNativeGameplayUserClipPlaneOffset + index * 4, r[0x2388 + index]);
-    return true;
+    return !corpus || writeCorpusControls(view, target, *corpus, recipe.sharedConstants, error);
 }
 
 bool buildRecipe(NativeGameplayShaderValidationCache* shaderValidation,
@@ -784,14 +859,19 @@ bool buildRecipe(NativeGameplayShaderValidationCache* shaderValidation,
                  const NativeGameplayShaderInterface& shader,
                  const NativeGameplayDrawTarget&      target,
                  NativeDrawReplayRecipe&              recipe,
-                 std::string&                         error)
+                 std::string&                         error,
+                 const CorpusContext*                 corpus = nullptr)
 {
     resetRecipe(recipe);
     error.clear();
+    // The legacy path validates and caches DXIL only. Startup admits every family from the
+    // corpus pack, so Vulkan never needs it; a SPIR-V interface here is refused by name.
+    if (!corpus && NativeShaderIsSpirvOnly(shader))
+        return fail(error, "legacy_catalog_spirv: the non-corpus recipe path validates and caches DXIL only");
     if (view.registers.size() != kRegisterCount)
         return fail(error, "gameplay register snapshot is incomplete");
-    if (!(shaderValidation ? shaderValidation->Validate(view, shader, error)
-                           : validateShaderBytes(view, shader, error)))
+    if (!corpus && !(shaderValidation ? shaderValidation->Validate(view, shader, error)
+                                      : validateShaderBytes(view, shader, error)))
         return false;
     if (shader.vertexAttributes.empty() || shader.vertexAttributes.size() > kMaxVertexAttributes)
         return fail(error, "gameplay shader interface has no bounded vertex attributes");
@@ -847,7 +927,9 @@ bool buildRecipe(NativeGameplayShaderValidationCache* shaderValidation,
         recipe.sharedIndices = prepared->indices;
         maximum              = prepared->indices->Maximum();
     }
-    const bool reusedIndices = prepared || (geometryCache && geometryCache->LookupIndices(view, recipe.indices, maximum));
+    auto* const timing        = decodeTiming;
+    const bool  reusedIndices = prepared || (geometryCache && geometryCache->LookupIndices(view, recipe.indices, maximum));
+    const auto  indexStart    = timing && !reusedIndices ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!reusedIndices)
     {
         constexpr std::uint32_t    kRestart = std::numeric_limits<std::uint32_t>::max();
@@ -857,8 +939,6 @@ bool buildRecipe(NativeGameplayShaderValidationCache* shaderValidation,
         else
             stripIndices.resize(view.indexCount);
         auto decoded = std::span<std::uint32_t>(view.primitive == 4 ? recipe.indices : stripIndices);
-        // Keep the independent endian/offset conversion contiguous. Triangle
-        // lists already have their final layout.
         for (std::size_t index = 0; index < decoded.size(); ++index)
         {
             std::uint32_t value = 0;
@@ -913,6 +993,11 @@ bool buildRecipe(NativeGameplayShaderValidationCache* shaderValidation,
         {
             maximum = std::max(maximum, index);
         }
+        if (timing)
+        {
+            timing->indexNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - indexStart).count());
+            timing->indices += recipe.indices.size();
+        }
     }
 
     std::array<const NativeGameplayVertexFetchSpan*, 96> fetches{};
@@ -951,11 +1036,9 @@ bool buildRecipe(NativeGameplayShaderValidationCache* shaderValidation,
         if (!bytes || attribute.fetchConstant >= fetches.size() || attribute.strideBytes == 0 || attribute.offsetBytes < 0 ||
             std::uint64_t(attribute.offsetBytes) + bytes > attribute.strideBytes || !fetches[attribute.fetchConstant])
             return fail(error, "gameplay vertex attribute has an unsupported fetch layout");
-        const auto& fetch = *fetches[attribute.fetchConstant];
-        // Positive strides make the maximum indexed vertex the furthest read.
-        // Validate each complete attribute range before allocating or decoding.
-        const auto lastOffset = std::uint64_t(maximum) * attribute.strideBytes +
-                                static_cast<std::uint32_t>(attribute.offsetBytes);
+        const auto& fetch      = *fetches[attribute.fetchConstant];
+        const auto  lastOffset = std::uint64_t(maximum) * attribute.strideBytes +
+                                 static_cast<std::uint32_t>(attribute.offsetBytes);
         if (lastOffset + bytes > fetch.bytes.size())
             return fail(error, "gameplay vertex fetch span is shorter than its indexed attributes");
         vertexSources[index] = fetch.bytes.data() + attribute.offsetBytes;
@@ -969,35 +1052,37 @@ bool buildRecipe(NativeGameplayShaderValidationCache* shaderValidation,
     const bool reused = prepared || (geometryCache && geometryCache->Lookup(shader.vertexAttributes, view.vertexFetches, vertexCount, recipe.sharedVertexData, view, recipe.indices));
     if (!reused)
     {
+        const auto vertexStart = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         recipe.vertexData.resize(static_cast<std::size_t>(vertexCount * recipe.vertexStrideBytes));
-        for (std::uint32_t vertex = 0; vertex < vertexCount; ++vertex)
-            for (std::size_t attributeIndex = 0; attributeIndex < shader.vertexAttributes.size(); ++attributeIndex)
-            {
-                const auto&          attribute    = shader.vertexAttributes[attributeIndex];
-                const auto           sourceOffset = std::size_t(vertex) * attribute.strideBytes;
-                std::array<float, 4> values;
-                if (!decodeAttribute(attribute, vertexSources[attributeIndex] + sourceOffset, values, error))
-                    return false;
-                const auto destination = std::size_t(vertex) * recipe.vertexStrideBytes + attributeIndex * 16;
-                if constexpr (std::endian::native == std::endian::little)
-                    std::memcpy(recipe.vertexData.data() + destination, values.data(), values.size() * sizeof(float));
-                else
-                    for (unsigned component = 0; component < 4; ++component)
-                        store(recipe.vertexData, destination + component * 4, std::bit_cast<std::uint32_t>(values[component]));
-            }
+        for (std::size_t attributeIndex = 0; attributeIndex < shader.vertexAttributes.size(); ++attributeIndex)
+            if (!decodeAttributeColumn(shader.vertexAttributes[attributeIndex], vertexSources[attributeIndex], vertexCount, recipe.vertexData.data() + attributeIndex * 16, recipe.vertexStrideBytes, error))
+                return false;
+        if (timing)
+        {
+            timing->vertexNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - vertexStart).count());
+            timing->vertices += vertexCount;
+            timing->vertexBytes += recipe.vertexData.size();
+        }
 
         if (geometryCache)
             geometryCache->Remember(shader.vertexAttributes, view.vertexFetches, vertexCount, recipe.vertexData, view, recipe.indices);
     }
     recipe.indexCount = static_cast<std::uint32_t>(recipe.indexSpan().size());
 
-    if (!buildState(view, shader, target, recipe, error))
+    if (!buildState(view, shader, target, recipe, error, corpus))
         return false;
 
     recipe.vertexShaderHash = shader.vertexShaderHash;
     recipe.pixelShaderHash  = shader.pixelShaderHash;
     recipe.depthOnly        = shader.depthOnly;
-    if (shaderValidation)
+    if (corpus)
+    {
+        static const auto kEmptyPixel = std::make_shared<const std::vector<std::uint8_t>>();
+        const auto&       selection   = *corpus->selection;
+        recipe.sharedVertexShaderDxil = NativeCorpusVariantArtifact(*selection.vertexVariant);
+        recipe.sharedPixelShaderDxil  = shader.depthOnly ? kEmptyPixel : NativeCorpusVariantArtifact(*selection.pixelVariant);
+    }
+    else if (shaderValidation)
     {
         recipe.sharedVertexShaderDxil = shaderValidation->VertexBytecode();
         recipe.sharedPixelShaderDxil  = shaderValidation->PixelBytecode();
@@ -1125,22 +1210,6 @@ std::size_t NativeGameplayGeometryCache::ManagedBytes() const noexcept
     return preparation::Add(ownedBytes_, supplements_);
 }
 
-preparation::Forecast NativeGameplayGeometryCache::ForecastRemember(std::size_t attributes, std::size_t fetches, std::size_t decoded, std::size_t sourceBytes, std::size_t indexCount) const noexcept
-{
-    using namespace preparation;
-    Forecast forecast{ true };
-    forecast.Allocate(Allocation<Entry>(NativeRenderBatchCommands));
-    forecast.Allocate(Allocation<NativeGameplayVertexAttribute>(attributes));
-    forecast.Allocate(Allocation<Source>(fetches));
-    forecast.Allocate(SharedBytes(decoded));
-    forecast.Allocate(Add(sourceBytes, Multiply(fetches, 32 - 1 + sizeof(void*))));
-    forecast.Allocate(Allocation<std::uint8_t>(Multiply(indexCount, 4)));
-    forecast.Allocate(Allocation<std::uint32_t>(Multiply(indexCount, 3)));
-    // Each possible new buffer may cross the held manual-alignment threshold.
-    forecast.cacheSupplements = Add(SharedBytes(0) - sizeof(std::vector<std::uint8_t>), Multiply(Add(fetches, 6), 32 - 1 + sizeof(void*)));
-    return forecast;
-}
-
 std::size_t NativeGameplayShaderValidationCache::ManagedBytes() const noexcept
 {
     using namespace preparation;
@@ -1153,18 +1222,6 @@ std::size_t NativeGameplayShaderValidationCache::ManagedBytes() const noexcept
     if (version_)
         bytes = Add(bytes, Separate<NativeDrawReplayShaderVersion>());
     return bytes;
-}
-
-std::size_t NativeGameplayShaderValidationCache::ForecastChanges(std::size_t vertexWords, std::size_t pixelWords, const NativeGameplayShaderInterface& shader) const noexcept
-{
-    using namespace preparation;
-    auto bytes = Add(vertexWords > vertexMicrocode_.capacity() ? Allocation<std::uint32_t>(Grow(vertexMicrocode_.capacity(), vertexWords)) : 0,
-                     pixelWords > pixelMicrocode_.capacity() ? Allocation<std::uint32_t>(Grow(pixelMicrocode_.capacity(), pixelWords)) : 0);
-    bytes      = Add(bytes, Add(SharedBytes(shader.vertexShaderDxil.size()), SharedBytes(shader.pixelShaderDxil.size())));
-    bytes      = Add(bytes, Separate<NativeDrawReplayShaderVersion>());
-    for (const auto* digest : { &vertexGuestWordDigest_, &pixelGuestWordDigest_, &vertexDxilDigest_, &pixelDxilDigest_ })
-        bytes = Add(bytes, StringGrowth<char>(digest->capacity(), 64));
-    return Add(bytes, Multiply(4, StringGrowth<char>(15, 64)));
 }
 
 void NativeGameplayGeometryCache::BeginFrame()
@@ -1182,17 +1239,6 @@ void NativeGameplayGeometryCache::BeginFrame()
         entry.used = false;
         ownedBytes_ += EntryBytes(entry);
         supplements_ = preparation::Add(supplements_, EntrySupplements(entry));
-    }
-}
-
-void NativeGameplayGeometryCache::SetBudget(std::size_t budget)
-{
-    budget_ = budget;
-    if (ownedBytes_ > budget_)
-    {
-        std::vector<Entry>().swap(entries_);
-        ownedBytes_  = 0;
-        supplements_ = 0;
     }
 }
 
@@ -1232,28 +1278,19 @@ void NativeGameplayGeometryCache::RememberIndices(Entry& entry, const NativeGame
     {
         return;
     }
-    const auto estimate = view.indexBytes.size() + indices.size_bytes();
-    if (ownedBytes_ > budget_ || estimate > budget_ - ownedBytes_)
-    {
-        return;
-    }
     std::vector<std::uint8_t>  source(view.indexBytes.begin(), view.indexBytes.end());
     std::vector<std::uint32_t> converted(indices.begin(), indices.end());
-    const auto                 added = source.capacity() + converted.capacity() * sizeof(std::uint32_t);
-    if (added > budget_ - ownedBytes_)
-    {
-        return;
-    }
-    const auto previous            = entry.indexSource.capacity() + entry.indices.capacity() * sizeof(std::uint32_t);
-    const auto previousSupplements = preparation::Add(preparation::Vector(entry.indexSource) - entry.indexSource.capacity(),
-                                                      preparation::Vector(entry.indices) - entry.indices.capacity() * sizeof(std::uint32_t));
-    const auto nextSupplements     = preparation::Add(preparation::Vector(source) - source.capacity(),
-                                                      preparation::Vector(converted) - converted.capacity() * sizeof(std::uint32_t));
-    entry.indexControls            = controls;
-    entry.indexSource              = std::move(source);
-    entry.indices                  = std::move(converted);
-    ownedBytes_                    = ownedBytes_ - previous + added;
-    supplements_                   = preparation::Add(supplements_ - previousSupplements, nextSupplements);
+    const auto                 added               = source.capacity() + converted.capacity() * sizeof(std::uint32_t);
+    const auto                 previous            = entry.indexSource.capacity() + entry.indices.capacity() * sizeof(std::uint32_t);
+    const auto                 previousSupplements = preparation::Add(preparation::Vector(entry.indexSource) - entry.indexSource.capacity(),
+                                                                      preparation::Vector(entry.indices) - entry.indices.capacity() * sizeof(std::uint32_t));
+    const auto                 nextSupplements     = preparation::Add(preparation::Vector(source) - source.capacity(),
+                                                                      preparation::Vector(converted) - converted.capacity() * sizeof(std::uint32_t));
+    entry.indexControls                            = controls;
+    entry.indexSource                              = std::move(source);
+    entry.indices                                  = std::move(converted);
+    ownedBytes_                                    = ownedBytes_ - previous + added;
+    supplements_                                   = preparation::Add(supplements_ - previousSupplements, nextSupplements);
 }
 
 bool NativeGameplayGeometryCache::Lookup(std::span<const NativeGameplayVertexAttribute>    attributes,
@@ -1308,29 +1345,10 @@ void NativeGameplayGeometryCache::Remember(std::span<const NativeGameplayVertexA
         return;
     if (!entries_.capacity())
     {
-        if (NativeRenderBatchCommands * sizeof(Entry) > budget_)
-            return;
         entries_.reserve(NativeRenderBatchCommands);
         ownedBytes_  = entries_.capacity() * sizeof(Entry);
         supplements_ = preparation::Vector(entries_) - ownedBytes_;
-        if (ownedBytes_ > budget_)
-        {
-            std::vector<Entry>().swap(entries_);
-            ownedBytes_  = 0;
-            supplements_ = 0;
-            return;
-        }
     }
-    auto estimate = attributes.size_bytes() + fetches.size() * sizeof(Source) + decoded.size() + sizeof(std::vector<std::uint8_t>);
-    for (const auto& fetch : fetches)
-    {
-        const auto prefix = geometrySourcePrefix(attributes, fetch, vertexCount);
-        if (prefix > budget_ - ownedBytes_ || estimate > budget_ - ownedBytes_ - prefix)
-            return;
-        estimate += prefix;
-    }
-    if (estimate > budget_ - ownedBytes_)
-        return;
     Entry entry;
     entry.hash        = geometryKey(attributes, fetches, vertexCount);
     entry.vertexCount = vertexCount;
@@ -1342,10 +1360,7 @@ void NativeGameplayGeometryCache::Remember(std::span<const NativeGameplayVertexA
         const auto prefix = geometrySourcePrefix(attributes, fetch, vertexCount);
         entry.sources.push_back({ fetch.fetchConstant, fetch.guestBase, fetch.bytes.size(), { fetch.bytes.begin(), fetch.bytes.begin() + prefix } });
     }
-    const auto added = EntryBytes(entry);
-    if (added > budget_ - ownedBytes_)
-        return;
-    ownedBytes_ += added;
+    ownedBytes_ += EntryBytes(entry);
     supplements_ = preparation::Add(supplements_, EntrySupplements(entry));
     entries_.push_back(std::move(entry));
     RememberIndices(entries_.back(), view, indices);
@@ -1356,9 +1371,6 @@ bool NativeGameplayShaderValidationCache::Validate(const NativeGameplayDrawView&
                                                    std::string&                         error)
 {
     error.clear();
-    // By default compare owned bytes on every hit so even in-place caller
-    // mutations are checked. Only the byte validation is cached; draw state
-    // is checked anew.
     if (shader.vertexShaderHash && bool(shader.pixelShaderHash) != shader.depthOnly && vertexShaderDxil_ && pixelShaderDxil_ && !vertexMicrocode_.empty() &&
         vertexGuestWordDigest_ == shader.vertexGuestWordDigest &&
         pixelGuestWordDigest_ == shader.pixelGuestWordDigest &&
@@ -1426,7 +1438,6 @@ bool DecodeNativeOverlayDisplayRectangle(std::span<const std::uint32_t> register
         error = std::format("{}_{} {:#x}: {:#x}", prefix, field, index, registers[index]);
         return false;
     };
-    // Reserved bits, the window offset disable bit, or an inverted scissor.
     const auto tl = registers[0x2081], br = registers[0x2082];
     if (tl & 0xC000C000U)
         return form("scissor_form", 0x2081);
@@ -1503,6 +1514,475 @@ bool BuildNativeGameplayDrawAdmission(const NativeGameplayDrawView&             
     NativeDrawReplayRecipe recipe;
     return buildRecipe(shaderValidation, geometryCache, view, shader, target, recipe, error) &&
            AdmitNativeDrawReplayRecipe(std::move(recipe), admission, error);
+}
+
+namespace
+{
+
+// The linkage patch's no-op for an unused export (0x826AD760): the guest
+// replaces the whole instruction, so a disabled export runs nothing.
+constexpr std::array<std::uint32_t, 3> kDisabledExport{ 0xC8000000U, 0U, 0x02000000U };
+
+bool listed(std::span<const std::uint32_t> values, std::uint32_t value)
+{
+    return std::ranges::find(values, value) != values.end();
+}
+
+// The inputs a multisampled draw samples at the centroid: SQ_CONTEXT_MISC bits
+// 2..3 select every input centroid (0), none (1) or the sample pattern of
+// SQ_INTERPOLATOR_CNTL bits 16..31 per input, a clear bit meaning centroid (2).
+bool centroidSet(std::uint32_t                  context,
+                 std::uint32_t                  interpolators,
+                 std::span<const std::uint32_t> declared,
+                 std::vector<std::uint32_t>&    centroid,
+                 std::string&                   error)
+{
+    centroid.clear();
+    const auto control = (context >> 2) & 3U;
+    if (control == 3)
+        return fail(error, "interpolator_sample_control_reserved");
+    for (const auto input : declared)
+        if (input < 16 && (control == 0 || (control == 2 && ((interpolators >> (16 + input)) & 1U) == 0)))
+            centroid.push_back(input);
+    return true;
+}
+
+bool pairTextures(const NativeCorpusDraw& draw, std::vector<NativeCorpusTextureBinding>& table, std::string& error)
+{
+    std::map<std::uint32_t, NativeDrawReplayTextureDimension> dimensions;
+    for (const auto* stage : { draw.vertex(), draw.pixel() })
+        if (stage)
+            for (const auto& texture : stage->requirements.textures)
+            {
+                const auto known = dimensions.emplace(texture.slot, texture.dimension).first;
+                if (known->second != texture.dimension)
+                    return fail(error, "texture_dimension_conflict");
+            }
+    table.clear();
+    for (const auto& [slot, dimension] : dimensions)
+        table.push_back({ slot, static_cast<std::uint32_t>(table.size()), dimension });
+    return true;
+}
+
+NativeGameplayShaderInterface corpusInterface(const NativeCorpusDraw& draw, const NativeGameplayDrawTarget& target)
+{
+    NativeGameplayShaderInterface shader;
+    shader.depthOnly                = !draw.pixel();
+    shader.vertexShaderHash         = NativeCorpusStageHash(*draw.vertex());
+    shader.pixelShaderHash          = draw.pixel() ? NativeCorpusStageHash(*draw.pixel()) : 0;
+    shader.generatedPixelParameters = (draw.program() & (1U << 18)) != 0;
+    shader.sampleCount              = target.sampleCount;
+    shader.shaderProgram            = draw.program();
+    shader.shaderContext            = draw.context();
+    shader.shaderInterpolators      = draw.interpolators();
+    return shader;
+}
+
+} // namespace
+
+std::uint64_t NativeCorpusStageHash(const NativeCorpusStage& stage) noexcept
+{
+    std::uint64_t value = 0;
+    if (stage.wordDigest.size() >= 16)
+        for (std::size_t index = 0; index < 16; ++index)
+        {
+            const char c = stage.wordDigest[index];
+            value        = (value << 4) | static_cast<std::uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+    return value ? value : 1;
+}
+
+bool SelectNativeCorpusVariants(const NativeGameplayDrawView&   view,
+                                const NativeCorpusDraw&         draw,
+                                const NativeGameplayDrawTarget& target,
+                                NativeCorpusSelection&          selection,
+                                std::string&                    error)
+{
+    selection = {};
+    error.clear();
+    const auto* vs = draw.vertex();
+    const auto* ps = draw.pixel();
+    if (!vs || view.registers.size() != kRegisterCount)
+        return fail(error, "corpus_draw_incomplete");
+    if (vs->pixel || (ps && !ps->pixel))
+        return fail(error, "corpus_stage_kind");
+    const auto& r         = view.registers;
+    const bool  depthOnly = !ps;
+
+    if (draw.effectiveDigest().empty() || wordDigest(view.vertexMicrocode) != draw.effectiveDigest())
+        return fail(error, "corpus_effective_code_mismatch");
+    if (depthOnly)
+    {
+        if (!view.pixelMicrocode.empty())
+            return fail(error, "depth_only_pixel_shader");
+    }
+    else if (wordDigest(view.pixelMicrocode) != ps->wordDigest)
+        return fail(error, "corpus_pixel_mismatch");
+    if (hasMemoryExport(view.vertexMicrocode) || hasMemoryExport(view.pixelMicrocode))
+        return fail(error, "gameplay shader memory export is outside the draw replay contract");
+    if (draw.fetches().empty() || draw.attributes().size() != draw.fetches().size())
+        return fail(error, "corpus_fetch_interface");
+
+    const auto program = r[0x2180];
+    const auto context = r[0x2181];
+    if (program != draw.program())
+        return fail(error, "corpus_program_mismatch");
+    if (context != draw.context())
+        return fail(error, "corpus_context_mismatch");
+    // The SDK asserts SQ_PROGRAM_CNTL.gen_index_vtx clear (pipeline_cache.cpp:921).
+    if ((program >> 31) != 0)
+        return fail(error, "vertex_index_generation_unsupported");
+    if (((program >> 24) & 7U) != 0)
+        return fail(error, "vertex_export_mode_unsupported");
+    if (program & (1U << 18))
+    {
+        if (depthOnly)
+            return fail(error, "depth_only_generated_pixel_parameters");
+        const auto parameter = (context >> 8) & 0xFFU;
+        if (parameter >= 16)
+            return fail(error, "generated_pixel_parameter_register");
+        selection.generatedPixelParameter = parameter + 1;
+    }
+    const std::span<const std::uint32_t> declared = depthOnly ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(ps->requirements.inputs);
+    std::vector<std::uint32_t>           required;
+    if (!centroidSet(context, draw.interpolators(), declared, required, error))
+        return false;
+    selection.centroidInputs = target.sampleCount == 1 ? std::vector<std::uint32_t>{} : required;
+    if (!NativeGameplayInterpolatorsMatch(corpusInterface(draw, target), r[0x2182]))
+        return fail(error, "corpus_interpolator_mismatch");
+    for (const auto* stage : { vs, ps })
+        if (stage && !stage->requirements.volumeTextureSlots.empty())
+            return fail(error, "texture_3d_unsupported");
+    if (!pairTextures(draw, selection.textures, error))
+        return false;
+    // The texture mirror holds no 1D guest texture (native_texture_upload.cpp
+    // describeFull), so a 1d slot has nothing to bind.
+    for (const auto* stage : { vs, ps })
+        if (stage && std::ranges::any_of(stage->requirements.textures, [](const NativeCorpusTexture& texture)
+                                         {
+                                             return texture.dimension == NativeDrawReplayTextureDimension::Texture1D;
+                                         }))
+            return fail(error, "corpus_texture_1d");
+
+    selection.screenSpacePosition = r[0x2204] == 0x90000 && r[0x2206] == 0x400;
+    selection.userClipPlane       = r[0x2204] == 0x80001U;
+    if (selection.screenSpacePosition && std::ranges::none_of(vs->variants, &NativeCorpusVariant::screenSpacePosition))
+        return fail(error, "screen_space_position_unpinned");
+    if (selection.userClipPlane && std::ranges::none_of(vs->variants, &NativeCorpusVariant::userClipPlane))
+        return fail(error, "user_clip_plane_unpinned");
+    bool wrapperFound = false;
+    for (const auto& variant : vs->variants)
+        if (variant.screenSpacePosition == selection.screenSpacePosition && variant.userClipPlane == selection.userClipPlane)
+        {
+            wrapperFound = true;
+            if (variant.textureBindings == selection.textures)
+            {
+                selection.vertexVariant = &variant;
+                break;
+            }
+        }
+    if (!selection.vertexVariant)
+        return fail(error, wrapperFound ? "texture_binding_variant_missing" : "vertex_variant_missing");
+
+    for (const auto* stage : { vs, ps })
+    {
+        if (!stage)
+            continue;
+        for (const auto slot : stage->requirements.zeroDescriptorBiasSlots)
+            if (slot >= kNativeDrawReplayTextureSlots || ((r[0x4800 + 6U * slot + 4U] >> 12) & 0x3FFU) != 0)
+                return fail(error, "descriptor_lod_bias_nonzero");
+        if (stage->requirements.effectivePsC0xBits && r[0x4400] != *stage->requirements.effectivePsC0xBits)
+            return fail(error, "effective_ps_c0_x_mismatch");
+    }
+    for (const auto& binding : view.textureBindings)
+        for (const auto& entry : selection.textures)
+            if (entry.slot == binding.guestTextureSlot && binding.texture && binding.texture->dimension != entry.dimension)
+                return fail(error, "texture_dimension_mismatch");
+
+    if (depthOnly)
+        return true;
+
+    const auto& outputs = ps->requirements;
+    if (outputs.depthExport)
+        return fail(error, "pixel_depth_export_unsupported");
+    if ((target.colorTargetCount != 1 && target.colorTargetCount != 2) || !NativeCorpusExportsBoundTargets(*ps, target.colorTargetCount))
+        return fail(error, "corpus_pixel_outputs");
+    if (target.colorTargetCount == 2)
+    {
+        const auto info = r[0x2003];
+        if ((((info >> 16) & 0xFU) != 0 && ((info >> 16) & 0xFU) != 2) || signExtend((info >> 20) & 0x3FU, 6) != 0)
+            return fail(error, "second_target_format_unsupported");
+    }
+    const auto colorInfo = r[0x2001];
+    const auto format    = (colorInfo >> 16) & 0xFU;
+    const auto bias      = signExtend((colorInfo >> 20) & 0x3FU, 6);
+    if (format != 4 && bias != 0)
+        return fail(error, "color_exponent_bias_unsupported");
+    selection.colorOutputScale = format == 4 ? std::ldexp(1.0F, bias - 5) : 1.0F;
+
+    const auto colorControl    = r[0x2202];
+    selection.alphaTestEnabled = (colorControl & 8U) != 0;
+    selection.alphaFunction    = colorControl & 7U;
+    if (selection.alphaTestEnabled)
+    {
+        if (!outputs.alphaTestApplicable)
+            return fail(error, "alpha_test_unapplicable");
+        if (!listed(outputs.supportedAlphaFunctions, selection.alphaFunction))
+            return fail(error, "alpha_function_unsupported");
+    }
+
+    // A single-sample draw samples every input at the pixel center whatever the sample control says (xenos.h
+    // GetInterpolatorSamplingPattern, pipeline_cache.cpp:859), so a centroid input computes the same values and any
+    // variant of the pair's table serves; the empty set is the exact match, then the control-0 set.
+    const auto pickPixelVariant = [&](const std::vector<std::uint32_t>& centroid, bool& found) -> const NativeCorpusVariant*
+    {
+        for (const auto& variant : ps->variants)
+            if (variant.centroidInputs == centroid)
+            {
+                found = true;
+                if (variant.textureBindings == selection.textures)
+                    return &variant;
+            }
+        return nullptr;
+    };
+    bool centroidFound     = false;
+    selection.pixelVariant = pickPixelVariant(selection.centroidInputs, centroidFound);
+    if (!selection.pixelVariant && target.sampleCount == 1)
+    {
+        if (!required.empty())
+            selection.pixelVariant = pickPixelVariant(required, centroidFound);
+        centroidFound = centroidFound || !ps->variants.empty();
+        for (const auto& variant : ps->variants)
+            if (!selection.pixelVariant && variant.textureBindings == selection.textures)
+                selection.pixelVariant = &variant;
+        if (selection.pixelVariant)
+            selection.centroidInputs = selection.pixelVariant->centroidInputs;
+    }
+    if (!selection.pixelVariant)
+        return fail(error, centroidFound ? "texture_binding_variant_missing" : "centroid_variant_missing");
+    return true;
+}
+
+namespace
+{
+
+bool writeCorpusControls(const NativeGameplayDrawView&   view,
+                         const NativeGameplayDrawTarget& target,
+                         const CorpusContext&            corpus,
+                         std::vector<std::uint8_t>&      constants,
+                         std::string&                    error)
+{
+    const auto& draw      = *corpus.draw;
+    const auto& selection = *corpus.selection;
+    const auto  fetches   = draw.fetches();
+    store(constants, kNativeCorpusPixelControlOffset, selection.alphaFunction);
+    store(constants, kNativeCorpusPixelControlOffset + 4, selection.alphaTestEnabled ? 1U : 0U);
+    store(constants, kNativeCorpusPixelControlOffset + 8, target.sampleMask);
+    store(constants, kNativeCorpusPixelControlOffset + 12, selection.generatedPixelParameter);
+    store(constants, kNativeCorpusOutputControlOffset, std::bit_cast<std::uint32_t>(selection.colorOutputScale));
+    for (std::size_t index = 0; index < fetches.size(); ++index)
+    {
+        const auto&   fetch   = fetches[index];
+        const auto    base    = kNativeCorpusFetchControlOffset + index * 16;
+        std::uint32_t swizzle = 0;
+        for (std::size_t component = 0; component < 4; ++component)
+            swizzle |= std::uint32_t(fetch.swizzle[component] & 7U) << (component * 3);
+        store(constants, base, fetch.destinationRegister | (fetch.predicated ? 0x100U : 0U) | (fetch.predicated && fetch.predicateCondition ? 0x200U : 0U));
+        store(constants, base + 4, swizzle);
+        store(constants, base + 8, fetch.attribute);
+    }
+    const auto& exports = draw.vertex()->requirements.exportSites;
+    if (exports.size() > kNativeCorpusMaxExportSites)
+        return fail(error, "corpus_export_interface");
+    for (std::size_t index = 0; index < exports.size(); ++index)
+    {
+        const auto first = std::size_t(exports[index].slot) * 3;
+        if (first + 3 > view.vertexMicrocode.size())
+            return fail(error, "corpus_export_interface");
+        const auto* words    = view.vertexMicrocode.data() + first;
+        const bool  disabled = (words[0] & ~15U) == kDisabledExport[0] && words[1] == kDisabledExport[1] && words[2] == kDisabledExport[2];
+        store(constants, kNativeCorpusExportControlOffset + index * 4, disabled ? 0U : (1U | ((words[0] & 15U) << 8)));
+    }
+    return true;
+}
+
+NativeGameplayShaderInterface effectiveInterface(const NativeGameplayDrawView&   view,
+                                                 const NativeCorpusDraw&         draw,
+                                                 const NativeCorpusSelection&    selection,
+                                                 const NativeGameplayDrawTarget& target)
+{
+    const auto&                   r      = view.registers;
+    NativeGameplayShaderInterface shader = corpusInterface(draw, target);
+    shader.vertexAttributes              = std::vector<NativeGameplayVertexAttribute>(draw.attributes().begin(), draw.attributes().end());
+    shader.rasterizedDepth               = true;
+    shader.independentSamplers           = true;
+    for (const auto& binding : selection.textures)
+    {
+        shader.textureFetchSlots.push_back(binding.slot);
+        shader.textureDimensions.push_back(binding.dimension);
+    }
+    shader.alphaTestEnabled    = selection.alphaTestEnabled;
+    shader.alphaTestCompare    = selection.alphaFunction;
+    shader.screenSpacePosition = selection.screenSpacePosition;
+    shader.userClipPlane       = selection.userClipPlane;
+    shader.colorTargetFormat   = (r[0x2001] >> 16) & 0xFU;
+    shader.colorExpBias        = signExtend((r[0x2001] >> 20) & 0x3FU, 6);
+    shader.sampleMask          = target.sampleMask;
+    shader.colorTargetCount    = draw.pixel() ? target.colorTargetCount : 1U;
+    shader.color1Format        = shader.colorTargetCount == 2 ? (r[0x2003] >> 16) & 0xFU : 0U;
+    return shader;
+}
+
+void bindCorpusTargets(NativeDrawReplayRecipe& recipe, const NativeGameplayDrawView& view, const NativeGameplayDrawTarget& target)
+{
+    recipe.maskUnboundTargets = true;
+    if (recipe.depthOnly || target.colorTargetCount != 2)
+        return;
+    const auto& r               = view.registers;
+    recipe.extraTargetCount     = 1;
+    auto& extra                 = recipe.extraTargets[0];
+    extra.format                = ((r[0x2003] >> 16) & 0xFU) == 2 ? NativeDrawReplayTargetFormat::Rgb10a2 : NativeDrawReplayTargetFormat::Rgba8;
+    extra.blend                 = recipe.blend;
+    extra.blend.alphaToCoverage = false;
+    // RB_MODECONTROL 5 suppresses color writes on RT1 as it does on RT0.
+    extra.blend.writeMask = r[0x2208] == 5 ? 0 : static_cast<std::uint8_t>((r[0x2104] >> 4) & 0xFU);
+}
+
+} // namespace
+
+bool BuildNativeCorpusDrawRecipe(const NativeGameplayDrawView&   view,
+                                 const NativeCorpusDraw&         draw,
+                                 const NativeGameplayDrawTarget& target,
+                                 NativeDrawReplayRecipe&         recipe,
+                                 std::string&                    error,
+                                 NativeGameplayGeometryCache*    geometryCache)
+{
+    resetRecipe(recipe);
+    NativeCorpusSelection selection;
+    if (!SelectNativeCorpusVariants(view, draw, target, selection, error))
+        return false;
+    const auto          shader = effectiveInterface(view, draw, selection, target);
+    const CorpusContext context{ &draw, &selection };
+    if (!buildRecipe(nullptr, geometryCache, view, shader, target, recipe, error, &context))
+        return false;
+    bindCorpusTargets(recipe, view, target);
+    return ValidateNativeDrawReplayRecipe(recipe, error);
+}
+
+bool DecodeNativeGameplayGeometry(const NativeGameplayGeometryInputs& inputs, NativeDrawReplayRecipe& recipe, std::string& error)
+{
+    recipe.indices.clear();
+    recipe.sharedIndices.reset();
+    recipe.vertexData.clear();
+    recipe.sharedVertexData.reset();
+    const auto attributes = inputs.attributes;
+    if (attributes.empty() || attributes.size() > kMaxVertexAttributes)
+        return fail(error, "gameplay shader interface has no bounded vertex attributes");
+    if (inputs.primitive != 4 && inputs.primitive != 6)
+        return fail(error, "unsupported gameplay primitive topology");
+    if (!inputs.indexCount || inputs.indexCount > kMaxGeometrySize / 2)
+        return fail(error, "gameplay index count is outside the geometry bound");
+    if ((inputs.primitive == 4 && inputs.indexCount > kMaxGeometrySize / 4) || (inputs.primitive == 6 && inputs.indexCount > kMaxGeometrySize / 12))
+        return fail(error, "expanded gameplay index stream exceeds the geometry bound");
+    const std::size_t bytesPerIndex = inputs.indexFormat == 0 ? 2 : inputs.indexFormat == 1 ? 4
+                                                                                            : 0;
+    if (!bytesPerIndex || (inputs.indexFormat == 0 && inputs.indexEndian != 1) || (inputs.indexFormat == 1 && inputs.indexEndian != 2) ||
+        inputs.indexBytes.size() != std::size_t(inputs.indexCount) * bytesPerIndex)
+        return fail(error, "gameplay draw has an unsupported or incomplete indexed stream");
+    const bool primitiveRestart = (inputs.modeControl & (1U << 21)) != 0;
+    const auto restartIndex     = inputs.restartIndex & 0xFFFFFFU;
+    const auto minimumIndex     = inputs.minimumIndex & 0xFFFFFFU;
+    const auto maximumIndex     = inputs.maximumIndex & 0xFFFFFFU;
+    const auto indexOffset      = inputs.indexOffset & 0xFFFFFFU;
+    if (minimumIndex > maximumIndex || (inputs.maximumIndex & 0xFF000000U) != 0 || (inputs.minimumIndex & 0xFF000000U) != 0 || (inputs.indexOffset & 0xFF000000U) != 0 ||
+        (inputs.restartIndex & 0xFF000000U) != 0)
+        return fail(error, "gameplay vertex index bounds are malformed");
+
+    constexpr std::uint32_t    kRestart = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> stripIndices;
+    if (inputs.primitive == 4)
+        recipe.indices.resize(inputs.indexCount - inputs.indexCount % 3);
+    else
+        stripIndices.resize(inputs.indexCount);
+    auto decoded = std::span<std::uint32_t>(inputs.primitive == 4 ? recipe.indices : stripIndices);
+    for (std::size_t index = 0; index < decoded.size(); ++index)
+    {
+        std::uint32_t value = inputs.indexFormat == 0 ? big16(inputs.indexBytes.data() + index * 2) : big32(inputs.indexBytes.data() + index * 4);
+        value &= inputs.indexFormat == 0 ? 0xFFFFU : 0xFFFFFFU;
+        if (primitiveRestart && value == restartIndex)
+        {
+            if (inputs.primitive == 4)
+                return fail(error, "primitive_reset_in_list");
+            decoded[index] = kRestart;
+        }
+        else
+            decoded[index] = std::clamp((value + indexOffset) & 0xFFFFFFU, minimumIndex, maximumIndex);
+    }
+    if (inputs.primitive == 6)
+    {
+        recipe.indices.reserve(inputs.indexCount * 3);
+        std::uint32_t a = 0, b = 0;
+        std::size_t   stripIndex = 0;
+        for (const auto c : decoded)
+        {
+            if (c == kRestart)
+            {
+                stripIndex = 0;
+                continue;
+            }
+            if (stripIndex >= 2)
+            {
+                if ((stripIndex & 1U) == 0)
+                    recipe.indices.insert(recipe.indices.end(), { a, b, c });
+                else
+                    recipe.indices.insert(recipe.indices.end(), { b, a, c });
+            }
+            a = b;
+            b = c;
+            ++stripIndex;
+        }
+    }
+    if (recipe.indices.empty() || (recipe.indices.size() % 3) != 0)
+        return fail(error, "gameplay topology did not produce a triangle list");
+    std::uint32_t maximum = 0;
+    for (const auto index : recipe.indices)
+        maximum = std::max(maximum, index);
+
+    const auto& fetch = inputs.fetch;
+    if (fetch.fetchConstant >= 96 || fetch.bytes.empty() || fetch.bytes.size() > kMaxGeometrySize)
+        return fail(error, "gameplay vertex fetch spans are duplicate, empty, or oversized");
+    if ((inputs.fetchWords[0] & 3U) != 3U || (inputs.fetchWords[0] & ~3U) != fetch.guestBase || (inputs.fetchWords[1] & 3U) != 2U ||
+        std::size_t((inputs.fetchWords[1] >> 2) & 0xFFFFFFU) * 4 != fetch.bytes.size())
+        return fail(error, "gameplay vertex bytes do not match their guest fetch constant");
+    const auto vertexCount      = std::uint64_t(maximum) + 1;
+    recipe.vertexAttributeCount = static_cast<std::uint32_t>(attributes.size());
+    recipe.vertexStrideBytes    = recipe.vertexAttributeCount * 16U;
+    if (vertexCount > kMaxGeometrySize / recipe.vertexStrideBytes || vertexCount * recipe.vertexStrideBytes > kMaxGeometrySize)
+        return fail(error, "decoded gameplay vertices exceed the geometry bound");
+    std::array<const std::uint8_t*, kMaxVertexAttributes> vertexSources{};
+    for (std::size_t index = 0; index < attributes.size(); ++index)
+    {
+        const auto& attribute = attributes[index];
+        const auto  bytes     = formatBytes(attribute.format);
+        if (!bytes || attribute.fetchConstant != fetch.fetchConstant || attribute.strideBytes == 0 || attribute.offsetBytes < 0 ||
+            std::uint64_t(attribute.offsetBytes) + bytes > attribute.strideBytes)
+            return fail(error, "gameplay vertex attribute has an unsupported fetch layout");
+        const auto lastOffset = std::uint64_t(maximum) * attribute.strideBytes + static_cast<std::uint32_t>(attribute.offsetBytes);
+        if (lastOffset + bytes > fetch.bytes.size())
+            return fail(error, "gameplay vertex fetch span is shorter than its indexed attributes");
+        vertexSources[index] = fetch.bytes.data() + attribute.offsetBytes;
+    }
+    recipe.vertexData.resize(static_cast<std::size_t>(vertexCount * recipe.vertexStrideBytes));
+    for (std::size_t index = 0; index < attributes.size(); ++index)
+        if (!decodeAttributeColumn(attributes[index], vertexSources[index], vertexCount, recipe.vertexData.data() + index * 16, recipe.vertexStrideBytes, error))
+            return false;
+    recipe.indexCount = static_cast<std::uint32_t>(recipe.indices.size());
+    return true;
+}
+
+void SetNativeGameplayDecodeTiming(NativeGameplayDecodeTiming* sink) noexcept
+{
+    decodeTiming = sink;
 }
 
 } // namespace rerevved::gpu

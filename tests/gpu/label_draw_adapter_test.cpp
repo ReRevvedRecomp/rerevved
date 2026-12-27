@@ -97,9 +97,9 @@ void familyChain()
 {
     std::vector<std::string_view> names;
     for (const auto& family : NativeDrawFamilyRegistry())
-        names.push_back(family.option);
-    UNSCOPED_INFO("the registry keeps the boot order and option names");
-    REQUIRE(names == std::vector<std::string_view>{ "native_draw_panel_capture", "native_draw_label_shaders", "native_draw_gfx_shaders", "native_draw_mesh_shaders", "native_draw_menu_shaders", "native_draw_leader_shaders", "native_draw_movie_shaders", "native_draw_scene_shaders" });
+        names.push_back(family.directory);
+    UNSCOPED_INFO("the registry keeps the boot order and directory names");
+    REQUIRE(names == std::vector<std::string_view>{ "panel", "label", "gfx", "mesh", "menu", "leader", "movie", "scene" });
 
     std::string tried;
     const auto  family = [&tried](char name, NativeDrawFamilyResult result, std::string reason = {})

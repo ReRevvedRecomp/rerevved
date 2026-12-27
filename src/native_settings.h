@@ -216,7 +216,7 @@ struct OptionRow
 
     bool UsesPicker() const
     {
-        return !stepper && choices.size() > kPickerThreshold;
+        return !stepper && (choices.size() > kPickerThreshold || key == "max_players");
     }
 
     const std::string& Caption() const

@@ -59,8 +59,12 @@ add_executable(rerevved_tests
     src/display_aspect.cpp
     src/city_founding_unit_rules.cpp
     src/naval_city_attack_rules.cpp
+    src/shore_ship_attack_rules.cpp
+    src/unit_stealth_rules.cpp
     src/naval_air_rank_rules.cpp
     src/naval_air_upgrade_rules.cpp
+    src/building_veteran_rules.cpp
+    src/building_veteran_hooks.cpp
     src/gotw_hooks.cpp
     src/game_language.cpp
     src/gotw_practice.cpp
@@ -110,6 +114,12 @@ add_executable(rerevved_tests
     src/occ_settings.cpp
     src/portable_mode.cpp
     src/raging_barbarians_hooks.cpp
+    src/civilization_bonus_rules.cpp
+    src/custom_civilization_definition.cpp
+    src/custom_civilization_figure.cpp
+    src/custom_civilization_lobby.cpp
+    src/custom_civilization_probe.cpp
+    src/custom_civilization_probe_music.cpp
     src/raging_barbarians_settings.cpp
     src/screenshots.cpp
     src/capital_grace.cpp
@@ -138,6 +148,9 @@ add_executable(rerevved_tests
     src/unique_era_abilities.cpp
     src/unique_era_abilities_hooks.cpp
     src/unique_unit_rules.cpp
+    src/unique_unit_rules_hooks.cpp
+    src/unit_body_names.cpp
+    src/crossbow_archer_unit.cpp
     src/unit_catalog_api.cpp
     src/unit_combat_rules.cpp
     src/unit_effect_rules.cpp
@@ -145,12 +158,16 @@ add_executable(rerevved_tests
     src/unit_production_cost_rules.cpp
     src/unit_production_cost_rules_hooks.cpp
     src/xenos_frame_counter.cpp
+    src/mesh_buffer_reuse_hooks.cpp
 
     tests/advisor_popups_test.cpp
     tests/ai_civilizations_test.cpp
     tests/ai_civilization_setup_test.cpp
     tests/human_limit_test.cpp
     tests/ai_economy_settings_test.cpp
+    tests/custom_civilization_figure_test.cpp
+    tests/custom_civilization_lobby_test.cpp
+    tests/custom_civilization_probe_test.cpp
     tests/custom_achievements_test.cpp
     tests/ai_economy_hooks_test.cpp
     tests/barbarian_messages_test.cpp
@@ -161,8 +178,12 @@ add_executable(rerevved_tests
     tests/display_aspect_test.cpp
     tests/city_founding_unit_rules_test.cpp
     tests/naval_city_attack_rules_test.cpp
+    tests/shore_ship_attack_rules_test.cpp
+    tests/unit_stealth_rules_test.cpp
     tests/naval_air_rank_rules_test.cpp
     tests/naval_air_upgrade_rules_test.cpp
+    tests/building_veteran_rules_test.cpp
+    tests/civilization_bonus_rules_test.cpp
     tests/gameplay_fixes_test.cpp
     tests/apollo_discovery_test.cpp
     tests/backfill_government_test.cpp
@@ -236,12 +257,16 @@ add_executable(rerevved_tests
     tests/terrain_yield_rules_test.cpp
     tests/unique_era_abilities_test.cpp
     tests/unique_unit_rules_test.cpp
+    tests/archers_attack_ability_test.cpp
+    tests/unit_body_names_test.cpp
+    tests/crossbow_archer_unit_test.cpp
     tests/unit_catalog_api_test.cpp
     tests/unit_combat_rules_test.cpp
     tests/unit_effect_rules_test.cpp
     tests/unit_movement_rules_test.cpp
     tests/unit_production_cost_rules_test.cpp
     tests/xenos_frame_counter_test.cpp
+    tests/mesh_buffer_reuse_test.cpp
 )
 target_include_directories(rerevved_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/api
@@ -262,8 +287,12 @@ set_source_files_properties(
     tests/support/rules_fixtures.cpp
     tests/rules_bundle_test.cpp
     tests/mod_script_rules_test.cpp
+    tests/civilization_bonus_rules_test.cpp
     PROPERTIES COMPILE_DEFINITIONS RULES_BUNDLE_TESTING)
 
+target_compile_definitions(rerevved_tests PRIVATE
+    REREVVED_CUSTOM_CIVILIZATIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/custom-civilizations"
+    REREVVED_PROBE_HOOKS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/custom_civilization_probe_hooks.toml")
 target_compile_definitions(rerevved_tests PRIVATE
     REREVVED_KEYBOARD_ICONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/button-icons/xelu-light")
 
@@ -320,6 +349,11 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
 add_custom_target(rerevved_fast_tests)
 add_dependencies(rerevved_fast_tests rerevved_tests)
 
+add_test(NAME map_identity_script COMMAND ${CMAKE_COMMAND}
+    -DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/cmake/map_identity.cmake
+    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/map-identity-check
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/map_identity_check.cmake)
+
 # These unittest files are also discovered by scripts/verify.ps1, so a full
 # local gate can exclude this label when verify runs on the same worktree.
 add_test(NAME save_sidecar_contract COMMAND ${Python3_EXECUTABLE} -B
@@ -338,17 +372,28 @@ add_test(NAME city_founding_unit_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_city_founding_unit_contract.py)
 add_test(NAME naval_city_attack_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_city_attack_contract.py)
+add_test(NAME crossbow_archer_unit_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_crossbow_archer_unit_contract.py)
+add_test(NAME shore_ship_attack_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_shore_ship_attack_contract.py)
+add_test(NAME unit_stealth_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_unit_stealth_contract.py)
 add_test(NAME naval_air_rank_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_air_rank_contract.py)
 add_test(NAME naval_air_upgrade_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_naval_air_upgrade_contract.py)
+add_test(NAME building_veteran_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_building_veteran_contract.py)
 add_test(NAME resync_record_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_resync_record_contract.py)
 add_test(NAME network_admission_contract COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_network_admission_contract.py)
+add_test(NAME leaf_setter_bodies COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/scripts/tests/test_leaf_setter_bodies.py)
 foreach(_python_contract IN ITEMS
     save_sidecar_contract resource_settings_contract raging_barbarians_contract capital_grace_contract
     occ_contract gotw_contract city_founding_unit_contract naval_city_attack_contract
-    naval_air_rank_contract naval_air_upgrade_contract resync_record_contract network_admission_contract)
+    crossbow_archer_unit_contract shore_ship_attack_contract unit_stealth_contract naval_air_rank_contract naval_air_upgrade_contract
+    building_veteran_contract resync_record_contract network_admission_contract leaf_setter_bodies)
     set_property(TEST ${_python_contract} APPEND PROPERTY LABELS python-contract)
 endforeach()

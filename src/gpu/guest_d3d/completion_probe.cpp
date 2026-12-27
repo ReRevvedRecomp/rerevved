@@ -2,6 +2,7 @@
 
 #include "guest_memory.h"
 #include "resource_mirror_registry.h"
+#include "tiling_probe.h"
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -24,7 +25,7 @@ namespace
 {
 
 constexpr std::uint32_t              kGlobal      = 0x820009F0;
-constexpr std::uint32_t              kExtentBegin = 0x1EBB0000, kExtentEnd = 0x1F1B0000;
+constexpr std::uint32_t              kExtentBegin = kCompletionExtentBegin, kExtentEnd = kCompletionExtentEnd;
 constexpr std::array<std::size_t, 5> kSlots = { 5, 6, 7, 30, 31 };
 
 bool readGuest(void*, std::uint32_t address, std::uint8_t* bytes, std::size_t size)
@@ -173,7 +174,7 @@ void CompletionProbe::Record(CompletionRecord record)
     record.sequence = ++sequence_;
     if (report_.size == report_.records.size())
     {
-        Lost();
+        ++report_.counts.recordDrop;
         return;
     }
     report_.records[report_.size++] = record;
@@ -290,7 +291,7 @@ void CompletionProbe::Balance(Device& device, const Boundary& before, Completion
     record.previousCall = before.call;
     if (before.epoch != device.epoch)
         ++report_.counts.epochAmbiguous;
-    if (uncertain || !before.valid || !complete(record.snapshot) || before.epoch != device.epoch || before.quality != quality_ || report_.size == report_.records.size())
+    if (uncertain || !before.valid || !complete(record.snapshot) || before.epoch != device.epoch || before.quality != quality_)
     {
         record.balance = CompletionBalance::Indeterminate;
         ++report_.counts.balanceIndeterminate;
@@ -470,7 +471,6 @@ void CompletionProbe::StoreEnd(std::uint32_t pc, std::uint32_t address, std::uin
     record.payload[3] = static_cast<std::uint32_t>(path);
     if (!stored)
         record.payloadValid &= ~(1U << 1);
-    // Associate by device across threads; ambiguous overlap stays explicit.
     for (const auto& call : calls_)
         if (call.id && call.device == address && (call.pc == 0x8269BD98 || call.pc == 0x826AC218 || call.pc == 0x8269C810))
         {
@@ -593,8 +593,7 @@ void CompletionProbe::AllocationEnd(std::uint32_t thread, std::uint32_t pc, std:
     }
     const auto allocation = *top;
     top->active           = false;
-    // Preserve the actual manager route on its outer B818 call too.
-    Allocation* parent = nullptr;
+    Allocation* parent    = nullptr;
     for (auto& outer : allocations_)
         if (outer.active && outer.thread == thread && outer.id < allocation.id)
             if (!parent || outer.id > parent->id)
@@ -839,6 +838,8 @@ void ObserveCompletionStoreEnd(std::uint32_t pc, std::uint32_t device, std::uint
         if (retirement)
             snapshot = ReadCompletionSnapshot(readGuest, nullptr, device);
         PublishedCompletionProbe().StoreEnd(pc, device, thread, path, amount, stored, retirement, snapshot);
+        if (!retirement)
+            ObserveTilingRootAdd(device, amount, stored);
     }
     catch (...)
     {
@@ -867,7 +868,12 @@ void ObserveCompletionStubEnd(std::uint32_t device, std::uint32_t thread, std::u
     try
     {
         if (success)
-            PublishedCompletionProbe().StoreEnd(0x8269BD98, device, thread, CompletionAdd::Stub, amount, readWord(device, 0x2B00));
+        {
+            const auto stored = readWord(device, 0x2B00);
+            PublishedCompletionProbe().StoreEnd(0x8269BD98, device, thread, CompletionAdd::Stub, amount, stored);
+            if (stored)
+                ObserveTilingRootAdd(device, amount, *stored);
+        }
         else
             PublishedCompletionProbe().StoreCancel();
     }
@@ -995,7 +1001,7 @@ void ObserveCompletionAllocationEnd(std::uint32_t thread, std::uint32_t pc, std:
 
 std::string FormatCompletionProbeCounts(const CompletionCounts& c)
 {
-    std::string                          fields = std::format(" cp_c810_enter={} cp_c810_exit={} cp_c810_exit_n_nonzero={} cp_init_success={} cp_init_failure={} cp_dropped={} cp_d={} cp_balance_ok={} cp_balance_bad={} cp_balance_indeterminate={} cp_p_odd={} cp_p_even={} cp_p_zero={} cp_mask_nonzero={} cp_mask_change={} cp_queue_nonzero={} cp_queue_cursor_change={} cp_queue_segment_change={} cp_s2_change={} cp_callbacks={} cp_extent_hit={} cp_extent_owner_joined={} cp_unreadable={} cp_event_drop={} cp_pair_error={} cp_epoch_ambiguous={} cp_watchdog_reset={} cp_unmatched={} cp_slot_coverage=sampled",
+    std::string                          fields = std::format(" cp_c810_enter={} cp_c810_exit={} cp_c810_exit_n_nonzero={} cp_init_success={} cp_init_failure={} cp_dropped={} cp_d={} cp_balance_ok={} cp_balance_bad={} cp_balance_indeterminate={} cp_p_odd={} cp_p_even={} cp_p_zero={} cp_mask_nonzero={} cp_mask_change={} cp_queue_nonzero={} cp_queue_cursor_change={} cp_queue_segment_change={} cp_s2_change={} cp_callbacks={} cp_extent_hit={} cp_extent_owner_joined={} cp_unreadable={} cp_event_drop={} cp_pair_error={} cp_epoch_ambiguous={} cp_watchdog_reset={} cp_unmatched={} cp_record_drop={} cp_slot_coverage=sampled",
                                                               c.c810Enter,
                                                               c.c810Exit,
                                                               c.c810ExitNNonzero,
@@ -1023,7 +1029,8 @@ std::string FormatCompletionProbeCounts(const CompletionCounts& c)
                                                               c.pairError,
                                                               c.epochAmbiguous,
                                                               c.watchdogReset,
-                                                              c.unmatched);
+                                                              c.unmatched,
+                                                              c.recordDrop);
     constexpr std::array<const char*, 3> paths  = { "deferred", "direct", "stub" };
     for (std::size_t i = 0; i < paths.size(); ++i)
         fields += std::format(" cp_add_{}={} cp_add_{}_calls={}", paths[i], c.adds[i], paths[i], c.addCalls[i]);
@@ -1073,7 +1080,10 @@ std::string ReportCompletionProbe(bool shutdown) noexcept
                         payload);
         }
         if (shutdown)
+        {
             REXLOG_INFO("Native completion probe: shutdown{}", FormatCompletionProbeCounts(report.counts));
+            ReportTilingProbeFinal();
+        }
         return FormatCompletionProbeCounts(report.counts);
     }
     catch (...)

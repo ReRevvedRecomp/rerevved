@@ -4,6 +4,8 @@
 
 #if defined(_WIN32)
 
+#include "native_renderer_d3d12.h"
+
 #include <d3d12.h>
 #include <wrl/client.h>
 
@@ -24,9 +26,7 @@ struct NativeUploadBuffer
     }
 };
 
-// A committed upload buffer of bytes in GENERIC_READ, mapped write-only.
-// Returns an empty buffer when creation or the map fails.
-NativeUploadBuffer CreateNativeUploadBuffer(ID3D12Device* device, std::uint64_t bytes);
+NativeUploadBuffer CreateNativeUploadBuffer(ID3D12Device* device, std::uint64_t bytes, const detail::NativeCommandListHook* tap = nullptr);
 
 } // namespace rerevved::gpu
 

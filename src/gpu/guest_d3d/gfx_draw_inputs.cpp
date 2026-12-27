@@ -50,7 +50,6 @@ std::uint64_t codeBytes(std::span<const std::uint8_t> metadata)
     return size;
 }
 
-// Literal tables as 0x826ADB98 and 0x826ADEF8 consume them (label reader form).
 void readLiterals(const ReadMemory& read, std::uint64_t headerAddress, std::span<const std::uint8_t> header, std::vector<std::uint8_t>& literals)
 {
     const auto relative = word(header, 20);
@@ -80,7 +79,7 @@ const GfxDrawShader* GfxDrawCatalog::Find(std::string_view pixelWords) const
     return found == entries.end() ? nullptr : &*found;
 }
 
-bool ReadGfxDrawInputs(const NativeDrawSubmission& submission, const ReadMemory& read, const GfxDrawCatalog& catalog, GfxDrawInputs& inputs, std::string& error)
+bool ReadGfxDrawInputs(const NativeDrawSubmission& submission, const ReadMemory& read, const GfxDrawCatalog& catalog, GfxDrawInputs& inputs, std::string& error, bool corpusInterface)
 {
     inputs = {};
     error.clear();
@@ -89,14 +88,12 @@ bool ReadGfxDrawInputs(const NativeDrawSubmission& submission, const ReadMemory&
     try
     {
         // Indexed-UP passes its vertex stride at r1+84 (the panel reader's read).
-        const auto strideBytes = read(std::uint64_t(submission.stack) + 84, 4, false);
-        const auto stride      = word(strideBytes, 0);
-        // r3..r10 at entry: device, primitive, minimum vertex, vertex count,
-        // index count, CPU indices, index format, CPU vertices.
-        const auto& r     = submission.arguments;
-        inputs.arguments  = { r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], stride, submission.caller };
-        inputs.state      = read(r[0], 0x3500, false);
-        const auto& state = inputs.state;
+        const auto  strideBytes = read(std::uint64_t(submission.stack) + 84, 4, false);
+        const auto  stride      = word(strideBytes, 0);
+        const auto& r           = submission.arguments;
+        inputs.arguments        = { r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], stride, submission.caller };
+        inputs.state            = read(r[0], 0x3500, false);
+        const auto& state       = inputs.state;
         require(state.size() == 0x3500, "gfx_shadow_extent");
         inputs.vertexObject       = word(state, 0x3198);
         inputs.pixelObject        = word(state, 0x3194);
@@ -112,7 +109,6 @@ bool ReadGfxDrawInputs(const NativeDrawSubmission& submission, const ReadMemory&
         const auto* entry            = catalog.Find(pixelWords);
         if (!entry)
         {
-            // Name the pair and stride a catalog entry would need.
             std::string vertexWords;
             try
             {
@@ -128,7 +124,6 @@ bool ReadGfxDrawInputs(const NativeDrawSubmission& submission, const ReadMemory&
         inputs.gfxCandidate = true;
         require(stride == entry->stride, "gfx_stride_mismatch");
 
-        // With an active PS, 0x826ADD88 selects regular VS variant zero.
         inputs.variant      = 0;
         inputs.vertexHeader = read(inputs.vertexObject, 912, false);
         require(inputs.vertexHeader.size() == 912, "gfx_shader_header_extent");
@@ -149,12 +144,13 @@ bool ReadGfxDrawInputs(const NativeDrawSubmission& submission, const ReadMemory&
             inputs.fetchTemplates = read(std::uint64_t(inputs.vertexObject) + 68, fetchCount * 12, false);
         }
         const bool link          = needsLinkage(inputs.vertexMetadata, inputs.pixelMetadata);
-        const auto vsCount       = link ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
-        const auto psCount       = link ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
+        const auto vsCount       = link || corpusInterface ? (word(inputs.vertexMetadata, 20) >> 5) & 31 : 0;
+        const auto psCount       = link || corpusInterface ? (word(inputs.pixelMetadata, 20) >> 5) & 31 : 0;
         const auto linkageOffset = recordsOffset + fetchCount * 4;
         require(linkageOffset + vsCount * 4 <= kMaxCodeBytes, "gfx_linkage_metadata_extent");
-        inputs.vertexMetadata  = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
-        inputs.pixelMetadata   = read(psMetadataAddress, 32 + psCount * 4, false);
+        inputs.vertexMetadata = read(vsMetadataAddress, std::max<std::uint64_t>(32, linkageOffset + vsCount * 4), false);
+        inputs.pixelMetadata  = read(psMetadataAddress, 32 + psCount * 4, false);
+        require(!corpusInterface || inputs.pixelMetadata.size() == 32 + psCount * 4, "gfx_pixel_metadata_extent");
         const auto listsOffset = linkageOffset + vsCount * 4;
         for (unsigned i = 0; i < vsCount; ++i)
         {
@@ -192,8 +188,6 @@ bool ReadGfxDrawInputs(const NativeDrawSubmission& submission, const ReadMemory&
         inputs.indices  = read(a.indices, indexBytes, false);
         require(inputs.vertices.size() == std::uint64_t(a.vertexCount) * stride && inputs.indices.size() == indexBytes, "gfx_geometry_extent");
 
-        // A pair samples the fetch slots below its texture count; the others
-        // hold stale state.
         const auto texture = [&](std::uint32_t slot, std::array<std::uint32_t, 6>& fetch, std::uint32_t& address, GuestBytes& bytes, GuestBytes& mipBytes)
         {
             for (std::size_t i = 0; i < fetch.size(); ++i)

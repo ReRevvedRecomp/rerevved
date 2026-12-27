@@ -19,6 +19,10 @@ LAUNCHER_REPOSITORY = "https://github.com/ReRevvedRecomp/rerevved-launcher"
 LAUNCHER_LOCK = "rerevved-launcher.lock.json"
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+LAUNCHER_PLATFORM_HASHES = {
+    "linux": "linux_sha256",
+    "macos": "macos_sha256",
+}
 # SemVer 2.0 MAJOR.MINOR.PATCH[-pre-release] without a leading v. Build metadata
 # (+...) is rejected on purpose: the version becomes a release tag and URL.
 _PRE_ID = r"(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
@@ -62,9 +66,12 @@ def validate_launcher_lock(lock):
     if not isinstance(lock, dict):
         return ["Launcher lock is not a JSON object"]
     errors = []
-    if set(lock) != {"repository", "version", "sha256", "licenses_sha256"}:
+    required = {"repository", "version", "sha256", "licenses_sha256"}
+    allowed = required | set(LAUNCHER_PLATFORM_HASHES.values())
+    if set(lock) - allowed or not required <= set(lock):
         errors.append(
-            "Launcher lock keys are not repository, version, sha256 and licenses_sha256"
+            "Launcher lock keys are not repository, version, sha256, "
+            "licenses_sha256 and optional platform hashes"
         )
     if lock.get("repository") != LAUNCHER_REPOSITORY:
         errors.append(f"Launcher lock repository is not {LAUNCHER_REPOSITORY}")
@@ -74,6 +81,11 @@ def validate_launcher_lock(lock):
     for key in ("sha256", "licenses_sha256"):
         digest = lock.get(key)
         if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            errors.append(f"Launcher lock {key} is not 64 lowercase hex digits")
+    for key in LAUNCHER_PLATFORM_HASHES.values():
+        if key in lock and (
+            not isinstance(lock[key], str) or not SHA256.fullmatch(lock[key])
+        ):
             errors.append(f"Launcher lock {key} is not 64 lowercase hex digits")
     return errors
 

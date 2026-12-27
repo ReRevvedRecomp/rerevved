@@ -155,7 +155,7 @@ class NavalCityAttackContractTests(unittest.TestCase):
                 len(re.findall(rf"(?m)^{returns} {hook['name']}\(", source)), 1
             )
         self.assertEqual(source.count("REXCVAR_DEFINE_"), 0)
-        self.assertEqual(source.count("IsEnabled()"), 3)
+        self.assertEqual(source.count("naval_city_attack::IsEnabled()"), 3)
         self.assertEqual(source.count("NoteGateForced("), 1)
         self.assertEqual(source.count("ClearGateForced()"), 1)
 
@@ -164,7 +164,7 @@ class NavalCityAttackContractTests(unittest.TestCase):
         schema = host.split("const Schema schemas[] = {", 1)[1].split("};", 1)[0]
         self.assertIn('{ "naval_city_attack", {} }', schema)
         self.assertEqual(
-            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[-3],
+            re.findall(r'^\s*\{ "([a-z_]+)", \{', schema, re.M)[11],
             "naval_city_attack",
         )
         bundle = (ROOT / "src/rules_bundle.cpp").read_text(encoding="utf-8")

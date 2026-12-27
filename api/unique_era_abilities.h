@@ -97,10 +97,19 @@ enum
 
 // Title-owned synthetic abilities. Their fixed effects are part of this ABI;
 // mods cannot define new ability IDs or parameterize these effects.
+//
+// 0x10000 grants Knowledge of Horseback Riding.
+//
+// 0x10001 adds one to the attack of Archer (type 9) and Crossbow Archer
+// (type 38) units owned by a player whose cumulative era abilities include it.
+// A cell counts when its era is unlocked for that player, as for retail IDs,
+// and the bonus applies once however many cells hold it. It does not apply to
+// the barbarian player or when the base attack is zero.
 enum
 {
     ERA_ABILITY_KNOWLEDGE_OF_HORSEBACK_RIDING =
         0x10000,
+    ERA_ABILITY_ARCHERS_PLUS_ONE_ATTACK = 0x10001,
 };
 
 enum

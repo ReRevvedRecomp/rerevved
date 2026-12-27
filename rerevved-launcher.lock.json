@@ -1,6 +1,8 @@
 {
   "repository": "https://github.com/ReRevvedRecomp/rerevved-launcher",
-  "version": "0.1.0",
-  "sha256": "71da91cdb27f43b8075e6d399ca5178de7e3adb9a31644e6e506c268ba09b3fc",
-  "licenses_sha256": "2eb91e12598dab117611edaa2bade753484bb78770929e7dae4071ca11369e2f"
+  "version": "0.2.0",
+  "sha256": "5d935e7a6674bf53baa38c8d939ab369a40c2cd4b78fa8a4c24ae9eb8decb7a7",
+  "licenses_sha256": "8f5cf586ba4ab4cd172ed35fd70bdb2b6a0e9e807fe922125838472396852fce",
+  "linux_sha256": "2eee5fa3be51566b54f58e3191dccbca2b7d091a2c0e5e524b2ab0a724ff8071",
+  "macos_sha256": "220ccf55c1abd8e8706e0467ed962c93ddf7ceeb65626ecf6d2210ec58d12d3b"
 }

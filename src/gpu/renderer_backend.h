@@ -16,6 +16,9 @@ enum class RendererBackend
 RendererBackend ParseRendererBackend(std::string_view value) noexcept;
 const char*     RendererBackendName(RendererBackend backend) noexcept;
 
+// A saved developer profile can name native even when the player did not opt in.
+RendererBackend LatchPlayerRendererBackend(std::string_view value, bool commandLine) noexcept;
+
 // Backend choice latches at startup, so later overlay cvar reads cannot change
 // it.
 RendererBackend LatchRendererBackend(std::string_view value) noexcept;

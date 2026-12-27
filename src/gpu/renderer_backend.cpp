@@ -16,6 +16,18 @@ RendererBackend ParseRendererBackend(std::string_view value) noexcept
     return RendererBackend::Invalid;
 }
 
+RendererBackend LatchPlayerRendererBackend(std::string_view value, bool commandLine) noexcept
+{
+#if defined(_WIN32)
+    if (commandLine && value == "native")
+        return LatchRendererBackend(value);
+#else
+    (void)value;
+    (void)commandLine;
+#endif
+    return LatchRendererBackend("xenos");
+}
+
 const char* RendererBackendName(RendererBackend backend) noexcept
 {
     switch (backend)

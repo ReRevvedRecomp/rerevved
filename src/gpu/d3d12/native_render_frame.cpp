@@ -1,6 +1,7 @@
 #include "native_render_frame.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -24,8 +25,6 @@ struct TextureState
     std::optional<NativeGuestWordPacking> packing;
     bool                                  mixedPacking = false;
 
-    // Castable packed words may bind as R32Uint or another producer-approved
-    // 32-bit view.
     bool typedView(NativeDrawReplayTextureFormat format) const
     {
         return !mixedPacking && packing && *packing != NativeGuestWordPacking::None &&
@@ -56,6 +55,60 @@ std::uint64_t drawLocalBytes(const NativeDrawReplayRecipe& draw)
         bytes = detail::OwnedAdd(bytes, texture.bytes.capacity());
     return bytes;
 }
+
+// Which owners a walk has met: only "first time" answers, so keys are raw
+// pointers and the table is flat. A repeat of the last key skips the probe.
+class SeenSet
+{
+public:
+    template <class Pointer>
+    bool Insert(const Pointer& owner)
+    {
+        const void* key = owner.get();
+        if (key == last_)
+            return false;
+        last_ = key;
+        if ((count_ + 1) * 2 > slots_.size())
+            Rehash(slots_.empty() ? 16 : slots_.size() * 2);
+        const auto mask = slots_.size() - 1;
+        for (auto slot = Hash(key) & mask;; slot = (slot + 1) & mask)
+        {
+            if (slots_[slot] == key)
+                return false;
+            if (!slots_[slot])
+            {
+                slots_[slot] = key;
+                ++count_;
+                return true;
+            }
+        }
+    }
+
+private:
+    static std::size_t Hash(const void* key) noexcept
+    {
+        return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(key) >> 4) * 0x9E3779B97F4A7C15ULL >> 20);
+    }
+
+    void Rehash(std::size_t size)
+    {
+        std::vector<const void*> old(size, nullptr);
+        old.swap(slots_);
+        const auto mask = size - 1;
+        for (const auto* key : old)
+            if (key)
+            {
+                auto slot = Hash(key) & mask;
+                while (slots_[slot])
+                    slot = (slot + 1) & mask;
+                slots_[slot] = key;
+            }
+    }
+
+    std::vector<const void*> slots_;
+    std::size_t              count_ = 0;
+    const void*              last_  = nullptr;
+};
 
 } // namespace
 
@@ -156,13 +209,9 @@ const NativeDrawReplayRecipe& NativeRenderFramePass::Draw(std::size_t index) con
 bool BatchNativeRenderFrame(NativeRenderFrame& frame, std::string& error)
 {
     error.clear();
-    std::size_t                                                               metadataBytes = sizeof(NativeRenderFrame);
-    std::unordered_set<std::shared_ptr<const NativeDrawReplayAdmission>>      owners;
-    std::unordered_set<std::shared_ptr<const NativeDrawReplayShaderVersion>>  shaderVersions;
-    std::unordered_set<std::shared_ptr<const NativeDrawReplayTextureVersion>> textureVersions;
-    std::unordered_set<std::shared_ptr<const std::vector<std::uint8_t>>>      payloads;
-    std::unordered_set<std::shared_ptr<const NativeDrawReplayIndices>>        indexPayloads;
-    const auto                                                                addBytes = [&](std::size_t bytes)
+    std::size_t metadataBytes = sizeof(NativeRenderFrame);
+    SeenSet     owners, shaderVersions, textureVersions, payloads, indexPayloads;
+    const auto  addBytes = [&](std::size_t bytes)
     {
         if (bytes > kMaxFrameBytes - metadataBytes)
             return false;
@@ -211,7 +260,8 @@ bool BatchNativeRenderFrame(NativeRenderFrame& frame, std::string& error)
         {
             if (!pass.admittedDraws.empty())
             {
-                if (!owners.insert(pass.admittedDraws[index]).second)
+                // An admission shared for several draws that charges each (a UI table's) is walked as a separate one.
+                if (!owners.Insert(pass.admittedDraws[index]) && !pass.admittedDraws[index]->ChargesEachOccurrence())
                     continue;
                 if (!addBytes(pass.admittedDraws[index]->MetadataBytes()))
                 {
@@ -222,13 +272,13 @@ bool BatchNativeRenderFrame(NativeRenderFrame& frame, std::string& error)
             const auto& draw       = pass.Draw(index);
             const auto  addPayload = [&](const auto& owner, std::size_t bytes)
             {
-                return owner && !payloads.insert(owner).second ? true : addBytes(bytes);
+                return owner && !payloads.Insert(owner) ? true : addBytes(bytes);
             };
             const auto addIndices = [&]
             {
-                return draw.sharedIndices && !indexPayloads.insert(draw.sharedIndices).second ? true : addBytes(draw.indexSpan().size() * sizeof(std::uint32_t));
+                return draw.sharedIndices && !indexPayloads.Insert(draw.sharedIndices) ? true : addBytes(draw.indexSpan().size() * sizeof(std::uint32_t));
             };
-            if ((draw.shaderVersion && shaderVersions.insert(draw.shaderVersion).second && !addBytes(sizeof(NativeDrawReplayShaderVersion))) ||
+            if ((draw.shaderVersion && shaderVersions.Insert(draw.shaderVersion) && !addBytes(sizeof(NativeDrawReplayShaderVersion))) ||
                 !addPayload(draw.sharedVertexShaderDxil, draw.vertexShaderBytes().size()) ||
                 !addPayload(draw.sharedPixelShaderDxil, draw.pixelShaderBytes().size()) ||
                 !addPayload(draw.sharedVertexData, draw.vertexBytes().size()) ||
@@ -245,7 +295,7 @@ bool BatchNativeRenderFrame(NativeRenderFrame& frame, std::string& error)
                     return false;
                 }
             for (const auto& texture : draw.textures)
-                if ((texture.textureVersion && textureVersions.insert(texture.textureVersion).second && !addBytes(texture.textureVersion->MetadataBytes())) ||
+                if ((texture.textureVersion && textureVersions.Insert(texture.textureVersion) && !addBytes(texture.textureVersion->MetadataBytes())) ||
                     !addPayload(texture.sharedBytes, texture.payloadBytes().size()))
                 {
                     error = "render frame texture inputs exceed the owned byte bound";
@@ -317,7 +367,6 @@ bool BatchNativeRenderFrame(NativeRenderFrame& frame, std::string& error)
             next();
             batch.resolves.push_back(std::move(resolve));
         }
-        // Leave an empty invalid pass visible to the normal validator.
         flush();
         finalSourcePass[index] = static_cast<std::uint32_t>(batches.size());
     }
@@ -360,11 +409,10 @@ struct NativeRenderFramePrefixState::Impl
     NativeRenderFramePass::Target                                           previous{};
     std::size_t                                                             textureBytes = 0, inputBytes = 0, passCount = 0;
     bool                                                                    depthInitialized = false, failed = false, ended = false;
-    // The chain's identityAttachments setting, and its latest presented pass.
-    std::optional<bool>                          identity;
-    std::optional<NativeRenderFramePass::Target> lastPresented;
-    bool                                         lastPresentedDepth = false;
-    bool                                         Validate(const NativeRenderFrame& frame, bool terminal, std::string& error);
+    std::optional<bool>                                                     identity;
+    std::optional<NativeRenderFramePass::Target>                            lastPresented;
+    bool                                                                    lastPresentedDepth = false;
+    bool                                                                    Validate(const NativeRenderFrame& frame, bool terminal, std::string& error, bool memo = false);
 
     explicit Impl(detail::OwnedHeapBudget* budget = nullptr)
     : retainedKeys(detail::OwnedAllocator<std::uint64_t>{ budget })
@@ -436,6 +484,11 @@ void NativeRenderFramePrefixState::ForecastOwnedHeap(const NativeRenderFrame& fr
             if (admission)
                 addDraw(admission->Recipe());
     }
+    ForecastOwnedHeap(frame, growth, peak, draws, textures);
+}
+
+void NativeRenderFramePrefixState::ForecastOwnedHeap(const NativeRenderFrame& frame, std::uint64_t& growth, std::uint64_t& peak, std::uint64_t draws, std::uint64_t textures) const
+{
     const auto add = [&](const auto& set, std::uint64_t additions, std::uint64_t node)
     {
         const auto current  = detail::OwnerSetBytes(set.size(), set.bucket_count(), node);
@@ -457,7 +510,7 @@ std::uint64_t NativeRenderFramePrefixState::OwnedMetadataBytes()
     return sizeof(Impl);
 }
 
-bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame, bool terminal, std::string& error)
+bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame, bool terminal, std::string& error, bool memo)
 {
     error.clear();
     const auto fail = [&](const char* message)
@@ -468,7 +521,6 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
     for (const auto& pass : frame.passes)
         if (!pass.ValidateDrawStorage(error))
             return false;
-    // A tail whose chain recorded every pass carries only the output.
     if ((frame.passes.empty() && !(terminal && frame.continuedPrefixPasses)) || frame.passes.size() > kMaxFrameBytes / sizeof(NativeRenderFramePass) - passCount ||
         (terminal && frame.textures.empty()) || frame.textures.size() > NativeRenderBatchCommands ||
         (terminal && !frame.retainOnly && !frame.returnResolvedOutput && !frame.returnGpuOutput && frame.outputPath.empty()))
@@ -538,6 +590,13 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
             return fail("render frame guest-word packing is declared only by an import");
     }
 
+    struct Known
+    {
+        const void *                                               admitted = nullptr, *indices = nullptr, *shaderVersion = nullptr;
+        std::array<const void*, 3 + kNativeDrawReplayTextureSlots> payloads{};
+        std::array<const void*, kNativeDrawReplayTextureSlots>     textureVersions{};
+    } known;
+
     const auto addBytes = [&](std::size_t bytes)
     {
         if (bytes > kMaxFrameBytes - inputBytes)
@@ -549,9 +608,6 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
         !addBytes(sizeof(NativeRenderFrame) + frame.textures.size() * sizeof(NativeRenderFrameTexture)) || !addBytes(frame.surfaces.size() * sizeof(NativeRenderFrameSurface)) ||
         !addBytes(frame.releasedSurfaces.size() * sizeof(std::uint64_t)))
         return fail("render frame command metadata exceeds the owned byte bound");
-    // A surface names a texture the frame produces; an assembled one fits
-    // its destination. A depth conversion reads only Depth24Stencil8 words
-    // into its own key.
     for (const auto& surface : frame.surfaces)
     {
         const auto texture = std::find_if(frame.textures.begin(), frame.textures.end(), [&](const NativeRenderFrameTexture& declared)
@@ -609,11 +665,9 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
             return fail("render frame MRT attachments are unsupported");
         if (mrt && (pass.presented || pass.colorSourcePass))
             return fail("render frame MRT pass cannot be presented or aliased");
-        // Without extras a clear may name any of the four same-format slots.
         const std::uint32_t boundSlots = mrt ? (1U << (target.extraColorTargets + 1)) - 1 : 0xFU;
         if (pass.resumeAttachments)
         {
-            // An adjacent pass preserves instead; a resume skips off-screen work.
             if (!frame.identityAttachments || !pass.presented || pass.preservePreviousAttachments || pass.colorSourcePass ||
                 !lastPresented || *lastPresented != target || previous == target)
                 return fail("render frame cannot resume incompatible or absent presented attachments");
@@ -677,23 +731,63 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
                 return false;
             depthInitialized |= draw.depth.enabled || draw.stencil.enabled;
             usesDepth |= draw.depth.enabled || draw.stencil.enabled;
-            const bool newOwner   = pass.admittedDraws.empty() || admittedOwners.insert(pass.admittedDraws[index]).second;
-            const auto addPayload = [&](const auto& owner, std::size_t bytes)
+            // Owners are never erased from these sets within a chain and each set holds its
+            // pointers alive, so an owner equal to the one this role last put in is present.
+            bool firstOwner;
+            if (pass.admittedDraws.empty())
+                firstOwner = true;
+            else if (memo && pass.admittedDraws[index].get() == known.admitted)
+                firstOwner = false;
+            else
             {
-                return owner && !sharedPayloads.insert(owner).second ? true : addBytes(bytes);
+                firstOwner     = admittedOwners.insert(pass.admittedDraws[index]).second;
+                known.admitted = pass.admittedDraws[index].get();
+            }
+            const bool newOwner   = firstOwner || pass.admittedDraws[index]->ChargesEachOccurrence();
+            const auto addPayload = [&](const auto& owner, const void*& last, std::size_t bytes)
+            {
+                if (!owner)
+                    return addBytes(bytes);
+                if (memo && owner.get() == last)
+                    return true;
+                const bool inserted = sharedPayloads.insert(owner).second;
+                last                = owner.get();
+                return inserted ? addBytes(bytes) : true;
             };
             const auto addIndices = [&]
             {
-                return draw.sharedIndices && !sharedIndices.insert(draw.sharedIndices).second ? true : addBytes(draw.indexSpan().size() * sizeof(std::uint32_t));
+                if (!draw.sharedIndices)
+                    return addBytes(draw.indexSpan().size() * sizeof(std::uint32_t));
+                if (memo && draw.sharedIndices.get() == known.indices)
+                    return true;
+                const bool inserted = sharedIndices.insert(draw.sharedIndices).second;
+                known.indices       = draw.sharedIndices.get();
+                return inserted ? addBytes(draw.indexSpan().size() * sizeof(std::uint32_t)) : true;
+            };
+            const auto addShaderVersion = [&]
+            {
+                if (!draw.shaderVersion || (memo && draw.shaderVersion.get() == known.shaderVersion))
+                    return false;
+                const bool inserted = shaderVersions.insert(draw.shaderVersion).second;
+                known.shaderVersion = draw.shaderVersion.get();
+                return inserted;
+            };
+            const auto addTextureVersion = [&](const NativeDrawReplayTexture& texture, std::size_t slot)
+            {
+                if (!texture.textureVersion || (memo && texture.textureVersion.get() == known.textureVersions[slot]))
+                    return false;
+                const bool inserted         = textureVersions.insert(texture.textureVersion).second;
+                known.textureVersions[slot] = texture.textureVersion.get();
+                return inserted;
             };
             if (newOwner)
             {
                 const bool admitted = !pass.admittedDraws.empty();
                 if ((admitted && !addBytes(pass.admittedDraws[index]->MetadataBytes())) ||
-                    (draw.shaderVersion && shaderVersions.insert(draw.shaderVersion).second && !addBytes(sizeof(NativeDrawReplayShaderVersion))) ||
-                    !(admitted ? addPayload(draw.sharedVertexShaderDxil, draw.vertexShaderBytes().size()) : addBytes(draw.vertexShaderBytes().size())) ||
-                    !(admitted ? addPayload(draw.sharedPixelShaderDxil, draw.pixelShaderBytes().size()) : addBytes(draw.pixelShaderBytes().size())) ||
-                    !(admitted ? addPayload(draw.sharedVertexData, draw.vertexBytes().size()) : addBytes(draw.vertexBytes().size())) ||
+                    (addShaderVersion() && !addBytes(sizeof(NativeDrawReplayShaderVersion))) ||
+                    !(admitted ? addPayload(draw.sharedVertexShaderDxil, known.payloads[0], draw.vertexShaderBytes().size()) : addBytes(draw.vertexShaderBytes().size())) ||
+                    !(admitted ? addPayload(draw.sharedPixelShaderDxil, known.payloads[1], draw.pixelShaderBytes().size()) : addBytes(draw.pixelShaderBytes().size())) ||
+                    !(admitted ? addPayload(draw.sharedVertexData, known.payloads[2], draw.vertexBytes().size()) : addBytes(draw.vertexBytes().size())) ||
                     !addIndices() ||
                     !addBytes(draw.samplers.size() * sizeof(NativeDrawReplaySampler)))
                     return fail("render frame draw inputs exceed the owned byte bound");
@@ -701,8 +795,9 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
                     if (!addBytes(bytes))
                         return fail("render frame draw inputs exceed the owned byte bound");
             }
-            for (const auto& texture : draw.textures)
+            for (std::size_t slot = 0; slot < draw.textures.size(); ++slot)
             {
+                const auto& texture = draw.textures[slot];
                 if (texture.frameTextureId)
                 {
                     const auto found = textures.find(texture.frameTextureId);
@@ -713,8 +808,8 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
                         (texture.format != description.format && !found->second.typedView(texture.format)))
                         return fail("render frame texture binding does not match its resolved resource");
                 }
-                else if (newOwner && ((texture.textureVersion && textureVersions.insert(texture.textureVersion).second && !addBytes(texture.textureVersion->MetadataBytes())) ||
-                                      !addPayload(texture.sharedBytes, texture.payloadBytes().size())))
+                else if (newOwner && ((addTextureVersion(texture, slot) && !addBytes(texture.textureVersion->MetadataBytes())) ||
+                                      !addPayload(texture.sharedBytes, known.payloads[3 + slot], texture.payloadBytes().size())))
                     return fail("render frame texture inputs exceed the owned byte bound");
             }
         }
@@ -784,8 +879,6 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
     passCount += frame.passes.size();
     if (!terminal)
         return true;
-    // A terminal's depth conversion reads its texture's words from every
-    // resolve of the chain, as the joined graph's check above would.
     for (const auto& surface : frame.surfaces)
         if (const auto& state = textures.at(surface.textureId);
             surface.depthKey && state.packing && (*state.packing != NativeGuestWordPacking::Depth24Stencil8 || state.mixedPacking))
@@ -793,7 +886,6 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
     for (const auto& [id, state] : textures)
         if (state.description.persistentKey && !state.complete())
             return fail("retained native texture must be completely resolved");
-    // Packed guest words leave only through a retained producer's raw readback.
     const auto output = textures.find(frame.outputTextureId);
     if (output == textures.end() || !output->second.complete() ||
         (!frame.retainOnly && (output->second.description.width != 1280 || output->second.description.height != 720)) ||
@@ -806,6 +898,11 @@ bool NativeRenderFramePrefixState::Impl::Validate(const NativeRenderFrame& frame
                              frame.returnResolvedOutput || frame.returnGpuOutput || !frame.outputPath.empty()))
         return fail("producer frame requires a retained output without presentation or gamma readback");
     return true;
+}
+
+std::size_t NativeRenderFramePrefixState::ChargedInputBytes() const noexcept
+{
+    return impl ? impl->inputBytes : 0;
 }
 
 NativeRenderFramePrefixState::NativeRenderFramePrefixState()
@@ -822,7 +919,7 @@ NativeRenderFramePrefixState::~NativeRenderFramePrefixState()                   
 NativeRenderFramePrefixState::NativeRenderFramePrefixState(NativeRenderFramePrefixState&&) noexcept            = default;
 NativeRenderFramePrefixState& NativeRenderFramePrefixState::operator=(NativeRenderFramePrefixState&&) noexcept = default;
 
-bool NativeRenderFramePrefixState::Append(const NativeRenderFrame& packet, std::string& error)
+bool NativeRenderFramePrefixState::Append(const NativeRenderFrame& packet, std::string& error, bool memo)
 {
     error.clear();
     const auto fail = [&](const char* message)
@@ -850,7 +947,7 @@ bool NativeRenderFramePrefixState::Append(const NativeRenderFrame& packet, std::
         }
         else if (pass.colorSourcePass)
             return fail("native append requires passes without color aliasing");
-    if (!impl->Validate(packet, false, error))
+    if (!impl->Validate(packet, false, error, memo))
     {
         impl->failed = true;
         return false;
@@ -869,7 +966,7 @@ bool NativeRenderFramePrefixState::ValidateTerminal(const NativeRenderFrame& fra
     return state.Validate(frame, true, error);
 }
 
-bool NativeRenderFramePrefixState::FinishTerminal(const NativeRenderFrame& tail, std::string& error)
+bool NativeRenderFramePrefixState::FinishTerminal(const NativeRenderFrame& tail, std::string& error, bool memo)
 {
     if (impl->ended || impl->failed)
     {
@@ -882,7 +979,7 @@ bool NativeRenderFramePrefixState::FinishTerminal(const NativeRenderFrame& tail,
         error = "native terminal does not continue this prefix chain";
         return false;
     }
-    return impl->Validate(tail, true, error);
+    return impl->Validate(tail, true, error, memo);
 }
 
 bool JoinNativeRenderFrameTail(NativeRenderFrame& tail, std::vector<NativeRenderFramePass>&& prefixPasses, std::vector<NativeRenderFrameTexture> prefixTextures, bool prefixTypedGuestWords, std::string& error)

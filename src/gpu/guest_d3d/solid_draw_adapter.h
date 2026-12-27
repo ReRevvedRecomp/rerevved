@@ -3,6 +3,7 @@
 #include "gpu/d3d12/native_gameplay_shaders.h"
 #include "gpu/guest_d3d/guest_bytes.h"
 #include "gpu/guest_d3d/guest_resource_read.h"
+#include "gpu/guest_d3d/shadow_reads.h"
 
 #include <array>
 #include <atomic>
@@ -12,14 +13,16 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace rerevved::gpu::guest_d3d
 {
 
-// Why a texture fetch has no resolved texture to bind. The first eight name
-// the counted form refusals; Unmodeled means no resolve surface is modeled
-// for the fetch: there is no surface registry, or its resolve was not admitted.
+// The first eight name the counted form refusals; Unmodeled means no resolve surface is modeled for
+// the fetch: no registry, or its resolve was not admitted.
 enum class NativeResolvedTextureMiss : std::uint8_t
 {
     Form,
@@ -33,8 +36,6 @@ enum class NativeResolvedTextureMiss : std::uint8_t
     Unmodeled,
 };
 
-// A frame texture a resolve produced, bound in place of a fetch's guest
-// bytes, with the layout and swizzle the fetch would have decoded to.
 struct NativeResolvedTexture
 {
     std::uint64_t                 frameTextureId = 0;
@@ -42,22 +43,61 @@ struct NativeResolvedTexture
     std::array<std::uint8_t, 4>   swizzle = { 0, 1, 2, 3 };
 };
 
-// Query six-word fetch at operation mark; 0 follows all recorded operations for
-// a build. Never wait or take a reader-held lock; may submit producer resolves
-// as a bytes read would.
-using ResolvedTextureQuery = std::function<std::optional<NativeResolvedTexture>(const std::array<std::uint32_t, 6>&, std::uint64_t, NativeResolvedTextureMiss&)>;
+// Queries a six-word fetch at an operation mark; 0 follows all recorded operations. Never waits or
+// takes a reader-held lock; may submit producer resolves as a bytes read would.
+using ResolvedTextureFunction = std::function<std::optional<NativeResolvedTexture>(const std::array<std::uint32_t, 6>&, std::uint64_t, NativeResolvedTextureMiss&)>;
+
+// May carry a plain function and context that make the same call without the function object, for
+// the scene lane's own calls (SetDirect). Assigning another function drops them, so a wrapper that
+// replaces the query cannot be bypassed through the old one.
+class ResolvedTextureQuery : public ResolvedTextureFunction
+{
+public:
+    using Direct = std::optional<NativeResolvedTexture> (*)(const void* context, const std::array<std::uint32_t, 6>&, std::uint64_t, NativeResolvedTextureMiss&);
+
+    using ResolvedTextureFunction::ResolvedTextureFunction;
+
+    template <class F>
+        requires(!std::is_same_v<std::remove_cvref_t<F>, ResolvedTextureQuery> && std::is_assignable_v<ResolvedTextureFunction&, F>)
+    ResolvedTextureQuery& operator=(F&& function)
+    {
+        ResolvedTextureFunction::operator=(std::forward<F>(function));
+        direct  = nullptr;
+        context = nullptr;
+        return *this;
+    }
+
+    // `call(context, ...)` must answer as this query's function does, for as long as this query or a copy holds it.
+    void SetDirect(Direct call, const void* with) noexcept
+    {
+        direct  = call;
+        context = with;
+    }
+
+    bool HasDirect() const noexcept
+    {
+        return direct != nullptr;
+    }
+
+    std::optional<NativeResolvedTexture> CallDirect(const std::array<std::uint32_t, 6>& fetch, std::uint64_t mark, NativeResolvedTextureMiss& miss) const
+    {
+        return direct(context, fetch, mark, miss);
+    }
+
+private:
+    Direct      direct  = nullptr;
+    const void* context = nullptr;
+};
 
 using GuestMemoryRead = std::function<GuestBytes(std::uint64_t, std::uint64_t, bool)>;
-// Guest byte view(address, size, physical) lasts until next guest write; empty
-// if unreadable/unviewable or paired read returns different bytes, such as
-// under an unwritten resolve image.
+// A guest byte view (address, size, physical) lasts until the next guest write; empty if unreadable
+// or a paired read returns different bytes, such as under an unwritten resolve image.
 using GuestMemoryView = std::function<std::span<const std::uint8_t>(std::uint64_t, std::uint64_t, bool)>;
 
 class GuestShaderReadCache;
 
-// Query resolvedTexture before texture bytes and mirroredResource before bound
-// bytes. With view+shaderCache, retain shader objects only while view still
-// matches every byte read.
+// Query resolvedTexture before texture bytes and mirroredResource before bound bytes. With
+// view+shaderCache, shader objects are retained only while the view still matches every byte read.
 struct ReadMemory : GuestMemoryRead
 {
     using GuestMemoryRead::function;
@@ -66,8 +106,6 @@ struct ReadMemory : GuestMemoryRead
     GuestMemoryView                       view;
     std::shared_ptr<GuestShaderReadCache> shaderCache;
 
-    // A bound resource's bytes: the mirror's when it holds them, otherwise a
-    // physical read of the same range.
     GuestBytes Resource(const GuestResourceRead& request) const
     {
         if (mirroredResource)
@@ -81,7 +119,6 @@ struct ReadMemory : GuestMemoryRead
     }
 };
 
-// The recipe texture for a resolved fetch: a frame texture, no CPU payload.
 inline NativeDrawReplayTexture BindNativeResolvedTexture(const NativeResolvedTexture& resolved)
 {
     NativeDrawReplayTexture texture;
@@ -102,6 +139,9 @@ struct IndexedUpArguments
     std::uint64_t caller = 0;
 };
 
+inline constexpr std::string_view kPanelFamilyContract       = "panel.corpus.v1";
+inline constexpr std::string_view kSolidPanelPixelWordDigest = "f15792acab07e97384dbaff573da53b2641cedd0e4ecbf1c5f3e1b34d2171921";
+
 struct SolidDrawInputs
 {
     bool                      solidCandidate = false, inputsComplete = false;
@@ -111,6 +151,7 @@ struct SolidDrawInputs
     std::vector<std::uint8_t> vertexHeader, pixelHeader, declarationHeader, vertexLiterals, pixelLiterals;
     std::vector<std::uint8_t> fetchTemplates, fetchRecords, declaration, swizzleTable, formatTable;
     std::vector<std::uint8_t> vertices, indices;
+    ShadowReadSet*            shadowReads = nullptr;
 };
 
 struct SolidDrawRecipe
@@ -120,26 +161,29 @@ struct SolidDrawRecipe
     bool                      linked = false;
 };
 
-// Reads only CPU state at 0x826A3568 entry. No original or command input exists.
-// False with an empty error means foreign; candidate read failures retain the
-// available raw inputs and set solidCandidate without inputsComplete.
-bool ReadSolidDrawInputs(const IndexedUpArguments& arguments, const ReadMemory& read, SolidDrawInputs& inputs, std::string& error);
-// This thread's spare state shadow storage, so a reader's per-draw copy of
-// the device shadow reuses one buffer: Take returns it emptied, Return keeps
-// the largest buffer given back.
+// Reads only CPU state at 0x826A3568 entry. False with an empty error means foreign; candidate read
+// failures retain the available raw inputs and set solidCandidate without inputsComplete.
+bool                      ReadSolidDrawInputs(const IndexedUpArguments& arguments, const ReadMemory& read, SolidDrawInputs& inputs, std::string& error, std::string_view pixelDigest = kSolidPanelPixelWordDigest, bool corpusInterface = false);
 std::vector<std::uint8_t> TakeStateBuffer() noexcept;
 void                      ReturnStateBuffer(std::vector<std::uint8_t>&& buffer) noexcept;
 
-bool IsSolidDrawCandidate(const SolidDrawInputs& inputs);
-// codeOnly folds linkage without reading or copying the per-draw state.
+bool IsSolidDrawCandidate(const SolidDrawInputs& inputs, std::string_view pixelDigest = kSolidPanelPixelWordDigest);
 bool FoldSolidShaderMetadata(const SolidDrawInputs& inputs, std::vector<std::uint8_t>& code, std::vector<std::uint8_t>& state, std::string& error, bool codeOnly = false);
-// 0x826AD150 patches stream-zero fetch records by semantic and admitted
-// offsets.
 bool PatchVertexFetch(const SolidDrawInputs& inputs, std::span<const std::uint32_t> admittedOffsets, std::vector<std::uint8_t>& code, std::string& error);
-// The same patch of `vertexCode` in place of inputs.vertexCode; it must not
-// alias `code`. An explicit byte stride also permits shader-only inputs with
-// no device shadow; nonzero streams are still refused.
-bool PatchVertexFetch(const SolidDrawInputs& inputs, std::span<const std::uint8_t> vertexCode, std::span<const std::uint32_t> admittedOffsets, std::vector<std::uint8_t>& code, std::string& error, std::optional<std::uint32_t> strideOverride = {});
+// Each fetch record's element must be on stream zero at an admitted byte offset below the stride,
+// compared exactly; a record without an element needs offset 0 admitted.
+bool                           CheckFetchDeclarationOffsets(const SolidDrawInputs& inputs, std::span<const std::uint32_t> admittedOffsets, std::string& error);
+inline constexpr std::uint32_t kNoDeclarationElement = UINT32_MAX;
+
+// `slot` is the destination instruction; `sourceRecord` identifies its template before sorting.
+struct PatchedFetchSite
+{
+    std::uint32_t slot, sourceRecord, declarationElement;
+};
+
+// It must not alias `code`. An explicit byte stride also permits shader-only inputs with no device
+// shadow; nonzero streams are still refused. `sites` receives one entry per record, in record order.
+bool PatchVertexFetch(const SolidDrawInputs& inputs, std::span<const std::uint8_t> vertexCode, std::span<const std::uint32_t> admittedOffsets, std::vector<std::uint8_t>& code, std::string& error, std::optional<std::uint32_t> strideOverride = {}, std::vector<PatchedFetchSite>* sites = nullptr);
 
 struct VertexShaderIdentity
 {
@@ -148,9 +192,6 @@ struct VertexShaderIdentity
     bool                      ok = false;
 };
 
-// Borrows the patch inputs and caches only shader results. Every byte used by
-// linkage or fetch patching, object headers, and admission offsets participate
-// in equality; current constants and registers never come from this cache.
 std::shared_ptr<const VertexShaderIdentity> MemoizedVertexShaderIdentity(const SolidDrawInputs& inputs, std::span<const std::uint32_t> admittedOffsets, bool linked, std::optional<std::uint32_t> strideOverride = {});
 
 struct VertexShaderIdentityCounts
@@ -160,10 +201,12 @@ struct VertexShaderIdentityCounts
 
 VertexShaderIdentityCounts TakeVertexShaderIdentityCounts() noexcept;
 
+void CountVertexShaderIdentityHit() noexcept;
+void CountVertexShaderIdentityMiss() noexcept;
+
 namespace detail
 {
 
-// Adapter-only targets count reads without linking the draw implementation.
 inline std::atomic<std::uint64_t> shaderIdentityGuestBytes{ 0 };
 
 } // namespace detail
@@ -172,9 +215,8 @@ inline void CountVertexShaderIdentityBytes(std::uint64_t bytes) noexcept
 {
     detail::shaderIdentityGuestBytes.fetch_add(bytes, std::memory_order_relaxed);
 }
-// Follow build-native-shaders.py exec walk: ordered VS attributes(mini inherits
-// full constant/stride), exact PS slots/dimensions plus normalized 2D VS slot
-// 16. All other fetches mismatch.
+// Follows the build-native-shaders.py exec walk: ordered VS attributes (mini inherits full
+// constant/stride), exact PS slots/dimensions plus normalized 2D VS slot 16. All other fetches mismatch.
 enum class ShaderFetchMatch
 {
     Matched,
@@ -182,30 +224,21 @@ enum class ShaderFetchMatch
     TextureLayout,
 };
 ShaderFetchMatch MatchShaderFetches(std::span<const std::uint8_t> vertexCode, std::span<const std::uint8_t> pixelCode, const NativeGameplayShaderInterface& shader);
-// The vertex fetches the exec clauses of a VS run, in order, as the
-// attributes MatchShaderFetches compares; false for a fetch it refuses. With
-// `textures`, texture fetches are collected there instead of refused.
-bool DecodeShaderVertexFetches(std::span<const std::uint8_t> vertexCode, std::vector<NativeGameplayVertexAttribute>& attributes, std::vector<std::array<std::uint32_t, 3>>* textures = nullptr);
-// Hardware registers the guest dirty-state emitter writes from a 0x3500-byte
-// device shadow, indexed by register number. Fetch constants are not included.
+// False for a fetch it refuses. With `textures`, texture fetches are collected there instead of
+// refused; with `vertexSlots`, each attribute's instruction slot is appended in the same order.
+bool                         DecodeShaderVertexFetches(std::span<const std::uint8_t> vertexCode, std::vector<NativeGameplayVertexAttribute>& attributes, std::vector<std::array<std::uint32_t, 3>>* textures = nullptr, std::vector<std::uint32_t>* vertexSlots = nullptr);
 inline constexpr std::size_t kGuestDrawRegisterCount = 0x5003;
 std::vector<std::uint32_t>   GuestDrawRegisters(std::span<const std::uint8_t> state);
-// GuestDrawRegisters into kGuestDrawRegisterCount words, writing only the
-// registers it emits; the others keep their values.
-void FillGuestDrawRegisters(std::span<const std::uint8_t> state, std::span<std::uint32_t> registers);
-bool LoadSolidDrawShader(const std::filesystem::path& directory, NativeGameplayShaderInterface& shader, std::string& error);
-// The panel interface from a solid adapter capture root: its adapter DXIL and
-// folded state under the pinned identity. The saved patched VS and PS words
-// must match the pinned word digests.
-bool LoadSolidPanelShader(const std::filesystem::path& capture, NativeGameplayShaderInterface& shader, std::string& error);
-// Catalog word digest of a pixel shader object's guest microcode, read as
-// ReadSolidDrawInputs reads it. Throws when a field is unreadable.
-std::string PixelShaderWordDigest(std::uint32_t pixelObject, const ReadMemory& read);
-// The same for a vertex shader object's regular variant zero, the variant an
-// active PS selects.
-std::string VertexShaderWordDigest(std::uint32_t vertexObject, const ReadMemory& read);
-bool        BuildSolidDrawRecipe(const SolidDrawInputs& inputs, const NativeGameplayShaderInterface& shader, SolidDrawRecipe& recipe, std::string& error);
-bool        LoadSolidDrawInputs(const std::filesystem::path& root, SolidDrawInputs& inputs, std::string& error);
+void                         FillGuestDrawRegisters(std::span<const std::uint8_t> state, std::span<std::uint32_t> registers);
+// Marks copied shadow words that affect a repeat draw, excluding refreshed, unused and explicitly skipped words.
+void                                        MarkGuestDrawRegisterReads(ShadowReadSet& reads, std::span<const std::size_t> skipped = {});
+inline constexpr std::array<std::size_t, 3> kFoldedShadowWords{ 0x2920, 0x2924, 0x2928 };
+bool                                        LoadSolidDrawShader(const std::filesystem::path& directory, NativeGameplayShaderInterface& shader, std::string& error);
+bool                                        LoadSolidPanelShader(const std::filesystem::path& capture, NativeGameplayShaderInterface& shader, std::string& error);
+std::string                                 PixelShaderWordDigest(std::uint32_t pixelObject, const ReadMemory& read);
+std::string                                 VertexShaderWordDigest(std::uint32_t vertexObject, const ReadMemory& read);
+bool                                        BuildSolidDrawRecipe(const SolidDrawInputs& inputs, const NativeGameplayShaderInterface& shader, SolidDrawRecipe& recipe, std::string& error);
+bool                                        LoadSolidDrawInputs(const std::filesystem::path& root, SolidDrawInputs& inputs, std::string& error);
 
 struct FixedWord
 {

@@ -8,23 +8,20 @@
 namespace rerevved::gpu::guest_d3d
 {
 
-// Pinned scene quads with oPos=c0..c3*(position, 1), alpha-test-only kills, and
-// two diagonal rectangle triangles prove whole-square coverage after raster
-// snap/viewport limit, for any sample pattern. Empty proves nothing.
 std::optional<NativeDrawReplayScissor> SceneQuadCoverage(const NativeDrawReplayRecipe& draw);
 
-// The vertex hash a scene recipe of the fog composite carries: the scene
-// catalog's hash of guest VS F65866A40B248418 after the family links and
-// fetch-patches it, which the catalog entry names `vertex_hash`.
+// Catalog hash of guest VS F65866A40B248418 after the family links and fetch-patches it.
+// The catalog entry names it `vertex_hash`.
 inline constexpr std::uint64_t kSceneCompositeVertexHash = 0x96DCE6C1AB07E076ULL;
 
-// Fog key 62663883, VS F65866A4/PS F6CF41BE: one sample, pass-through clip
-// position w=1. Rect-splitting triangles cover strictly-inside centers after
-// half-pixel offset and 1/256 snap within viewport; otherwise empty.
+inline constexpr std::uint64_t kPackSceneCompositeVertexHash = 0xE640B7B733755D21ULL;
+
+// Fog key 62663883, VS F65866A4/PS F6CF41BE.
 std::optional<NativeDrawReplayScissor> SceneCompositeCoverage(const NativeDrawReplayRecipe& draw);
 
-// Scene coverage honors G+0x293C alpha-test and alpha-to-mask state; recipe
-// omits those fields.
+// Honors G+0x293C alpha-test and alpha-to-mask state; the recipe omits those fields.
 NativeFrameDrawCoverage MakeSceneDrawCoverage(ReadMemory read);
+
+std::optional<NativeFrameDrawCover> SceneDrawCoverageWords(const NativeDrawReplayRecipe& draw, std::uint32_t g, const GuestWordReader& read);
 
 } // namespace rerevved::gpu::guest_d3d

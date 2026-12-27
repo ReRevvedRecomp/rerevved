@@ -6,17 +6,23 @@ game_root = "game"
 [entrypoint]
 file_path = "game/default.xex"
 out_directory_path = "generated/default"
+elide_atomic_interrupt_windows = true
 includes = [
     "config/rerevved_functions.toml",
     "config/gameplay_hooks.toml",
     "config/unit_sale_hooks.toml",
     "config/asset_hooks.toml",
     "config/graphics_compat_hooks.toml",
+    "config/mesh_buffer_reuse_hooks.toml",
     "config/display_aspect_hooks.toml",
     "config/unit_rules_hooks.toml",
     "config/naval_city_attack_hooks.toml",
+    "config/crossbow_archer_unit_hooks.toml",
+    "config/shore_ship_attack_hooks.toml",
+    "config/unit_stealth_hooks.toml",
     "config/naval_air_rank_hooks.toml",
     "config/naval_air_upgrade_hooks.toml",
+    "config/building_veteran_hooks.toml",
     "config/civilization_rules_hooks.toml",
     "config/nation_select_text_hooks.toml",
     "config/city_effect_hooks.toml",
@@ -39,6 +45,7 @@ includes = [
     "config/custom_achievement_event_hooks.toml",
     "config/custom_achievement_movement_hooks.toml",
     "config/custom_achievement_combat_hooks.toml",
+    "config/custom_civilization_probe_hooks.toml",
     "config/gotw_hooks.toml",
     "config/save_sidecar_hooks.toml",
     "config/save_slot_hooks.toml",

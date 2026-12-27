@@ -1,14 +1,18 @@
 #include "native_draw_replay.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include <toml++/toml.hpp>
@@ -475,6 +479,8 @@ NativeDrawReplayPipelineStateKey preparePipelineStateKey(const NativeDrawReplayR
             std::copy(fields.begin(), fields.end(), extraTargets.begin() + 1 + index * fields.size());
         }
     }
+    if (recipe.maskUnboundTargets)
+        extraTargets[0] |= 0x80;
     return {
         { recipe.sampleMask, recipe.sampleCount, recipe.vertexAttributeCount, static_cast<std::uint32_t>(std::popcount(recipe.textureMask)), static_cast<std::uint32_t>(recipe.targetFormat), recipe.rasterizer.cull, recipe.depth.compare },
         { static_cast<std::uint8_t>(recipe.blend.enabled),
@@ -526,6 +532,41 @@ std::vector<NativeDrawReplayTextureBinding> prepareTextureBindings(const NativeD
 }
 
 } // namespace
+
+std::size_t NativeDrawReplayLegacyKeyCapacity(const NativeDrawReplayRecipe& recipe)
+{
+    return recipe.vertexShaderBytes().size() + recipe.pixelShaderBytes().size() +
+           2 * sizeof(std::uint64_t) + 5 * sizeof(std::uint32_t) +
+           sizeof(NativeDrawReplayBlendState) + sizeof(NativeDrawReplayRasterizer) +
+           sizeof(NativeDrawReplayDepthState) + sizeof(NativeDrawReplayStencilState) +
+           (recipe.extraTargetCount ? 1 + sizeof(recipe.extraTargets) : 0) + (recipe.maskUnboundTargets ? 1 : 0);
+}
+
+NativeDrawReplayForecast ForecastAdmittedNativeDrawReplayRecipe(const NativeDrawReplayRecipe& recipe)
+{
+    NativeDrawReplayForecast forecast;
+    forecast.occurrences = 7 + (recipe.sharedIndices ? 1 : 0) + 3 * recipe.textures.size();
+    forecast.textures    = recipe.textures.size();
+    if (!recipe.shaderVersion)
+        forecast.legacyKeyCapacity = NativeDrawReplayLegacyKeyCapacity(recipe);
+    const void* const draw[] = { recipe.shaderVersion.get(), recipe.sharedVertexData.get(), recipe.sharedVertexShaderDxil.get(), recipe.sharedPixelShaderDxil.get(), recipe.sharedIndices.get() };
+    forecast.owners          = 1 + static_cast<std::uint64_t>(std::ranges::count_if(draw, [](const void* owner)
+                                                                                    {
+                                                                               return owner != nullptr;
+                                                                                    }));
+    const auto declared      = static_cast<std::size_t>(std::popcount(recipe.textureMask));
+    for (std::size_t slot = 0; slot < recipe.textures.size(); ++slot)
+    {
+        const auto& texture = recipe.textures[slot];
+        forecast.owners += (texture.textureVersion ? 1 : 0) + (texture.sharedBytes ? 1 : 0);
+        if (!texture.frameTextureId && (texture.width || slot < declared))
+        {
+            ++forecast.cpuKeys;
+            forecast.subresources += static_cast<std::uint64_t>(texture.mipLevels) * (texture.dimension == NativeDrawReplayTextureDimension::TextureCube ? 6 : 1);
+        }
+    }
+    return forecast;
+}
 
 bool SizeNativeDrawReplayTextureLayout(const NativeDrawReplayTextureLayout& layout, std::size_t& bytes, std::size_t& subresources) noexcept
 {
@@ -679,16 +720,430 @@ bool PackNativeDrawReplayTextureVersion(const NativeDrawReplayTextureLayout&    
     return true;
 }
 
+namespace
+{
+
+constexpr std::size_t kNativeConstantFileBatch = 256;
+
+struct ConstantFilePool
+{
+    std::mutex                             mutex;
+    std::vector<std::vector<std::uint8_t>> files;
+};
+
+// Never destroyed, so a late admission release at exit stays safe.
+ConstantFilePool& constantFilePool()
+{
+    static auto* const pool = []
+    {
+        auto* created = new ConstantFilePool;
+        created->files.reserve(kNativeConstantFilePoolLimit);
+        return created;
+    }();
+    return *pool;
+}
+
+// Retired files for the prepare worker. Both sides only try its lock, so neither can wait on the other.
+struct ConstantFileSupply
+{
+    std::mutex                             mutex;
+    std::vector<std::vector<std::uint8_t>> files;
+    unsigned                               open = 0;
+    // Closes a removal could not make for want of the lock; whoever next holds it applies them.
+    std::atomic<unsigned> pendingCloses{ 0 };
+};
+
+ConstantFileSupply& constantFileSupply()
+{
+    static auto* const supply = []
+    {
+        auto* created = new ConstantFileSupply;
+        created->files.reserve(kNativeConstantFileSupplyLimit);
+        return created;
+    }();
+    return *supply;
+}
+
+thread_local NativeConstantFileRole constantFileRole = NativeConstantFileRole::Shared;
+
+std::atomic<bool> constantSupplyActive{ false };
+
+void applyPendingCloses(ConstantFileSupply& supply) noexcept
+{
+    for (auto pending = supply.pendingCloses.exchange(0, std::memory_order_acq_rel); pending && supply.open; --pending)
+        if (!--supply.open)
+        {
+            constantSupplyActive.store(false, std::memory_order_relaxed);
+            supply.files.clear();
+        }
+}
+
+// Holds the supply's lock, by try or by wait, and leaves nothing pending behind it. A close that misses the lock counts
+// itself first and tries once more; a holder applies the count as its last act under the lock and looks again once
+// unlocked, so whichever of the two runs last sees the count and the final close cannot be left behind.
+class SupplyHold
+{
+public:
+    explicit SupplyHold(ConstantFileSupply& supply)
+    : supply_(supply)
+    , lock_(supply.mutex)
+    {
+    }
+
+    SupplyHold(ConstantFileSupply& supply, std::try_to_lock_t)
+    : supply_(supply)
+    , lock_(supply.mutex, std::try_to_lock)
+    {
+    }
+
+    SupplyHold(const SupplyHold&)            = delete;
+    SupplyHold& operator=(const SupplyHold&) = delete;
+
+    ~SupplyHold()
+    {
+        if (!lock_.owns_lock())
+            return;
+        applyPendingCloses(supply_);
+        lock_.unlock();
+        while (supply_.pendingCloses.load(std::memory_order_seq_cst))
+        {
+            std::unique_lock again(supply_.mutex, std::try_to_lock);
+            if (!again.owns_lock())
+                return;
+            applyPendingCloses(supply_);
+        }
+    }
+
+    bool owns() const noexcept
+    {
+        return lock_.owns_lock();
+    }
+
+private:
+    ConstantFileSupply&          supply_;
+    std::unique_lock<std::mutex> lock_;
+};
+
+// The list is reserved to its limit, so a return never allocates.
+void returnConstantFile(std::vector<std::uint8_t>& file) noexcept
+{
+    if (file.size() != kNativeConstantFileBytes || file.capacity() != kNativeConstantFileBytes)
+        return;
+    if (constantSupplyActive.load(std::memory_order_relaxed)) [[unlikely]]
+    {
+        // Any thread but the prepare worker offers the file to the supply first, wherever the admission ends.
+        if (constantFileRole == NativeConstantFileRole::PrepareWorker)
+            return;
+        auto&      supply = constantFileSupply();
+        SupplyHold hold(supply, std::try_to_lock);
+        if (hold.owns())
+            applyPendingCloses(supply);
+        if (hold.owns() && supply.open && supply.files.size() < kNativeConstantFileSupplyLimit)
+        {
+            supply.files.push_back(std::move(file));
+            return;
+        }
+    }
+    auto&                             pool = constantFilePool();
+    const std::lock_guard<std::mutex> lock(pool.mutex);
+    if (pool.files.size() < kNativeConstantFilePoolLimit)
+        pool.files.push_back(std::move(file));
+}
+
+} // namespace
+
+void ReturnNativeConstantFile(std::vector<std::uint8_t>& file) noexcept
+{
+    returnConstantFile(file);
+}
+
+void SetNativeConstantFileRole(NativeConstantFileRole role) noexcept
+{
+    constantFileRole = role;
+}
+
+void OpenNativeConstantFileSupply() noexcept
+{
+    auto&      supply = constantFileSupply();
+    SupplyHold hold(supply);
+    applyPendingCloses(supply);
+    ++supply.open;
+    constantSupplyActive.store(true, std::memory_order_relaxed);
+}
+
+void CloseNativeConstantFileSupply() noexcept
+{
+    auto& supply = constantFileSupply();
+    supply.pendingCloses.fetch_add(1, std::memory_order_seq_cst);
+    SupplyHold hold(supply, std::try_to_lock);
+}
+
+bool NativeConstantFileSupplyOpen() noexcept
+{
+    auto&      supply = constantFileSupply();
+    SupplyHold hold(supply);
+    applyPendingCloses(supply);
+    return supply.open != 0;
+}
+
+unsigned NativeConstantFileSupplyOpenCountRawForTest() noexcept
+{
+    auto&                             supply = constantFileSupply();
+    const std::lock_guard<std::mutex> lock(supply.mutex);
+    return supply.open;
+}
+
+void NativeConstantFileSupplyHoldForTest(void (*inside)(void*), void* context)
+{
+    auto&      supply = constantFileSupply();
+    SupplyHold hold(supply);
+    inside(context);
+}
+
+std::size_t NativeConstantFileSupplySize() noexcept
+{
+    auto&      supply = constantFileSupply();
+    SupplyHold hold(supply);
+    applyPendingCloses(supply);
+    return supply.files.size();
+}
+
+std::mutex& NativeConstantFileSupplyMutexForTest() noexcept
+{
+    return constantFileSupply().mutex;
+}
+
+std::vector<std::uint8_t> TakeNativeConstantFile()
+{
+    // Refilled in bulk so the shared lock stays off the per-draw path.
+    thread_local std::vector<std::vector<std::uint8_t>> stash;
+    if (stash.empty())
+    {
+        if (constantFileRole == NativeConstantFileRole::PrepareWorker) [[unlikely]]
+        {
+            auto&      supply = constantFileSupply();
+            SupplyHold hold(supply, std::try_to_lock);
+            if (hold.owns())
+            {
+                applyPendingCloses(supply);
+                const auto taken = std::min(supply.files.size(), kNativeConstantFileBatch);
+                stash.reserve(kNativeConstantFileBatch);
+                std::move(supply.files.end() - taken, supply.files.end(), std::back_inserter(stash));
+                supply.files.resize(supply.files.size() - taken);
+            }
+            if (stash.empty())
+                return std::vector<std::uint8_t>(kNativeConstantFileBytes);
+            auto file = std::move(stash.back());
+            stash.pop_back();
+            return file;
+        }
+        auto&                             pool = constantFilePool();
+        const std::lock_guard<std::mutex> lock(pool.mutex);
+        const auto                        taken = std::min(pool.files.size(), kNativeConstantFileBatch);
+        stash.reserve(kNativeConstantFileBatch);
+        std::move(pool.files.end() - taken, pool.files.end(), std::back_inserter(stash));
+        pool.files.resize(pool.files.size() - taken);
+    }
+    if (stash.empty())
+        return std::vector<std::uint8_t>(kNativeConstantFileBytes);
+    auto file = std::move(stash.back());
+    stash.pop_back();
+    return file;
+}
+
+NativeDrawReplayAdmission::~NativeDrawReplayAdmission()
+{
+    returnConstantFile(recipe_.vertexConstants);
+    returnConstantFile(recipe_.pixelConstants);
+}
+
 NativeDrawReplayAdmission::NativeDrawReplayAdmission(NativeDrawReplayRecipe&& recipe)
 : recipe_(std::move(recipe))
 , pipelineStateKey_(preparePipelineStateKey(recipe_))
 , textureBindings_(prepareTextureBindings(recipe_))
+, forecast_(ForecastAdmittedNativeDrawReplayRecipe(recipe_))
 {
     sharedExtents_[0] = recipe_.sharedVertexShaderDxil ? recipe_.sharedVertexShaderDxil->size() : 0;
     sharedExtents_[1] = recipe_.sharedPixelShaderDxil ? recipe_.sharedPixelShaderDxil->size() : 0;
     sharedExtents_[2] = recipe_.sharedVertexData ? recipe_.sharedVertexData->size() : 0;
     for (std::size_t slot = 0; slot < recipe_.textures.size(); ++slot)
         sharedExtents_[3 + slot] = recipe_.textures[slot].sharedBytes ? recipe_.textures[slot].sharedBytes->size() : 0;
+}
+
+namespace
+{
+
+NativeDrawReplayPipelineStateKey editedPipelineStateKey(NativeDrawReplayRecipe& recipe, NativeDrawReplayEdit edit, std::string& error, bool& valid)
+{
+    edit(recipe);
+    valid = ValidateNativeDrawReplayRecipe(recipe, error);
+    return valid ? preparePipelineStateKey(recipe) : NativeDrawReplayPipelineStateKey{};
+}
+
+} // namespace
+
+NativeDrawReplayAdmission::NativeDrawReplayAdmission(const NativeDrawReplayRecipe& source, NativeDrawReplayEdit edit, std::string& error, bool& valid)
+: recipe_(source)
+, pipelineStateKey_(editedPipelineStateKey(recipe_, edit, error, valid))
+, textureBindings_(valid ? prepareTextureBindings(recipe_) : std::vector<NativeDrawReplayTextureBinding>{})
+, forecast_(valid ? ForecastAdmittedNativeDrawReplayRecipe(recipe_) : NativeDrawReplayForecast{})
+{
+    if (!valid)
+        return;
+    sharedExtents_[0] = recipe_.sharedVertexShaderDxil ? recipe_.sharedVertexShaderDxil->size() : 0;
+    sharedExtents_[1] = recipe_.sharedPixelShaderDxil ? recipe_.sharedPixelShaderDxil->size() : 0;
+    sharedExtents_[2] = recipe_.sharedVertexData ? recipe_.sharedVertexData->size() : 0;
+    for (std::size_t slot = 0; slot < recipe_.textures.size(); ++slot)
+        sharedExtents_[3 + slot] = recipe_.textures[slot].sharedBytes ? recipe_.textures[slot].sharedBytes->size() : 0;
+}
+
+namespace
+{
+
+// Every member of a recipe but its textures, by reference. The binding lists them all, so a member added to the recipe
+// stops this compiling until the lean copy takes it.
+template <typename Recipe>
+auto recipeBody(Recipe& recipe)
+{
+    [[maybe_unused]] auto& [schemaVersion, sourcePath, outputPath, vertexShaderDxil, pixelShaderDxil, vertexData, sharedVertexData, indices, sharedIndices, vertexConstants, pixelConstants, sharedConstants, initialSample0, initialSample1, clearColor, viewport, scissor, blend, textures, sampler, samplers, depth, rasterizer, targetFormat, extraTargetCount, extraTargets, width, height, sampleCount, sampleMask, vertexStrideBytes, vertexAttributeCount, indexCount, textureMask, vertexShaderHash, pixelShaderHash, stencil, depthOnly, sharedVertexShaderDxil, sharedPixelShaderDxil, shaderVersion, maskUnboundTargets, userClipPlane] = recipe;
+    return std::tie(schemaVersion, sourcePath, outputPath, vertexShaderDxil, pixelShaderDxil, vertexData, sharedVertexData, indices, sharedIndices, vertexConstants, pixelConstants, sharedConstants, initialSample0, initialSample1, clearColor, viewport, scissor, blend, sampler, samplers, depth, rasterizer, targetFormat, extraTargetCount, extraTargets, width, height, sampleCount, sampleMask, vertexStrideBytes, vertexAttributeCount, indexCount, textureMask, vertexShaderHash, pixelShaderHash, stencil, depthOnly, sharedVertexShaderDxil, sharedPixelShaderDxil, shaderVersion, maskUnboundTargets, userClipPlane);
+}
+
+std::array<std::size_t, 4> payloadSizesOf(const NativeDrawReplayRecipe& recipe)
+{
+    return { recipe.vertexBytes().size(), recipe.vertexShaderBytes().size(), recipe.pixelShaderBytes().size(), recipe.indexSpan().size() };
+}
+
+bool sharedExtentsMatch(const NativeDrawReplayRecipe& recipe, const NativeDrawReplayPrepared& prepared)
+{
+    const auto& extents = prepared.extents;
+    if (extents[0] != (recipe.sharedVertexShaderDxil ? recipe.sharedVertexShaderDxil->size() : 0) || extents[1] != (recipe.sharedPixelShaderDxil ? recipe.sharedPixelShaderDxil->size() : 0) ||
+        extents[2] != (recipe.sharedVertexData ? recipe.sharedVertexData->size() : 0))
+        return false;
+    for (std::size_t slot = 0; slot < prepared.bindings.size(); ++slot)
+        if (extents[3 + slot] != (recipe.textures[slot].sharedBytes ? recipe.textures[slot].sharedBytes->size() : 0))
+            return false;
+    return true;
+}
+
+NativeDrawReplayPipelineStateKey leanEditedKey(NativeDrawReplayRecipe& recipe, const NativeDrawReplayPrepared& prepared, NativeDrawReplayEdit edit, bool& valid)
+{
+    const auto& source = *prepared.source;
+    recipeBody(recipe) = recipeBody(source);
+    for (std::size_t slot = 0; slot < prepared.bindings.size(); ++slot)
+        recipe.textures[slot] = source.textures[slot];
+    edit(recipe);
+    valid = recipe.vertexConstants.size() == prepared.vertexConstantBytes && recipe.pixelConstants.size() == prepared.pixelConstantBytes &&
+            payloadSizesOf(recipe) == prepared.payloadSizes && sharedExtentsMatch(recipe, prepared);
+    return prepared.key;
+}
+
+std::vector<NativeDrawReplayTextureBinding> leanBindings(const NativeDrawReplayPrepared& prepared, const NativeDrawReplayRecipe& recipe, bool& valid)
+{
+    auto bindings = prepared.bindings;
+    for (std::size_t slot = 0; slot < bindings.size(); ++slot)
+    {
+        const auto id = recipe.textures[slot].frameTextureId;
+        if ((id != 0) != (bindings[slot].source == NativeDrawReplayTextureSource::FrameTexture))
+        {
+            valid = false;
+            return {};
+        }
+        bindings[slot].frameTextureId = id;
+    }
+    return bindings;
+}
+
+bool sameSamplerBits(const NativeDrawReplaySampler& a, const NativeDrawReplaySampler& b)
+{
+    const auto bits = [](float value)
+    {
+        return std::bit_cast<std::uint32_t>(value);
+    };
+    return a.minLinear == b.minLinear && a.magLinear == b.magLinear && a.mipLinear == b.mipLinear && a.anisotropy == b.anisotropy && a.address == b.address &&
+           std::ranges::equal(a.border, b.border, [&](float x, float y)
+                              {
+                                  return bits(x) == bits(y);
+                              }) &&
+           bits(a.minLod) == bits(b.minLod) && bits(a.maxLod) == bits(b.maxLod) && bits(a.mipBias) == bits(b.mipBias);
+}
+
+} // namespace
+
+NativeDrawReplayAdmission::NativeDrawReplayAdmission(const NativeDrawReplayPrepared& prepared, NativeDrawReplayEdit edit, bool& valid)
+: pipelineStateKey_(leanEditedKey(recipe_, prepared, edit, valid))
+, textureBindings_(valid ? leanBindings(prepared, recipe_, valid) : std::vector<NativeDrawReplayTextureBinding>{})
+, forecast_(prepared.forecast)
+, sharedExtents_(prepared.extents)
+{
+}
+
+std::unique_ptr<const NativeDrawReplayPrepared> PrepareNativeDrawReplayAdmission(std::shared_ptr<const NativeDrawReplayRecipe> source, const NativeDrawReplayAdmission& admission, std::size_t editedSlotEnd)
+{
+    auto prepared = std::make_unique<NativeDrawReplayPrepared>();
+    if (!source)
+        return prepared;
+    const auto bound = admission.textureBindings_.size();
+    // The lean copy leaves every slot past the bound ones default, so the source's must be.
+    const NativeDrawReplayTexture none{};
+    const auto                    unbound = [&](const NativeDrawReplayTexture& texture)
+    {
+        return texture.bytes.empty() && texture.width == none.width && texture.height == none.height && texture.format == none.format && texture.swizzle == none.swizzle && texture.mipLevels == none.mipLevels &&
+               texture.dimension == none.dimension && !texture.sharedBytes && !texture.frameTextureId && !texture.textureVersion;
+    };
+    prepared->usable              = bound <= source->textures.size() && editedSlotEnd <= bound && bound == static_cast<std::size_t>(std::popcount(source->textureMask)) && !admission.chargeEachOccurrence_ &&
+                                    std::all_of(source->textures.begin() + static_cast<std::ptrdiff_t>(bound), source->textures.end(), unbound);
+    prepared->source              = std::move(source);
+    prepared->key                 = admission.pipelineStateKey_;
+    prepared->forecast            = admission.forecast_;
+    prepared->bindings            = admission.textureBindings_;
+    prepared->extents             = admission.sharedExtents_;
+    prepared->vertexConstantBytes = admission.recipe_.vertexConstants.size();
+    prepared->pixelConstantBytes  = admission.recipe_.pixelConstants.size();
+    prepared->payloadSizes        = payloadSizesOf(admission.recipe_);
+    return prepared;
+}
+
+bool AdmitLeanNativeDrawReplayRecipe(const NativeDrawReplayPrepared&                   prepared,
+                                     NativeDrawReplayEdit                              edit,
+                                     std::shared_ptr<const NativeDrawReplayAdmission>& admission)
+{
+    admission.reset();
+    if (!prepared.usable || !prepared.source)
+        return false;
+    bool       valid = false;
+    const auto built = std::allocate_shared<NativeDrawReplayAdmission>(NativeDrawReplayAdmission::LeanAllocator<NativeDrawReplayAdmission>{}, prepared, edit, valid);
+    if (!valid)
+        return false;
+    admission = built;
+    return true;
+}
+
+const char* NativeDrawReplayAdmissionDifference(const NativeDrawReplayAdmission& a, const NativeDrawReplayAdmission& b)
+{
+    if (!(a.pipelineStateKey_ == b.pipelineStateKey_))
+        return "pipelineStateKey";
+    const auto& f = a.forecast_;
+    const auto& g = b.forecast_;
+    if (std::tie(f.occurrences, f.owners, f.cpuKeys, f.subresources, f.textures, f.legacyKeyCapacity) != std::tie(g.occurrences, g.owners, g.cpuKeys, g.subresources, g.textures, g.legacyKeyCapacity))
+        return "forecast";
+    if (a.textureBindings_.size() != b.textureBindings_.size() || a.textureBindings_.capacity() != b.textureBindings_.capacity())
+        return "textureBindings";
+    for (std::size_t slot = 0; slot < a.textureBindings_.size(); ++slot)
+    {
+        const auto& x = a.textureBindings_[slot];
+        const auto& y = b.textureBindings_[slot];
+        if (x.source != y.source || !(x.layout == y.layout) || x.textureVersion != y.textureVersion || x.frameTextureId != y.frameTextureId || x.swizzle != y.swizzle || !sameSamplerBits(x.sampler, y.sampler))
+            return "textureBindings";
+    }
+    if (a.sharedExtents_ != b.sharedExtents_)
+        return "sharedExtents";
+    if (a.chargeEachOccurrence_ != b.chargeEachOccurrence_)
+        return "chargeEachOccurrence";
+    std::string errorA, errorB;
+    if (a.ValidateSharedPayloads(errorA) != b.ValidateSharedPayloads(errorB))
+        return "sharedPayloads";
+    return nullptr;
 }
 
 bool NativeDrawReplayAdmission::ValidateSharedPayloads(std::string& error) const
@@ -724,14 +1179,58 @@ bool AdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe                         
 
 bool TryAdmitNativeDrawReplayRecipe(NativeDrawReplayRecipe&                           recipe,
                                     std::shared_ptr<const NativeDrawReplayAdmission>& admission,
-                                    std::string&                                      error)
+                                    std::string&                                      error,
+                                    bool                                              chargeEachOccurrence)
 {
     admission.reset();
     error.clear();
     if (!ValidateNativeDrawReplayRecipe(recipe, error))
         return false;
-    admission = std::shared_ptr<const NativeDrawReplayAdmission>(new NativeDrawReplayAdmission(std::move(recipe)));
+    auto made                   = std::unique_ptr<NativeDrawReplayAdmission>(new NativeDrawReplayAdmission(std::move(recipe)));
+    made->chargeEachOccurrence_ = chargeEachOccurrence;
+    admission                   = std::shared_ptr<const NativeDrawReplayAdmission>(std::move(made));
     return true;
+}
+
+bool AdmitEditedNativeDrawReplayRecipe(const NativeDrawReplayRecipe&                     source,
+                                       NativeDrawReplayEdit                              edit,
+                                       std::shared_ptr<const NativeDrawReplayAdmission>& admission,
+                                       std::shared_ptr<const NativeDrawReplayRecipe>&    refused,
+                                       std::string&                                      error)
+{
+    admission.reset();
+    refused.reset();
+    error.clear();
+    bool       valid = false;
+    const auto built = std::shared_ptr<NativeDrawReplayAdmission>(new NativeDrawReplayAdmission(source, edit, error, valid));
+    if (valid)
+    {
+        admission = built;
+        return true;
+    }
+    refused = std::make_shared<const NativeDrawReplayRecipe>(std::move(built->recipe_));
+    return false;
+}
+
+NativeDrawReplaySlotBlends NativeDrawReplayPsoBlends(const NativeDrawReplayRecipe& recipe)
+{
+    return NativeDrawReplayPsoBlends(recipe.blend, recipe.extraTargetCount, recipe.extraTargets, recipe.maskUnboundTargets);
+}
+
+NativeDrawReplaySlotBlends NativeDrawReplayPsoBlends(const NativeDrawReplayBlendState&                 blend,
+                                                     std::uint8_t                                      extraTargetCount,
+                                                     const std::array<NativeDrawReplayExtraTarget, 3>& extraTargets,
+                                                     bool                                              maskUnboundTargets)
+{
+    NativeDrawReplaySlotBlends result;
+    result.independent = extraTargetCount || maskUnboundTargets;
+    NativeDrawReplayBlendState unused;
+    unused.writeMask = 0;
+    for (std::size_t index = 0; index < result.slots.size(); ++index)
+        result.slots[index] = !result.independent || index == 0 ? blend
+                              : index <= extraTargetCount       ? extraTargets[index - 1].blend
+                                                                : unused;
+    return result;
 }
 
 bool ValidateNativeDrawReplayRecipe(const NativeDrawReplayRecipe& recipe,
@@ -958,7 +1457,6 @@ bool ValidateNativeDrawReplayRecipe(const NativeDrawReplayRecipe& recipe,
         error = "DXIL input is empty or exceeds the shader byte bound";
         return false;
     }
-    // Without a pixel stage nothing but depth and stencil may be written.
     if (recipe.depthOnly &&
         (recipe.schemaVersion != 2 || recipe.textureMask || recipe.blend.writeMask || recipe.blend.alphaToCoverage || recipe.extraTargetCount ||
          (!recipe.depth.enabled && !recipe.stencil.enabled)))

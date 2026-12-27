@@ -1,5 +1,8 @@
 #include "lowerer_consume.h"
 
+#include "original_census.h"
+#include "ring_stubs.h"
+
 #include <rex/cvar.h>
 #include <rex/ppc/context.h>
 
@@ -9,7 +12,7 @@
 #include <new>
 
 REXCVAR_DEFINE_BOOL(native_consume_lowerer,
-                    false,
+                    true,
                     "ReRevved",
                     "Bring-up only for renderer=native with native_ring_stubs: skip the held direct draw lowerer's (0x826A3048) Original on untiled roots "
                     "whose exit the host derives exactly (allocator state, staging words, out words), when it cannot flush, wait, fail an allocation or run "
@@ -17,7 +20,7 @@ REXCVAR_DEFINE_BOOL(native_consume_lowerer,
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(native_consume_lowerer_tiled,
-                    false,
+                    true,
                     "ReRevved",
                     "Bring-up only, with native_consume_lowerer: also skip the lowerer's Original on roots whose tiling byte is exactly 0x21 when the "
                     "bracket tripwires hold and the tile list has room for the record")
@@ -53,7 +56,6 @@ void noteConsumed(bool) noexcept
 }
 #endif
 
-// The reasons of the shared state gates, for a verdict whose dirty cvar is off.
 LowererFallback FromGate(IndexedBufferFallback gate) noexcept
 {
     switch (gate)
@@ -75,7 +77,6 @@ LowererFallback FromGate(IndexedBufferFallback gate) noexcept
         case IndexedBufferFallback::Diagnostics:
             return LowererFallback::Diagnostics;
         default:
-            // StateDirty, and the guards that only a dirty cvar reaches.
             return LowererFallback::StateDirty;
     }
 }
@@ -109,7 +110,7 @@ LowererFallback FromRefusal(LowererExitRefusal refusal) noexcept
 
 bool LowererConsumeRequested() noexcept
 {
-    return REXCVAR_GET(native_consume_lowerer);
+    return RingStubsPublished() && REXCVAR_GET(native_consume_lowerer);
 }
 
 bool LowererTiledConsumeRequested() noexcept
@@ -131,33 +132,30 @@ std::optional<LowererFallback> LowererConsumeVerdict(const NativeDrawScope& scop
 {
     try
     {
-        // The IndexedUp wrapper's static child call is nested even when it is the
-        // first observed draw of its thread, and is covered by the wrapper's consume.
+        // The IndexedUp wrapper's static child call is nested even when it is the first observed draw of its thread.
         if (scope.Observed() && scope.Root() && caller == kIndexedUpLowererReturn)
             return LowererFallback::Nested;
         NativeDrawRootView root;
         ConsumeShape       shape;
         const EntryStride  stride{ false, entry.stride };
-        // The pool and out-word objects are tested with the reach, among the stack tests of the gates.
         const StackObjects objects{ [](const StackReach& reach, const NativeDrawRootView& view, const void* context) noexcept
                                     {
                                         return LowererStackObjectsOverlap(
                                             [&view](std::uint32_t address, std::uint32_t& value)
                                             {
-                                                return view.read(view.base, address, value);
+                                                return view.Read(address, value);
                                             },
                                             reach,
                                             *static_cast<const LowererEntry*>(context));
                                     },
                                     &entry };
-        if (const auto gate = ConsumeStateVerdict(scope, entry.g, LowererTiledConsumeRequested(), false, false, &stride, { entry.pcr, entry.stack }, kLowererStackFootprint, objects, root, shape))
+        if (const auto gate = ConsumeStateVerdict(scope, entry.g, LowererTiledConsumeRequested(), false, false, false, {}, &stride, { entry.pcr, entry.stack }, kLowererStackFootprint, objects, root, shape))
             return FromGate(*gate);
-        // The stores go through the dispatcher's writer, which a fixture may not provide.
         if (!root.write || !root.writable)
             return LowererFallback::Unreadable;
         const GuestWordReader read = [&root](std::uint32_t address, std::uint32_t& value)
         {
-            return root.read(root.base, address, value);
+            return root.Read(address, value);
         };
         LowererWatch watch;
         if (!ReadLowererWatch(read, entry, watch))
@@ -192,21 +190,25 @@ std::optional<LowererFallback> LowererConsumeVerdict(const NativeDrawScope& scop
 bool ConsumeLowerer(const NativeDrawScope& scope, PPCContext& ctx, bool diagnostics) noexcept
 {
     if (!LowererConsumeRequested()) [[likely]]
+    {
+        CountCensusOriginal(CensusEntry::Lowerer, CensusCause::Off);
         return false;
+    }
     LowererPlan plan;
     // The probe reads the body's exit state, which a skipped Original never produces.
     const auto verdict = LowererConsumeVerdict(scope, LowererEntryOf(ctx), static_cast<std::uint32_t>(ctx.lr), diagnostics || LowererExitCheckRequested(), &plan);
     if (verdict)
     {
         noteFallback(*verdict);
+        CountCensusOriginal(CensusEntry::Lowerer, CensusCause::Refused);
         return false;
     }
-    // The verdict held the thread's open root and checked every store.
     const auto root = CurrentNativeDrawRoot();
     for (const auto& write : plan.writes)
         root.write(root.base, write.address, write.value);
     ctx.r3.u64 = 0;
     noteConsumed(plan.tiled);
+    CountCensusConsumed(CensusEntry::Lowerer);
     return true;
 }
 
@@ -246,16 +248,17 @@ LowererExitProbe::LowererExitProbe(const PPCContext& ctx) noexcept
         return;
     try
     {
-        // A held direct root only: the thread's open root is this call, called from outside the IndexedUp wrapper.
         const auto root = CurrentNativeDrawRoot();
         if (!root.read || static_cast<std::uint32_t>(ctx.lr) == kIndexedUpLowererReturn)
             return;
-        auto armed                 = std::make_unique<State>();
-        armed->entry               = LowererEntryOf(ctx);
-        armed->root                = root;
+        auto armed   = std::make_unique<State>();
+        armed->entry = LowererEntryOf(ctx);
+        armed->root  = root;
+        // The exit reads run after the lowerer's guest code, which a view taken now must not outlive.
+        armed->root.device         = {};
         const GuestWordReader read = [&root](std::uint32_t address, std::uint32_t& value)
         {
-            return root.read(root.base, address, value);
+            return root.Read(address, value);
         };
         // As in the consume verdict, before any other guest word is read.
         StackReach reach;
@@ -300,7 +303,7 @@ LowererExitProbe::~LowererExitProbe()
         const auto&           root = state->root;
         const GuestWordReader read = [&root](std::uint32_t address, std::uint32_t& value)
         {
-            return root.read(root.base, address, value);
+            return root.Read(address, value);
         };
         LowererWatch after;
         if (!ReadLowererWatch(read, state->entry, after))

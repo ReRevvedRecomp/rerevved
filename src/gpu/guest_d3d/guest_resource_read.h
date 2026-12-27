@@ -3,16 +3,16 @@
 #include "gpu/guest_d3d/guest_bytes.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 
 namespace rerevved::gpu::guest_d3d
 {
 
-// Guest D3D resource kinds the mirror registry tracks. Draws read texture,
-// vertex buffer and index buffer bytes; a surface is counted only when a lock
-// names it, before the lock core resolves it to its texture.
+// Guest D3D resource kinds the mirror registry tracks; a surface is counted only when a lock names it, before the lock core resolves it.
 enum class GuestResourceKind : std::uint8_t
 {
     Texture,
@@ -22,9 +22,21 @@ enum class GuestResourceKind : std::uint8_t
 };
 inline constexpr std::size_t kGuestResourceKindCount = 4;
 
-// Resource words: index object G+0x3094 uses words+0x18/words+0x1C; textures
-// have six fetch words, streams two.
+// Index object G+0x3094 uses words+0x18/words+0x1C; textures have six fetch words, streams two.
 struct GuestResourceBindHint;
+
+// Read in the same step as the bytes a bind returned: those bytes remain what a bind of the same
+// read returns while the counter holds `value`.
+struct GuestResourceStamp
+{
+    std::shared_ptr<const std::atomic<std::uint64_t>> counter;
+    std::uint64_t                                     value = 0;
+
+    bool Current() const noexcept
+    {
+        return counter && counter->load(std::memory_order_acquire) == value;
+    }
+};
 
 struct GuestResourceRead
 {
@@ -32,14 +44,11 @@ struct GuestResourceRead
     std::uint32_t                address = 0, size = 0;
     std::uint32_t                header = 0;
     std::array<std::uint32_t, 6> words{};
-    // Where the reader keeps the registry's lookup for this bind site between
-    // draws, on one thread; null looks the read up afresh.
-    GuestResourceBindHint* hint = nullptr;
+    GuestResourceBindHint*       hint  = nullptr;
+    GuestResourceStamp*          stamp = nullptr;
 };
 
-// Reuse a mirror lookup only for an identical read in the same registry
-// generation while its object is still live; otherwise look it up again and
-// replace the hint.
+// Reuse a mirror lookup only for an identical read in the same registry generation while its object is live.
 struct GuestResourceBindHint
 {
     std::uint64_t                registry = 0, generation = 0, serial = 0;
@@ -50,13 +59,9 @@ struct GuestResourceBindHint
     std::array<std::uint32_t, 6> words{};
 };
 
-// Returns the bytes a mirror holds for the read, or nothing to send the read
-// to guest memory.
 using MirroredResourceQuery = std::function<std::optional<GuestBytes>(const GuestResourceRead&)>;
 
-// Which draw input a guest read serves, for native_frame_timing's split of
-// resolved reads. A reader names it for the read's duration on its thread;
-// a read nothing names is Other. Mirror* are a mirror's refreshing reads.
+// For native_frame_timing's split of resolved reads. A read nothing names is Other; Mirror* are a mirror's refreshing reads.
 enum class GuestReadSite : std::uint8_t
 {
     Other,
@@ -77,7 +82,6 @@ inline GuestReadSite& CurrentGuestReadSite() noexcept
     return site;
 }
 
-// Names the reads on this thread until it is destroyed.
 class GuestReadSiteScope
 {
 public:
@@ -99,7 +103,6 @@ private:
     GuestReadSite saved;
 };
 
-// The site of a resource read: the bound kind's, or its mirror's refresh.
 constexpr GuestReadSite GuestResourceReadSite(GuestResourceKind kind, bool mirror) noexcept
 {
     switch (kind)

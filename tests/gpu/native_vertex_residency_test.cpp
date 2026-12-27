@@ -1,3 +1,4 @@
+#include "gpu/d3d12/native_index_residency.h"
 #include "gpu/d3d12/native_vertex_residency.h"
 #include "manual_cases.hpp"
 
@@ -9,6 +10,7 @@
 #include <vector>
 
 using namespace rerevved::gpu::vertex_residency;
+using rerevved::gpu::NativeDrawReplayIndices;
 
 namespace
 {
@@ -31,7 +33,6 @@ Limits smallLimits()
     limits.chunkCount    = 4;
     limits.maxEntries    = 64;
     limits.buckets       = 16;
-    limits.snapshotBytes = 8 * KiB;
     limits.hotChunkBytes = KiB;
     return limits;
 }
@@ -88,7 +89,7 @@ void testDefaults()
 {
     const Limits limits;
     UNSCOPED_INFO("the documented chunk, record, bucket and snapshot bounds");
-    CHECK((limits.chunkBytes == 16 * MiB && limits.chunkCount == 4 && limits.maxEntries == 4096 && limits.buckets == 8192 && limits.snapshotBytes == 64 * MiB && limits.batches == 2 && limits.hotChunkBytes == 4 * MiB));
+    CHECK((limits.chunkBytes == 16 * MiB && limits.chunkCount == 4 && limits.maxEntries == 4096 && limits.buckets == 8192 && limits.batches == 2 && limits.hotChunkBytes == 4 * MiB));
     VertexResidency off(Mode::Off);
     UNSCOPED_INFO("an Off table holds and charges nothing");
     CHECK((off.FootprintBytes() == 0 && off.MetadataBytes() == 0 && off.SnapshotCeilingBytes() == 0));
@@ -680,6 +681,24 @@ void testBatchLifecycle()
     UNSCOPED_INFO("after the producer list is submitted the copy is ready");
     CHECK(g.plan(owner, 0, 512, 1).kind == Decision::Kind::Hit);
 
+    // With four lists, each orders its copies against the others by submission,
+    // and a chunk stays pinned until every list that used it is submitted.
+    auto four    = smallLimits();
+    four.batches = 4;
+    Fixture w(Mode::Owner, four);
+    for (std::uint32_t list = 1; list < 4; ++list)
+        w.res.BeginBatch(list);
+    w.admit(owner, 0, 512, 2);
+    const auto early = w.plan(owner, 0, 512, 3);
+    UNSCOPED_INFO("a list past the second cannot use an unsubmitted copy");
+    CHECK((early.kind == Decision::Kind::Fallback && early.reason == Reason::Scheduling));
+    w.res.SubmitBatch(2, 3);
+    UNSCOPED_INFO("after its producer list is submitted the copy is ready for list 3");
+    CHECK(w.plan(owner, 0, 512, 3).kind == Decision::Kind::Hit);
+    w.res.SubmitBatch(3, 6);
+    UNSCOPED_INFO("the chunk is released with the last list that pinned it");
+    CHECK((w.res.Chunk(0).pins == 0 && w.res.Chunk(0).lastUseFence == 6));
+
     // Its own open list orders its own copy.
     Fixture h;
     h.admit(owner);
@@ -809,20 +828,27 @@ void testRecordsAndSnapshots()
     CHECK(full.kind == Decision::Kind::Miss);
     f.res.Abandon(full);
 
-    auto exactLimits          = smallLimits();
-    exactLimits.snapshotBytes = 1024;
+    auto       exactLimits = smallLimits();
     Fixture    g(Mode::Exact, exactLimits);
-    const auto big      = makeOwner(2000);
+    const auto big      = makeOwner(5000);
     auto       decision = g.plan(big);
-    UNSCOPED_INFO("a snapshot beyond the ceiling falls back as cap");
+    UNSCOPED_INFO("a request longer than a chunk falls back as cap");
     CHECK((decision.kind == Decision::Kind::Fallback && decision.reason == Reason::Cap));
     const auto small = makeOwner(600), more = makeOwner(600, 5);
     g.admit(small);
     UNSCOPED_INFO("a snapshot is held");
     CHECK(g.res.SnapshotBytes() == 600);
     decision = g.plan(more);
-    UNSCOPED_INFO("no room for a second snapshot");
-    CHECK((decision.kind == Decision::Kind::Fallback && decision.reason == Reason::Cap));
+    UNSCOPED_INFO("a second snapshot is taken");
+    CHECK(decision.kind == Decision::Kind::Miss);
+    g.res.Abandon(decision);
+    // Bytes counted past the former 64 MiB bound limit nothing.
+    g.res.SeamSnapshotBytes(128 * MiB);
+    decision = g.plan(more);
+    UNSCOPED_INFO("a snapshot beside 128 MiB of counted snapshot bytes is taken");
+    CHECK((decision.kind == Decision::Kind::Miss && g.res.SnapshotBytes() >= 128 * MiB + 600));
+    g.res.Abandon(decision);
+    g.res.SeamSnapshotBytes(std::uint64_t(0) - 128 * MiB);
 
     static bool fail;
     fail                        = true;
@@ -896,6 +922,233 @@ void testMetadataIsFixed()
     CHECK((f.res.Chunk(0).liveBytes == 1024 && f.res.chunkCount() == 4));
 }
 
+IndexOwner makeIndices(std::size_t count, std::uint32_t seed = 1)
+{
+    std::vector<std::uint32_t> values(count);
+    for (std::size_t index = 0; index < count; ++index)
+        values[index] = seed + static_cast<std::uint32_t>(index);
+    return std::make_shared<const NativeDrawReplayIndices>(std::move(values));
+}
+
+// The vertex fixture's table over index owners, in owner mode.
+struct IndexFixture
+{
+    IndexResidency res;
+    std::uint64_t  completed = 0;
+
+    explicit IndexFixture(const Limits& limits = smallLimits())
+    : res(Mode::Owner, limits)
+    {
+        res.BeginBatch(0);
+    }
+
+    IndexRequest request(const IndexOwner& owner, std::uint64_t offset = 0, std::uint64_t length = ~std::uint64_t(0), std::uint32_t batch = 0) const
+    {
+        IndexRequest request;
+        request.owner      = &owner;
+        request.offset     = offset;
+        request.length     = length == ~std::uint64_t(0) ? owner->Values().size_bytes() - offset : length;
+        request.generation = res.Generation();
+        request.variant    = kIndexVariantR32Little;
+        request.batch      = batch;
+        request.frameDraw = request.frameBatch = true;
+        return request;
+    }
+
+    Decision plan(const IndexRequest& request)
+    {
+        return res.Plan(request, [this]
+                        {
+                            return completed;
+                        });
+    }
+
+    Decision plan(const IndexOwner& owner, std::uint64_t offset = 0, std::uint64_t length = ~std::uint64_t(0), std::uint32_t batch = 0)
+    {
+        return plan(request(owner, offset, length, batch));
+    }
+
+    Decision admit(const IndexOwner& owner, std::uint64_t offset = 0, std::uint64_t length = ~std::uint64_t(0), std::uint32_t batch = 0)
+    {
+        const auto decision = plan(owner, offset, length, batch);
+        UNSCOPED_INFO("a new index span misses");
+        CHECK(decision.kind == Decision::Kind::Miss);
+        UNSCOPED_INFO("a reserved index span commits");
+        CHECK(res.Commit(decision, batch));
+        return decision;
+    }
+
+    // Plans a span that must miss, then gives its reservation back.
+    void expectMiss(const IndexRequest& request, const char* what)
+    {
+        const auto decision = plan(request);
+        UNSCOPED_INFO(what);
+        CHECK(decision.kind == Decision::Kind::Miss);
+        res.Abandon(decision);
+    }
+};
+
+void testIndexDefaults()
+{
+    const auto limits = IndexLimits(2);
+    UNSCOPED_INFO("the proposed index chunk, hot-chunk and batch bounds");
+    CHECK((limits.chunkBytes == 4 * MiB && limits.chunkCount == 4 && limits.hotChunkBytes == MiB && limits.batches == 2));
+    IndexResidency table(Mode::Owner, limits);
+    UNSCOPED_INFO("the footprint is the fixed chunk bytes and metadata is charged");
+    CHECK((table.FootprintBytes() == 16 * MiB && table.MetadataBytes() > 0 && table.SnapshotCeilingBytes() == 0));
+    const auto   owner = makeIndices(300);
+    IndexRequest request;
+    request.owner      = &owner;
+    request.length     = 1200;
+    request.generation = table.Generation();
+    request.variant    = kIndexVariantR32Little;
+    request.frameDraw = request.frameBatch = true;
+    table.BeginBatch(0);
+    const auto decision = table.Plan(request, []
+                                     {
+                                         return std::uint64_t(0);
+                                     });
+    UNSCOPED_INFO("a span is the payload's bytes, not its word count");
+    CHECK((decision.kind == Decision::Kind::Miss && decision.length == 1200));
+    table.Abandon(decision);
+}
+
+void testIndexKey()
+{
+    IndexFixture f;
+    const auto   owner = makeIndices(250);
+    const auto   first = f.admit(owner);
+    const auto   again = f.plan(owner);
+    UNSCOPED_INFO("the same payload, range and representation hit the resident span");
+    CHECK((again.kind == Decision::Kind::Hit && again.where.chunk == first.where.chunk && again.where.offset == first.where.offset && again.length == 1000));
+
+    const auto equalWords = makeIndices(250);
+    UNSCOPED_INFO("the payloads hold equal words");
+    CHECK(equalWords->Values()[7] == owner->Values()[7]);
+    f.expectMiss(f.request(equalWords), "equal words under another payload miss");
+
+    f.expectMiss(f.request(owner, 4, 40), "another range of the payload misses");
+    f.expectMiss(f.request(owner, 0, 996), "a shorter span from the same offset misses");
+    auto otherFormat = f.request(owner);
+    otherFormat.variant += 1;
+    f.expectMiss(otherFormat, "another stored representation misses");
+    UNSCOPED_INFO("the first key still hits after the others were refused");
+    CHECK(f.plan(owner).kind == Decision::Kind::Hit);
+
+    auto other = f.request(owner);
+    other.generation += 1;
+    const auto stale = f.plan(other);
+    UNSCOPED_INFO("another device generation falls back as generation");
+    CHECK((stale.kind == Decision::Kind::Fallback && stale.reason == Reason::Generation));
+    const IndexOwner none;
+    const auto       unowned = f.plan(f.request(none, 0, 8));
+    UNSCOPED_INFO("a recipe without a shared payload falls back as owner");
+    CHECK((unowned.kind == Decision::Kind::Fallback && unowned.reason == Reason::Owner));
+    const auto empty = makeIndices(0);
+    UNSCOPED_INFO("an empty payload falls back as bounds");
+    CHECK(f.plan(f.request(empty)).reason == Reason::Bounds);
+    auto outside      = f.request(owner);
+    outside.frameDraw = false;
+    UNSCOPED_INFO("a draw outside a frame falls back as outside_frame");
+    CHECK(f.plan(outside).reason == Reason::OutsideFrame);
+}
+
+void testIndexRetirement()
+{
+    IndexFixture f;
+    const auto   owner = makeIndices(500);
+    f.admit(owner);
+    f.res.BeginBatch(1);
+    UNSCOPED_INFO("a copy another list recorded is not ordered before this list until it is submitted");
+    const auto early = f.plan(owner, 0, 2000, 1);
+    CHECK((early.kind == Decision::Kind::Fallback && early.reason == Reason::Scheduling));
+    f.res.SubmitBatch(0, 10);
+    UNSCOPED_INFO("after the submit, the next list binds the resident span");
+    CHECK(f.plan(owner, 0, 2000, 1).kind == Decision::Kind::Hit);
+    UNSCOPED_INFO("the hit pins the chunk");
+    CHECK(f.res.Chunk(0).pins == 1);
+    f.res.SubmitBatch(1, 20);
+    UNSCOPED_INFO("the hit's fence is the chunk's last use, not the copy's");
+    CHECK((f.res.Chunk(0).lastUseFence == 20 && f.res.Chunk(0).pins == 0));
+
+    f.res.FailPacket();
+    f.res.Reap(19);
+    UNSCOPED_INFO("a retired chunk survives a fence short of its last use");
+    CHECK((f.res.Chunk(0).state == ChunkInfo::State::Retired && f.res.counters().chunkReuses == 0));
+    f.res.Reap(UINT64_MAX);
+    UNSCOPED_INFO("a removed device is never completion");
+    CHECK(f.res.Chunk(0).state == ChunkInfo::State::Retired);
+    f.res.Reap(20);
+    UNSCOPED_INFO("the last-use fence releases the chunk");
+    CHECK((f.res.Chunk(0).state == ChunkInfo::State::Empty && f.res.counters().chunkReuses == 1));
+
+    // A list reset without a submit discards what it admitted.
+    IndexFixture g;
+    const auto   discarded = makeIndices(64);
+    g.admit(discarded);
+    g.res.BeginBatch(0);
+    UNSCOPED_INFO("an unsubmitted list's spans leave the table");
+    CHECK(g.res.Entries() == 0);
+    g.expectMiss(g.request(discarded), "a discarded span is copied again");
+    // A list whose signal failed keeps its chunks and addresses nothing.
+    IndexFixture h;
+    const auto   quarantined = makeIndices(64);
+    h.admit(quarantined);
+    h.res.QuarantineBatch(0);
+    UNSCOPED_INFO("a quarantined list leaves no live key and its chunk is never reused");
+    CHECK((h.res.Entries() == 0 && h.res.Chunk(0).lastUseFence == kNever));
+    h.res.Reap(1000);
+    CHECK(h.res.Chunk(0).state == ChunkInfo::State::Retired);
+}
+
+void testIndexEvictionAndRollover()
+{
+    IndexFixture            f;
+    std::vector<IndexOwner> owners;
+    // 3 KiB spans: one to a 4 KiB chunk.
+    for (std::uint32_t index = 0; index < 4; ++index)
+    {
+        owners.push_back(makeIndices(768, index * 1000));
+        f.admit(owners.back());
+    }
+    const auto extra   = makeIndices(768, 9000);
+    const auto blocked = f.plan(extra);
+    UNSCOPED_INFO("every chunk holds recent live bytes, so a fifth span uses the ordinary upload");
+    CHECK((blocked.kind == Decision::Kind::Fallback && blocked.reason == Reason::Cap));
+    const auto oversized = makeIndices(1025);
+    UNSCOPED_INFO("a span larger than a chunk is never resident");
+    CHECK(f.plan(oversized).reason == Reason::Cap);
+    f.res.SubmitBatch(0, 5);
+    f.completed = 5;
+    f.res.BeginBatch(0);
+    f.res.AdvanceSwap();
+    f.res.AdvanceSwap();
+    const auto replaced = f.plan(extra);
+    UNSCOPED_INFO("the oldest chunk is evicted whole and, once its fence passed, reused from its start");
+    CHECK((replaced.kind == Decision::Kind::Miss && replaced.where.chunk == 0 && replaced.where.offset == 0 && f.res.counters().evictions == 1 && f.res.Chunk(0).reuseSerial == 1));
+    UNSCOPED_INFO("its key left the table");
+    CHECK(f.res.Entries() == 3);
+    CHECK(f.res.Commit(replaced, 0));
+    UNSCOPED_INFO("the footprint is fixed and live bytes follow the keys");
+    CHECK((f.res.FootprintBytes() == 4 * 4 * KiB && f.res.PayloadBytes() == 4 * 3 * KiB));
+}
+
+void testIndexExpiry()
+{
+    IndexFixture f;
+    auto         owner = makeIndices(128);
+    f.admit(owner);
+    owner.reset();
+    f.res.EndPacket(0);
+    UNSCOPED_INFO("a payload that expired leaves the table, and a new payload never inherits its span");
+    CHECK((f.res.Entries() == 0 && f.res.counters().expiries == 1));
+    const auto next = makeIndices(128);
+    f.expectMiss(f.request(next), "a new payload misses");
+    f.res.SetGeneration(f.res.Generation() + 1);
+    UNSCOPED_INFO("a new device generation drops everything resident");
+    CHECK(f.res.Entries() == 0);
+}
+
 struct Case
 {
     const char* name;
@@ -921,6 +1174,11 @@ const Case cases[] = {
     { "testRecordsAndSnapshots", testRecordsAndSnapshots },
     { "testExactMode", testExactMode },
     { "testMetadataIsFixed", testMetadataIsFixed },
+    { "testIndexDefaults", testIndexDefaults },
+    { "testIndexKey", testIndexKey },
+    { "testIndexRetirement", testIndexRetirement },
+    { "testIndexEvictionAndRollover", testIndexEvictionAndRollover },
+    { "testIndexExpiry", testIndexExpiry },
 };
 
 // Runs every case, or only the one named by `selected`; returns how many ran.

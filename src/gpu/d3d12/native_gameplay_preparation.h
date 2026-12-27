@@ -82,7 +82,6 @@ namespace preparation
 {
 
 inline constexpr std::size_t   Unknown = std::numeric_limits<std::size_t>::max();
-inline constexpr std::size_t   Budget  = 512U * 1024U * 1024U;
 inline constexpr std::uint32_t Basis   = 202503;
 #if defined(_WIN64) && defined(_M_X64) && defined(_MSC_VER) && defined(__clang__) && __clang_major__ == 22 && __clang_minor__ == 1 && __clang_patchlevel__ == 4 && defined(_MSVC_STL_VERSION) && _MSVC_STL_VERSION == 143 && _MSVC_STL_UPDATE == 202503L && _ITERATOR_DEBUG_LEVEL == 0 && defined(NDEBUG) && !defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(undefined_behavior_sanitizer)
@@ -244,22 +243,6 @@ std::size_t HashInsertions(const Set& value, std::size_t count) noexcept
 {
     return HashInsertions<typename Set::value_type>(value.size(), value.bucket_count(), count);
 }
-
-struct Forecast
-{
-    bool        known   = false;
-    std::size_t logical = 0, allocations = 0, cacheSupplements = 0;
-
-    void Allocate(std::size_t bytes) noexcept
-    {
-        allocations = Add(allocations, bytes);
-    }
-
-    void Charge(std::size_t bytes) noexcept
-    {
-        logical = Add(logical, bytes);
-    }
-};
 
 } // namespace preparation
 } // namespace rerevved::gpu

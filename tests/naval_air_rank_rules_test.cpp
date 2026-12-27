@@ -12,10 +12,11 @@ using namespace rerevved::naval_air_rank;
 namespace
 {
 
-Rule rule(const char* provider = "test.rank", const char* id = "rank-gain")
+Rule rule(const char* provider = "test.rank", const char* id = "rank-gain", int32_t classes = 0)
 {
     Rule result{};
     result.structSize = sizeof(result);
+    result.classMask  = classes;
     std::snprintf(result.providerId, sizeof(result.providerId), "%s", provider);
     std::snprintf(result.ruleId, sizeof(result.ruleId), "%s", id);
     return result;
@@ -74,15 +75,38 @@ TEST_CASE("naval_air_rank_rules", "[ctest][naval-air-rank-rules][local-fast]")
         std::memset(request.ruleId, 'a', sizeof(request.ruleId));
         REQUIRE(NormalizeRequest(&request, normalized) == kInvalidArgument);
         request             = rule();
-        request.reserved[5] = 1;
+        request.reserved[4] = 1;
         REQUIRE(NormalizeRequest(&request, normalized) == kInvalidArgument);
+        REQUIRE(NormalizeRequest(&(request = rule("test.rank", "rank-gain", 4)), normalized) == kInvalidArgument);
+        REQUIRE(NormalizeRequest(&(request = rule("test.rank", "rank-gain", -1)), normalized) == kInvalidArgument);
 
         request            = rule();
         request.structSize = sizeof(Rule) + 16;
         std::memset(request.providerId + std::strlen(request.providerId) + 1, 'x', 64 - std::strlen(request.providerId) - 1);
         REQUIRE(NormalizeRequest(&request, normalized) == 0);
-        const auto clean = rule();
+        const auto clean = rule("test.rank", "rank-gain", kClassAll);
         REQUIRE(std::memcmp(&normalized, &clean, sizeof(Rule)) == 0);
+    }
+
+    SECTION("an unset class mask normalizes to both classes")
+    {
+        Rule       normalized{};
+        const auto request = rule();
+        REQUIRE(NormalizeRequest(&request, normalized) == 0);
+        REQUIRE(normalized.classMask == kClassAll);
+        REQUIRE(publish(rule()) == 0);
+        REQUIRE(EnabledClasses() == kClassAll);
+        REQUIRE(publish(rule("test.rank", "rank-gain", kClassAll)) == 0);
+        REQUIRE(RuleCount() == 1);
+    }
+
+    SECTION("published masks union and an unrelated class stays off")
+    {
+        REQUIRE(publish(rule("test.rank", "ships", kClassShip)) == 0);
+        REQUIRE(IsEnabled());
+        REQUIRE(EnabledClasses() == kClassShip);
+        REQUIRE(publish(rule("test.rank", "planes", kClassPlane)) == 0);
+        REQUIRE(EnabledClasses() == kClassAll);
     }
 
     SECTION("publication enables the behavior and an identical replay is idempotent")
@@ -101,8 +125,8 @@ TEST_CASE("naval_air_rank_rules", "[ctest][naval-air-rank-rules][local-fast]")
     SECTION("a replacement removes only its own records and clears the behavior")
     {
         REQUIRE(publish(rule("native.rank", "rank-gain")) == 0);
-        const Rule owned    = rule("lua.rank", "rank-gain");
-        const Rule retained = rule("native.rank", "rank-gain");
+        const Rule owned    = rule("lua.rank", "rank-gain", kClassAll);
+        const Rule retained = rule("native.rank", "rank-gain", kClassAll);
         size_t     offset   = 0;
         REQUIRE(replace(std::span(&owned, 1), {}, true, offset) == 0);
         REQUIRE(RuleCount() == 2);
@@ -174,8 +198,8 @@ TEST_CASE("naval_air_rank_gate_decision", "[ctest][naval-air-rank-rules]")
             INFO("type " << row.type);
             REQUIRE(RankEligibleType(row.type));
             REQUIRE((row.flags & 0x6) != 0);
-            REQUIRE(RankGateFlags(true, row.type, row.flags & 0x6) == 0);
-            REQUIRE(RankGateFlags(true, row.type, row.flags) == 0);
+            REQUIRE(RankGateFlags(kClassAll, row.type, row.flags & 0x6) == 0);
+            REQUIRE(RankGateFlags(kClassAll, row.type, row.flags) == 0);
         }
     }
 
@@ -184,33 +208,72 @@ TEST_CASE("naval_air_rank_gate_decision", "[ctest][naval-air-rank-rules]")
         for (const auto& row : eligible)
         {
             INFO("type " << row.type);
-            REQUIRE(RankGateFlags(false, row.type, row.flags) == (row.flags & 0x6));
+            REQUIRE(RankGateFlags(0, row.type, row.flags) == (row.flags & 0x6));
         }
-        REQUIRE(RankGateFlags(false, 6, 0x40120) == 0);
-        REQUIRE(RankGateFlags(false, 27, 0x20044) == 4);
+        REQUIRE(RankGateFlags(0, 6, 0x40120) == 0);
+        REQUIRE(RankGateFlags(0, 27, 0x20044) == 4);
     }
 
     SECTION("ICBM and every other type keep the native result")
     {
         REQUIRE_FALSE(RankEligibleType(27));
-        REQUIRE(RankGateFlags(true, 27, 0x20044) == 4);
-        REQUIRE(RankGateFlags(true, 6, 0x40120) == 0);
-        REQUIRE(RankGateFlags(true, 7, 0x20) == 0);
-        REQUIRE(RankGateFlags(true, 28, 0x90040) == 0);
+        REQUIRE(RankGateFlags(kClassAll, 27, 0x20044) == 4);
+        REQUIRE(RankGateFlags(kClassAll, 6, 0x40120) == 0);
+        REQUIRE(RankGateFlags(kClassAll, 7, 0x20) == 0);
+        REQUIRE(RankGateFlags(kClassAll, 28, 0x90040) == 0);
         for (const int32_t type : { -128, -1, 0, 6, 7, 18, 24, 27, 28, 37, 38, 127 })
         {
             INFO("type " << type);
             REQUIRE_FALSE(RankEligibleType(type));
-            REQUIRE(RankGateFlags(true, type, 0x6) == 0x6);
-            REQUIRE(RankGateFlags(true, type, 0x2) == 0x2);
-            REQUIRE(RankGateFlags(true, type, 0x4) == 0x4);
+            REQUIRE(RankGateFlags(kClassAll, type, 0x6) == 0x6);
+            REQUIRE(RankGateFlags(kClassAll, type, 0x2) == 0x2);
+            REQUIRE(RankGateFlags(kClassAll, type, 0x4) == 0x4);
         }
     }
 
     SECTION("only the blocking bits are returned")
     {
-        REQUIRE(RankGateFlags(false, 27, 0xFFFFFFFF) == 0x6);
-        REQUIRE(RankGateFlags(true, 27, 0xFFFFFFF9) == 0);
+        REQUIRE(RankGateFlags(0, 27, 0xFFFFFFFF) == 0x6);
+        REQUIRE(RankGateFlags(kClassAll, 27, 0xFFFFFFF9) == 0);
+    }
+}
+
+TEST_CASE("naval_air_rank_class_gate", "[ctest][naval-air-rank-rules]")
+{
+    constexpr uint32_t kBlocked = 0x6;
+    const int32_t      ships[]  = { 19, 20, 21, 22, 23 };
+    const int32_t      planes[] = { 25, 26 };
+
+    SECTION("ship rank acts for ships only")
+    {
+        for (const int32_t type : ships)
+        {
+            INFO("type " << type);
+            REQUIRE(RankGateFlags(kClassShip, type, 0x1A) == 0);
+        }
+        for (const int32_t type : planes)
+        {
+            INFO("type " << type);
+            REQUIRE(RankGateFlags(kClassShip, type, 0x200C) == (0x200C & kBlocked));
+        }
+        REQUIRE(PromotionClip(kClassShip, 2, 19, 69) == 61);
+        REQUIRE(PromotionClip(kClassShip, 2, 25, 69) == 69);
+    }
+
+    SECTION("plane rank acts for planes only")
+    {
+        for (const int32_t type : planes)
+        {
+            INFO("type " << type);
+            REQUIRE(RankGateFlags(kClassPlane, type, 0x200C) == 0);
+        }
+        for (const int32_t type : ships)
+        {
+            INFO("type " << type);
+            REQUIRE(RankGateFlags(kClassPlane, type, 0x1A) == (0x1A & kBlocked));
+        }
+        REQUIRE(PromotionClip(kClassPlane, 2, 26, 69) == 2);
+        REQUIRE(PromotionClip(kClassPlane, 2, 20, 69) == 69);
     }
 }
 
@@ -218,25 +281,25 @@ TEST_CASE("naval_air_rank_promotion_clip", "[ctest][naval-air-rank-rules]")
 {
     SECTION("Submarine and Galley play the dance clip for the Veteran action")
     {
-        REQUIRE(PromotionClip(true, 2, 19, 69) == 61);
-        REQUIRE(PromotionClip(true, 2, 20, 69) == 61);
+        REQUIRE(PromotionClip(kClassAll, 2, 19, 69) == 61);
+        REQUIRE(PromotionClip(kClassAll, 2, 20, 69) == 61);
     }
 
     SECTION("Bomber and Fighter play the fidget clip for the Veteran action")
     {
-        REQUIRE(PromotionClip(true, 2, 25, 69) == 2);
-        REQUIRE(PromotionClip(true, 2, 26, 69) == 2);
+        REQUIRE(PromotionClip(kClassAll, 2, 25, 69) == 2);
+        REQUIRE(PromotionClip(kClassAll, 2, 26, 69) == 2);
     }
 
     SECTION("every other case keeps the native clip")
     {
-        REQUIRE(PromotionClip(true, 2, 21, 69) == 69);
-        REQUIRE(PromotionClip(true, 2, 6, 69) == 69);
-        REQUIRE(PromotionClip(true, 2, 27, 69) == 69);
-        REQUIRE(PromotionClip(true, 1, 20, 10) == 10);
-        REQUIRE(PromotionClip(true, 9, 20, 61) == 61);
-        REQUIRE(PromotionClip(true, 2, 26, 1069) == 1069);
-        REQUIRE(PromotionClip(false, 2, 20, 69) == 69);
-        REQUIRE(PromotionClip(false, 2, 26, 69) == 69);
+        REQUIRE(PromotionClip(kClassAll, 2, 21, 69) == 69);
+        REQUIRE(PromotionClip(kClassAll, 2, 6, 69) == 69);
+        REQUIRE(PromotionClip(kClassAll, 2, 27, 69) == 69);
+        REQUIRE(PromotionClip(kClassAll, 1, 20, 10) == 10);
+        REQUIRE(PromotionClip(kClassAll, 9, 20, 61) == 61);
+        REQUIRE(PromotionClip(kClassAll, 2, 26, 1069) == 1069);
+        REQUIRE(PromotionClip(0, 2, 20, 69) == 69);
+        REQUIRE(PromotionClip(0, 2, 26, 69) == 69);
     }
 }

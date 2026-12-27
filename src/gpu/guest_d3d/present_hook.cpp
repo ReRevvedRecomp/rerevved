@@ -1,3 +1,4 @@
+#include "original_census.h"
 #include "present_swap.h"
 
 #include <rex/logging.h>
@@ -8,7 +9,6 @@
 #include <cstdint>
 #include <string_view>
 
-// The swap observer at 0x826A4884, which the replacement jumps past.
 void ObserveRendererSwapSource(PPCRegister& r3, PPCRegister& r4, PPCRegister& r30, PPCRegister& r31);
 
 namespace
@@ -48,8 +48,11 @@ public:
 
     void Note(bool consumed, std::string_view detail) noexcept override
     {
+        noted = consumed;
         guest::NoteRingStub(guest::RingStub::Present, consumed, kSwapCallSite, detail);
     }
+
+    bool noted = false;
 
     void LogCommitFailure(std::uint64_t total, std::string_view what) noexcept override
     {
@@ -72,8 +75,22 @@ private:
 // fence/flip state.
 bool ReplaceVdSwapCall(PPCRegister& r1, PPCRegister& r3, PPCRegister& r4, PPCRegister& r9, PPCRegister& r10, PPCRegister& r30, PPCRegister& r31)
 {
+    [[maybe_unused]] const guest::HookDepthGuard hookDepth(guest::HookFamily::PresentReplace);
+    guest::CountCensusEnter(guest::CensusEntry::Present);
     if (!guest::ringStubsActive.load(std::memory_order_relaxed)) [[likely]]
+    {
+        guest::CountCensusOriginal(guest::CensusEntry::Present, guest::CensusCause::Inactive);
         return false;
+    }
     PresentHost host(r3, r4, r30, r31);
-    return guest::ReplacePresentSwap(host, { r1.u32, r3.u32, r4.u32, r9.u32, r10.u32 });
+    if (!guest::ReplacePresentSwap(host, { r1.u32, r3.u32, r4.u32, r9.u32, r10.u32 }))
+    {
+        guest::CountCensusOriginal(guest::CensusEntry::Present, guest::CensusCause::Refused);
+        return false;
+    }
+    if (host.noted)
+        guest::CountCensusConsumed(guest::CensusEntry::Present);
+    else
+        guest::CountCensusFault(guest::CensusEntry::Present);
+    return true;
 }

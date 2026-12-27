@@ -46,12 +46,17 @@ Vulkan-capable GPU and macOS 13.3 or newer.
 
 ## Optional launcher
 
-Releases that include `rerevved-launcher.exe` ship it in the Windows zip, beside
-`rerevved.exe`. It is optional: `rerevved.exe` still works alone, and the F1
-settings, F2 mod manager and **Host Game** button stay available. The launcher
-is Windows only. It is not code-signed yet, so Windows SmartScreen may warn the
-first time you run it; choose **More info** and **Run anyway** if you trust the
-download.
+If your release includes the launcher, start it from the extracted game
+folder. You can also start the game directly and use F1 for settings and
+F2 for mods.
+
+- On Windows, open `rerevved-launcher.exe` beside `rerevved.exe`.
+- On Linux and macOS, run `./rerevved-launcher` beside `rerevved`. Linux
+  needs WebKitGTK 4.1, GTK 3 and a desktop D-Bus session.
+
+The launcher reads `rerevved-release.json` in that folder to show your
+version. The [launcher guide](https://github.com/ReRevvedRecomp/rerevved-launcher/blob/main/docs/user-guide.md)
+covers profiles, updates and log export.
 
 The launcher can:
 
@@ -63,12 +68,12 @@ The launcher can:
 - edit a short list of display and language settings. These apply on the next
   start, so the game must be closed;
 - host a game (**Host**) or join one with an invite code (**Join**);
-- check whether your router can open the online port, and start the
+- on Windows, check whether your router can open the online port and start the
   [host scripts](online-play.md#if-automatic-hosting-fails) when it cannot;
 - zip your newest logs for a bug report, without settings, saves or screenshots.
 
-Run `rerevved-launcher.exe` from the folder that holds `rerevved.exe`. It reads
-`rerevved-release.json` there to show your version.
+The Windows launcher is unsigned. Windows SmartScreen may warn you the
+first time you open it.
 
 ## Find the controls
 

@@ -237,7 +237,6 @@ std::pair<std::uint64_t, std::uint64_t> CensusOwnedBytes(const Walk& walk)
 
 } // namespace detail
 
-// Guest EDRAM word layouts a resolve packs into an R32Uint destination.
 enum class NativeGuestWordPacking : std::uint8_t
 {
     None,
@@ -253,12 +252,10 @@ enum class NativeGuestWordPacking : std::uint8_t
 
 struct NativeRenderFrameTexture
 {
-    std::uint64_t                 id     = 0;
-    std::uint32_t                 width  = 0;
-    std::uint32_t                 height = 0;
-    NativeDrawReplayTextureFormat format = NativeDrawReplayTextureFormat::Rgba8;
-    // Imports may name a completed registry entry or an exact submitted
-    // producer proof with matching layout on this renderer's native queue.
+    std::uint64_t                                          id            = 0;
+    std::uint32_t                                          width         = 0;
+    std::uint32_t                                          height        = 0;
+    NativeDrawReplayTextureFormat                          format        = NativeDrawReplayTextureFormat::Rgba8;
     std::uint64_t                                          persistentKey = 0;
     bool                                                   imported      = false;
     std::shared_ptr<const NativeRenderFrameTextureVersion> producerVersion;
@@ -276,25 +273,21 @@ struct NativeRenderFrameTexture
 
 struct NativeRenderFrameResolve
 {
-    std::uint64_t textureId    = 0;
-    bool          depth        = false;
-    std::uint32_t colorTarget  = 0;
-    std::uint32_t sourceX      = 0;
-    std::uint32_t sourceY      = 0;
-    std::uint32_t width        = 0;
-    std::uint32_t height       = 0;
-    std::uint32_t destinationX = 0;
-    // The exercised resolves write full-height strips into a texture.
-    std::array<std::uint32_t, 2> samples     = { 0, 0 };
-    bool                         swapRedBlue = false;
-    float                        valueScale  = 1.0F;
-    NativeGuestWordPacking       guestWords  = NativeGuestWordPacking::None;
-    // Copies the destination to host memory after the pass. A recorded prefix
-    // returns it in NativeDrawReplayResult::rawReadbacks, readable at its fence.
-    bool readback = false;
+    std::uint64_t                textureId    = 0;
+    bool                         depth        = false;
+    std::uint32_t                colorTarget  = 0;
+    std::uint32_t                sourceX      = 0;
+    std::uint32_t                sourceY      = 0;
+    std::uint32_t                width        = 0;
+    std::uint32_t                height       = 0;
+    std::uint32_t                destinationX = 0;
+    std::array<std::uint32_t, 2> samples      = { 0, 0 };
+    bool                         swapRedBlue  = false;
+    float                        valueScale   = 1.0F;
+    NativeGuestWordPacking       guestWords   = NativeGuestWordPacking::None;
+    bool                         readback     = false;
 };
 
-// A target without a depth surface identity.
 inline constexpr std::uint32_t kNoDepthEdramBase = 0xFFFFFFFFU;
 
 struct NativeRenderFramePass
@@ -323,9 +316,8 @@ struct NativeRenderFramePass
         // extras the four host slots share the RT0 format.
         std::uint8_t                                extraColorTargets = 0;
         std::array<NativeDrawReplayTargetFormat, 3> extraFormats{};
-        // Identity only, like edramBase.
-        std::array<std::uint32_t, 3> extraEdramBases{};
-        friend bool                  operator==(const Target&, const Target&) = default;
+        std::array<std::uint32_t, 3>                extraEdramBases{};
+        friend bool                                 operator==(const Target&, const Target&) = default;
     };
 
     struct Clear
@@ -340,8 +332,6 @@ struct NativeRenderFramePass
         std::uint8_t            stencilValue = 0;
     };
 
-    // Clears execute before this pass's draws. An explicit target also permits
-    // clear-only passes between draws and resolves without invented geometry.
     Target             target;
     std::vector<Clear> clears;
     // One-based earlier pass whose single-sample 32-bit color bytes initialize
@@ -358,10 +348,8 @@ struct NativeRenderFramePass
 };
 
 NativeRenderFramePass::Target GetNativeRenderFrameTarget(const NativeRenderFramePass& pass);
-// The attachments a draw writes, without a pass identity.
 NativeRenderFramePass::Target NativeRenderFrameDrawTarget(const NativeDrawReplayRecipe& draw);
-// The format of host color slot 0..3; unused slots of an MRT pass use RT0's.
-NativeDrawReplayTargetFormat NativeRenderFrameSlotFormat(const NativeRenderFramePass::Target& target, std::uint32_t slot);
+NativeDrawReplayTargetFormat  NativeRenderFrameSlotFormat(const NativeRenderFramePass::Target& target, std::uint32_t slot);
 
 struct NativeRenderExtent
 {
@@ -369,8 +357,6 @@ struct NativeRenderExtent
     friend bool   operator==(const NativeRenderExtent&, const NativeRenderExtent&) = default;
 };
 
-// After frame recording, the store key retains the produced texture for later
-// imports.
 struct NativeRenderFrameSurface
 {
     std::uint64_t textureId = 0, key = 0, depthKey = 0;
@@ -398,25 +384,15 @@ struct NativeRenderFrame
     // Presented and off-screen passes keep separate attachments, so a
     // presented pass may resume after off-screen work. Every packet of a
     // chain and its terminal graph agree on it.
-    bool identityAttachments = false;
-    // Draws may bind Color8888 or Color2101010 guest words as Rgba8 or
-    // Rgb10a2; a renderer without castable storage refuses the frame.
-    bool typedGuestWords = false;
-    // Zero renders presented passes at the guest extent.
-    NativeRenderExtent presentExtent;
-    // Resolve surfaces: each produced texture enters the renderer's surface
-    // store once this frame recorded, replacing the key's previous texture,
-    // and each released key leaves it then. Store textures retire by fence.
+    bool                                  identityAttachments = false;
+    bool                                  typedGuestWords     = false;
+    NativeRenderExtent                    presentExtent;
     std::vector<NativeRenderFrameSurface> surfaces;
     std::vector<std::uint64_t>            releasedSurfaces;
-    // continuedPrefixPasses joins appended prefix passes to a terminal; zero
-    // means standalone or already-open full graph.
-    std::size_t continuedPrefixPasses = 0;
+    std::size_t                           continuedPrefixPasses = 0;
 };
 
 bool ValidateNativeRenderFrame(const NativeRenderFrame& frame, std::string& error);
-// One compatible preserved chain may produce partial strips before the
-// terminal graph proves complete resources and admits publication or output.
 bool ValidateNativeRenderFramePrefix(const NativeRenderFrame& frame, std::string& error);
 
 // Validates new packets across fresh target changes. Preservation
@@ -429,14 +405,12 @@ public:
     ~NativeRenderFramePrefixState();
     NativeRenderFramePrefixState(NativeRenderFramePrefixState&&) noexcept;
     NativeRenderFramePrefixState& operator=(NativeRenderFramePrefixState&&) noexcept;
-    bool                          Append(const NativeRenderFrame& packet, std::string& error);
-    // Validates the terminal frame the appended prefix will run inside, so its
-    // draws may sample the prefix's resolves; the chain itself is unchanged.
-    bool ValidateTerminal(const NativeRenderFrame& frame, std::string& error) const;
-    // Validates a tail terminal whose continuedPrefixPasses names exactly the
-    // appended passes, as ValidateTerminal does but in place: the chain ends
-    // either way.
-    bool FinishTerminal(const NativeRenderFrame& tail, std::string& error);
+    // With memo, the validation skips the owner-set lookup for an owner equal to the one this call last
+    // put in for that role; verdicts, error text and charged bytes do not change.
+    bool        Append(const NativeRenderFrame& packet, std::string& error, bool memo = false);
+    bool        ValidateTerminal(const NativeRenderFrame& frame, std::string& error) const;
+    bool        FinishTerminal(const NativeRenderFrame& tail, std::string& error, bool memo = false);
+    std::size_t ChargedInputBytes() const noexcept;
 
 private:
     friend bool ValidateNativeRenderFrame(const NativeRenderFrame&, std::string&);
@@ -445,6 +419,7 @@ private:
     static std::uint64_t OwnedMetadataBytes();
     void                 VisitOwnedBytes(detail::OwnedVisitor visitor) const;
     void                 ForecastOwnedHeap(const NativeRenderFrame& frame, std::uint64_t& growth, std::uint64_t& peak) const;
+    void                 ForecastOwnedHeap(const NativeRenderFrame& frame, std::uint64_t& growth, std::uint64_t& peak, std::uint64_t draws, std::uint64_t textures) const;
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
@@ -458,16 +433,13 @@ bool JoinNativeRenderFrameTail(NativeRenderFrame& tail, std::vector<NativeRender
 bool SplitNativeRenderFrameTail(NativeRenderFrame& frame, std::size_t prefixPasses, std::string& error);
 
 inline constexpr std::size_t NativeRenderBatchCommands = 4096;
-// Divide oversized passes without creating a presentation boundary. Aliases
-// reference the completed final batch of their original source pass.
-bool BatchNativeRenderFrame(NativeRenderFrame& frame, std::string& error);
+bool                         BatchNativeRenderFrame(NativeRenderFrame& frame, std::string& error);
 
 namespace detail
 {
 
 void VisitNativeDrawOwnedBytes(const NativeDrawReplayRecipe& draw, OwnedVisitor visitor, bool local = true);
 void VisitNativeRenderFrameOwnedBytes(const NativeRenderFrame& frame, OwnedVisitor visitor);
-// The passes alone, as VisitNativeRenderFrameOwnedBytes counts a frame's.
 void VisitNativeRenderFramePassesOwnedBytes(const std::vector<NativeRenderFramePass>& passes, OwnedVisitor visitor);
 
 } // namespace detail

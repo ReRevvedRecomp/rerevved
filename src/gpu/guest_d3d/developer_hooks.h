@@ -23,8 +23,7 @@ namespace rerevved::gpu::guest_d3d
 
 #if REREVVED_DEVELOPER
 
-// A shader harvest, scene capture or route trace needs the guest's own body,
-// so a hook that could skip Original asks this first.
+// A shader harvest, scene capture or route trace needs the guest's own body.
 [[nodiscard]] inline bool DeveloperRecorderActive() noexcept
 {
     return diagnostics::shaderHarvestObserver.load(std::memory_order_acquire) != nullptr ||
@@ -40,8 +39,6 @@ template <std::uint32_t Address>
 
 #else
 
-// The shipping build has no recorders: these keep each hook's source shape and
-// compile to nothing.
 [[nodiscard]] constexpr bool DeveloperRecorderActive() noexcept
 {
     return false;
@@ -61,9 +58,7 @@ struct ShaderHarvestUnobserved
 {
 };
 
-// The completion and tiling probes are developer-only. The ring stubs and route
-// wrappers keep their flow in both builds, so the shipping build supplies the
-// observation points they call as empty stand-ins.
+// The completion and tiling probes are developer-only; the shipping build supplies empty stand-ins for their observation points.
 enum class CompletionAdd : std::uint8_t
 {
     Deferred,
@@ -121,6 +116,10 @@ constexpr void NoteTilingSubmitArm(TilingArm) noexcept
 {
 }
 
+constexpr void ObserveTilingRootEmit(std::uint32_t, std::uint32_t, std::uint32_t) noexcept
+{
+}
+
 class TilingSubmitScope
 {
 public:
@@ -136,6 +135,59 @@ public:
     {
     }
 };
+
+class TilingBeginScope
+{
+public:
+    explicit TilingBeginScope(const PPCContext&) noexcept
+    {
+    }
+};
+
+class TilingEndScope
+{
+public:
+    explicit TilingEndScope(const PPCContext&) noexcept
+    {
+    }
+
+    constexpr void Consumed() noexcept
+    {
+    }
+};
+
+class TilingEndCallScope
+{
+public:
+    explicit TilingEndCallScope(const PPCContext&) noexcept
+    {
+    }
+};
+
+struct NoTilingEndCall
+{
+};
+
+template <std::uint32_t>
+[[nodiscard]] constexpr NoTilingEndCall ObserveTilingEndCall(const PPCContext&) noexcept
+{
+    return {};
+}
+
+struct NoTilingDependency
+{
+};
+
+template <std::uint32_t>
+[[nodiscard]] constexpr NoTilingDependency ObserveTilingDependency(const PPCContext&) noexcept
+{
+    return {};
+}
+
+constexpr bool TilingEndGuestTurn() noexcept
+{
+    return false;
+}
 
 template <std::uint32_t>
 [[nodiscard]] constexpr ShaderHarvestUnobserved ObserveShaderHarvestEntry(const PPCContext&) noexcept

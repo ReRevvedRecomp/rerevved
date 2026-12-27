@@ -1,12 +1,41 @@
 #include "occ_settings.h"
 #include "unique_era_abilities_registry.h"
 
+#include <algorithm>
 #include <cstdint>
 
 #include <rex/ppc.h>
+#include <rex/runtime.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
 
 namespace
 {
+
+constexpr uint32_t kPlayerEraArray          = 0x830ECD08;
+constexpr uint32_t kPlayerCivilizationArray = 0x830ECD28;
+constexpr uint32_t kExcludedPlayerWord      = 0x82F700B0;
+constexpr int32_t  kPlayerCount             = 8;
+
+bool tryReadGuestWord(uint32_t address, uint32_t& value)
+{
+    auto* memory = REX_KERNEL_MEMORY();
+    if (!memory)
+    {
+        return false;
+    }
+    auto* heap = memory->LookupHeap(address);
+    if (!heap || heap->QueryRangeAccess(address, address + 3) ==
+                     rex::memory::PageAccess::kNoAccess)
+    {
+        return false;
+    }
+    const auto* source = memory->TranslateVirtual<const uint8_t*>(address);
+    value              = (uint32_t{ source[0] } << 24) |
+                         (uint32_t{ source[1] } << 16) |
+                         (uint32_t{ source[2] } << 8) | uint32_t{ source[3] };
+    return true;
+}
 
 constexpr int32_t kHorsebackRidingTechnologyId = 4;
 
@@ -16,6 +45,53 @@ constexpr int32_t kMonarchyOwnershipOffset        = 72;
 constexpr int32_t kHorsebackRidingOwnershipOffset = 16;
 
 } // namespace
+
+namespace rerevved::unique_era_abilities
+{
+
+bool IsAbilityActiveForPlayer(int32_t player, EraAbilityId ability)
+{
+    uint32_t excluded     = 0;
+    uint32_t civilization = 0;
+    uint32_t era          = 0;
+    if (player < 0 || player >= kPlayerCount ||
+        !tryReadGuestWord(kExcludedPlayerWord, excluded) ||
+        static_cast<int32_t>(excluded) == player ||
+        !tryReadGuestWord(kPlayerCivilizationArray +
+                              static_cast<uint32_t>(player) * sizeof(uint32_t),
+                          civilization) ||
+        civilization >= CIVILIZATION_COUNT ||
+        !tryReadGuestWord(kPlayerEraArray +
+                              static_cast<uint32_t>(player) * sizeof(uint32_t),
+                          era))
+    {
+        return false;
+    }
+
+    const UnlockEra lastEra = std::clamp<int32_t>(
+        static_cast<int32_t>(era), UNLOCK_ERA_ANCIENT, UNLOCK_ERA_MODERN);
+    const auto policy = occ::ForGame();
+    for (UnlockEra cell = UNLOCK_ERA_ANCIENT; cell <= lastEra; ++cell)
+    {
+        // The placeholder only types the query; a replaced cell ignores it and
+        // no retail ID equals a synthetic one.
+        EraAbilityCellEvaluation evaluation{};
+        if (TryEvaluate(static_cast<CivilizationId>(civilization),
+                        cell,
+                        ERA_ABILITY_ROADS_HALF_COST,
+                        evaluation) &&
+            occ::EffectiveEraAbility(*policy,
+                                     static_cast<CivilizationId>(civilization),
+                                     cell,
+                                     evaluation.effectiveAbility) == ability)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace rerevved::unique_era_abilities
 
 void ApplyUniqueEraAbilityCell(PPCRegister& cellOffset,
                                PPCRegister& unlockEra,

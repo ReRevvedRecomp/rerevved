@@ -4,6 +4,7 @@
 
 #if REREVVED_DEVELOPER
 #include "completion_probe.h"
+#include "tiling_probe.h"
 
 namespace guest = rerevved::gpu::guest_d3d;
 
@@ -49,6 +50,7 @@ void CompletionDirectEnd(PPCRegister& r30, PPCRegister& r26, PPCRegister& r11)
 void CompletionRetireBegin()
 {
     guest::ObserveCompletionStoreBegin(0x826ABB34);
+    guest::ObserveTilingRootExitBegin();
 }
 
 void CompletionWatchdogEnd()
@@ -58,6 +60,7 @@ void CompletionWatchdogEnd()
 
 void CompletionRetireEnd(PPCRegister& r31, PPCRegister& r11)
 {
+    guest::ObserveTilingRootExit(r31.u32, r11.u32);
     if (!guest::CompletionProbeRequested())
         return;
     guest::ObserveCompletionStoreEnd(0x826ABB34, r31.u32 >= 0x2AC0 ? r31.u32 - 0x2AC0 : 0, guest::CompletionThread(), guest::CompletionAdd::Direct, 1, r11.u32, true);
@@ -135,8 +138,7 @@ void CompletionManagerEnd(PPCRegister& r3)
 
 #else
 
-// The generated mid-body hooks call these in every build; the completion probe
-// is developer-only, so the shipping bodies are empty.
+// The completion probe is developer-only, so the shipping bodies are empty.
 void CompletionConstructed(PPCRegister&, PPCRegister&)
 {
 }
